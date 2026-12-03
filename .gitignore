@@ -1,0 +1,6 @@
+/bin/
+/data/
+*.test
+*.out
+coverage.*
+.DS_Store

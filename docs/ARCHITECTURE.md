@@ -1,0 +1,489 @@
+# Architecture
+
+> Status: living document. This file describes what exists and the rules it
+> follows. Proposals and research go in `docs/research/`; we promote them here
+> only when they are built.
+
+A networking and internet-infrastructure platform written in Go. It covers
+domains, authoritative DNS, reverse proxying, traffic routing, load balancing,
+health checking and TLS certificates. Security, caching, a distributed fleet
+and edge compute are being added in stages (see [Roadmap](#11-roadmap-and-extension-points)).
+
+The working product name is "the platform". The binary is called `platform`.
+
+---
+
+## 1. Guiding principles
+
+1. **Three kinds of state, each with exactly one owner.**
+   - **Desired state** (zones, records, routes, pools, certificates, and later
+     rules and nodes) belongs to the control plane (CP). It lives in a `store`.
+   - **Compiled state** is an immutable, versioned `edgeconfig.Config`. A pure
+     function builds it from desired state.
+   - **Observed state** (origin health, connection counts, rate-limit counters,
+     cache contents) belongs to each edge. It is never written back into
+     desired state; edges *report* it.
+2. **One contract between the planes.** `internal/edgeconfig` is the only
+   package that both planes share. It is plain data, uses only the standard
+   library, and carries a schema version. Nothing under `internal/edge/` may
+   import `model`, `store`, `control`, `compile` or `api`, and a test
+   (`internal/archtest`) enforces this. That one rule is what keeps the other
+   decisions reversible.
+3. **Immutable snapshots, swapped atomically.** An edge serves every DNS query,
+   TLS handshake and HTTP request from one snapshot, loaded once from an
+   `atomic.Pointer`. The hot path takes no locks, and a request always sees
+   one consistent revision.
+4. **Distribution is pull-based, full-state and versioned.** Edges ask for
+   anything newer than revision N. The in-process path and the remote path
+   implement the same `configsync.Source` interface.
+5. **Fail static.** When the CP is unreachable, edges keep serving their
+   last-known-good (LKG) config from memory and from disk, indefinitely. Changes
+   stop; traffic does not.
+6. **Validate in depth.** There are four gates, and none of them trusts the ones
+   before it:
+   1. per-object API validation;
+   2. cross-object validation plus a dry-run compile *inside the write
+      transaction*, so every committed revision is known to compile;
+   3. `edge.Load`, which parses and indexes the config and enforces size limits;
+   4. per-request runtime checks.
+7. **Bounded everything.** Every list, name, rule, body buffer and counter
+   table has an explicit limit, checked when the data is written and again at
+   load. An outsized input is rejected; it never crashes a process.
+8. **Interfaces only where a second implementation is real** (see §5).
+   Everything else is a concrete type or a function. New features normally
+   arrive as new data in the snapshot plus a new pipeline stage, not as
+   plugins.
+9. **One binary, three modes.** `dev` runs the CP and an edge in one process,
+   joined by an in-process `Source`. `control` and `edge` run them separately.
+10. **Standard library first.** The only dependencies are `miekg/dns` (the DNS
+    wire protocol), `x/crypto/acme` (ACME) and `x/net` (HTTP/2 framing for
+    tunnels). Every new dependency needs a written justification.
+
+### Where each decision is contained
+
+| Decision | v1 choice | Contained in | Cost to change |
+|---|---|---|---|
+| Storage engine | in-memory + atomic JSON file | `store` (`Store`/`Tx` doc-store interface) | Low |
+| Wire encoding | JSON (+ gzip over HTTP) | `edgeconfig.Encode/Decode`, Content-Type | Low |
+| Distribution | full snapshot, HTTP long-poll | `configsync` (`Source`) | Medium |
+| DNS library | miekg/dns | `edge/dnsserver`, `model` RDATA parsing | Medium |
+| Proxy engine | `net/http/httputil.ReverseProxy` | `edge/proxy` forwarder | Medium |
+| ACME client | x/crypto/acme | `certs/acme.go` | Low |
+| Load balancing | 4 built-in strategies | `edge/proxy` balancer | Low |
+
+---
+
+## 2. Process topology
+
+```
+                     CONTROL PLANE  (platform control)
+   REST /api/v1 --> api --> control.Service --> store (Memory+file | later SQL/etcd)
+                                 |   ^ Watch(rev)
+                                 v   |
+                       publisher loop --> compile.Compile --> configsync.Hub
+                       activation checker, cert manager         |
+                       (devCA / ACME via our own DNS)           |  GET /edge/v1/config?...
+                                                                |  (long-poll, gzip JSON,
+                                                                |   status piggybacked)
+                     DATA PLANE  (platform edge)                v
+   sync loop: Source.Next -> edge.Load -> atomic swap -> write LKG file -> Report
+   dnsserver (UDP+TCP)   proxy (HTTP, HTTPS)   health checker   admin (/readyz, /metrics)
+```
+
+**Modes**
+
+- `platform dev --data ./data` runs the CP and an edge in one process. The
+  edge's `Source` is the `*configsync.Hub` itself, wrapped in
+  `configsync.RoundTrip` so that every config goes through encode and decode;
+  this catches wire-format bugs early. Certificates come from the dev CA, whose
+  root is written to `./data/devca.pem`. Default listeners:
+
+  | Listener | Address |
+  |---|---|
+  | API | 127.0.0.1:8080 |
+  | DNS | :5353 |
+  | HTTP | :8000 |
+  | HTTPS | :8443 |
+  | Edge admin | 127.0.0.1:9091 |
+
+- `platform control` runs the API, store, publisher, Hub endpoint, activation
+  checker and certificate manager.
+- `platform edge --control-url URL --edge-id ID --state-dir DIR` runs DNS, the
+  proxy and health checks. It uses `HTTPSource` and keeps the LKG file in the
+  state directory. `--config-file` (`FileSource`) runs a standalone edge from a
+  static file.
+
+**Process config versus desired state.** Process config comes from flags and
+environment variables and changes only on restart: listen addresses, the state
+directory, tokens, the ACME directory, and platform parameters (edge IPs,
+nameserver hosts, platform zone). Desired state is changed through the API and
+takes effect without a restart. Platform parameters are CP process config that
+the compiler copies into each snapshot, so all edges agree on them.
+
+**How an edge degrades**
+
+| Situation | Edge behaviour |
+|---|---|
+| CP unreachable at start, LKG present | Load the LKG and become ready; report staleness; retry with backoff (1s to 30s, with jitter) |
+| CP unreachable at start, no LKG | Start with an empty snapshot; `/readyz` returns 503; DNS answers REFUSED; HTTP returns 503 |
+| CP unreachable while running | Keep serving the current snapshot; health checks continue locally |
+| Config fails `Load` | Reject it, keep the old snapshot, report the error, wait for a newer revision |
+| Config schema newer than the edge supports | Reject it as an unsupported schema |
+| CP store reset (new `Epoch`) | Accept a lower revision from the new epoch and log the reset loudly |
+| Every pool of a route unhealthy | Fail open: try the first pool's origins anyway |
+| Only an expired cert matches | Serve it as a last resort and log it |
+
+---
+
+## 3. Package layout and dependency rules
+
+```
+cmd/platform/              subcommands dev | control | edge; flags -> wiring only
+internal/
+  model/                   desired-state types, normalisation, per-object Validate()
+  store/                   doc-store interface (Store/Tx/Doc) + typed generic helpers; memory.go (+file)
+  compile/                 PURE: desired state -> edgeconfig.Config (deterministic); golden tests
+  edgeconfig/              THE CONTRACT (stdlib only)
+  configsync/              Source iface, Hub (CP side + HTTP handler), HTTPSource, FileSource, RoundTrip, LKG I/O
+  certs/                   Issuer/Solver ifaces, DevCA, ACMEIssuer, upload parsing
+  control/                 application services, background loops (publisher, activation, certs)
+  api/                     REST handlers (Go 1.22 ServeMux patterns), auth, envelopes
+  edge/                    data-plane composition root: Snapshot, Load, sync loop, servers, admin
+  edge/reqctx/             per-request state shared by pipeline stages (the edge's internal contract)
+  edge/dnsserver/          authoritative zone tables, pure Resolve(), UDP/TCP servers
+  edge/proxy/              TLS/SNI cert index, ingress, router, balancers, forwarder
+  edge/health/             active health checker + passive outlier tracker (lock-free reads)
+  testenv/                 in-process full stack on 127.0.0.1:0 for end-to-end tests
+  archtest/                test-only: enforces the import rules below
+```
+
+**Import rules (enforced by `archtest`)**
+
+| Package | May import (internal) |
+|---|---|
+| `edgeconfig` | nothing (stdlib only) |
+| `model` | nothing (stdlib + miekg/dns for RDATA parsing) |
+| `store` | `model` |
+| `compile` | `model`, `edgeconfig` |
+| `certs` | nothing (stdlib + x/crypto/acme) |
+| `configsync` | `edgeconfig` |
+| `control` | `model`, `store`, `compile`, `configsync`, `certs`, `edgeconfig` |
+| `api` | `control`, `model`, `store` (errors only), `configsync` (handler mount) |
+| `edge/...` | `edgeconfig`, `configsync`, `edge/...`. **Never** `model`, `store`, `control`, `compile` or `api` |
+| `cmd`, `testenv` | anything (composition roots) |
+
+**The edge module pattern.** Each edge sub-package exposes long-lived runtime
+state, plus an immutable per-snapshot view built from the config:
+
+```go
+rt := proxy.NewRuntime(opts)                 // once per process: transports, counters, …
+view, err := rt.Build(cfg *edgeconfig.Config) // once per snapshot: pure, validates, indexes
+h := view.Ingress(view.Router(view.Forwarder())) // HTTP stages are plain middleware
+```
+
+The `edge` package builds the whole handler chain *per snapshot*, at `Load`
+time. Serving a request is therefore `snap := cur.Load(); snap.HTTP.ServeHTTP(w, r)`,
+and every stage of that request sees the same revision. Stages pass state to
+each other only through `reqctx.Info`. That is what lets security, cache and
+compute stages slot in later without touching the existing ones:
+
+```
+ingress -> [access] -> [firewall/WAF] -> [rate limit] -> router -> [cache] -> dispatch (forward | tunnel | compute)
+```
+
+---
+
+## 4. Data model
+
+The Go source in `internal/model` is authoritative. In summary:
+
+- **Zone**: `name`, `status` (pending, active, moved), `nameservers` (assigned
+  when the zone is created), typed `settings` (`ssl_mode`, `always_use_https`,
+  `min_tls_version`, `auto_certificates`, `cert_issuer`, `websockets`), and
+  `content_rev`, which is used as the SOA serial.
+- **Record**: `name` (canonical absolute), `type` (A, AAAA, CNAME, TXT, MX,
+  NS, SRV, CAA), `content` (canonical RDATA), `ttl` (0 means auto, which is
+  300), `proxied`, `comment`.
+- **Route**: `host` (exact or `*.`), `path_prefix` (segment-aware), `priority`,
+  `pools` (failover order), `host_header`, `disabled`.
+- **Pool**: `origins` (`name`, `address` (an IP, a hostname or
+  `tunnel:<id>`), `port`, `weight`, `disabled`), `strategy` (round_robin,
+  random, ip_hash, least_requests), `min_healthy`, `health_check`, and
+  `outlier` (passive health).
+- **Certificate**: `hostnames`, `source` (managed or uploaded), `issuer`
+  (devca or acme), `status`, chain and key PEMs (the key is never returned by
+  the API), validity window, `renew_after`, and retry bookkeeping.
+- **Challenge**: system-managed ACME material (http-01 or dns-01) that the
+  compiler publishes to the edges.
+
+**Versioning** works at five levels:
+
+1. The store **Rev** is global and increases by one per committed transaction.
+2. Each object has a **Version**, used for the ETag and `If-Match`; a mismatch
+   returns 412.
+3. A config's **Rev** is the store Rev it was compiled from. **Epoch** is the
+   store's identity, so a reset store is detected.
+4. `edgeconfig.SchemaVersion` guards against version skew between the CP and
+   the edges.
+5. The SOA serial is the zone's `ContentRev`.
+
+---
+
+## 5. Interfaces and why each one exists
+
+| Interface | Why it exists (the real second implementation) |
+|---|---|
+| `store.Store` / `store.Tx` | Memory+file today. Postgres, SQLite and etcd are on the roadmap. Backends see only `(kind, id, scope, version, data)` documents; typed access is generic code on top. |
+| `configsync.Source` | Three implementations today: in-process Hub, HTTP long-poll, file. A relay or fan-out tier is next. |
+| `certs.Issuer` | DevCA and ACME today. Vault, an origin CA or other CAs later. |
+| `certs.Solver` | http-01 and dns-01. |
+| `proxy` balancer | Four strategies. EWMA latency and others later. |
+
+These are deliberately **not** interfaces: the compiler (a function), the
+snapshot, the DNS resolver (a pure function over the snapshot), the route
+matcher, health probes (a switch over http, https and tcp), nameserver
+assignment (rendezvous hashing), the activation checker, the wire codec,
+logging (`log/slog`) and metrics. There is also no event bus (`Store.Watch`
+plus direct calls is enough) and no plugin registry.
+
+---
+
+## 6. Flows
+
+### 6a. Zone onboarding and activation
+
+1. `POST /api/v1/zones {"name":"Example.COM."}`. The name is normalised
+   (lowercase, trailing dot removed, A-labels only, at least two labels) and
+   must not fall under the platform zone.
+2. Inside the transaction, a duplicate or **overlapping** zone (a parent or
+   child of an existing zone) is rejected with 409.
+3. Nameservers are assigned by rendezvous-hashing the zone name over the
+   configured nameserver pool and taking the top two. The result is stable.
+4. The zone is created with status `pending` and default settings. It is
+   compiled and published immediately, so edge DNS answers SOA and NS at once.
+   There is no gap when the registrar switches NS.
+5. A dev CA issues a certificate for `[apex, *.apex]` right away, so HTTPS
+   works before activation.
+6. The **activation checker** checks pending zones with backoff (1m, 5m, 15m,
+   then hourly). It queries the parent zone's nameservers without recursion
+   for `NS <zone>` and requires the referral to **equal** the assigned set. On
+   success the zone becomes `active`. Active zones are re-checked daily; if the
+   delegation is gone, the zone becomes `moved`.
+7. `POST /zones/{id}/activation_check` forces a check. `POST /zones/{id}/activate`
+   force-activates a zone and is available in dev mode only.
+
+### 6b. DNS query handling (`dnsserver`, pure `Resolve`)
+
+1. A non-QUERY opcode gets NOTIMP; QDCOUNT ≠ 1 gets FORMERR. RA is always 0.
+2. Find the zone by longest suffix. If none matches, answer **REFUSED** (no
+   recursion, no root referrals).
+3. If the query falls at or below a delegation (an NS cut below the apex),
+   return a referral: AA=0, the NS set in authority, glue in additional.
+4. If the name exists:
+   - and has an RRset of the queried type, answer it with AA=1;
+   - and holds a CNAME, answer it and chase in-zone targets (at most 8 hops);
+   - and the query is ANY, give a minimal response (RFC 8482);
+   - otherwise return **NODATA**: NOERROR, with the SOA in authority, TTL
+     min(SOA TTL, minimum).
+5. If the name does not exist:
+   - an empty non-terminal returns NODATA;
+   - otherwise, if a wildcard exists at the closest encloser, synthesise from
+     it;
+   - otherwise return **NXDOMAIN** with the SOA.
+6. **Proxied names** answer A and AAAA with the platform's edge addresses at
+   `ProxiedTTL`, and are subject to the same wildcard and NODATA logic. Origin
+   addresses are never exposed.
+7. EDNS0: the OPT record is echoed and responses are capped at 1232 bytes over
+   UDP, with TC set when truncated. The same address also serves TCP.
+
+The compiler synthesises the apex SOA (serial = `ContentRev`, mname = first
+assigned NS) and the apex NS set.
+
+### 6c. An HTTP(S) request through the edge
+
+1. **TLS.** `GetConfigForClient` normalises the SNI and finds the zone. If
+   there is no zone, or `ssl_mode=off`, the handshake fails. Otherwise it uses
+   a per-zone `tls.Config` (`MinTLSVersion`, ALPN `h2` and `http/1.1`) with a
+   certificate index. Lookup tries the exact SAN first, then the wildcard.
+   Among candidates it prefers priority (uploaded over managed), then the
+   latest `NotAfter`, and requires `SupportsCertificate`. An expired
+   certificate is used only as a last resort.
+2. **Ingress.** Set the request ID, client IP (from the connection), host and
+   zone. Answer ACME http-01 tokens. A TLS host whose zone differs from the
+   SNI zone gets **421**; an unknown host also gets **421**. A `CDN-Loop` that
+   already contains our token gets **508**. Plain HTTP with
+   `always_use_https` is redirected (301 for GET and HEAD, 308 otherwise). A
+   websocket request when websockets are disabled gets 403.
+3. **Router.** Within the host, the first matching route (by priority, then
+   longest prefix, then age) supplies the pools in failover order.
+4. **Dispatch.** Pick the first pool that has at least `min_healthy` healthy,
+   un-ejected origins, falling back to the next pool. If every pool is down,
+   fail open on the first pool. Then the balancer picks an origin.
+5. **Forward** with `httputil.ReverseProxy` using `Rewrite`:
+   - **Host header:** the visitor's Host, unless the route sets an override.
+   - **X-Forwarded-\*:** the inbound `X-Forwarded-For` chain is preserved and
+     the client IP is appended; `X-Forwarded-Host` and `X-Forwarded-Proto` are
+     set by the edge.
+   - **Edge headers:** `X-Edge-Client-IP` and `X-Edge-Request-ID` are added,
+     and `CDN-Loop` is appended.
+   - **Stripped:** hop-by-hop headers and any inbound `X-Edge-*` header.
+   - **Scheme to the origin**, by `ssl_mode`: off and flexible use HTTP; full
+     uses HTTPS without verification; strict uses HTTPS, verified.
+   - **Transports** are cached by (scheme, SNI, verify), outside snapshots.
+   - **Retries:** only after a dial failure and only for requests without a
+     body, to one alternate origin.
+   - **Errors:** 502 (unreachable), 504 (timeout), 502 (`origin_tls_invalid`),
+     each with `X-Edge-Error`.
+   - **Passive health:** each origin outcome is recorded.
+6. **Access log.** One structured `slog` line per request.
+
+### 6d. Certificate issuance and renewal
+
+The CP certificate manager handles certificates that are `pending`, or
+`active` and past `RenewAfter`, once their `NextTry` has passed.
+
+1. Generate a fresh ECDSA P-256 key and call `Issuer.Issue`.
+2. **Dev CA:** sign immediately, with a 30-day lifetime.
+3. **ACME:** run the order through the issuer. A wildcard needs dns-01, which
+   our own authoritative DNS serves. For http-01 the edge serves the token.
+   `Solver.Present` writes a `Challenge` and waits until every live edge has
+   applied that revision (`Hub.WaitApplied`) before telling the CA.
+4. **On success:** store the chain and set `RenewAfter = NotAfter -
+   lifetime/3`. The old and new certificates coexist, and selection prefers
+   the later `NotAfter`.
+5. **On failure:** retry with exponential backoff and jitter (1m to 24h).
+6. **Uploaded certificates** are validated (the key matches the leaf, the
+   chain is ordered, every SAN is in the zone) and are never renewed.
+
+### 6e. Config change propagation
+
+1. API write, then `store.Update`, which validates, dry-runs the compile,
+   bumps the zone's `ContentRev` and commits revision N.
+2. The store's `Watch` fires. The single publisher goroutine compiles under a
+   `View` and calls `Hub.Publish(cfg)`.
+3. Each edge's `Source.Next` returns the new config, either in-process or
+   through the long-poll.
+4. The edge runs `Load`. If the digest is unchanged, it just records the new
+   revision. Otherwise it builds a new snapshot and swaps it in atomically,
+   then reconciles health checks, writes the LKG file and reports the applied
+   revision.
+5. `GET /api/v1/config/status?wait_rev=N` blocks until every live edge has
+   applied revision N. Tests use it.
+
+---
+
+## 7. Control-plane REST API (`/api/v1`)
+
+```
+POST   /zones                               {name, settings?} -> 201
+GET    /zones                               GET|DELETE /zones/{zone_id}
+PATCH  /zones/{zone_id}/settings
+POST   /zones/{zone_id}/activation_check    POST /zones/{zone_id}/activate (dev)
+GET|POST             /zones/{zone_id}/dns_records
+GET|PUT|PATCH|DELETE /zones/{zone_id}/dns_records/{record_id}
+GET|POST             /zones/{zone_id}/routes
+GET|PUT|DELETE       /zones/{zone_id}/routes/{route_id}
+GET|POST             /pools
+GET|PUT|DELETE       /pools/{pool_id}
+GET                  /pools/{pool_id}/health
+GET|POST             /zones/{zone_id}/certificates
+GET|DELETE           /zones/{zone_id}/certificates/{cert_id}
+POST                 /zones/{zone_id}/certificates/{cert_id}/renew
+GET    /config/status?wait_rev=N
+GET    /healthz
+Edge-facing: GET /edge/v1/config (long-poll, edge token)
+```
+
+**Conventions:**
+
+- A single object is returned bare. Lists return
+  `{"items":[...],"next_cursor":""}`.
+- Errors return `{"error":{"code","message","details":[{field,message}]}}`.
+- Status codes:
+
+  | Code | Meaning |
+  |---|---|
+  | 201 | created |
+  | 204 | deleted |
+  | 400 | malformed request |
+  | 401 | unauthenticated |
+  | 404 | not found |
+  | 409 | already exists or overlaps |
+  | 412 | `If-Match` failed |
+  | 422 | validation failed |
+
+- `ETag` carries the object Version. Every write returns `X-Config-Revision`.
+- **Auth:** static bearer tokens, compared in constant time. A `Principal` is
+  placed in the request context; this is the hook for RBAC later. Edges use a
+  separate token.
+
+---
+
+## 8. Concurrency model
+
+- **Edge.** `atomic.Pointer[Snapshot]` is never nil. Each request, handshake
+  and query does one `Load`, and a snapshot is never mutated after it is
+  published.
+- **State that must survive a swap** lives outside snapshots and is keyed by
+  stable keys: health and outlier state by origin key, transports by
+  (scheme, SNI, verify), in-flight counters by origin key.
+- **Listeners** are never touched by a reload. Shutdown drains with
+  `http.Server.Shutdown` and `dns.Server.ShutdownContext`.
+- **Control plane.** `store.Update` is serialised. One publisher goroutine
+  keeps publishes monotonic. Watch coalescing means a burst of writes costs at
+  most about two compiles. Background loops are single-instance for now; a
+  store lease will come with CP high availability.
+- All tests run with `-race`.
+
+---
+
+## 9. Testing strategy
+
+- **Unit tests** are table-driven and use no network. They cover model
+  validation, the compiler (golden files), `dnsserver.Resolve` (NXDOMAIN versus
+  NODATA, empty non-terminals, wildcards, CNAME, delegation, truncation), the
+  cert index, balancers and health state machines.
+- **Component tests** run an edge from a hand-built config against
+  `httptest` origins. They cover headers, SSL modes, failover, websockets, and
+  the 421, 508 and redirect cases.
+- **Degradation tests** cover a failing source, a corrupt config (nack and
+  keep the old snapshot), an LKG restart, and an unsupported schema.
+- **End-to-end tests:** `testenv.Start(t)` boots the full `dev` wiring on
+  ephemeral ports. Tests then create a zone, records, a pool and a route, wait
+  for the revision to apply, query DNS, make HTTPS requests and observe
+  failover.
+- **Architecture:** `archtest` enforces the import rules. Fuzz targets cover
+  the resolver, config decoding and host normalisation.
+
+---
+
+## 10. Limits (defaults)
+
+| Item | Limit |
+|---|---|
+| Records per zone | 3,500 |
+| Origins per pool | 64 |
+| Pools per route | 5 |
+| SANs per cert | 50 |
+| Encoded config | 512 MiB |
+| TXT chunk | 255 bytes |
+| Record content | 4 KiB |
+| DNS UDP payload | 1232 bytes |
+| CNAME chase | 8 hops |
+
+---
+
+## 11. Roadmap and extension points
+
+The full capability analysis and the evidence behind it are in
+`docs/research/`. Summary:
+
+| Capability | Where it plugs in |
+|---|---|
+| Caching / CDN | A `cache` stage between router and dispatch; purges travel in the snapshot as data |
+| WAF, rate limiting, bot, access | A small, typed policy language (`internal/policy`) shared by CP (validation) and edge (compiled evaluators). Rule phases run as pipeline stages. Modules contribute **signals** (bot score, identity) and **actions**; rules make the **decisions** |
+| Secure tunnels | Outbound-only connectors; `tunnel:<id>` origins dispatched over multiplexed HTTP/2 |
+| Traffic monitoring / analytics | Per-edge metrics and sampled logs, aggregated summaries in edge `Status` |
+| Distributed fleet | Node registry, enrollment and identity, health-gated **progressive config rollout**, DNS-based traffic steering (provider-agnostic), drain |
+| Edge compute | WebAssembly (WASI) runtime as a dispatch target; experimental |
+| Storage, queues | Independent services with their own failure domains; see the research notes |
