@@ -1,0 +1,140 @@
+package control
+
+import (
+	"context"
+
+	"github.com/Praximations/cloudflare/internal/compile"
+	"github.com/Praximations/cloudflare/internal/configsync"
+	"github.com/Praximations/cloudflare/internal/model"
+	"github.com/Praximations/cloudflare/internal/store"
+)
+
+// ConfigStatus describes config distribution.
+type ConfigStatus struct {
+	Epoch        string `json:"epoch"`         // store identity
+	StoreRev     uint64 `json:"store_rev"`     // latest committed revision
+	PublishedRev uint64 `json:"published_rev"` // revision of the config the Hub serves
+	Digest       string `json:"digest"`        // content digest of that config
+	// LastError is the publisher's last failure; "" once a publish succeeds.
+	LastError string                 `json:"last_error,omitempty"`
+	Edges     []configsync.EdgeState `json:"edges"`
+}
+
+// runPublisher publishes at start and after every commit until ctx ends.
+// The store's Watch channel coalesces bursts, so a slow compile skips
+// intermediate revisions. A single goroutine keeps publishes monotonic.
+func (s *Service) runPublisher(ctx context.Context) {
+	watch := s.store.Watch(ctx)
+	s.publish(ctx)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case _, ok := <-watch:
+			if !ok {
+				return
+			}
+			s.publish(ctx)
+		}
+	}
+}
+
+// publish compiles the latest committed state and hands it to the Hub. On
+// failure the Hub keeps the last published config and the error is kept for
+// ConfigStatus.
+func (s *Service) publish(ctx context.Context) {
+	in, err := s.loadInput(ctx)
+	if err != nil {
+		if ctx.Err() == nil {
+			s.setPublishErr(err)
+		}
+		return
+	}
+	if cur := s.hub.Current(); cur != nil && cur.Epoch == in.Epoch && cur.Rev >= uint64(in.Rev) {
+		return // already published
+	}
+	cfg, err := compile.Compile(in)
+	if err != nil {
+		s.setPublishErr(err)
+		return
+	}
+	s.hub.Publish(cfg)
+	s.setPublishErr(nil)
+}
+
+// loadInput reads the complete desired state in one snapshot.
+func (s *Service) loadInput(ctx context.Context) (*compile.Input, error) {
+	in := &compile.Input{Epoch: s.store.Epoch(), Platform: s.platform}
+	err := s.store.View(ctx, func(tx store.Tx) error {
+		var err error
+		in.Rev = tx.Rev()
+		if in.Zones, err = store.List[*model.Zone](tx, model.KindZone, ""); err != nil {
+			return err
+		}
+		if in.Records, err = store.List[*model.Record](tx, model.KindRecord, ""); err != nil {
+			return err
+		}
+		if in.Routes, err = store.List[*model.Route](tx, model.KindRoute, ""); err != nil {
+			return err
+		}
+		if in.Pools, err = store.List[*model.Pool](tx, model.KindPool, ""); err != nil {
+			return err
+		}
+		if in.Certs, err = store.List[*model.Certificate](tx, model.KindCertificate, ""); err != nil {
+			return err
+		}
+		in.Challenges, err = store.List[*model.Challenge](tx, model.KindChallenge, "")
+		return err
+	})
+	in.Now = s.now()
+	return in, err
+}
+
+// setPublishErr records the outcome of a publish attempt.
+func (s *Service) setPublishErr(err error) {
+	msg := ""
+	if err != nil {
+		msg = truncate(err.Error(), maxLastErrorLen)
+		s.log.Error("publish failed; edges keep the last published config", "err", err)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.publishErr = msg
+}
+
+// ConfigStatus reports the store and published revisions and the state of
+// every edge known to the Hub.
+func (s *Service) ConfigStatus(ctx context.Context) (ConfigStatus, error) {
+	if err := ctx.Err(); err != nil {
+		return ConfigStatus{}, err
+	}
+	st := ConfigStatus{
+		Epoch:    s.store.Epoch(),
+		StoreRev: uint64(s.store.Rev()),
+		Edges:    s.hub.Edges(),
+	}
+	if cur := s.hub.Current(); cur != nil {
+		st.PublishedRev = cur.Rev
+		st.Digest = cur.Digest
+	}
+	s.mu.Lock()
+	st.LastError = s.publishErr
+	s.mu.Unlock()
+	return st, nil
+}
+
+// WaitApplied blocks until revision rev has been published and every live
+// edge has applied it (see configsync.Hub.WaitApplied), or ctx ends. A
+// revision that has not been committed yet is a validation error.
+func (s *Service) WaitApplied(ctx context.Context, rev uint64) error {
+	if latest := uint64(s.store.Rev()); rev > latest {
+		return model.Invalid("rev", "revision %d has not been committed (latest is %d)", rev, latest)
+	}
+	if rev > 0 {
+		have := configsync.Version{Epoch: s.store.Epoch(), Rev: rev - 1}
+		if _, err := s.hub.Next(ctx, have); err != nil {
+			return err
+		}
+	}
+	return s.hub.WaitApplied(ctx, rev)
+}

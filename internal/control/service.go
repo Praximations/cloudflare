@@ -1,0 +1,247 @@
+// Package control implements the control plane's application services: the
+// zone, record, route, pool and certificate operations behind the REST API,
+// and the background loops that publish compiled configs, check zone
+// delegation and issue certificates.
+//
+// Every write runs inside one serializable store transaction that checks
+// per-object validity, cross-object rules and a dry-run compile before it
+// commits, so every committed revision is known to compile (ARCHITECTURE.md
+// §1, "Validate in depth").
+package control
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/Praximations/cloudflare/internal/certs"
+	"github.com/Praximations/cloudflare/internal/compile"
+	"github.com/Praximations/cloudflare/internal/configsync"
+	"github.com/Praximations/cloudflare/internal/model"
+	"github.com/Praximations/cloudflare/internal/store"
+)
+
+// Errors returned by Service besides store.ErrNotFound, store.ErrExists,
+// store.ErrConflict and *model.ValidationError. They may be wrapped; test
+// with errors.Is.
+var (
+	// ErrInUse means the object is still referenced (HTTP 409).
+	ErrInUse = errors.New("in use")
+	// ErrForbidden means the operation is not allowed in this deployment
+	// (HTTP 403).
+	ErrForbidden = errors.New("forbidden")
+)
+
+// DelegationChecker returns the nameservers the parent zone delegates zone
+// to (lowercase, without trailing dots). zone is canonical.
+type DelegationChecker func(ctx context.Context, zone string) (nameservers []string, err error)
+
+// Options configures a Service.
+type Options struct {
+	// Store holds desired state. Required.
+	Store store.Store
+	// Hub receives every compiled config. Required.
+	Hub *configsync.Hub
+	// Platform holds platform-wide parameters copied into every config.
+	Platform compile.Platform
+	// DefaultIssuer is the certificate issuer of zones whose settings name
+	// none: "devca" (the default) or "acme".
+	DefaultIssuer string
+	// DevMode enables ForceActivate.
+	DevMode bool
+	// CheckDelegation looks up a zone's delegation. nil disables the
+	// activation checker.
+	CheckDelegation DelegationChecker
+	// CertLoopInterval is how often the certificate manager looks for work
+	// when not nudged. Default 30s.
+	CertLoopInterval time.Duration
+	// Logger defaults to slog.Default().
+	Logger *slog.Logger
+	// Now is the clock. Default time.Now.
+	Now func() time.Time
+}
+
+// Defaults and limits.
+const (
+	defaultIssuer           = "devca"
+	defaultCertLoopInterval = 30 * time.Second
+	defaultActivationTick   = 30 * time.Second
+	// maxLastErrorLen bounds error texts stored on objects.
+	maxLastErrorLen = 1024
+)
+
+// Service implements the control-plane operations. It is safe for
+// concurrent use. Background work runs only while Run is running.
+type Service struct {
+	store           store.Store
+	hub             *configsync.Hub
+	platform        compile.Platform // defaults applied
+	defaultIssuer   string
+	devMode         bool
+	checkDelegation DelegationChecker
+	certInterval    time.Duration
+	activationTick  time.Duration // replaceable in tests
+	log             *slog.Logger
+	now             func() time.Time
+
+	running   atomic.Bool
+	certNudge chan struct{} // capacity 1: wakes the certificate manager
+
+	mu          sync.Mutex
+	issuers     map[string]certs.Issuer
+	publishErr  string               // last publisher error, "" after a successful publish
+	inFlight    map[string]bool      // certificate IDs being issued
+	lastChecked map[string]time.Time // zone ID -> time of the last delegation check
+}
+
+// New validates o and returns a Service.
+func New(o Options) (*Service, error) {
+	if o.Store == nil {
+		return nil, errors.New("control: Options.Store is required")
+	}
+	if o.Hub == nil {
+		return nil, errors.New("control: Options.Hub is required")
+	}
+	p := o.Platform.WithDefaults()
+	if err := checkPlatform(p); err != nil {
+		return nil, err
+	}
+	switch o.DefaultIssuer {
+	case "":
+		o.DefaultIssuer = defaultIssuer
+	case "devca", "acme":
+	default:
+		return nil, fmt.Errorf("control: DefaultIssuer must be \"devca\" or \"acme\", not %q", o.DefaultIssuer)
+	}
+	if o.CertLoopInterval <= 0 {
+		o.CertLoopInterval = defaultCertLoopInterval
+	}
+	if o.Logger == nil {
+		o.Logger = slog.Default()
+	}
+	clock := o.Now
+	if clock == nil {
+		clock = time.Now
+	}
+	return &Service{
+		store:           o.Store,
+		hub:             o.Hub,
+		platform:        p,
+		defaultIssuer:   o.DefaultIssuer,
+		devMode:         o.DevMode,
+		checkDelegation: o.CheckDelegation,
+		certInterval:    o.CertLoopInterval,
+		activationTick:  defaultActivationTick,
+		log:             o.Logger.With("component", "control"),
+		now:             func() time.Time { return clock().UTC() },
+		certNudge:       make(chan struct{}, 1),
+		issuers:         make(map[string]certs.Issuer),
+		inFlight:        make(map[string]bool),
+		lastChecked:     make(map[string]time.Time),
+	}, nil
+}
+
+// checkPlatform rejects platform parameters that could never compile.
+func checkPlatform(p compile.Platform) error {
+	if p.Zone != "" {
+		if _, err := model.NormalizeName(p.Zone, model.NameOptions{}); err != nil {
+			return fmt.Errorf("control: platform zone %q: %w", p.Zone, err)
+		}
+	}
+	for _, ns := range p.Nameservers {
+		if _, err := model.NormalizeName(ns.Host, model.NameOptions{MinLabels: 2}); err != nil {
+			return fmt.Errorf("control: platform nameserver %q: %w", ns.Host, err)
+		}
+	}
+	if _, err := compile.Compile(&compile.Input{Platform: p}); err != nil {
+		return fmt.Errorf("control: invalid platform parameters: %w", err)
+	}
+	return nil
+}
+
+// RegisterIssuer makes i available under i.Name(), replacing any issuer of
+// the same name. A nil issuer is ignored.
+func (s *Service) RegisterIssuer(i certs.Issuer) {
+	if i == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.issuers[i.Name()] = i
+}
+
+// issuer returns the registered issuer called name, or nil.
+func (s *Service) issuer(name string) certs.Issuer {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.issuers[name]
+}
+
+// Run runs the background loops: the publisher (which publishes once at
+// start), the certificate manager and, if a DelegationChecker is
+// configured, the activation checker. It blocks until ctx is done, waits for
+// the loops to stop and returns nil. Run may not be called concurrently.
+func (s *Service) Run(ctx context.Context) error {
+	if !s.running.CompareAndSwap(false, true) {
+		return errors.New("control: Run is already running")
+	}
+	defer s.running.Store(false)
+
+	var wg sync.WaitGroup
+	start := func(loop func(context.Context)) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			loop(ctx)
+		}()
+	}
+	start(s.runPublisher)
+	start(s.runCertManager)
+	if s.checkDelegation != nil {
+		start(s.runActivation)
+	}
+	<-ctx.Done()
+	wg.Wait()
+	return nil
+}
+
+// ---- shared transaction helpers ---------------------------------------------
+
+// getZone loads zone id.
+func getZone(tx store.Tx, id string) (*model.Zone, error) {
+	return store.Get[*model.Zone](tx, model.KindZone, id)
+}
+
+// touchZone records that content compiled into z changed in tx: it sets
+// ContentRev (the SOA serial) to the transaction's revision and writes z.
+// Call it once per zone per transaction, after the zone's other writes.
+func touchZone(tx store.Tx, z *model.Zone) error {
+	z.ContentRev = tx.Rev()
+	return store.Update(tx, model.KindZone, z)
+}
+
+// checkVersion implements If-Match semantics: want 0 matches anything.
+func checkVersion(want, have uint64) error {
+	if want != 0 && want != have {
+		return store.ErrConflict
+	}
+	return nil
+}
+
+// truncate shortens s to at most n bytes without splitting a UTF-8 sequence.
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return strings.ToValidUTF8(s[:n], "")
+}
+
+// canonName lowercases s and strips surrounding space and one trailing dot.
+func canonName(s string) string {
+	return strings.ToLower(strings.TrimSuffix(strings.TrimSpace(s), "."))
+}
