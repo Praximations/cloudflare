@@ -1,0 +1,380 @@
+package configsync
+
+import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"log/slog"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+
+	"github.com/Praximations/cloudflare/internal/edgeconfig"
+)
+
+// Limits on what edges may report. They bound the Hub's memory no matter
+// what (possibly misbehaving) edges send.
+const (
+	// MaxEdgeIDLen is the longest accepted edge ID, in bytes.
+	MaxEdgeIDLen = 128
+	// MaxEdges is the most edges the Hub tracks. When the table is full,
+	// edges that are no longer live are forgotten to make room.
+	MaxEdges = 10000
+	// maxStatusError bounds Status.Error; longer messages are truncated.
+	maxStatusError = 4 << 10
+	// maxUnhealthy bounds Status.Unhealthy; longer lists are truncated.
+	maxUnhealthy = 4096
+)
+
+// Defaults for HubOptions.
+const (
+	defaultLiveWindow = 90 * time.Second
+	defaultMaxWait    = 60 * time.Second
+	// maxRecheck is the longest WaitApplied goes without re-evaluating, so
+	// that edges expiring from the live set are noticed.
+	maxRecheck = time.Second
+)
+
+var errTooManyEdges = errors.New("configsync: too many edges")
+
+// HubOptions configures a Hub. The zero value is usable.
+type HubOptions struct {
+	// LiveWindow is how long after its last report or poll an edge counts
+	// as live. Default 90s.
+	LiveWindow time.Duration
+	// EdgeToken is the bearer token edges must present to Handler.
+	// "" disables authentication.
+	EdgeToken string
+	// MaxWait caps how long one long-poll request is held open. Default 60s.
+	MaxWait time.Duration
+	// Logger defaults to slog.Default().
+	Logger *slog.Logger
+}
+
+// Hub is the control-plane end of config distribution. It holds the current
+// config, serves it to edges in-process (Hub implements Source) and over HTTP
+// (Handler), and tracks the status each edge reports.
+type Hub struct {
+	liveWindow time.Duration
+	maxWait    time.Duration
+	tokenSum   *[sha256.Size]byte // nil when authentication is disabled
+	log        *slog.Logger
+	now        func() time.Time // replaceable in tests
+	recheck    time.Duration    // replaceable in tests
+
+	mu        sync.Mutex
+	cur       *published
+	published chan struct{} // closed and replaced by every Publish
+	changed   chan struct{} // closed and replaced by every Publish and Report
+	edges     map[string]*edgeRecord
+}
+
+// published is a config together with its wire encoding, computed once.
+type published struct {
+	cfg *edgeconfig.Config
+	gz  []byte
+}
+
+type edgeRecord struct {
+	st       Status
+	lastSeen time.Time
+}
+
+// EdgeState is what the Hub knows about one edge.
+type EdgeState struct {
+	Status
+	LastSeen time.Time `json:"last_seen"`
+	Live     bool      `json:"live"`
+}
+
+// RejectedError reports that a live edge failed to load a config that
+// WaitApplied was waiting for.
+type RejectedError struct {
+	EdgeID  string
+	Version Version
+	Err     string
+}
+
+func (e *RejectedError) Error() string {
+	return fmt.Sprintf("configsync: edge %q rejected config %s/%d: %s", e.EdgeID, e.Version.Epoch, e.Version.Rev, e.Err)
+}
+
+// NewHub returns a Hub with no config published yet.
+func NewHub(o HubOptions) *Hub {
+	if o.LiveWindow <= 0 {
+		o.LiveWindow = defaultLiveWindow
+	}
+	if o.MaxWait <= 0 {
+		o.MaxWait = defaultMaxWait
+	}
+	if o.Logger == nil {
+		o.Logger = slog.Default()
+	}
+	h := &Hub{
+		liveWindow: o.LiveWindow,
+		maxWait:    o.MaxWait,
+		log:        o.Logger.With("component", "configsync.hub"),
+		now:        time.Now,
+		recheck:    maxRecheck,
+		published:  make(chan struct{}),
+		changed:    make(chan struct{}),
+		edges:      make(map[string]*edgeRecord),
+	}
+	if o.EdgeToken != "" {
+		sum := sha256.Sum256([]byte(o.EdgeToken))
+		h.tokenSum = &sum
+	}
+	return h
+}
+
+// Publish makes c the current config and wakes every waiter. c must not be
+// modified afterwards. A config that is not newer than the current one (same
+// epoch, revision not higher) is ignored, as is one that cannot be encoded;
+// in both cases the current config stays in place.
+func (h *Hub) Publish(c *edgeconfig.Config) {
+	if c == nil {
+		h.log.Error("publish: nil config ignored")
+		return
+	}
+	gz, err := edgeconfig.EncodeGzip(c)
+	if err != nil {
+		h.log.Error("publish: config cannot be encoded; keeping current", "epoch", c.Epoch, "rev", c.Rev, "err", err)
+		return
+	}
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.cur != nil {
+		prev := Of(h.cur.cfg)
+		if !prev.OlderThan(c) {
+			h.log.Warn("publish: config not newer than current; ignored",
+				"epoch", c.Epoch, "rev", c.Rev, "current_rev", prev.Rev)
+			return
+		}
+		if prev.Epoch != c.Epoch {
+			h.log.Warn("publish: epoch changed (store reset)", "old_epoch", prev.Epoch, "epoch", c.Epoch)
+		}
+	}
+	h.cur = &published{cfg: c, gz: gz}
+	h.log.Info("config published", "epoch", c.Epoch, "rev", c.Rev, "digest", c.Digest, "bytes", len(gz))
+	close(h.published)
+	h.published = make(chan struct{})
+	h.notifyLocked()
+}
+
+// Current returns the current config, or nil before the first Publish.
+func (h *Hub) Current() *edgeconfig.Config {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.cur == nil {
+		return nil
+	}
+	return h.cur.cfg
+}
+
+// Next implements Source: it returns the current config as soon as it is
+// newer than have, or ctx's error once ctx ends.
+func (h *Hub) Next(ctx context.Context, have Version) (*edgeconfig.Config, error) {
+	p, err := h.next(ctx, have)
+	if err != nil {
+		return nil, err
+	}
+	return p.cfg, nil
+}
+
+func (h *Hub) next(ctx context.Context, have Version) (*published, error) {
+	for {
+		h.mu.Lock()
+		cur, wake := h.cur, h.published
+		h.mu.Unlock()
+		if cur != nil && have.OlderThan(cur.cfg) {
+			return cur, nil
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-wake:
+		}
+	}
+}
+
+// Report implements Source: it records st as the latest status of edge
+// st.EdgeID and marks the edge as seen now.
+func (h *Hub) Report(_ context.Context, st Status) error {
+	if err := checkEdgeID(st.EdgeID); err != nil {
+		return err
+	}
+	st = sanitizeStatus(st)
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	now := h.now()
+	rec, ok := h.edges[st.EdgeID]
+	if !ok {
+		if err := h.makeRoomLocked(now); err != nil {
+			return err
+		}
+		rec = &edgeRecord{}
+		h.edges[st.EdgeID] = rec
+	}
+	rec.st = st
+	rec.lastSeen = now
+	h.notifyLocked()
+	return nil
+}
+
+// touch marks a known edge as seen now. It reports whether the edge is known.
+func (h *Hub) touch(edgeID string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	rec, ok := h.edges[edgeID]
+	if ok {
+		rec.lastSeen = h.now()
+		h.notifyLocked()
+	}
+	return ok
+}
+
+// makeRoomLocked ensures a new edge fits, forgetting edges that are no
+// longer live if the table is full.
+func (h *Hub) makeRoomLocked(now time.Time) error {
+	if len(h.edges) < MaxEdges {
+		return nil
+	}
+	for id, rec := range h.edges {
+		if !h.isLive(rec, now) {
+			delete(h.edges, id)
+		}
+	}
+	if len(h.edges) >= MaxEdges {
+		return errTooManyEdges
+	}
+	return nil
+}
+
+// notifyLocked wakes WaitApplied callers so they re-evaluate.
+func (h *Hub) notifyLocked() {
+	close(h.changed)
+	h.changed = make(chan struct{})
+}
+
+func (h *Hub) isLive(rec *edgeRecord, now time.Time) bool {
+	return now.Sub(rec.lastSeen) <= h.liveWindow
+}
+
+// WaitApplied blocks until every live edge has applied revision rev (or
+// later) of the current epoch. It returns nil at once when no edge is live,
+// a *RejectedError as soon as a live edge reports that it rejected a config
+// at or after rev without having applied one, and ctx's error if ctx ends
+// first. Edges that stop reporting drop out of the live set after LiveWindow
+// and are no longer waited for.
+func (h *Hub) WaitApplied(ctx context.Context, rev uint64) error {
+	tick := time.NewTicker(h.recheck)
+	defer tick.Stop()
+	for {
+		h.mu.Lock()
+		done, err := h.appliedLocked(rev, h.now())
+		wake := h.changed
+		h.mu.Unlock()
+		if done {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-wake:
+		case <-tick.C:
+		}
+	}
+}
+
+// appliedLocked evaluates the WaitApplied condition for rev at time now.
+func (h *Hub) appliedLocked(rev uint64, now time.Time) (bool, error) {
+	var (
+		epoch    string
+		pending  bool
+		rejected *RejectedError
+	)
+	if h.cur != nil {
+		epoch = h.cur.cfg.Epoch
+	}
+	for id, rec := range h.edges {
+		if !h.isLive(rec, now) {
+			continue
+		}
+		st := &rec.st
+		if h.cur == nil {
+			pending = true
+			continue
+		}
+		if st.Applied.Epoch == epoch && st.Applied.Rev >= rev {
+			continue
+		}
+		if r := st.Rejected; r != nil && r.Epoch == epoch && r.Rev >= rev {
+			if rejected == nil || id < rejected.EdgeID {
+				rejected = &RejectedError{EdgeID: id, Version: *r, Err: st.Error}
+			}
+			continue
+		}
+		pending = true
+	}
+	if rejected != nil {
+		return true, rejected
+	}
+	return !pending, nil
+}
+
+// Edges returns the state of every known edge, sorted by EdgeID.
+func (h *Hub) Edges() []EdgeState {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	now := h.now()
+	out := make([]EdgeState, 0, len(h.edges))
+	for _, rec := range h.edges {
+		out = append(out, EdgeState{
+			Status:   cloneStatus(rec.st),
+			LastSeen: rec.lastSeen,
+			Live:     h.isLive(rec, now),
+		})
+	}
+	slices.SortFunc(out, func(a, b EdgeState) int { return strings.Compare(a.EdgeID, b.EdgeID) })
+	return out
+}
+
+func checkEdgeID(id string) error {
+	switch {
+	case id == "":
+		return errors.New("configsync: edge ID is required")
+	case len(id) > MaxEdgeIDLen:
+		return fmt.Errorf("configsync: edge ID longer than %d bytes", MaxEdgeIDLen)
+	case !utf8.ValidString(id):
+		return errors.New("configsync: edge ID is not valid UTF-8")
+	}
+	return nil
+}
+
+// sanitizeStatus returns a private copy of st with informational fields
+// truncated to their limits.
+func sanitizeStatus(st Status) Status {
+	st = cloneStatus(st)
+	if len(st.Error) > maxStatusError {
+		st.Error = strings.ToValidUTF8(st.Error[:maxStatusError], "")
+	}
+	if len(st.Unhealthy) > maxUnhealthy {
+		st.Unhealthy = st.Unhealthy[:maxUnhealthy:maxUnhealthy]
+	}
+	return st
+}
+
+// cloneStatus returns a copy of st that shares no memory with it.
+func cloneStatus(st Status) Status {
+	if st.Rejected != nil {
+		r := *st.Rejected
+		st.Rejected = &r
+	}
+	st.Unhealthy = slices.Clone(st.Unhealthy)
+	return st
+}
