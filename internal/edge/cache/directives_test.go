@@ -163,24 +163,27 @@ func TestStorableStatusSet(t *testing.T) {
 	}
 }
 
-func TestRememberUncacheable(t *testing.T) {
+func TestNotStoredOutcome(t *testing.T) {
 	for _, tc := range []struct {
 		status int
 		reason string
-		want   bool
+		want   outcome
 	}{
-		{200, reasonPrivate, true},
-		{200, reasonTooLarge, true},
-		{302, reasonStatus, true},
-		{503, reasonStatus, false},
-		{200, "", false},
-		{200, reasonBudget, false},
-		{200, reasonClientError, false},
-		{404, reasonEdgeError, false},
-		{200, reasonAuthz, false},
+		{200, reasonPrivate, outcomeUncacheable},
+		{200, reasonTooLarge, outcomeUncacheable},
+		{302, reasonStatus, outcomeUncacheable},
+		{503, reasonStatus, outcomeFailed},
+		{502, reasonEdgeError, outcomeFailed},
+		{304, reasonStatus, outcomeNone},
+		{200, "", outcomeNone},
+		{200, reasonBudget, outcomeNone},
+		{200, reasonClientError, outcomeNone},
+		{404, reasonEdgeError, outcomeNone},
+		{200, reasonAuthz, outcomeNone},
+		{200, reasonNotForwarded, outcomeNone},
 	} {
-		if got := rememberUncacheable(tc.status, tc.reason); got != tc.want {
-			t.Errorf("rememberUncacheable(%d, %q) = %v", tc.status, tc.reason, got)
+		if got := notStoredOutcome(tc.status, tc.reason); got != tc.want {
+			t.Errorf("notStoredOutcome(%d, %q) = %v, want %v", tc.status, tc.reason, got, tc.want)
 		}
 	}
 }

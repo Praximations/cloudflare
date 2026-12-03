@@ -179,9 +179,9 @@ type Options struct {
 	Storage Storage          // default: NewMemoryStorage(DefaultStorageBytes)
 	Now     func() time.Time // default time.Now
 
-	// CollapseTimeout bounds how long a request waits for another request's
-	// origin fetch of the same key before going to the origin itself
-	// (default 10s).
+	// CollapseTimeout bounds how long requests wait for another request's
+	// origin fetch of the same key, measured from the start of that fetch,
+	// before going to the origin themselves (default 10s).
 	CollapseTimeout time.Duration
 	// BackgroundTimeout bounds a stale-while-revalidate refresh (default 30s).
 	BackgroundTimeout time.Duration

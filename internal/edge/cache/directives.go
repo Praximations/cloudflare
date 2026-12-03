@@ -306,15 +306,23 @@ func plan(rq *request, status int, h http.Header) (storePlan, string) {
 	return p, ""
 }
 
-// rememberUncacheable reports whether a not-stored outcome is likely to
-// repeat for the key (so concurrent requests should not wait on each other).
-// Origin errors are transient and do not count.
-func rememberUncacheable(status int, reason string) bool {
+// notStoredOutcome classifies a response that is not stored, for the
+// requests waiting on its flight. Origin errors are failures; a 304 answers a
+// visitor's own validator; reasons tied to this request or to the edge's
+// state say nothing about the URL. Everything else is likely to repeat, so
+// the key stops collapsing for a while.
+func notStoredOutcome(status int, reason string) outcome {
+	switch {
+	case status >= 500:
+		return outcomeFailed
+	case status == http.StatusNotModified:
+		return outcomeNone
+	}
 	switch reason {
 	case "", reasonEdgeError, reasonBudget, reasonClientError, reasonInternal, reasonAuthz, reasonNotForwarded:
-		return false
+		return outcomeNone
 	}
-	return status < 500
+	return outcomeUncacheable
 }
 
 // shareable reports whether an entry may answer a request carrying

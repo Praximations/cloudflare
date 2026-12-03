@@ -14,7 +14,6 @@ import (
 // settings and purge indexes. All mutable state lives in the Runtime.
 type View struct {
 	rt       *Runtime
-	rev      uint64
 	zones    map[string]*zoneCache // by zone ID; only zones with caching on
 	warnings []string
 }
@@ -46,7 +45,7 @@ func (rt *Runtime) Build(cfg *edgeconfig.Config) (*View, error) {
 	if cfg == nil {
 		return nil, errors.New("cache: nil config")
 	}
-	v := &View{rt: rt, rev: cfg.Rev, zones: make(map[string]*zoneCache)}
+	v := &View{rt: rt, zones: make(map[string]*zoneCache)}
 	for i := range cfg.Zones {
 		z := &cfg.Zones[i]
 		if z.Cache == nil {

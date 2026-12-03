@@ -224,14 +224,14 @@ func TestKeyLayoutUnambiguous(t *testing.T) {
 
 func TestNormalizeHost(t *testing.T) {
 	for in, want := range map[string]string{
-		"Example.COM":         "example.com",
-		"example.com:8080":    "example.com",
-		"example.com.":        "example.com",
-		"[2001:db8::1]:443":   "2001:db8::1",
-		"[2001:db8::1":        "",
-		"2001:db8::1":         "2001:db8::1",
-		"":                    "",
-		".":                   "",
+		"Example.COM":             "example.com",
+		"example.com:8080":        "example.com",
+		"example.com.":            "example.com",
+		"[2001:db8::1]:443":       "2001:db8::1",
+		"[2001:db8::1":            "",
+		"2001:db8::1":             "2001:db8::1",
+		"":                        "",
+		".":                       "",
 		strings.Repeat("a", 2000): "",
 	} {
 		if got := normalizeHost(in); got != want {

@@ -358,19 +358,19 @@ func TestCollapsingUncacheableReleasesEarly(t *testing.T) {
 		t.Errorf("calls %d stats %+v", calls.Load(), h.rt.Stats())
 	}
 	key := "z1|http|example.com|/u||ae=identity"
-	if f, _ := h.rt.flights.join(key, h.clock.Now()); f != nil {
+	if f, _ := h.rt.flights.join(key, h.clock.Now(), time.Second); f != nil {
 		t.Error("uncacheable key still collapses")
 	}
 	h.clock.Advance(noCollapseTTL + time.Second)
-	f, leader := h.rt.flights.join(key, h.clock.Now())
+	f, leader := h.rt.flights.join(key, h.clock.Now(), time.Second)
 	if f == nil || !leader {
 		t.Error("no-collapse memo did not expire")
 	}
-	h.rt.flights.finish(key, f, false, false, h.clock.Now())
+	h.rt.flights.finish(key, f, outcomeNone, h.clock.Now())
 }
 
-func TestCollapseTimeoutAndClientGone(t *testing.T) {
-	h := newHarness(t, defaultCache(), func(o *Options) { o.CollapseTimeout = 20 * time.Millisecond })
+func TestCollapseTimeoutAndStuckLeader(t *testing.T) {
+	h := newHarness(t, defaultCache(), func(o *Options) { o.CollapseTimeout = 30 * time.Millisecond })
 	var calls atomic.Int32
 	stuck := make(chan struct{})
 	h.origin.set(func(w http.ResponseWriter, r *http.Request) {
@@ -385,27 +385,63 @@ func TestCollapseTimeoutAndClientGone(t *testing.T) {
 	wg.Add(1)
 	go func() { defer wg.Done(); doReq(h.h, "GET", "http://example.com/slow") }()
 	waitFor(t, "leader at origin", func() bool { return calls.Load() == 1 })
-
-	// The follower gives up waiting and fetches on its own.
-	expect(t, h.do("GET", "http://example.com/slow"), 200, StatusMiss, "own")
-
-	// A follower whose visitor leaves returns without answering.
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan result)
-	go func() {
-		done <- doReq(h.h, "GET", "http://example.com/slow", func(r *http.Request, _ *reqctx.Info) {
-			*r = *r.WithContext(ctx)
-		})
-	}()
 	key := "z1|http|example.com|/slow||ae=identity"
-	waitFor(t, "follower waiting", func() bool { return h.rt.flights.waiting(key) == 1 })
-	cancel()
-	res := <-done
-	if res.info.EdgeError != edgeErrClientClosed || res.Body.Len() != 0 {
-		t.Errorf("gone visitor: edge error %q body %q", res.info.EdgeError, res.Body.String())
+	h.rt.flights.mu.Lock()
+	stuckFlight := h.rt.flights.m[key]
+	h.rt.flights.mu.Unlock()
+
+	// A follower gives up at the flight's deadline and fetches on its own.
+	expect(t, h.do("GET", "http://example.com/slow"), 200, StatusMiss, "own")
+	if !time.Now().After(stuckFlight.deadline) {
+		t.Error("follower returned before the deadline")
+	}
+	// After the deadline nobody waits on the stuck flight: the next request
+	// leads a new one.
+	expect(t, h.do("GET", "http://example.com/slow"), 200, StatusMiss, "own")
+	h.rt.flights.mu.Lock()
+	cur := h.rt.flights.m[key]
+	h.rt.flights.mu.Unlock()
+	if cur == stuckFlight {
+		t.Error("overdue flight was not replaced")
 	}
 	close(stuck)
 	wg.Wait()
+	if calls.Load() != 3 {
+		t.Errorf("origin calls = %d, want 3", calls.Load())
+	}
+}
+
+func TestCollapseFollowerVisitorGone(t *testing.T) {
+	h := newHarness(t, defaultCache())
+	stuck := make(chan struct{})
+	h.origin.set(func(w http.ResponseWriter, r *http.Request) {
+		<-stuck
+		respond(200, "late", "Cache-Control", "max-age=60")(w, r)
+	})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() { defer wg.Done(); doReq(h.h, "GET", "http://example.com/gone") }()
+	waitFor(t, "leader at origin", func() bool { return h.origin.count() == 1 })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan result)
+	go func() {
+		done <- doReq(h.h, "GET", "http://example.com/gone", func(r *http.Request, _ *reqctx.Info) {
+			*r = *r.WithContext(ctx)
+		})
+	}()
+	key := "z1|http|example.com|/gone||ae=identity"
+	waitFor(t, "follower waiting", func() bool { return h.rt.flights.waiting(key) == 1 })
+	cancel()
+	res := <-done
+	if res.info.EdgeError != edgeErrClientClosed || res.Body.Len() != 0 || res.info.CacheStatus != "" {
+		t.Errorf("gone visitor: edge error %q body %q status %q", res.info.EdgeError, res.Body.String(), res.info.CacheStatus)
+	}
+	close(stuck)
+	wg.Wait()
+	if h.origin.count() != 1 {
+		t.Errorf("origin hits = %d", h.origin.count())
+	}
 }
 
 // notifyWriter signals when the visitor has received bytes.

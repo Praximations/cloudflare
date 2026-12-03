@@ -149,14 +149,16 @@ func (v *View) serve(st *stageState, rw *respWriter, r *http.Request, next http.
 	var fl *flight
 	if !rq.head && !rq.auth {
 		var leader bool
-		fl, leader = rt.flights.join(rq.varKey, rq.now)
+		fl, leader = rt.flights.join(rq.varKey, rq.now, rt.opts.CollapseTimeout)
 		if fl != nil && !leader {
-			finished := fl.wait(r.Context(), rt.opts.CollapseTimeout)
+			finished := fl.wait(r.Context())
 			if r.Context().Err() != nil {
 				rq.info.EdgeError = edgeErrClientClosed
 				return
 			}
-			if finished && fl.stored {
+			switch {
+			case !finished:
+			case fl.outcome == outcomeStored:
 				e2, _, err := v.lookup(rq)
 				if err == nil && e2 != nil && rq.now.Before(e2.Expires) {
 					rt.stats.collapsed.Add(1)
@@ -166,6 +168,13 @@ func (v *View) serve(st *stageState, rw *respWriter, r *http.Request, next http.
 				if err == nil && e2 != nil {
 					e = e2
 				}
+			case fl.outcome == outcomeFailed && staleIfErrorOK(e, rq.now):
+				// The origin just failed for this key: do not pile on.
+				rt.stats.collapsed.Add(1)
+				rt.stats.stale.Add(1)
+				rq.info.Trace("cache", "collapsed onto a failed fetch; serving stale")
+				v.writeEntry(rw, r, rq, e, StatusStale)
+				return
 			}
 			fl = nil // go to the origin ourselves
 		}
@@ -308,9 +317,14 @@ func (v *View) fetch(st *stageState, rw *respWriter, r *http.Request, next http.
 		f.prepare(out.Header)
 		f.allowStore = true
 	}
-	f.staleOK = prior != nil && prior.StaleIfError > 0 && rq.now.Before(prior.Expires.Add(prior.StaleIfError))
+	f.staleOK = staleIfErrorOK(prior, rq.now)
 	v.callNext(st, f, out, next)
 	f.finish(r)
+}
+
+// staleIfErrorOK reports whether e may replace an origin failure at now.
+func staleIfErrorOK(e *Entry, now time.Time) bool {
+	return e != nil && e.StaleIfError > 0 && now.Before(e.Expires.Add(e.StaleIfError))
 }
 
 // prepare rewrites the outbound header of a cacheable GET: the normalised
@@ -358,7 +372,7 @@ func (f *fetch) WriteHeader(code int) {
 		f.storing, f.reason = false, reasonInternal
 	}
 	if !f.storing {
-		f.release(false, rememberUncacheable(code, f.reason))
+		f.release(notStoredOutcome(code, f.reason))
 	}
 	if f.w == nil {
 		return
@@ -465,17 +479,24 @@ func (f *fetch) abandon(reason string) {
 	f.storing, f.reason, f.buf = false, reason, nil
 	f.v.rt.unreserve(f.reserved)
 	f.reserved = 0
-	f.release(false, rememberUncacheable(f.status, reason))
+	f.release(notStoredOutcome(f.status, reason))
 }
 
 // release finishes the flight this fetch leads, waking its waiters.
-func (f *fetch) release(stored, noCollapse bool) {
+func (f *fetch) release(o outcome) {
 	if f.fl == nil {
 		return
 	}
 	fl := f.fl
 	f.fl = nil
-	f.v.rt.flights.finish(f.rq.varKey, fl, stored, noCollapse, f.rq.now)
+	f.v.rt.flights.finish(f.rq.varKey, fl, o, f.rq.now)
+}
+
+func storedOutcome(stored bool) outcome {
+	if stored {
+		return outcomeStored
+	}
+	return outcomeNone
 }
 
 // cleanup returns the buffering budget and releases the flight on every
@@ -483,7 +504,7 @@ func (f *fetch) release(stored, noCollapse bool) {
 func (f *fetch) cleanup() {
 	f.v.rt.unreserve(f.reserved)
 	f.reserved = 0
-	f.release(false, false)
+	f.release(outcomeNone)
 }
 
 // complete reports whether the buffered body is the whole response.
@@ -506,11 +527,11 @@ func (f *fetch) finish(r *http.Request) {
 	switch f.mode {
 	case modeRefresh:
 		e, stored := v.refresh(rq, f.prior, f.hdr)
-		f.release(stored, false)
+		f.release(storedOutcome(stored))
 		v.rt.stats.revalidated.Add(1)
 		v.writeEntry(f.w, r, rq, e, StatusRevalidated)
 	case modeStale:
-		f.release(false, false)
+		f.release(outcomeFailed)
 		v.rt.stats.stale.Add(1)
 		rq.info.Trace("cache", "origin answered "+strconv.Itoa(f.status)+"; serving stale")
 		v.writeEntry(f.w, r, rq, f.prior, StatusStale)
@@ -525,7 +546,7 @@ func (f *fetch) finish(r *http.Request) {
 		if f.storing && f.complete(r.Context()) {
 			stored = v.store(rq, f.entry(), f.plan.vary)
 		}
-		f.release(stored, false)
+		f.release(storedOutcome(stored))
 	}
 }
 
@@ -645,6 +666,10 @@ func (v *View) revalidateInBackground(rq *request, r *http.Request, key string, 
 	out := r.Clone(ctx)
 	out.Method = http.MethodGet
 	out.Body, out.ContentLength = http.NoBody, 0
+	for _, k := range conditionalHeaders {
+		out.Header.Del(k) // a 304 must answer the entry's validators, never the visitor's
+	}
+	out.Header.Del("Range")
 	brq := *rq
 	brq.info, brq.head, brq.now = info, false, rt.now()
 	f := &fetch{v: v, rq: &brq, prior: prior, allowStore: true, hdr: make(http.Header)}
@@ -680,7 +705,7 @@ func (f *fetch) finishBackground(ctx context.Context) {
 		switch {
 		case f.storing && f.complete(ctx):
 			v.store(rq, f.entry(), f.plan.vary)
-		case rememberUncacheable(f.status, f.reason):
+		case notStoredOutcome(f.status, f.reason) == outcomeUncacheable:
 			for _, k := range rq.allKeys() {
 				v.rt.del(k)
 			}
