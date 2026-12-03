@@ -441,6 +441,8 @@ func (e *SchemaError) Error() string {
 
 // ComputeDigest returns the hex sha256 of c's content, ignoring Rev, Digest,
 // Generated and Signatures, so two compilations of identical content share a digest.
+// It returns "" if c cannot be marshalled (for example a time outside year
+// 0-9999); such a config also fails Encode, and "" never matches a digest.
 func ComputeDigest(c *Config) string {
 	cp := *c
 	cp.Rev = 0
@@ -449,7 +451,7 @@ func ComputeDigest(c *Config) string {
 	cp.Signatures = nil
 	b, err := json.Marshal(&cp)
 	if err != nil {
-		panic("edgeconfig: marshal for digest: " + err.Error())
+		return ""
 	}
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])

@@ -150,7 +150,7 @@ func (v *View) finish(rec *responseRecorder, r *http.Request, info *reqctx.Info)
 		v.accessLog(r.Context(), rec, r, info)
 	}
 	if p == http.ErrAbortHandler {
-		panic(p) // let net/http abort the connection
+		panic(p) // archtest:allow-panic — re-raise so net/http aborts the connection
 	}
 }
 

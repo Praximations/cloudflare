@@ -82,7 +82,7 @@ The working product name is "the platform". The binary is called `platform`.
                                  v   |
                        publisher loop --> compile.Compile --> configsync.Hub
                        activation checker, cert manager         |
-                       (devCA / ACME via our own DNS)           |  GET /edge/v1/config?...
+                       (devCA / ACME via our own DNS)           |  POST /edge/v1/poll
                                                                 |  (long-poll, gzip JSON,
                                                                 |   status piggybacked)
                      DATA PLANE  (platform edge)                v
@@ -391,7 +391,7 @@ GET|DELETE           /zones/{zone_id}/certificates/{cert_id}
 POST                 /zones/{zone_id}/certificates/{cert_id}/renew
 GET    /config/status?wait_rev=N
 GET    /healthz
-Edge-facing: GET /edge/v1/config (long-poll, edge token)
+Edge-facing: POST /edge/v1/poll (long-poll; body {edge_id, have, status, wait_ms}; edge bearer token)
 ```
 
 **Conventions:**
