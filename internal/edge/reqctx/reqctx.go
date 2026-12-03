@@ -23,6 +23,10 @@ type ctxKey struct{}
 // Info is the per-request state shared by pipeline stages. Fields are written
 // by the stage that owns them (noted per field) and read by later stages.
 type Info struct {
+	// Method and Path (URL path without the query) are set by ingress for
+	// telemetry and logs. Path is the raw request path as received.
+	Method    string
+	Path      string
 	ID        string     // request ID (ingress)
 	Start     time.Time  // (ingress)
 	ConfigRev uint64     // snapshot revision serving this request (ingress)
