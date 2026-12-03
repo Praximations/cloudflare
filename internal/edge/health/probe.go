@@ -1,0 +1,152 @@
+package health
+
+import (
+	"context"
+	"crypto/tls"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"strconv"
+	"time"
+)
+
+// maxProbeBody bounds how much of a probe response body is read (and
+// discarded) before the connection is closed.
+const maxProbeBody = 64 << 10
+
+// prober executes one target's probe. It is owned by the target goroutine.
+type prober struct {
+	key     string
+	kind    string // http | https | tcp
+	addr    string // host:port to connect to
+	url     string // http(s) only
+	host    string // Host header / TLS server name, http(s) only
+	lo, hi  int    // accepted status range, http(s) only
+	timeout time.Duration
+	dialer  *net.Dialer
+	client  *http.Client // http(s) only
+	tr      *http.Transport
+	initErr error // a permanent configuration problem; every probe fails
+}
+
+func newProber(key string, s spec, o Options) *prober {
+	p := &prober{key: key, kind: s.check.Type, dialer: &net.Dialer{Timeout: o.DialTimeout}}
+	if p.kind == "" {
+		p.kind = "http"
+	}
+	p.timeout = s.check.Timeout.D()
+	if p.timeout <= 0 {
+		p.timeout = defaultTimeout
+	}
+	port := s.port
+	if port == 0 {
+		port = 80
+		if p.kind == "https" {
+			port = 443
+		}
+	}
+	p.addr = net.JoinHostPort(s.address, strconv.Itoa(int(port)))
+
+	switch p.kind {
+	case "tcp":
+		return p
+	case "http", "https":
+	default:
+		p.initErr = fmt.Errorf("unsupported health check type %q", p.kind)
+		return p
+	}
+
+	p.host = s.check.Host
+	if p.host == "" {
+		p.host = s.address
+	}
+	path := s.check.Path
+	if path == "" || path[0] != '/' {
+		path = "/" + path
+	}
+	p.url = p.kind + "://" + p.addr + path
+	p.lo, p.hi = s.check.ExpectLo, s.check.ExpectHi
+	if p.lo == 0 && p.hi == 0 {
+		p.lo, p.hi = 200, 399
+	} else if p.hi < p.lo {
+		p.hi = p.lo
+	}
+
+	p.tr = &http.Transport{
+		Proxy:                  nil,
+		DialContext:            p.dialer.DialContext,
+		DisableKeepAlives:      true, // every probe exercises a fresh connection
+		DisableCompression:     true,
+		ForceAttemptHTTP2:      false,
+		TLSHandshakeTimeout:    p.timeout,
+		ResponseHeaderTimeout:  p.timeout,
+		MaxResponseHeaderBytes: 64 << 10,
+	}
+	if p.kind == "https" {
+		serverName := p.host
+		if h, _, err := net.SplitHostPort(serverName); err == nil {
+			serverName = h // a Host header may carry a port; SNI never does
+		}
+		p.tr.TLSClientConfig = &tls.Config{
+			ServerName:         serverName,
+			RootCAs:            o.RootCAs,
+			InsecureSkipVerify: s.check.SkipVerify, //nolint:gosec // explicit per-check opt-in
+			MinVersion:         tls.VersionTLS12,
+		}
+	}
+	p.client = &http.Client{
+		Transport: p.tr,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse // judge the redirect status itself
+		},
+	}
+	return p
+}
+
+func (p *prober) close() {
+	if p.tr != nil {
+		p.tr.CloseIdleConnections()
+	}
+}
+
+// probe runs one check; nil means success.
+func (p *prober) probe(parent context.Context) error {
+	if p.initErr != nil {
+		return p.initErr
+	}
+	ctx, cancel := context.WithTimeout(parent, p.timeout)
+	defer cancel()
+
+	if p.kind == "tcp" {
+		conn, err := p.dialer.DialContext(ctx, "tcp", p.addr)
+		if err != nil {
+			return err
+		}
+		return conn.Close()
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.url, nil)
+	if err != nil {
+		return err
+	}
+	req.Host = p.host
+	req.Header.Set("User-Agent", "platform-health-check/1")
+	req.Header.Set("Accept", "*/*")
+	resp, err := p.client.Do(req)
+	if err != nil {
+		return err
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxProbeBody))
+	_ = resp.Body.Close()
+	if resp.StatusCode < p.lo || resp.StatusCode > p.hi {
+		return &statusError{got: resp.StatusCode, lo: p.lo, hi: p.hi}
+	}
+	return nil
+}
+
+type statusError struct{ got, lo, hi int }
+
+func (e *statusError) Error() string {
+	return fmt.Sprintf("unexpected status %d (want %d-%d)", e.got, e.lo, e.hi)
+}

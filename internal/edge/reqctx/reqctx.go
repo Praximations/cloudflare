@@ -14,6 +14,7 @@ import (
 	"context"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -42,9 +43,9 @@ type Info struct {
 	CacheStatus string // HIT | MISS | EXPIRED | STALE | BYPASS | "" (cache)
 	EdgeError   string // machine-readable error class if the edge generated the response
 
+	tracing atomic.Bool // lock-free fast path: stages may check Tracing() on every request
 	mu      sync.Mutex
 	trace   []TraceEntry
-	tracing bool
 	signals map[string]any
 }
 
@@ -69,25 +70,18 @@ func From(ctx context.Context) *Info {
 }
 
 // EnableTrace turns on decision recording for this request.
-func (i *Info) EnableTrace() {
-	i.mu.Lock()
-	i.tracing = true
-	i.mu.Unlock()
-}
+func (i *Info) EnableTrace() { i.tracing.Store(true) }
 
 // Tracing reports whether decisions are being recorded.
-func (i *Info) Tracing() bool {
-	i.mu.Lock()
-	defer i.mu.Unlock()
-	return i.tracing
-}
+func (i *Info) Tracing() bool { return i.tracing.Load() }
 
 // Trace records a decision if tracing is enabled.
 func (i *Info) Trace(stage, detail string) {
-	i.mu.Lock()
-	if i.tracing {
-		i.trace = append(i.trace, TraceEntry{Stage: stage, Detail: detail})
+	if !i.tracing.Load() {
+		return
 	}
+	i.mu.Lock()
+	i.trace = append(i.trace, TraceEntry{Stage: stage, Detail: detail})
 	i.mu.Unlock()
 }
 
