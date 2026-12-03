@@ -63,7 +63,9 @@ type Config struct {
 	Signatures []Signature `json:"signatures,omitempty"`
 }
 
-// Signature is a detached signature over Config.Digest (the hex string's bytes).
+// Signature is a detached signature over SigningMessage(c): the epoch,
+// revision and content digest, so a mirror can neither alter content nor
+// relabel an old config as a newer revision. See Sign and Verify.
 type Signature struct {
 	KeyID string `json:"key_id"`
 	Alg   string `json:"alg"` // "ed25519"
