@@ -1,0 +1,395 @@
+{
+  "schema": 1,
+  "epoch": "ep-test",
+  "rev": 7,
+  "digest": "1c0b9fafa64df7b4570ee37a33998827b636f05f6af91e909a45b3ccfd0bffb8",
+  "generated": "2026-03-01T12:00:00Z",
+  "platform": {
+    "edge_addrs": [
+      {
+        "ip": "203.0.113.3",
+        "node_id": "edge-b"
+      },
+      {
+        "ip": "203.0.113.20"
+      },
+      {
+        "ip": "2001:db8:e::1",
+        "region": "eu"
+      }
+    ],
+    "proxied_ttl": 300,
+    "cdn_loop_token": "platform"
+  },
+  "zones": [
+    {
+      "id": "zn_com",
+      "name": "example.com",
+      "settings": {
+        "ssl_mode": "full",
+        "always_use_https": false,
+        "min_tls_version": "1.2",
+        "websockets": true
+      },
+      "records": [
+        "example.com. 3600 IN SOA ns1.platform.test. hostmaster.invalid. 9 10000 2400 604800 300",
+        "example.com. 86400 IN NS ns1.platform.test.",
+        "example.com. 86400 IN NS ns2.platform.test.",
+        "alias.example.com. 300 IN CNAME backend.example.com.",
+        "backend.example.com. 300 IN A 192.0.2.10",
+        "backend.example.com. 300 IN A 192.0.2.11",
+        "txtonly.example.com. 300 IN TXT \"no addresses here\""
+      ],
+      "proxied": [
+        {
+          "name": "api.example.com"
+        },
+        {
+          "name": "app.example.com"
+        },
+        {
+          "name": "cdn.example.com"
+        },
+        {
+          "name": "edge.example.com"
+        },
+        {
+          "name": "edge2.example.com"
+        },
+        {
+          "name": "ghost.example.com"
+        },
+        {
+          "name": "shop.example.com"
+        },
+        {
+          "name": "viatxt.example.com"
+        }
+      ],
+      "hosts": [
+        {
+          "name": "api.example.com",
+          "routes": [
+            {
+              "id": "dns:api.example.com",
+              "path_prefix": "/",
+              "pools": [
+                "dns:api.example.com"
+              ]
+            }
+          ]
+        },
+        {
+          "name": "app.example.com",
+          "routes": [
+            {
+              "id": "dns:app.example.com",
+              "path_prefix": "/",
+              "pools": [
+                "dns:app.example.com"
+              ]
+            }
+          ]
+        },
+        {
+          "name": "cdn.example.com",
+          "routes": [
+            {
+              "id": "dns:cdn.example.com",
+              "path_prefix": "/",
+              "pools": [
+                "dns:cdn.example.com"
+              ]
+            }
+          ]
+        },
+        {
+          "name": "edge.example.com",
+          "routes": [
+            {
+              "id": "dns:edge.example.com",
+              "path_prefix": "/",
+              "pools": [
+                "dns:edge.example.com"
+              ]
+            }
+          ]
+        },
+        {
+          "name": "edge2.example.com",
+          "routes": [
+            {
+              "id": "dns:edge2.example.com",
+              "path_prefix": "/",
+              "pools": [
+                "dns:edge2.example.com"
+              ]
+            }
+          ]
+        },
+        {
+          "name": "ghost.example.com",
+          "routes": [
+            {
+              "id": "dns:ghost.example.com",
+              "path_prefix": "/",
+              "pools": [
+                "dns:ghost.example.com"
+              ]
+            }
+          ]
+        },
+        {
+          "name": "shop.example.com",
+          "routes": [
+            {
+              "id": "dns:shop.example.com",
+              "path_prefix": "/",
+              "pools": [
+                "dns:shop.example.com"
+              ]
+            }
+          ]
+        },
+        {
+          "name": "viatxt.example.com",
+          "routes": [
+            {
+              "id": "dns:viatxt.example.com",
+              "path_prefix": "/",
+              "pools": [
+                "dns:viatxt.example.com"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "zn_org",
+      "name": "example.org",
+      "settings": {
+        "ssl_mode": "full",
+        "always_use_https": false,
+        "min_tls_version": "1.2",
+        "websockets": true
+      },
+      "records": [
+        "example.org. 3600 IN SOA ns1.platform.test. hostmaster.invalid. 2 10000 2400 604800 300",
+        "example.org. 86400 IN NS ns1.platform.test.",
+        "example.org. 86400 IN NS ns2.platform.test."
+      ],
+      "proxied": [
+        {
+          "name": "store.example.org"
+        }
+      ],
+      "hosts": [
+        {
+          "name": "store.example.org",
+          "routes": [
+            {
+              "id": "dns:store.example.org",
+              "path_prefix": "/",
+              "pools": [
+                "dns:store.example.org"
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "pools": [
+    {
+      "id": "dns:api.example.com",
+      "name": "api.example.com",
+      "strategy": "round_robin",
+      "min_healthy": 1,
+      "origins": [
+        {
+          "key": "dns:api.example.com/192.0.2.10",
+          "name": "192.0.2.10",
+          "address": "192.0.2.10",
+          "weight": 1
+        },
+        {
+          "key": "dns:api.example.com/192.0.2.11",
+          "name": "192.0.2.11",
+          "address": "192.0.2.11",
+          "weight": 1
+        }
+      ],
+      "outlier": {
+        "consecutive_failures": 5,
+        "base_ejection": "30s",
+        "max_ejected_percent": 50
+      }
+    },
+    {
+      "id": "dns:app.example.com",
+      "name": "app.example.com",
+      "strategy": "round_robin",
+      "min_healthy": 1,
+      "origins": [
+        {
+          "key": "dns:app.example.com/192.0.2.10",
+          "name": "192.0.2.10",
+          "address": "192.0.2.10",
+          "weight": 1
+        },
+        {
+          "key": "dns:app.example.com/192.0.2.11",
+          "name": "192.0.2.11",
+          "address": "192.0.2.11",
+          "weight": 1
+        }
+      ],
+      "outlier": {
+        "consecutive_failures": 5,
+        "base_ejection": "30s",
+        "max_ejected_percent": 50
+      }
+    },
+    {
+      "id": "dns:cdn.example.com",
+      "name": "cdn.example.com",
+      "strategy": "round_robin",
+      "min_healthy": 1,
+      "origins": [
+        {
+          "key": "dns:cdn.example.com/192.0.2.10",
+          "name": "192.0.2.10",
+          "address": "192.0.2.10",
+          "weight": 1
+        },
+        {
+          "key": "dns:cdn.example.com/192.0.2.11",
+          "name": "192.0.2.11",
+          "address": "192.0.2.11",
+          "weight": 1
+        }
+      ],
+      "outlier": {
+        "consecutive_failures": 5,
+        "base_ejection": "30s",
+        "max_ejected_percent": 50
+      }
+    },
+    {
+      "id": "dns:edge.example.com",
+      "name": "edge.example.com",
+      "strategy": "round_robin",
+      "min_healthy": 1,
+      "origins": [
+        {
+          "key": "dns:edge.example.com/192.0.2.50",
+          "name": "192.0.2.50",
+          "address": "192.0.2.50",
+          "weight": 1
+        }
+      ],
+      "outlier": {
+        "consecutive_failures": 5,
+        "base_ejection": "30s",
+        "max_ejected_percent": 50
+      }
+    },
+    {
+      "id": "dns:edge2.example.com",
+      "name": "edge2.example.com",
+      "strategy": "round_robin",
+      "min_healthy": 1,
+      "origins": [
+        {
+          "key": "dns:edge2.example.com/192.0.2.50",
+          "name": "192.0.2.50",
+          "address": "192.0.2.50",
+          "weight": 1
+        }
+      ],
+      "outlier": {
+        "consecutive_failures": 5,
+        "base_ejection": "30s",
+        "max_ejected_percent": 50
+      }
+    },
+    {
+      "id": "dns:ghost.example.com",
+      "name": "ghost.example.com",
+      "strategy": "round_robin",
+      "min_healthy": 1,
+      "origins": [
+        {
+          "key": "dns:ghost.example.com/missing.example.com",
+          "name": "missing.example.com",
+          "address": "missing.example.com",
+          "weight": 1
+        }
+      ],
+      "outlier": {
+        "consecutive_failures": 5,
+        "base_ejection": "30s",
+        "max_ejected_percent": 50
+      }
+    },
+    {
+      "id": "dns:shop.example.com",
+      "name": "shop.example.com",
+      "strategy": "round_robin",
+      "min_healthy": 1,
+      "origins": [
+        {
+          "key": "dns:shop.example.com/2001:db8::77",
+          "name": "2001:db8::77",
+          "address": "2001:db8::77",
+          "weight": 1
+        }
+      ],
+      "outlier": {
+        "consecutive_failures": 5,
+        "base_ejection": "30s",
+        "max_ejected_percent": 50
+      }
+    },
+    {
+      "id": "dns:store.example.org",
+      "name": "store.example.org",
+      "strategy": "round_robin",
+      "min_healthy": 1,
+      "origins": [
+        {
+          "key": "dns:store.example.org/2001:db8::77",
+          "name": "2001:db8::77",
+          "address": "2001:db8::77",
+          "weight": 1
+        }
+      ],
+      "outlier": {
+        "consecutive_failures": 5,
+        "base_ejection": "30s",
+        "max_ejected_percent": 50
+      }
+    },
+    {
+      "id": "dns:viatxt.example.com",
+      "name": "viatxt.example.com",
+      "strategy": "round_robin",
+      "min_healthy": 1,
+      "origins": [
+        {
+          "key": "dns:viatxt.example.com/txtonly.example.com",
+          "name": "txtonly.example.com",
+          "address": "txtonly.example.com",
+          "weight": 1
+        }
+      ],
+      "outlier": {
+        "consecutive_failures": 5,
+        "base_ejection": "30s",
+        "max_ejected_percent": 50
+      }
+    }
+  ],
+  "certs": []
+}

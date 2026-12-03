@@ -1,0 +1,129 @@
+{
+  "schema": 1,
+  "epoch": "ep-test",
+  "rev": 7,
+  "digest": "f3cfbe7c5987c717aea0f80067e8628505077bae1eecc7fb70cddbe7ea5bd389",
+  "generated": "2026-03-01T12:00:00Z",
+  "platform": {
+    "edge_addrs": [
+      {
+        "ip": "203.0.113.3",
+        "node_id": "edge-b"
+      },
+      {
+        "ip": "203.0.113.20"
+      },
+      {
+        "ip": "2001:db8:e::1",
+        "region": "eu"
+      }
+    ],
+    "proxied_ttl": 300,
+    "cdn_loop_token": "platform"
+  },
+  "zones": [
+    {
+      "id": "zn_com",
+      "name": "example.com",
+      "settings": {
+        "ssl_mode": "full",
+        "always_use_https": false,
+        "min_tls_version": "1.2",
+        "websockets": true
+      },
+      "records": [
+        "example.com. 3600 IN SOA ns1.platform.test. hostmaster.invalid. 3 10000 2400 604800 300",
+        "example.com. 86400 IN NS ns1.platform.test.",
+        "example.com. 86400 IN NS ns2.platform.test.",
+        "www.example.com. 300 IN TXT \"hello world\""
+      ],
+      "proxied": [
+        {
+          "name": "example.com"
+        },
+        {
+          "name": "www.example.com"
+        }
+      ],
+      "hosts": [
+        {
+          "name": "example.com",
+          "routes": [
+            {
+              "id": "dns:example.com",
+              "path_prefix": "/",
+              "pools": [
+                "dns:example.com"
+              ]
+            }
+          ]
+        },
+        {
+          "name": "www.example.com",
+          "routes": [
+            {
+              "id": "dns:www.example.com",
+              "path_prefix": "/",
+              "pools": [
+                "dns:www.example.com"
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "pools": [
+    {
+      "id": "dns:example.com",
+      "name": "example.com",
+      "strategy": "round_robin",
+      "min_healthy": 1,
+      "origins": [
+        {
+          "key": "dns:example.com/192.0.2.3",
+          "name": "192.0.2.3",
+          "address": "192.0.2.3",
+          "weight": 1
+        }
+      ],
+      "outlier": {
+        "consecutive_failures": 5,
+        "base_ejection": "30s",
+        "max_ejected_percent": 50
+      }
+    },
+    {
+      "id": "dns:www.example.com",
+      "name": "www.example.com",
+      "strategy": "round_robin",
+      "min_healthy": 1,
+      "origins": [
+        {
+          "key": "dns:www.example.com/192.0.2.1",
+          "name": "192.0.2.1",
+          "address": "192.0.2.1",
+          "weight": 1
+        },
+        {
+          "key": "dns:www.example.com/192.0.2.2",
+          "name": "192.0.2.2",
+          "address": "192.0.2.2",
+          "weight": 1
+        },
+        {
+          "key": "dns:www.example.com/2001:db8::1",
+          "name": "2001:db8::1",
+          "address": "2001:db8::1",
+          "weight": 1
+        }
+      ],
+      "outlier": {
+        "consecutive_failures": 5,
+        "base_ejection": "30s",
+        "max_ejected_percent": 50
+      }
+    }
+  ],
+  "certs": []
+}

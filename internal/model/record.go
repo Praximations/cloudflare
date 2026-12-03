@@ -122,7 +122,10 @@ func (r *Record) Validate() error {
 // CanonicalContent parses content as RDATA of type t and returns its
 // canonical presentation form (as printed by miekg/dns, without the header).
 // Unquoted TXT content is treated as one literal string (split into 255-byte
-// chunks); quoted TXT content is parsed as presentation format.
+// chunks); quoted TXT content is parsed as presentation format. Domain names
+// in RDATA (CNAME, NS, MX, SRV targets) and CAA tags are lowercased, since
+// DNS compares them case-insensitively. Both the input and the canonical
+// output must fit in maxContentLen, so the result is always accepted again.
 func CanonicalContent(t RecordType, content string) (string, error) {
 	content = strings.TrimSpace(content)
 	if content == "" {
@@ -153,10 +156,24 @@ func CanonicalContent(t RecordType, content string) (string, error) {
 		if v.AAAA == nil || v.AAAA.To4() != nil {
 			return "", fmt.Errorf("AAAA record content must be an IPv6 address")
 		}
+	case *dns.CNAME:
+		v.Target = strings.ToLower(v.Target)
+	case *dns.NS:
+		v.Ns = strings.ToLower(v.Ns)
+	case *dns.MX:
+		v.Mx = strings.ToLower(v.Mx)
+	case *dns.SRV:
+		v.Target = strings.ToLower(v.Target)
+	case *dns.CAA:
+		v.Tag = strings.ToLower(v.Tag)
 	}
 	full := rr.String()
 	hdr := rr.Header().String()
-	return strings.TrimSpace(strings.TrimPrefix(full, hdr)), nil
+	out := strings.TrimSpace(strings.TrimPrefix(full, hdr))
+	if len(out) > maxContentLen {
+		return "", fmt.Errorf("content longer than %d bytes in canonical form", maxContentLen)
+	}
+	return out, nil
 }
 
 func quoteTXT(s string) string {

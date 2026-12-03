@@ -13,10 +13,10 @@ import (
 type Route struct {
 	Meta
 	ZoneID      string   `json:"zone_id"`
-	Host        string   `json:"host"`        // "app.example.com" or "*.example.com"
-	PathPrefix  string   `json:"path_prefix"` // default "/"; segment-aware ("/api" matches /api, /api/x; not /apix)
-	Priority    int      `json:"priority"`    // higher first; ties: longer prefix, then older ID
-	Pools       []string `json:"pools"`       // pool IDs in failover order (1..MaxRoutePools)
+	Host        string   `json:"host"`                  // "app.example.com" or "*.example.com"
+	PathPrefix  string   `json:"path_prefix"`           // default "/"; segment-aware ("/api" matches /api, /api/x; not /apix)
+	Priority    int      `json:"priority"`              // higher first; ties: longer prefix, then older ID
+	Pools       []string `json:"pools"`                 // pool IDs in failover order (1..MaxRoutePools)
 	HostHeader  string   `json:"host_header,omitempty"` // override Host (and TLS SNI) sent to the origin
 	Disabled    bool     `json:"disabled,omitempty"`
 	Description string   `json:"description,omitempty"`
@@ -99,8 +99,8 @@ type Pool struct {
 	Name        string            `json:"name"`
 	Description string            `json:"description,omitempty"`
 	Origins     []Origin          `json:"origins"`
-	Strategy    LBStrategy        `json:"strategy"`    // default round_robin
-	MinHealthy  int               `json:"min_healthy"` // default 1; the pool is "down" below this
+	Strategy    LBStrategy        `json:"strategy"`               // default round_robin
+	MinHealthy  int               `json:"min_healthy"`            // default 1; the pool is "down" below this
 	HealthCheck *HealthCheck      `json:"health_check,omitempty"` // nil = no active checks (always healthy unless passively ejected)
 	Outlier     *OutlierDetection `json:"outlier,omitempty"`      // nil = platform defaults
 }
@@ -126,14 +126,14 @@ func (o Origin) EffectiveWeight() int {
 
 // HealthCheck configures active probing of every origin in a pool, from every edge.
 type HealthCheck struct {
-	Type         string   `json:"type"`                // "http" | "https" | "tcp"
-	Path         string   `json:"path,omitempty"`      // default "/"
-	Host         string   `json:"host,omitempty"`      // Host header for http(s) probes
+	Type         string   `json:"type"`                    // "http" | "https" | "tcp"
+	Path         string   `json:"path,omitempty"`          // default "/"
+	Host         string   `json:"host,omitempty"`          // Host header for http(s) probes
 	ExpectStatus string   `json:"expect_status,omitempty"` // "200" | "2xx" | "200-399"; default "2xx"
-	Interval     Duration `json:"interval,omitempty"`  // default 10s; >= MinHealthInterval
-	Timeout      Duration `json:"timeout,omitempty"`   // default 3s; < Interval
-	Rise         int      `json:"rise,omitempty"`      // consecutive successes to become healthy (default 2)
-	Fall         int      `json:"fall,omitempty"`      // consecutive failures to become unhealthy (default 3)
+	Interval     Duration `json:"interval,omitempty"`      // default 10s; >= MinHealthInterval
+	Timeout      Duration `json:"timeout,omitempty"`       // default 3s; < Interval
+	Rise         int      `json:"rise,omitempty"`          // consecutive successes to become healthy (default 2)
+	Fall         int      `json:"fall,omitempty"`          // consecutive failures to become unhealthy (default 3)
 	SkipVerify   bool     `json:"skip_verify,omitempty"`
 }
 
@@ -171,25 +171,42 @@ func (h HealthCheck) WithDefaults() HealthCheck {
 }
 
 // ParseExpectStatus parses "200", "2xx" or "200-399" into an inclusive range.
+// Status codes are exactly three digits between 100 and 599; anything else,
+// including trailing characters, is rejected.
 func ParseExpectStatus(s string) (lo, hi int, err error) {
 	s = strings.TrimSpace(strings.ToLower(s))
-	switch {
-	case len(s) == 3 && strings.HasSuffix(s, "xx") && s[0] >= '1' && s[0] <= '5':
+	if len(s) == 3 && strings.HasSuffix(s, "xx") && s[0] >= '1' && s[0] <= '5' {
 		base := int(s[0]-'0') * 100
 		return base, base + 99, nil
-	case strings.Contains(s, "-"):
-		var a, b int
-		if _, err := fmt.Sscanf(s, "%d-%d", &a, &b); err != nil || a < 100 || b > 599 || a > b {
+	}
+	if a, b, ok := strings.Cut(s, "-"); ok {
+		lo, okLo := parseStatusCode(a)
+		hi, okHi := parseStatusCode(b)
+		if !okLo || !okHi || lo > hi {
 			return 0, 0, fmt.Errorf("invalid status range %q", s)
 		}
-		return a, b, nil
-	default:
-		var a int
-		if _, err := fmt.Sscanf(s, "%d", &a); err != nil || a < 100 || a > 599 {
-			return 0, 0, fmt.Errorf("invalid status %q", s)
-		}
-		return a, a, nil
+		return lo, hi, nil
 	}
+	code, ok := parseStatusCode(s)
+	if !ok {
+		return 0, 0, fmt.Errorf("invalid status %q", s)
+	}
+	return code, code, nil
+}
+
+// parseStatusCode parses exactly three ASCII digits forming a code in 100..599.
+func parseStatusCode(s string) (int, bool) {
+	if len(s) != 3 {
+		return 0, false
+	}
+	n := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return 0, false
+		}
+		n = n*10 + int(s[i]-'0')
+	}
+	return n, n >= 100 && n <= 599
 }
 
 func (h HealthCheck) Validate() error {

@@ -1,0 +1,69 @@
+{
+  "schema": 1,
+  "epoch": "ep-test",
+  "rev": 7,
+  "digest": "df9befbb3dd22610f7ce841f6d9ace814ac2311226ed0c103284dd4c3f50cc86",
+  "generated": "2026-03-01T12:00:00Z",
+  "platform": {
+    "edge_addrs": [
+      {
+        "ip": "203.0.113.3",
+        "node_id": "edge-b"
+      },
+      {
+        "ip": "203.0.113.20"
+      },
+      {
+        "ip": "2001:db8:e::1",
+        "region": "eu"
+      }
+    ],
+    "proxied_ttl": 300,
+    "cdn_loop_token": "platform"
+  },
+  "zones": [
+    {
+      "id": "zn_com",
+      "name": "example.com",
+      "settings": {
+        "ssl_mode": "full",
+        "always_use_https": false,
+        "min_tls_version": "1.2",
+        "websockets": true
+      },
+      "records": [
+        "example.com. 3600 IN SOA ns1.platform.test. hostmaster.invalid. 42 10000 2400 604800 300",
+        "example.com. 300 IN CAA 0 issue \"letsencrypt.org\"",
+        "example.com. 300 IN MX 10 mail.example.com.",
+        "example.com. 86400 IN NS ns1.platform.test.",
+        "example.com. 86400 IN NS ns2.platform.test.",
+        "example.com. 300 IN TXT \"v=spf1 -all\"",
+        "*.example.com. 300 IN A 192.0.2.99",
+        "_sip._tcp.example.com. 300 IN SRV 10 5 5060 sip.example.com.",
+        "alias.example.com. 300 IN CNAME www.example.com.",
+        "mail.example.com. 3600 IN AAAA 2001:db8::25",
+        "sub.example.com. 300 IN NS ns1.sub-provider.net.",
+        "www.example.com. 300 IN A 192.0.2.10",
+        "www.example.com. 120 IN A 192.0.2.11"
+      ]
+    },
+    {
+      "id": "zn_org",
+      "name": "example.org",
+      "settings": {
+        "ssl_mode": "strict",
+        "always_use_https": true,
+        "min_tls_version": "1.3",
+        "websockets": false
+      },
+      "records": [
+        "example.org. 3600 IN SOA ns2.platform.test. hostmaster.invalid. 1 10000 2400 604800 300",
+        "example.org. 300 IN A 198.51.100.1",
+        "example.org. 86400 IN NS ns1.platform.test.",
+        "example.org. 86400 IN NS ns2.platform.test."
+      ]
+    }
+  ],
+  "pools": [],
+  "certs": []
+}

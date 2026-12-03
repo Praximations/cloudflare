@@ -43,7 +43,10 @@ func NormalizeName(s string, o NameOptions) (string, error) {
 	}
 	for i, l := range labels {
 		if l == "*" {
-			if !o.AllowWildcard || i != 0 {
+			if !o.AllowWildcard {
+				return "", errors.New("wildcard is not allowed")
+			}
+			if i != 0 {
 				return "", errors.New("wildcard is only allowed as the leftmost label")
 			}
 			if len(labels) < 2 {

@@ -110,10 +110,10 @@ func (c *Certificate) Validate() error {
 type Challenge struct {
 	Meta
 	ZoneID    string    `json:"zone_id"`
-	Type      string    `json:"type"`  // "http-01" | "dns-01"
-	Name      string    `json:"name"`  // http-01: hostname; dns-01: "_acme-challenge.<host>"
-	Token     string    `json:"token"` // http-01 token (path component)
-	Value     string    `json:"value"` // http-01: key authorization; dns-01: TXT value
+	Type      string    `json:"type"`       // "http-01" | "dns-01"
+	Name      string    `json:"name"`       // http-01: hostname; dns-01: "_acme-challenge.<host>"
+	Token     string    `json:"token"`      // http-01 token (path component)
+	Value     string    `json:"value"`      // http-01: key authorization; dns-01: TXT value
 	ExpiresAt time.Time `json:"expires_at"` // the compiler drops expired challenges
 }
 
@@ -133,8 +133,10 @@ func (c *Challenge) Validate() error {
 	default:
 		ve.Add("type", "must be http-01 or dns-01")
 	}
-	if _, err := NormalizeName(c.Name, NameOptions{AllowUnderscore: true}); err != nil {
+	if n, err := NormalizeName(c.Name, NameOptions{AllowUnderscore: true}); err != nil {
 		ve.Add("name", "%s", err.Error())
+	} else if n != c.Name {
+		ve.Add("name", "must be canonical (%q)", n)
 	}
 	if c.Value == "" {
 		ve.Add("value", "required")

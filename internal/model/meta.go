@@ -15,6 +15,7 @@ import (
 	"crypto/rand"
 	"encoding/base32"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -112,13 +113,18 @@ func (e *ValidationError) Add(field, format string, args ...any) {
 	e.Errors = append(e.Errors, FieldError{Field: field, Message: fmt.Sprintf(format, args...)})
 }
 
-// Merge appends the errors of err (if it is a *ValidationError) under the
-// given field prefix; any other non-nil error is added as a message.
+// Merge appends the errors of err (if it is, or wraps, a *ValidationError)
+// under the given field prefix; any other non-nil error is added as a message.
+// A nil error, or a nil *ValidationError, adds nothing.
 func (e *ValidationError) Merge(prefix string, err error) {
 	if err == nil {
 		return
 	}
-	if ve, ok := err.(*ValidationError); ok {
+	var ve *ValidationError
+	if errors.As(err, &ve) {
+		if ve == nil {
+			return
+		}
 		for _, fe := range ve.Errors {
 			f := fe.Field
 			if prefix != "" {

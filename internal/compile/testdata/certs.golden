@@ -1,0 +1,83 @@
+{
+  "schema": 1,
+  "epoch": "ep-test",
+  "rev": 7,
+  "digest": "f88227179ea41e271c3647199a9583cc70463317389fc58fa413416b2c849c1e",
+  "generated": "2026-03-01T12:00:00Z",
+  "platform": {
+    "edge_addrs": [
+      {
+        "ip": "203.0.113.3",
+        "node_id": "edge-b"
+      },
+      {
+        "ip": "203.0.113.20"
+      },
+      {
+        "ip": "2001:db8:e::1",
+        "region": "eu"
+      }
+    ],
+    "proxied_ttl": 300,
+    "cdn_loop_token": "platform"
+  },
+  "zones": [
+    {
+      "id": "zn_com",
+      "name": "example.com",
+      "settings": {
+        "ssl_mode": "full",
+        "always_use_https": false,
+        "min_tls_version": "1.2",
+        "websockets": true
+      },
+      "records": [
+        "example.com. 3600 IN SOA ns1.platform.test. hostmaster.invalid. 1 10000 2400 604800 300",
+        "example.com. 86400 IN NS ns1.platform.test.",
+        "example.com. 86400 IN NS ns2.platform.test."
+      ]
+    }
+  ],
+  "pools": [],
+  "certs": [
+    {
+      "id": "ct_a",
+      "zone_id": "zn_com",
+      "hostnames": [
+        "example.com",
+        "*.example.com"
+      ],
+      "chain_pem": "CHAIN-A",
+      "key_pem": "KEY-A",
+      "not_before": "2026-02-28T12:00:00Z",
+      "not_after": "2026-03-31T12:00:00Z",
+      "priority": 1
+    },
+    {
+      "id": "ct_b",
+      "zone_id": "zn_com",
+      "hostnames": [
+        "example.com",
+        "*.example.com"
+      ],
+      "chain_pem": "CHAIN-B",
+      "key_pem": "KEY-B",
+      "not_before": "2026-02-28T12:00:00Z",
+      "not_after": "2026-03-31T12:00:00Z",
+      "priority": 2
+    },
+    {
+      "id": "ct_c",
+      "zone_id": "zn_com",
+      "hostnames": [
+        "example.com",
+        "*.example.com"
+      ],
+      "chain_pem": "CHAIN-C",
+      "key_pem": "KEY-C",
+      "not_before": "2026-02-28T12:00:00Z",
+      "not_after": "2026-03-31T12:00:00Z",
+      "priority": 1
+    }
+  ]
+}

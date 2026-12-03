@@ -1,0 +1,63 @@
+{
+  "schema": 1,
+  "epoch": "ep-test",
+  "rev": 7,
+  "digest": "adef7b4ce8fb43233c95301af107b05196f38d26dbd09c1a7fe5a4da522ac717",
+  "generated": "2026-03-01T12:00:00Z",
+  "platform": {
+    "edge_addrs": [
+      {
+        "ip": "203.0.113.3",
+        "node_id": "edge-b"
+      },
+      {
+        "ip": "203.0.113.20"
+      },
+      {
+        "ip": "2001:db8:e::1",
+        "region": "eu"
+      }
+    ],
+    "proxied_ttl": 300,
+    "cdn_loop_token": "platform"
+  },
+  "zones": [
+    {
+      "id": "zn_com",
+      "name": "example.com",
+      "settings": {
+        "ssl_mode": "full",
+        "always_use_https": false,
+        "min_tls_version": "1.2",
+        "websockets": true
+      },
+      "records": [
+        "example.com. 3600 IN SOA ns1.platform.test. hostmaster.invalid. 6 10000 2400 604800 300",
+        "example.com. 86400 IN NS ns1.platform.test.",
+        "example.com. 86400 IN NS ns2.platform.test.",
+        "_acme-challenge.example.com. 60 IN TXT \"dnsvalue1\"",
+        "_acme-challenge.example.com. 300 IN TXT \"user-owned\"",
+        "_acme-challenge.www.example.com. 60 IN TXT \"quote\\\"and\\\\backslash\""
+      ]
+    }
+  ],
+  "pools": [],
+  "certs": [],
+  "http_challenges": [
+    {
+      "host": "api.example.com",
+      "token": "tokA",
+      "key_auth": "tokA.thumb"
+    },
+    {
+      "host": "www.example.com",
+      "token": "tok0b",
+      "key_auth": "tok0b.thumb"
+    },
+    {
+      "host": "www.example.com",
+      "token": "tok1",
+      "key_auth": "tok1.thumb"
+    }
+  ]
+}
