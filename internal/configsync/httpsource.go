@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Praximations/cloudflare/internal/edgeconfig"
@@ -55,6 +56,8 @@ type HTTPSource struct {
 	client  *http.Client
 	wait    time.Duration
 	minGap  time.Duration // minimum interval between empty polls
+
+	contact atomic.Int64 // unix nanos of the last successful poll (200 or 204)
 
 	mu     sync.Mutex
 	status *Status // latest reported status, sent with every poll
@@ -133,7 +136,17 @@ func (s *HTTPSource) Report(_ context.Context, st Status) error {
 	return nil
 }
 
-// Next long-polls until the server returns a config newer than have, or ctx
+// LastContact returns when a poll last succeeded (a config or an empty
+// 204), or the zero time if none has. Implements ContactReporter.
+func (s *HTTPSource) LastContact() time.Time {
+	n := s.contact.Load()
+	if n == 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, n)
+}
+
+// Next long-polls until the server returns a config other than have, or ctx
 // ends. Transport and HTTP errors are returned at once so the caller can back
 // off; empty polls are spaced at least min(Wait, 1s) apart.
 func (s *HTTPSource) Next(ctx context.Context, have Version) (*edgeconfig.Config, error) {
@@ -171,6 +184,7 @@ func (s *HTTPSource) poll(ctx context.Context, have Version) (*edgeconfig.Config
 
 	switch resp.StatusCode {
 	case http.StatusNoContent:
+		s.contact.Store(time.Now().UnixNano())
 		return nil, nil
 	case http.StatusOK:
 		cfg, err := decodeResponse(resp)
@@ -180,10 +194,11 @@ func (s *HTTPSource) poll(ctx context.Context, have Version) (*edgeconfig.Config
 			}
 			return nil, err
 		}
-		if !have.OlderThan(cfg) {
-			return nil, fmt.Errorf("configsync: poll: server returned config %s/%d, not newer than %s/%d",
-				cfg.Epoch, cfg.Rev, have.Epoch, have.Rev)
+		if Of(cfg) == have {
+			return nil, fmt.Errorf("configsync: poll: server returned config %s/%d, the version the edge already has",
+				cfg.Epoch, cfg.Rev)
 		}
+		s.contact.Store(time.Now().UnixNano())
 		return cfg, nil
 	default:
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody))

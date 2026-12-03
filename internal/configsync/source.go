@@ -94,6 +94,13 @@ type Source interface {
 	Report(ctx context.Context, st Status) error
 }
 
+// ContactReporter is implemented by sources that can tell when they last
+// confirmed the edge's config with the control plane. Edges use it for the
+// "stale" alarm (MaxStale). Sources without it count as always in contact.
+type ContactReporter interface {
+	LastContact() time.Time
+}
+
 // Feed is a bounded observed-state feed (contract C4): fast-changing facts
 // (which edges are down) that cannot wait for a staged config rollout.
 // Consumers enforce floors and max-staleness, so a wrong or stale feed can

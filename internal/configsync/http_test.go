@@ -447,7 +447,7 @@ func TestHTTPSourceResponses(t *testing.T) {
 		{"corrupt gzip", respond(200, edgeconfig.ContentType, "gzip", []byte("not gzip")), "gunzip"},
 		{"truncated gzip", respond(200, edgeconfig.ContentType, "gzip", gzipBytes(t, plain.Bytes())[:40]), "decode"},
 		{"digest mismatch", respond(200, edgeconfig.ContentType, "", tamperedJSON.Bytes()), "digest"},
-		{"not newer", respond(200, edgeconfig.ContentType, "gzip", staleGz), "not newer"},
+		{"same version", respond(200, edgeconfig.ContentType, "gzip", staleGz), "already has"},
 		{"redirect not followed", func(w http.ResponseWriter, r *http.Request) {
 			http.Redirect(w, r, "/elsewhere", http.StatusTemporaryRedirect)
 		}, "307"},
@@ -570,4 +570,34 @@ func TestNewHTTPSourceValidation(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestHTTPSourceLastContact(t *testing.T) {
+	var fail atomic.Bool
+	srv := fakeCP(t, func(w http.ResponseWriter, r *http.Request) {
+		if fail.Load() {
+			http.Error(w, "down", http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	src := newTestSource(t, srv, "", 50*time.Millisecond)
+	if !src.LastContact().IsZero() {
+		t.Fatal("LastContact must be zero before any poll")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	_, _ = src.Next(ctx, Version{Epoch: "e1", Rev: 1})
+	first := src.LastContact()
+	if first.IsZero() {
+		t.Fatal("LastContact not set after a 204")
+	}
+	fail.Store(true)
+	if _, err := src.Next(context.Background(), Version{Epoch: "e1", Rev: 1}); err == nil {
+		t.Fatal("want error from failing server")
+	}
+	if !src.LastContact().Equal(first) {
+		t.Fatal("a failed poll must not advance LastContact")
+	}
+	var _ ContactReporter = src
 }
