@@ -154,3 +154,27 @@ func (i *Info) Signal(name string, fn func() any) any {
 	i.signals[name] = v
 	return v
 }
+
+// Edge error codes, set in Info.EdgeError and sent as X-Edge-Error. Stages
+// share these so telemetry, watchdog gates and error pages agree.
+const (
+	ErrUnknownHost       = "unknown_host"
+	ErrMisdirected       = "misdirected"
+	ErrLoopDetected      = "loop_detected"
+	ErrHTTPSRedirect     = "https_redirect"
+	ErrWebSocketDisabled = "websocket_disabled"
+	ErrNoRoute           = "no_route"
+	ErrNoOrigins         = "no_origins"
+	ErrOriginTimeout     = "origin_timeout"
+	ErrOriginTLSInvalid  = "origin_tls_invalid"
+	ErrOriginUnreachable = "origin_unreachable"
+	ErrClientClosed      = "client_closed"
+	ErrInternal          = "internal_error"
+	ErrBlocked           = "blocked"
+	ErrChallenged        = "challenged"
+	ErrRateLimited       = "rate_limited"
+	ErrAccessDenied      = "access_denied"
+	ErrPolicyUnavailable = "policy_unavailable"
+	ErrTunnelUnavailable = "tunnel_unavailable"
+	ErrRequestTooLarge   = "request_too_large"
+)

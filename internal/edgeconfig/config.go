@@ -389,6 +389,21 @@ func (d *Duration) UnmarshalText(b []byte) error {
 	return nil
 }
 
+// Enumerated string values used in Cache, Purge and List.
+const (
+	QueryStringInclude = "include"
+	QueryStringSort    = "sort"
+	QueryStringIgnore  = "ignore"
+
+	PurgeURL    = "url"
+	PurgePrefix = "prefix"
+	PurgeTag    = "tag"
+	PurgeHost   = "host"
+
+	ListKindIP     = "ip"
+	ListKindString = "string"
+)
+
 // ---- encoding -------------------------------------------------------------
 
 // ContentType is the media type of the encoded form.
