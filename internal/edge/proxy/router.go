@@ -15,12 +15,12 @@ func (v *View) Router(next http.Handler) http.Handler {
 		info := reqctx.From(r.Context())
 		hv := v.hostFor(r, info)
 		if hv == nil {
-			writeEdgeError(w, r, info, http.StatusMisdirectedRequest, errUnknownHost)
+			writeEdgeError(w, r, info, http.StatusMisdirectedRequest, reqctx.ErrUnknownHost)
 			return
 		}
 		rv := matchRoute(hv.routes, r.URL.Path)
 		if rv == nil {
-			writeEdgeError(w, r, info, http.StatusNotFound, errNoRoute)
+			writeEdgeError(w, r, info, http.StatusNotFound, reqctx.ErrNoRoute)
 			return
 		}
 		info.RouteID = rv.id

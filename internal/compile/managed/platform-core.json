@@ -1,0 +1,320 @@
+{
+  "id": "platform-core",
+  "version": "2026.12.1",
+  "rules": [
+    {
+      "id": "sqli-union-select",
+      "description": "SQL injection: UNION SELECT in the query string",
+      "expression": "lower(url_decode(http.query)) matches \"union[\\\\s/*]+(all[\\\\s/*]+|distinct[\\\\s/*]+)?select\\\\b\"",
+      "action": "block",
+      "paranoia": 1,
+      "tags": [
+        "sqli"
+      ]
+    },
+    {
+      "id": "sqli-tautology",
+      "description": "SQL injection: quoted tautology such as ' or 1=1",
+      "expression": "lower(url_decode(http.query)) matches \"['\\\"`]\\\\s*(or|and|\\\\|\\\\||&&)\\\\s+['\\\"]?\\\\d+['\\\"]?\\\\s*(=|<>|!=|like)\\\\s*['\\\"]?\\\\d+|['\\\"]\\\\s*or\\\\s+(true|1)\\\\s*(--|#|/\\\\*|;|$)\"",
+      "action": "block",
+      "paranoia": 1,
+      "tags": [
+        "sqli"
+      ]
+    },
+    {
+      "id": "sqli-time-based",
+      "description": "SQL injection: time-based probes (sleep(, benchmark(, pg_sleep(, waitfor delay)",
+      "expression": "lower(url_decode(http.query)) matches \"\\\\b(sleep|benchmark)\\\\s*\\\\(\\\\s*\\\\d|pg_sleep\\\\s*\\\\(|waitfor\\\\s+delay\\\\s+'\"",
+      "action": "block",
+      "paranoia": 1,
+      "tags": [
+        "sqli"
+      ]
+    },
+    {
+      "id": "sqli-stacked-queries",
+      "description": "SQL injection: stacked queries (; drop table, ; delete from, ; insert into, ...)",
+      "expression": "lower(url_decode(http.query)) matches \";\\\\s*(drop\\\\s+(table|database|schema)|delete\\\\s+from|insert\\\\s+into|update\\\\s+[a-z0-9_.`\\\"]+\\\\s+set|truncate\\\\s+table|exec(ute)?\\\\s+(xp|sp)_|shutdown\\\\b)\"",
+      "action": "block",
+      "paranoia": 1,
+      "tags": [
+        "sqli"
+      ]
+    },
+    {
+      "id": "sqli-comment-evasion",
+      "description": "SQL injection: a quote closed by a SQL comment (admin'--)",
+      "expression": "lower(url_decode(http.query)) matches \"'\\\\s*(--|#|/\\\\*)\"",
+      "action": "block",
+      "paranoia": 2,
+      "tags": [
+        "sqli"
+      ]
+    },
+    {
+      "id": "sqli-catalog-access",
+      "description": "SQL injection: access to database catalogs (information_schema, pg_catalog, ...)",
+      "expression": "lower(url_decode(http.query)) matches \"information_schema|\\\\b(sysobjects|syscolumns|pg_catalog|sqlite_master|mysql\\\\.user)\\\\b\"",
+      "action": "block",
+      "paranoia": 2,
+      "tags": [
+        "sqli"
+      ]
+    },
+    {
+      "id": "sqli-body",
+      "description": "SQL injection patterns in the request body",
+      "expression": "lower(url_decode(http.request.body)) matches \"union[\\\\s/*]+(all[\\\\s/*]+)?select\\\\b|['\\\"]\\\\s*or\\\\s+['\\\"]?\\\\d+['\\\"]?\\\\s*=\\\\s*['\\\"]?\\\\d+|\\\\b(sleep|benchmark)\\\\s*\\\\(\\\\s*\\\\d\"",
+      "action": "block",
+      "paranoia": 2,
+      "tags": [
+        "sqli",
+        "body"
+      ]
+    },
+    {
+      "id": "sqli-keyword-pair",
+      "description": "SQL keywords in the query string (noisy; log only)",
+      "expression": "lower(url_decode(http.query)) matches \"\\\\b(select|delete)\\\\b.{1,100}\\\\bfrom\\\\b|\\\\binsert\\\\b.{1,100}\\\\binto\\\\b|\\\\bupdate\\\\b.{1,100}\\\\bset\\\\b\"",
+      "action": "log",
+      "paranoia": 4,
+      "tags": [
+        "sqli"
+      ]
+    },
+    {
+      "id": "xss-script-tag",
+      "description": "Cross-site scripting: <script> tag in the URI",
+      "expression": "lower(url_decode(http.uri)) matches \"<script[\\\\s>/]\"",
+      "action": "block",
+      "paranoia": 1,
+      "tags": [
+        "xss"
+      ]
+    },
+    {
+      "id": "xss-javascript-uri",
+      "description": "Cross-site scripting: javascript: URI calling a function",
+      "expression": "lower(url_decode(http.uri)) matches \"(java|vb)script\\\\s*:\\\\s*[a-z_$][a-z0-9_$.]*\\\\s*[(`]\"",
+      "action": "block",
+      "paranoia": 1,
+      "tags": [
+        "xss"
+      ]
+    },
+    {
+      "id": "xss-event-handler",
+      "description": "Cross-site scripting: HTML tag with an on*= event handler",
+      "expression": "lower(url_decode(http.uri)) matches \"<[a-z][a-z0-9]*[\\\\s/][^>]*\\\\bon[a-z]{3,}\\\\s*=\"",
+      "action": "block",
+      "paranoia": 1,
+      "tags": [
+        "xss"
+      ]
+    },
+    {
+      "id": "xss-iframe",
+      "description": "Cross-site scripting: <iframe>, <frame>, <object> or <embed> in the URI",
+      "expression": "lower(url_decode(http.uri)) matches \"<(iframe|frame|object|embed)[\\\\s>/]\"",
+      "action": "block",
+      "paranoia": 1,
+      "tags": [
+        "xss"
+      ]
+    },
+    {
+      "id": "xss-svg-onload",
+      "description": "Cross-site scripting: <svg> with an event handler (<svg onload=...>)",
+      "expression": "lower(url_decode(http.uri)) matches \"<svg[\\\\s/][^>]*on[a-z]+\\\\s*=\"",
+      "action": "block",
+      "paranoia": 1,
+      "tags": [
+        "xss"
+      ]
+    },
+    {
+      "id": "xss-body",
+      "description": "Cross-site scripting patterns in the request body",
+      "expression": "lower(url_decode(http.request.body)) matches \"<script[\\\\s>/]|(java|vb)script\\\\s*:\\\\s*[a-z_$][a-z0-9_$.]*\\\\s*\\\\(|<[a-z][a-z0-9]*[\\\\s/][^>]*\\\\bon[a-z]{3,}\\\\s*=\"",
+      "action": "block",
+      "paranoia": 2,
+      "tags": [
+        "xss",
+        "body"
+      ]
+    },
+    {
+      "id": "traversal-dot-dot",
+      "description": "Path traversal: ../ or ..\\ in the raw URI, plain or percent-encoded",
+      "expression": "lower(http.uri) matches \"(\\\\.|%2e)(\\\\.|%2e)(/|\\\\\\\\|%2f|%5c)\"",
+      "action": "block",
+      "paranoia": 1,
+      "tags": [
+        "traversal"
+      ]
+    },
+    {
+      "id": "traversal-double-encoding",
+      "description": "Path traversal: double-encoded or overlong UTF-8 dots and slashes",
+      "expression": "lower(http.uri) matches \"%25(2e|2f|5c)|%c0%(ae|af)|%c1%(1c|9c)|%u(002e|2215|2216)|%e0%80%ae\"",
+      "action": "block",
+      "paranoia": 2,
+      "tags": [
+        "traversal"
+      ]
+    },
+    {
+      "id": "lfi-unix-files",
+      "description": "Local file inclusion: /etc/passwd, /etc/shadow or /proc/self/environ",
+      "expression": "lower(url_decode(http.uri)) matches \"/etc/(passwd|shadow|master\\\\.passwd)\\\\b|/proc/(self|\\\\d+)/(environ|cmdline|maps)\"",
+      "action": "block",
+      "paranoia": 1,
+      "tags": [
+        "lfi"
+      ]
+    },
+    {
+      "id": "lfi-windows-files",
+      "description": "Local file inclusion: win.ini, boot.ini or the Windows directory",
+      "expression": "lower(url_decode(http.uri)) matches \"\\\\b(win|boot|system)\\\\.ini\\\\b|[a-z]:\\\\\\\\+windows\\\\\\\\+(system32|win\\\\.ini)\"",
+      "action": "block",
+      "paranoia": 1,
+      "tags": [
+        "lfi"
+      ]
+    },
+    {
+      "id": "rce-command-substitution",
+      "description": "Command injection: $( ) substitution of a shell command",
+      "expression": "lower(url_decode(http.query)) matches \"\\\\$\\\\(\\\\s*(curl|wget|cat|id|whoami|uname|sh|bash|nc|ncat|python[0-9.]*|perl|ruby|php|echo|sleep)\\\\b|\\\\$\\\\{ifs\\\\}\"",
+      "action": "block",
+      "paranoia": 1,
+      "tags": [
+        "rce"
+      ]
+    },
+    {
+      "id": "rce-shell-chaining",
+      "description": "Command injection: shell command chained with ; | || or && (;wget, |sh, ...)",
+      "expression": "lower(url_decode(http.query)) matches \"(;|\\\\|\\\\|?|&&)\\\\s*(wget|curl|nc|ncat|bash|sh|zsh|whoami|uname|chmod)(\\\\s|$)|(;|\\\\|\\\\|?|&&)\\\\s*rm\\\\s+-[a-z]*[rf]\"",
+      "action": "block",
+      "paranoia": 1,
+      "tags": [
+        "rce"
+      ]
+    },
+    {
+      "id": "rce-backticks",
+      "description": "Command injection: shell command in backticks",
+      "expression": "lower(url_decode(http.query)) matches \"`[^`]*\\\\b(curl|wget|cat|id|whoami|uname|sh|bash|nc|ls|sleep)\\\\b[^`]*`\"",
+      "action": "block",
+      "paranoia": 2,
+      "tags": [
+        "rce"
+      ]
+    },
+    {
+      "id": "rce-webshell-args",
+      "description": "Command injection: shell command in a cmd or exec argument",
+      "expression": "lower(http.request.args[\"cmd\"]) matches \"^\\\\s*(ls|id|whoami|cat|uname|pwd|wget|curl|nc|bash|sh)\\\\b\" or lower(http.request.args[\"exec\"]) matches \"^\\\\s*(ls|id|whoami|cat|uname|pwd|wget|curl|nc|bash|sh)\\\\b\"",
+      "action": "block",
+      "paranoia": 2,
+      "tags": [
+        "rce"
+      ]
+    },
+    {
+      "id": "log4shell-jndi",
+      "description": "Log4Shell (CVE-2021-44228): ${jndi: lookup in the URI, User-Agent, Referer or cookies",
+      "expression": "lower(url_decode(http.uri)) contains \"${jndi:\" or lower(http.user_agent) contains \"${jndi:\" or lower(http.referer) contains \"${jndi:\" or lower(http.cookie) contains \"${jndi:\"",
+      "action": "block",
+      "paranoia": 1,
+      "tags": [
+        "rce",
+        "log4shell"
+      ]
+    },
+    {
+      "id": "log4shell-obfuscated",
+      "description": "Log4Shell (CVE-2021-44228): obfuscated or nested ${...} lookups",
+      "expression": "lower(url_decode(http.uri)) matches \"\\\\$\\\\{[^}]*\\\\$\\\\{|\\\\$\\\\{(::-|(env|sys|lower|upper|date|java|main|base64|ctx):)\" or lower(http.user_agent) matches \"\\\\$\\\\{[^}]*\\\\$\\\\{|\\\\$\\\\{(::-|(env|sys|lower|upper|date|java|main|base64|ctx):)\"",
+      "action": "block",
+      "paranoia": 2,
+      "tags": [
+        "rce",
+        "log4shell"
+      ]
+    },
+    {
+      "id": "sensitive-vcs",
+      "description": "Sensitive files: version-control metadata (/.git/, /.svn/, /.hg/)",
+      "expression": "lower(http.path) matches \"/\\\\.(git|svn|hg|bzr)(/|$)\"",
+      "action": "block",
+      "paranoia": 1,
+      "tags": [
+        "disclosure"
+      ]
+    },
+    {
+      "id": "sensitive-dotfiles",
+      "description": "Sensitive files: /.env, /.htpasswd, credentials and keys",
+      "expression": "lower(http.path) matches \"/\\\\.(env(\\\\.[a-z0-9_-]+)?|htpasswd|htaccess|git-credentials|npmrc|aws/credentials|ssh/(id_[a-z0-9]+|authorized_keys)|docker/config\\\\.json)$\"",
+      "action": "block",
+      "paranoia": 1,
+      "tags": [
+        "disclosure"
+      ]
+    },
+    {
+      "id": "sensitive-config-backup",
+      "description": "Sensitive files: configuration backups such as /wp-config.php.bak",
+      "expression": "lower(http.path) matches \"/wp-config\\\\.php(\\\\.[a-z0-9]+|~)$|/(config|configuration|settings|database|db|local)\\\\.(php|inc|yml|yaml|json|ini)\\\\.(bak|old|orig|save|swp|backup)$\"",
+      "action": "block",
+      "paranoia": 1,
+      "tags": [
+        "disclosure"
+      ]
+    },
+    {
+      "id": "sensitive-dumps",
+      "description": "Sensitive files: database dumps and backup files (*.sql, *.bak)",
+      "expression": "lower(http.path) matches \"\\\\.(sql|sql\\\\.gz|sql\\\\.zip|bak|old|swp|backup)$\"",
+      "action": "block",
+      "paranoia": 2,
+      "tags": [
+        "disclosure"
+      ]
+    },
+    {
+      "id": "scanner-user-agent",
+      "description": "Vulnerability scanners identified by their User-Agent (sqlmap, nikto, nmap, masscan, zgrab, ...)",
+      "expression": "lower(http.user_agent) matches \"sqlmap|nikto|nmap|masscan|zgrab|nuclei|dirbuster|gobuster|wpscan|acunetix|nessus|openvas|w3af|havij|zmeu\"",
+      "action": "block",
+      "paranoia": 1,
+      "tags": [
+        "scanner"
+      ]
+    },
+    {
+      "id": "protocol-trace-method",
+      "description": "Protocol: TRACE, TRACK and DEBUG methods",
+      "expression": "http.method in {\"TRACE\" \"TRACK\" \"DEBUG\"}",
+      "action": "block",
+      "paranoia": 1,
+      "tags": [
+        "protocol"
+      ]
+    },
+    {
+      "id": "scanner-empty-user-agent",
+      "description": "Requests without a User-Agent (noisy)",
+      "expression": "http.user_agent == \"\"",
+      "action": "block",
+      "paranoia": 3,
+      "tags": [
+        "scanner"
+      ]
+    }
+  ]
+}

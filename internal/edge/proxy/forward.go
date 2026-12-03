@@ -68,7 +68,7 @@ func (f *forwarder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	info := reqctx.From(r.Context())
 	hv := v.hostFor(r, info)
 	if hv == nil {
-		writeEdgeError(w, r, info, http.StatusMisdirectedRequest, errUnknownHost)
+		writeEdgeError(w, r, info, http.StatusMisdirectedRequest, reqctx.ErrUnknownHost)
 		return
 	}
 	var route *routeView
@@ -82,7 +82,7 @@ func (f *forwarder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	sel, ok := v.selectOrigin(pools, info)
 	if !ok {
-		writeEdgeError(w, r, info, http.StatusServiceUnavailable, errNoOrigins)
+		writeEdgeError(w, r, info, http.StatusServiceUnavailable, reqctx.ErrNoOrigins)
 		return
 	}
 
@@ -292,7 +292,7 @@ func (f *forwarder) errorHandler(w http.ResponseWriter, r *http.Request, err err
 	if r.Context().Err() != nil {
 		// The client went away (or the server is shutting down): there is no
 		// one to answer and the origin is not to blame.
-		st.info.EdgeError = errClientClosed
+		st.info.EdgeError = reqctx.ErrClientClosed
 		return
 	}
 	f.record(st, false)
@@ -329,11 +329,11 @@ func errString(err error) string {
 func classifyError(err error) (int, string) {
 	switch {
 	case isTLSVerifyError(err):
-		return http.StatusBadGateway, errOriginTLSInvalid
+		return http.StatusBadGateway, reqctx.ErrOriginTLSInvalid
 	case isTimeout(err):
-		return http.StatusGatewayTimeout, errOriginTimeout
+		return http.StatusGatewayTimeout, reqctx.ErrOriginTimeout
 	default:
-		return http.StatusBadGateway, errOriginUnreachable
+		return http.StatusBadGateway, reqctx.ErrOriginUnreachable
 	}
 }
 

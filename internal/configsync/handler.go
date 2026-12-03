@@ -28,13 +28,17 @@ type pollRequest struct {
 	WaitMS int64   `json:"wait_ms"`
 }
 
-// Handler returns the HTTP handler edges poll (POST PollPath). It records the
-// piggybacked status, then holds the request open for up to
-// min(wait_ms, MaxWait) until a config newer than the edge's is available:
-// 200 with the gzip-encoded config, or 204 if none arrives in time.
+// Handler returns the HTTP handler edges poll: POST PollPath for configs
+// and POST FeedPath for the observed-state feed (see serveFeed). A config
+// poll records the piggybacked status, then holds the request open for up
+// to min(wait_ms, MaxWait) until a config newer than the edge's is
+// available: 200 with the gzip-encoded config, or 204 if none arrives in
+// time. Both endpoints authenticate the same way (HubOptions.EdgeToken or
+// HubOptions.Authorize) and answer 401 on failure.
 func (h *Hub) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc(PollPath, h.servePoll)
+	mux.HandleFunc(FeedPath, h.serveFeed)
 	return mux
 }
 
@@ -44,14 +48,16 @@ func (h *Hub) servePoll(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if !h.authorized(r) {
-		w.Header().Set("WWW-Authenticate", `Bearer realm="edge"`)
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	token, ok := h.preAuth(w, r)
+	if !ok {
 		return
 	}
 	req, code, err := decodePoll(w, r)
 	if err != nil {
 		http.Error(w, err.Error(), code)
+		return
+	}
+	if !h.edgeAuth(w, token, req.EdgeID) {
 		return
 	}
 	if code, err := h.recordPoll(r.Context(), req); err != nil {
@@ -73,18 +79,52 @@ func (h *Hub) servePoll(w http.ResponseWriter, r *http.Request) {
 	writeConfig(w, p)
 }
 
-// authorized reports whether r carries the edge token. Both sides are hashed
-// first so the comparison takes the same time whatever the token length.
-func (h *Hub) authorized(r *http.Request) bool {
-	if h.tokenSum == nil {
+// preAuth runs the checks that need no request body: in shared-token mode
+// the whole check, in per-edge mode only that a bearer token is present
+// (edgeAuth completes it once the edge ID is known). On failure it answers
+// 401 and reports false.
+func (h *Hub) preAuth(w http.ResponseWriter, r *http.Request) (token string, ok bool) {
+	token, hasBearer := bearerToken(r)
+	switch {
+	case h.authorize != nil:
+		ok = hasBearer
+	case h.tokenSum == nil:
+		ok = true
+	default:
+		// Both sides are hashed first so the comparison takes the same
+		// time whatever the token length.
+		sum := sha256.Sum256([]byte(token))
+		ok = hasBearer && subtle.ConstantTimeCompare(sum[:], h.tokenSum[:]) == 1
+	}
+	if !ok {
+		unauthorized(w)
+	}
+	return token, ok
+}
+
+// edgeAuth completes per-edge authorization for edgeID. In shared-token
+// mode it always succeeds (preAuth did the work).
+func (h *Hub) edgeAuth(w http.ResponseWriter, token, edgeID string) bool {
+	if h.authorize == nil || h.authorize(token, edgeID) {
 		return true
 	}
+	unauthorized(w)
+	return false
+}
+
+func unauthorized(w http.ResponseWriter) {
+	w.Header().Set("WWW-Authenticate", `Bearer realm="edge"`)
+	http.Error(w, "unauthorized", http.StatusUnauthorized)
+}
+
+// bearerToken returns the token of an "Authorization: Bearer <token>"
+// header (scheme case-insensitive) and whether there was a non-empty one.
+func bearerToken(r *http.Request) (string, bool) {
 	scheme, token, ok := strings.Cut(r.Header.Get("Authorization"), " ")
-	if !ok || !strings.EqualFold(scheme, "Bearer") {
-		return false
+	if !ok || !strings.EqualFold(scheme, "Bearer") || token == "" {
+		return "", false
 	}
-	sum := sha256.Sum256([]byte(token))
-	return subtle.ConstantTimeCompare(sum[:], h.tokenSum[:]) == 1
+	return token, true
 }
 
 // decodePoll parses and validates the request body. On failure it returns

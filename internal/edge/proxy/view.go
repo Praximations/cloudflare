@@ -94,6 +94,8 @@ type View struct {
 
 	fwd     *forwarder
 	handler http.Handler
+
+	stats counters // requests that started on this snapshot
 }
 
 type zoneView struct {
@@ -102,6 +104,13 @@ type zoneView struct {
 	mode     sslMode
 	settings edgeconfig.ZoneSettings
 	tls      *tls.Config
+
+	// mTLS: set when the zone has usable Access.ClientCAs. tls then
+	// requests (and verifies, if given) client certificates and carries
+	// zone-bound session ticket keys, rotated by GetConfigForClient.
+	mtls     bool
+	caDigest [32]byte     // sha256 over the CA certificates (DER)
+	ticketEp atomic.Int64 // rotation period of the installed ticket keys
 }
 
 type hostView struct {
@@ -239,6 +248,9 @@ func (v *View) buildZones(zones []edgeconfig.Zone) error {
 			MinVersion:     minVer,
 			NextProtos:     []string{"h2", "http/1.1"},
 			GetCertificate: v.getCertificate,
+		}
+		if z.Access != nil && strings.TrimSpace(z.Access.ClientCAs) != "" {
+			v.enableMTLS(zv, z.Access.ClientCAs)
 		}
 		v.zones[name] = zv
 	}

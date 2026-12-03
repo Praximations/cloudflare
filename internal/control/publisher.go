@@ -18,6 +18,9 @@ type ConfigStatus struct {
 	// LastError is the publisher's last failure; "" once a publish succeeds.
 	LastError string                 `json:"last_error,omitempty"`
 	Edges     []configsync.EdgeState `json:"edges"`
+	// Warnings are conditions worth attention that do not stop publishing,
+	// e.g. steering kept draining nodes because no active node is left.
+	Warnings []string `json:"warnings,omitempty"`
 }
 
 // runPublisher publishes at start and after every commit until ctx ends.
@@ -65,6 +68,7 @@ func (s *Service) publish(ctx context.Context) {
 // loadInput reads the complete desired state in one snapshot.
 func (s *Service) loadInput(ctx context.Context) (*compile.Input, error) {
 	in := &compile.Input{Epoch: s.store.Epoch(), Platform: s.platform}
+	var nodes []*model.Node
 	err := s.store.View(ctx, func(tx store.Tx) error {
 		var err error
 		in.Rev = tx.Rev()
@@ -83,10 +87,17 @@ func (s *Service) loadInput(ctx context.Context) (*compile.Input, error) {
 		if in.Certs, err = store.List[*model.Certificate](tx, model.KindCertificate, ""); err != nil {
 			return err
 		}
-		in.Challenges, err = store.List[*model.Challenge](tx, model.KindChallenge, "")
+		if in.Challenges, err = store.List[*model.Challenge](tx, model.KindChallenge, ""); err != nil {
+			return err
+		}
+		nodes, err = store.List[*model.Node](tx, model.KindNode, "")
 		return err
 	})
 	in.Now = s.now()
+	if err == nil {
+		// Static edge addresses plus those of the fleet's nodes (fleet_nodes.go).
+		in.Platform.EdgeAddrs = s.fleetInputs(in.Rev, nodes)
+	}
 	return in, err
 }
 
@@ -120,6 +131,7 @@ func (s *Service) ConfigStatus(ctx context.Context) (ConfigStatus, error) {
 	s.mu.Lock()
 	st.LastError = s.publishErr
 	s.mu.Unlock()
+	st.Warnings = s.fleet.warnings()
 	return st, nil
 }
 

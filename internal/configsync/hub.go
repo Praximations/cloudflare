@@ -46,13 +46,21 @@ type HubOptions struct {
 	// LiveWindow is how long after its last report or poll an edge counts
 	// as live. Default 90s.
 	LiveWindow time.Duration
-	// EdgeToken is the bearer token edges must present to Handler.
-	// "" disables authentication.
+	// EdgeToken is the bearer token edges must present to Handler
+	// (shared-token mode, for dev and simple deployments). "" disables
+	// authentication. Ignored when Authorize is set.
 	EdgeToken string
+	// Authorize, if set, replaces EdgeToken with per-edge authorization:
+	// every poll and feed request must carry a bearer token for which
+	// Authorize(token, edgeID) reports true, where edgeID is the request's
+	// edge_id. It is called concurrently and must not block for long.
+	Authorize func(token, edgeID string) bool
 	// MaxWait caps how long one long-poll request is held open. Default 60s.
 	MaxWait time.Duration
 	// Logger defaults to slog.Default().
 	Logger *slog.Logger
+	// Now is the clock used for liveness. Default time.Now.
+	Now func() time.Time
 }
 
 // Hub is the control-plane end of config distribution. It holds the current
@@ -62,6 +70,7 @@ type Hub struct {
 	liveWindow time.Duration
 	maxWait    time.Duration
 	tokenSum   *[sha256.Size]byte // nil when authentication is disabled
+	authorize  func(token, edgeID string) bool
 	log        *slog.Logger
 	now        func() time.Time // replaceable in tests
 	recheck    time.Duration    // replaceable in tests
@@ -71,6 +80,9 @@ type Hub struct {
 	published chan struct{} // closed and replaced by every Publish
 	changed   chan struct{} // closed and replaced by every Publish and Report
 	edges     map[string]*edgeRecord
+
+	feed     *publishedFeed // nil before the first PublishFeed
+	feedWake chan struct{}  // closed and replaced by every PublishFeed
 }
 
 // published is a config together with its wire encoding, computed once.
@@ -114,22 +126,31 @@ func NewHub(o HubOptions) *Hub {
 	if o.Logger == nil {
 		o.Logger = slog.Default()
 	}
+	if o.Now == nil {
+		o.Now = time.Now
+	}
 	h := &Hub{
 		liveWindow: o.LiveWindow,
 		maxWait:    o.MaxWait,
+		authorize:  o.Authorize,
 		log:        o.Logger.With("component", "configsync.hub"),
-		now:        time.Now,
+		now:        o.Now,
 		recheck:    maxRecheck,
 		published:  make(chan struct{}),
 		changed:    make(chan struct{}),
 		edges:      make(map[string]*edgeRecord),
+		feedWake:   make(chan struct{}),
 	}
-	if o.EdgeToken != "" {
+	if o.EdgeToken != "" && o.Authorize == nil {
 		sum := sha256.Sum256([]byte(o.EdgeToken))
 		h.tokenSum = &sum
 	}
 	return h
 }
+
+// LiveWindow returns how long after its last report or poll an edge counts
+// as live.
+func (h *Hub) LiveWindow() time.Duration { return h.liveWindow }
 
 // Publish makes c the current config and wakes every waiter. c must not be
 // modified afterwards. A config that is not newer than the current one (same

@@ -15,8 +15,12 @@
 package proxy
 
 import (
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/binary"
 	"log/slog"
 	"net"
 	"net/http"
@@ -25,6 +29,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Praximations/cloudflare/internal/edge/reqctx"
 	"github.com/Praximations/cloudflare/internal/edgeconfig"
 )
 
@@ -55,12 +60,55 @@ type Options struct {
 
 	Now       func() time.Time // default time.Now
 	AccessLog bool             // one slog line per request
+
+	// OnComplete, if set, is called exactly once for every request that
+	// entered Ingress: answered by an origin or by the edge (edge errors),
+	// after a recovered panic, and for hijacked (upgraded) connections, for
+	// which status is 101 and bytes counts what was relayed to the client.
+	// status is the status sent (499 if the client went away before
+	// anything was sent), bytes the response body bytes written, dur the
+	// time since Ingress accepted the request.
+	//
+	// It runs on the request goroutine after the handler chain has
+	// returned (after the relay ended for upgrades), never while the
+	// response is being written; it must still be fast and must not block
+	// (hand records to a bounded queue). info must not be modified. A panic
+	// in OnComplete is recovered and counted in Stats.HookPanics.
+	OnComplete func(info *reqctx.Info, status int, bytes int64, dur time.Duration)
+
+	// Request bounds, enforced by Ingress before any later stage sees the
+	// request. The policy engine truncates fields at these lengths, so
+	// longer inputs are rejected rather than evaluated (no evasion by
+	// padding). Violations are answered with X-Edge-Error request_too_large.
+	// Zero or negative values select the defaults.
+	//
+	// The composition root configures the http.Server: set its
+	// MaxHeaderBytes to Runtime.ServerMaxHeaderBytes() (MaxTotalHeaderBytes +
+	// MaxURIBytes + 1 KiB for the request line), so that oversized requests
+	// still reach Ingress and get an attributable 414/431 with X-Edge-Error,
+	// while net/http keeps bounding the memory a connection can use (above
+	// that size net/http answers a bare 431 itself). Its default (1 MiB) is
+	// also safe, just looser.
+	MaxURIBytes         int // request path + query; default 8192; longer => 414
+	MaxHeaderValueBytes int // one header field, all its values joined with ", "; default 8192; longer => 431
+	MaxTotalHeaderBytes int // all header lines (name + value + 4), Host included; default 64 KiB; more => 431
 }
 
 const (
 	defaultDialTimeout           = 5 * time.Second
 	defaultResponseHeaderTimeout = 100 * time.Second
 	maxTransports                = 512 // (scheme, sni, verify) combinations kept
+
+	// DefaultMaxURIBytes, DefaultMaxHeaderValueBytes and
+	// DefaultMaxTotalHeaderBytes are the request bounds' defaults. They
+	// match the policy engine's field bounds (internal/policy).
+	DefaultMaxURIBytes         = 8192
+	DefaultMaxHeaderValueBytes = 8192
+	DefaultMaxTotalHeaderBytes = 64 << 10
+
+	// requestLineSlack covers the method, version and separators of the
+	// request line in ServerMaxHeaderBytes.
+	requestLineSlack = 1 << 10
 )
 
 // Runtime is the long-lived, snapshot-independent state of the HTTP edge.
@@ -75,6 +123,12 @@ type Runtime struct {
 	inflight sync.Map // origin key -> *atomic.Int64
 
 	bufPool bufferPool
+
+	stats counters // process-wide; each View has its own as well
+
+	// ticketSecret derives the per-zone session ticket keys of mTLS zones
+	// (see mtlsTicketKeys). Random per process.
+	ticketSecret [32]byte
 }
 
 // NewRuntime returns a Runtime with defaults applied to o.
@@ -91,7 +145,63 @@ func NewRuntime(o Options) *Runtime {
 	if o.Now == nil {
 		o.Now = time.Now
 	}
-	return &Runtime{opts: o, log: o.Logger.With("component", "proxy")}
+	if o.MaxURIBytes <= 0 {
+		o.MaxURIBytes = DefaultMaxURIBytes
+	}
+	if o.MaxHeaderValueBytes <= 0 {
+		o.MaxHeaderValueBytes = DefaultMaxHeaderValueBytes
+	}
+	if o.MaxTotalHeaderBytes <= 0 {
+		o.MaxTotalHeaderBytes = DefaultMaxTotalHeaderBytes
+	}
+	rt := &Runtime{opts: o, log: o.Logger.With("component", "proxy")}
+	_, _ = rand.Read(rt.ticketSecret[:]) // never fails (Go >= 1.24 crashes instead)
+	return rt
+}
+
+// ServerMaxHeaderBytes is the recommended http.Server.MaxHeaderBytes for
+// servers running this Runtime's handlers: large enough for every request
+// within the request bounds (so oversize requests get the edge's 414/431),
+// small enough to keep per-connection memory bounded.
+func (rt *Runtime) ServerMaxHeaderBytes() int {
+	return rt.opts.MaxTotalHeaderBytes + rt.opts.MaxURIBytes + requestLineSlack
+}
+
+// ---- mTLS session tickets ----------------------------------------------------
+
+// ticketKeyRotation is how often the session ticket key of an mTLS zone
+// changes; a ticket stays usable for up to two periods.
+const ticketKeyRotation = 24 * time.Hour
+
+// mtlsTicketKeys returns the session ticket keys of an mTLS zone for
+// rotation period epoch (see ticketEpoch): the current key first (used to
+// issue tickets), then the previous one (still accepted).
+//
+// Go does not re-verify a resumed session's client certificate against the
+// current ClientCAs, and a config returned by GetConfigForClient without
+// explicit keys shares the server's ticket keys. Keys bound to the zone and
+// to a digest of its CA set therefore keep a client verified by one zone's
+// CAs (possibly a CA the client controls) from resuming into another zone,
+// and invalidate tickets when a zone's CA set changes.
+func (rt *Runtime) mtlsTicketKeys(zone string, caDigest [32]byte, epoch int64) [][32]byte {
+	return [][32]byte{
+		rt.mtlsTicketKey(zone, caDigest, epoch),
+		rt.mtlsTicketKey(zone, caDigest, epoch-1),
+	}
+}
+
+func (rt *Runtime) mtlsTicketKey(zone string, caDigest [32]byte, epoch int64) [32]byte {
+	m := hmac.New(sha256.New, rt.ticketSecret[:])
+	m.Write([]byte("proxy mtls session ticket key v1\x00"))
+	m.Write([]byte(zone))
+	m.Write([]byte{0})
+	m.Write(caDigest[:])
+	var e [8]byte
+	binary.BigEndian.PutUint64(e[:], uint64(epoch))
+	m.Write(e[:])
+	var k [32]byte
+	copy(k[:], m.Sum(nil))
+	return k
 }
 
 func (rt *Runtime) now() time.Time { return rt.opts.Now() }

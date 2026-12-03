@@ -22,6 +22,7 @@ import (
 	"github.com/Praximations/cloudflare/internal/certs"
 	"github.com/Praximations/cloudflare/internal/compile"
 	"github.com/Praximations/cloudflare/internal/configsync"
+	"github.com/Praximations/cloudflare/internal/fleet"
 	"github.com/Praximations/cloudflare/internal/model"
 	"github.com/Praximations/cloudflare/internal/store"
 )
@@ -64,6 +65,15 @@ type Options struct {
 	Logger *slog.Logger
 	// Now is the clock. Default time.Now.
 	Now func() time.Time
+
+	// NodeTokenTTL is the lifetime of node tokens issued at enrollment and
+	// rotation. Default 30 days.
+	NodeTokenTTL time.Duration
+	// FeedInterval is how often the fleet loop recomputes the health feed.
+	// Default 5s.
+	FeedInterval time.Duration
+	// Planner enables scaling plan dry runs (FleetPlan). nil disables them.
+	Planner *fleet.PlannerConfig
 }
 
 // Defaults and limits.
@@ -97,6 +107,8 @@ type Service struct {
 	publishErr  string               // last publisher error, "" after a successful publish
 	inFlight    map[string]bool      // certificate IDs being issued
 	lastChecked map[string]time.Time // zone ID -> time of the last delegation check
+
+	fleet *fleetState // node registry, auth index and health feed (fleet.go)
 }
 
 // New validates o and returns a Service.
@@ -128,6 +140,10 @@ func New(o Options) (*Service, error) {
 	if clock == nil {
 		clock = time.Now
 	}
+	fl, err := newFleetState(o)
+	if err != nil {
+		return nil, err
+	}
 	return &Service{
 		store:           o.Store,
 		hub:             o.Hub,
@@ -143,6 +159,7 @@ func New(o Options) (*Service, error) {
 		issuers:         make(map[string]certs.Issuer),
 		inFlight:        make(map[string]bool),
 		lastChecked:     make(map[string]time.Time),
+		fleet:           fl,
 	}, nil
 }
 
@@ -183,9 +200,10 @@ func (s *Service) issuer(name string) certs.Issuer {
 }
 
 // Run runs the background loops: the publisher (which publishes once at
-// start), the certificate manager and, if a DelegationChecker is
-// configured, the activation checker. It blocks until ctx is done, waits for
-// the loops to stop and returns nil. Run may not be called concurrently.
+// start), the certificate manager, the fleet loop (health feed) and, if a
+// DelegationChecker is configured, the activation checker. It blocks until
+// ctx is done, waits for the loops to stop and returns nil. Run may not be
+// called concurrently.
 func (s *Service) Run(ctx context.Context) error {
 	if !s.running.CompareAndSwap(false, true) {
 		return errors.New("control: Run is already running")
@@ -202,6 +220,7 @@ func (s *Service) Run(ctx context.Context) error {
 	}
 	start(s.runPublisher)
 	start(s.runCertManager)
+	start(s.runFleet)
 	if s.checkDelegation != nil {
 		start(s.runActivation)
 	}

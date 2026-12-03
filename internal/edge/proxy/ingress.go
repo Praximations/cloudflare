@@ -14,24 +14,10 @@ import (
 	"runtime/debug"
 	"strconv"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	"github.com/Praximations/cloudflare/internal/edge/reqctx"
-)
-
-// Edge error codes (X-Edge-Error and reqctx.Info.EdgeError).
-const (
-	errUnknownHost       = "unknown_host"
-	errMisdirected       = "misdirected"
-	errLoopDetected      = "loop_detected"
-	errHTTPSRedirect     = "https_redirect"
-	errWebSocketDisabled = "websocket_disabled"
-	errNoRoute           = "no_route"
-	errNoOrigins         = "no_origins"
-	errOriginTimeout     = "origin_timeout"
-	errOriginTLSInvalid  = "origin_tls_invalid"
-	errOriginUnreachable = "origin_unreachable"
-	errClientClosed      = "client_closed"
-	errInternal          = "internal_error"
 )
 
 const (
@@ -60,13 +46,17 @@ func clientIP(remoteAddr string) netip.Addr {
 }
 
 // Ingress is the first pipeline stage. It assigns the request ID and the
-// reqctx.Info, strips inbound X-Edge-* headers, answers ACME http-01
-// challenges, resolves the host and zone, and enforces the 421 (unknown host,
-// SNI/zone mismatch), 508 (CDN loop), HTTPS redirect and websocket rules. It
-// also recovers panics from later stages and writes the access log.
+// reqctx.Info, enforces the request bounds (414/431 request_too_large),
+// strips inbound X-Edge-* headers, answers ACME http-01 challenges, resolves
+// the host and zone, and enforces the 421 (unknown host, SNI/zone mismatch),
+// 508 (CDN loop), HTTPS redirect and websocket rules. It also recovers panics
+// from later stages, counts the request in Stats, writes the access log and
+// calls Options.OnComplete.
 func (v *View) Ingress(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		info := &reqctx.Info{
+			Method:    r.Method,
+			Path:      requestPath(r, v.rt.opts.MaxURIBytes),
 			ID:        newRequestID(),
 			Start:     v.rt.now(),
 			ConfigRev: v.rev,
@@ -80,9 +70,19 @@ func (v *View) Ingress(next http.Handler) http.Handler {
 		rec := &responseRecorder{ResponseWriter: w}
 		defer v.finish(rec, r, info)
 
-		deleteEdgeHeaders(r.Header)
 		host := normalizeHost(r.Host)
 		info.Host = host
+		hv := v.lookupHost(host)
+		if hv != nil {
+			// Set before any answer so every request of a known host is
+			// attributed to its zone (access log, OnComplete).
+			info.ZoneID, info.ZoneName, info.HostMatch = hv.zone.id, hv.zone.name, hv.name
+		}
+		if status := v.checkBounds(r); status != 0 {
+			writeEdgeError(rec, r, info, status, reqctx.ErrRequestTooLarge)
+			return
+		}
+		deleteEdgeHeaders(r.Header)
 
 		if token, ok := strings.CutPrefix(r.URL.Path, acmePathPrefix); ok && token != "" && host != "" {
 			if keyAuth, ok := v.challenges[host+"\x00"+token]; ok {
@@ -99,20 +99,18 @@ func (v *View) Ingress(next http.Handler) http.Handler {
 			}
 		}
 
-		hv := v.lookupHost(host)
 		if hv == nil {
-			writeEdgeError(rec, r, info, http.StatusMisdirectedRequest, errUnknownHost)
+			writeEdgeError(rec, r, info, http.StatusMisdirectedRequest, reqctx.ErrUnknownHost)
 			return
 		}
 		z := hv.zone
-		info.ZoneID, info.ZoneName, info.HostMatch = z.id, z.name, hv.name
 
 		if info.TLS && v.zoneFor(info.SNI) != z {
-			writeEdgeError(rec, r, info, http.StatusMisdirectedRequest, errMisdirected)
+			writeEdgeError(rec, r, info, http.StatusMisdirectedRequest, reqctx.ErrMisdirected)
 			return
 		}
 		if v.loopToken != "" && cdnLoopContains(r.Header["Cdn-Loop"], v.loopToken) {
-			writeEdgeError(rec, r, info, http.StatusLoopDetected, errLoopDetected)
+			writeEdgeError(rec, r, info, http.StatusLoopDetected, reqctx.ErrLoopDetected)
 			return
 		}
 		if !info.TLS && z.settings.AlwaysUseHTTPS {
@@ -125,44 +123,58 @@ func (v *View) Ingress(next http.Handler) http.Handler {
 				uri = "/"
 			}
 			rec.Header().Set("Location", "https://"+host+uri)
-			writeEdgeError(rec, r, info, code, errHTTPSRedirect)
+			writeEdgeError(rec, r, info, code, reqctx.ErrHTTPSRedirect)
 			return
 		}
 		if !z.settings.WebSockets && hasTokenFold(r.Header["Upgrade"], "websocket") {
-			writeEdgeError(rec, r, info, http.StatusForbidden, errWebSocketDisabled)
+			writeEdgeError(rec, r, info, http.StatusForbidden, reqctx.ErrWebSocketDisabled)
 			return
 		}
 		next.ServeHTTP(rec, r)
 	})
 }
 
-// finish recovers a panic from a later stage (answering 502 if nothing was
-// written yet) and writes the access log line.
+// finish runs once per request, after the handler chain returned: it
+// recovers a panic from a later stage (answering 502 internal_error if
+// nothing was written yet), counts the request, writes the access log and
+// calls Options.OnComplete.
 func (v *View) finish(rec *responseRecorder, r *http.Request, info *reqctx.Info) {
 	p := recover()
 	if p != nil && p != http.ErrAbortHandler {
+		v.countPanic()
 		v.rt.log.Error("panic serving request", "request_id", info.ID, "panic", fmt.Sprint(p), "stack", string(debug.Stack()))
 		if rec.status == 0 && !rec.hijacked {
-			writeEdgeError(rec, r, info, http.StatusBadGateway, errInternal)
+			v.writeInternalError(rec, r, info)
 		}
 	}
+	status := completedStatus(rec, info)
+	bytes := rec.bytes + rec.relayed.Load()
+	dur := v.rt.now().Sub(info.Start)
+	v.countRequest(status, info.EdgeError)
 	if v.rt.opts.AccessLog {
-		v.accessLog(r.Context(), rec, r, info)
+		v.accessLog(r.Context(), r, info, status, bytes, dur)
+	}
+	if v.rt.opts.OnComplete != nil {
+		v.complete(info, status, bytes, dur)
 	}
 	if p == http.ErrAbortHandler {
 		panic(p) // archtest:allow-panic — re-raise so net/http aborts the connection
 	}
 }
 
-func (v *View) accessLog(ctx context.Context, rec *responseRecorder, r *http.Request, info *reqctx.Info) {
-	status := rec.status
-	if status == 0 {
-		if info.EdgeError == errClientClosed {
-			status = statusClientClosed
-		} else {
-			status = http.StatusOK
+// writeInternalError answers 502 internal_error after a recovered panic. A
+// panic while writing (a broken ResponseWriter) is contained so that the
+// request is still counted and reported.
+func (v *View) writeInternalError(rec *responseRecorder, r *http.Request, info *reqctx.Info) {
+	defer func() {
+		if p := recover(); p != nil {
+			v.rt.log.Error("panic writing the error response", "request_id", info.ID, "panic", fmt.Sprint(p))
 		}
-	}
+	}()
+	writeEdgeError(rec, r, info, http.StatusBadGateway, reqctx.ErrInternal)
+}
+
+func (v *View) accessLog(ctx context.Context, r *http.Request, info *reqctx.Info, status int, bytes int64, dur time.Duration) {
 	attrs := []slog.Attr{
 		slog.String("request_id", info.ID),
 		slog.Uint64("rev", info.ConfigRev),
@@ -173,8 +185,8 @@ func (v *View) accessLog(ctx context.Context, rec *responseRecorder, r *http.Req
 		slog.String("proto", r.Proto),
 		slog.Bool("tls", info.TLS),
 		slog.Int("status", status),
-		slog.Int64("bytes", rec.bytes),
-		slog.Duration("duration", v.rt.now().Sub(info.Start)),
+		slog.Int64("bytes", bytes),
+		slog.Duration("duration", dur),
 	}
 	if info.ZoneName != "" {
 		attrs = append(attrs, slog.String("zone", info.ZoneName))
@@ -232,14 +244,15 @@ func writeEdgeError(w http.ResponseWriter, r *http.Request, info *reqctx.Info, s
 	}
 }
 
-// responseRecorder captures the status and body size for the access log. It
-// forwards Flush and Hijack (and exposes Unwrap for http.ResponseController)
-// so streaming and protocol upgrades keep working.
+// responseRecorder captures the status and body size for the access log,
+// Stats and OnComplete. It forwards Flush and Hijack (and exposes Unwrap for
+// http.ResponseController) so streaming and protocol upgrades keep working.
 type responseRecorder struct {
 	http.ResponseWriter
 	status   int
 	bytes    int64
 	hijacked bool
+	relayed  atomic.Int64 // bytes written to the hijacked connection
 }
 
 func (w *responseRecorder) WriteHeader(code int) {
@@ -272,6 +285,7 @@ func (w *responseRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 		if w.status == 0 {
 			w.status = http.StatusSwitchingProtocols
 		}
+		c = &countingConn{Conn: c, n: &w.relayed}
 	}
 	return c, brw, err
 }

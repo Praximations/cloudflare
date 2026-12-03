@@ -1,0 +1,377 @@
+package control
+
+import (
+	"context"
+	"fmt"
+	"maps"
+	"net/netip"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/Praximations/cloudflare/internal/configsync"
+	"github.com/Praximations/cloudflare/internal/edgeconfig"
+	"github.com/Praximations/cloudflare/internal/model"
+	"github.com/Praximations/cloudflare/internal/store"
+)
+
+// NodePatch is a partial node update; nil fields are left unchanged. An
+// empty Labels map or Addrs list clears them.
+type NodePatch struct {
+	State    *model.NodeState   `json:"state,omitempty"`
+	Cohort   *string            `json:"cohort,omitempty"`
+	Labels   *map[string]string `json:"labels,omitempty"`
+	Addrs    *[]string          `json:"addrs,omitempty"`
+	Weight   *int               `json:"weight,omitempty"`
+	Region   *string            `json:"region,omitempty"`
+	Provider *string            `json:"provider,omitempty"`
+	Cell     *string            `json:"cell,omitempty"`
+}
+
+// NodeView is a node (without its token digest) together with what the
+// Hub observes about its edge.
+type NodeView struct {
+	model.Node
+	// Observed is the edge's last report; nil if the Hub has not heard
+	// from it (since the control plane started).
+	Observed *NodeObserved `json:"observed,omitempty"`
+	// Down is set while the current health feed lists the node.
+	Down bool `json:"down"`
+}
+
+// NodeObserved is the observed state of a node's edge (contract C2).
+type NodeObserved struct {
+	Live      bool                `json:"live"`
+	LastSeen  time.Time           `json:"last_seen"`
+	Applied   configsync.Version  `json:"applied"`
+	Rejected  *configsync.Version `json:"rejected,omitempty"`
+	Error     string              `json:"error,omitempty"`
+	Cohort    string              `json:"cohort,omitempty"`
+	Labels    map[string]string   `json:"labels,omitempty"`
+	Alarms    []string            `json:"alarms,omitempty"`
+	Reverted  *configsync.Revert  `json:"reverted,omitempty"`
+	Unhealthy int                 `json:"unhealthy"` // origins the edge considers down
+	Tunnels   []string            `json:"tunnels,omitempty"`
+}
+
+// ListNodes returns every node (redacted), ordered by ID.
+func (s *Service) ListNodes(ctx context.Context) ([]*model.Node, error) {
+	nodes, err := s.loadNodes(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for i, n := range nodes {
+		nodes[i] = n.Redacted()
+	}
+	return nodes, nil
+}
+
+// GetNode returns node id (redacted).
+func (s *Service) GetNode(ctx context.Context, id string) (*model.Node, error) {
+	var n *model.Node
+	err := s.store.View(ctx, func(tx store.Tx) error {
+		var err error
+		n, err = store.Get[*model.Node](tx, model.KindNode, id)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return n.Redacted(), nil
+}
+
+// Nodes returns a view of every node, ordered by ID.
+func (s *Service) Nodes(ctx context.Context) ([]NodeView, error) {
+	nodes, err := s.loadNodes(ctx)
+	if err != nil {
+		return nil, err
+	}
+	edges, down := s.observed()
+	out := make([]NodeView, 0, len(nodes))
+	for _, n := range nodes {
+		out = append(out, nodeView(n, edges, down))
+	}
+	return out, nil
+}
+
+// GetNodeView returns the view of node id.
+func (s *Service) GetNodeView(ctx context.Context, id string) (NodeView, error) {
+	n, err := s.GetNode(ctx, id)
+	if err != nil {
+		return NodeView{}, err
+	}
+	edges, down := s.observed()
+	return nodeView(n, edges, down), nil
+}
+
+// observed indexes the Hub's edges by ID and the current feed's down set.
+func (s *Service) observed() (map[string]configsync.EdgeState, map[string]bool) {
+	edges := make(map[string]configsync.EdgeState)
+	for _, e := range s.hub.Edges() {
+		edges[e.EdgeID] = e
+	}
+	down := make(map[string]bool)
+	if f := s.hub.CurrentFeed(); f != nil {
+		for _, id := range f.Down {
+			down[id] = true
+		}
+	}
+	return edges, down
+}
+
+func nodeView(n *model.Node, edges map[string]configsync.EdgeState, down map[string]bool) NodeView {
+	v := NodeView{Node: *n.Redacted(), Down: down[n.ID]}
+	if e, ok := edges[n.ID]; ok {
+		v.Observed = &NodeObserved{
+			Live: e.Live, LastSeen: e.LastSeen, Applied: e.Applied, Rejected: e.Rejected, Error: e.Error,
+			Cohort: e.Cohort, Labels: e.Labels, Alarms: e.Alarms, Reverted: e.Reverted,
+			Unhealthy: len(e.Unhealthy), Tunnels: e.Tunnels,
+		}
+	}
+	return v
+}
+
+// UpdateNode applies p to node id. version, if not 0, must match the
+// node's version (If-Match). Disabling a node also revokes its token: it
+// is refused at once and stays invalid if the node is re-enabled, until an
+// administrator issues a new one (RotateNodeTokenAdmin).
+func (s *Service) UpdateNode(ctx context.Context, id string, p NodePatch, version uint64) (*model.Node, model.Rev, error) {
+	return s.writeNode(ctx, id, func(n *model.Node) error {
+		if err := checkVersion(version, n.Version); err != nil {
+			return err
+		}
+		p.apply(n)
+		return nil
+	})
+}
+
+// SetNodeState sets node id's state: drain ("draining"), undrain
+// ("active") or disable ("disabled").
+func (s *Service) SetNodeState(ctx context.Context, id string, state model.NodeState) (*model.Node, model.Rev, error) {
+	if !state.Valid() {
+		return nil, 0, model.Invalid("state", "must be active, draining or disabled")
+	}
+	return s.UpdateNode(ctx, id, NodePatch{State: &state}, 0)
+}
+
+// DeleteNode removes node id; its token stops working at once. version, if
+// not 0, must match.
+func (s *Service) DeleteNode(ctx context.Context, id string, version uint64) (model.Rev, error) {
+	f := s.fleet
+	f.writeMu.Lock()
+	defer f.writeMu.Unlock()
+	rev, err := s.store.Update(ctx, func(tx store.Tx) error {
+		n, err := store.Get[*model.Node](tx, model.KindNode, id)
+		if err != nil {
+			return err
+		}
+		if err := checkVersion(version, n.Version); err != nil {
+			return err
+		}
+		return store.Delete(tx, model.KindNode, id, n.Version)
+	})
+	if err != nil {
+		return 0, err
+	}
+	f.patchAuth(rev, id, nil)
+	s.log.Info("node deleted", "node_id", id)
+	return rev, nil
+}
+
+// writeNode runs a read-modify-write of node id: mod changes it, then it
+// is normalised, validated, checked against the other nodes and stored,
+// and the auth index is updated. It returns the redacted result.
+func (s *Service) writeNode(ctx context.Context, id string, mod func(n *model.Node) error) (*model.Node, model.Rev, error) {
+	f := s.fleet
+	f.writeMu.Lock()
+	defer f.writeMu.Unlock()
+	var out *model.Node
+	rev, err := s.store.Update(ctx, func(tx store.Tx) error {
+		n, err := store.Get[*model.Node](tx, model.KindNode, id)
+		if err != nil {
+			return err
+		}
+		wasDisabled := n.State == model.NodeDisabled
+		if err := mod(n); err != nil {
+			return err
+		}
+		n.Normalize()
+		if n.State == model.NodeDisabled && !wasDisabled {
+			n.TokenSHA256 = "" // revoke: re-enabling needs a new token
+		}
+		if err := n.Validate(); err != nil {
+			return err
+		}
+		if err := checkNodeConflicts(tx, n); err != nil {
+			return err
+		}
+		if err := store.Update(tx, model.KindNode, n); err != nil {
+			return err
+		}
+		out = n
+		return nil
+	})
+	if err != nil {
+		return nil, 0, err
+	}
+	f.patchAuth(rev, out.ID, out)
+	return out.Redacted(), rev, nil
+}
+
+func (p NodePatch) apply(n *model.Node) {
+	if p.State != nil {
+		n.State = *p.State
+	}
+	if p.Cohort != nil {
+		n.Cohort = *p.Cohort
+	}
+	if p.Labels != nil {
+		n.Labels = maps.Clone(*p.Labels)
+	}
+	if p.Addrs != nil {
+		n.Addrs = slices.Clone(*p.Addrs)
+	}
+	if p.Weight != nil {
+		n.Weight = *p.Weight
+	}
+	if p.Region != nil {
+		n.Region = *p.Region
+	}
+	if p.Provider != nil {
+		n.Provider = *p.Provider
+	}
+	if p.Cell != nil {
+		n.Cell = *p.Cell
+	}
+}
+
+// checkNodeConflicts enforces the cross-node rules for n (new or updated):
+// names are unique (store.ErrExists), an address belongs to one node, and
+// the registry holds at most MaxNodes nodes.
+func checkNodeConflicts(tx store.Tx, n *model.Node) error {
+	nodes, err := store.List[*model.Node](tx, model.KindNode, "")
+	if err != nil {
+		return err
+	}
+	addrs := make(map[string]bool, len(n.Addrs))
+	for _, a := range n.Addrs {
+		addrs[a] = true
+	}
+	others := 0
+	for _, o := range nodes {
+		if o.ID == n.ID {
+			continue
+		}
+		others++
+		if o.Name == n.Name {
+			return fmt.Errorf("%w: a node named %q exists (%s)", store.ErrExists, n.Name, o.ID)
+		}
+		for _, a := range o.Addrs {
+			if addrs[a] {
+				return model.Invalid("addrs", "%s is already used by node %s", a, o.ID)
+			}
+		}
+	}
+	if others >= MaxNodes {
+		return model.Invalid("", "the fleet already has %d nodes (the limit)", MaxNodes)
+	}
+	return nil
+}
+
+func (s *Service) loadNodes(ctx context.Context) ([]*model.Node, error) {
+	var nodes []*model.Node
+	err := s.store.View(ctx, func(tx store.Tx) error {
+		var err error
+		nodes, err = store.List[*model.Node](tx, model.KindNode, "")
+		return err
+	})
+	return nodes, err
+}
+
+// ---- steering inputs ---------------------------------------------------------
+
+// fleetInputs is called by the publisher with the nodes of revision rev.
+// It refreshes the auth index from them and returns the platform edge
+// addresses to compile: the static ones plus the fleet's (steeringAddrs).
+func (s *Service) fleetInputs(rev model.Rev, nodes []*model.Node) []edgeconfig.EdgeAddr {
+	f := s.fleet
+	f.installAuth(rev, nodes)
+	addrs, warning := steeringAddrs(s.platform.EdgeAddrs, nodes)
+	f.mu.Lock()
+	changed := f.steerWarning != warning
+	f.steerWarning = warning
+	f.mu.Unlock()
+	if changed && warning != "" {
+		s.log.Warn("steering: " + warning)
+	}
+	return addrs
+}
+
+// warnings returns the fleet's ConfigStatus warnings.
+func (f *fleetState) warnings() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.steerWarning == "" {
+		return nil
+	}
+	return []string{f.steerWarning}
+}
+
+// steeringAddrs returns the addresses proxied names resolve to, sorted by
+// IP: the static platform addresses, plus one EdgeAddr per address of
+// every active node (NodeID, Region and Weight from the node). Draining
+// nodes are left out (drain is desired state and travels with the
+// snapshot), except that the result is never empty while a non-disabled
+// node has addresses: if leaving the draining nodes out would empty it,
+// they stay in and a warning says so. Disabled nodes are always left out.
+// An address that appears twice is used once: a static entry wins, then
+// the active node with the lowest ID.
+func steeringAddrs(static []edgeconfig.EdgeAddr, nodes []*model.Node) ([]edgeconfig.EdgeAddr, string) {
+	seen := make(map[netip.Addr]bool)
+	out := make([]edgeconfig.EdgeAddr, 0, len(static))
+	for _, a := range static {
+		if ip, err := netip.ParseAddr(a.IP); err == nil {
+			seen[ip.Unmap()] = true
+		}
+		out = append(out, a)
+	}
+	sorted := slices.DeleteFunc(slices.Clone(nodes), func(n *model.Node) bool { return n == nil })
+	slices.SortFunc(sorted, func(a, b *model.Node) int { return strings.Compare(a.ID, b.ID) })
+	collect := func(state model.NodeState) []edgeconfig.EdgeAddr {
+		var res []edgeconfig.EdgeAddr
+		for _, n := range sorted {
+			if n.State != state {
+				continue
+			}
+			for _, a := range n.Addrs {
+				ip, err := netip.ParseAddr(a)
+				if err != nil || ip.Zone() != "" {
+					continue // validated on write; never let one bad record block publishing
+				}
+				ip = ip.Unmap()
+				if seen[ip] {
+					continue
+				}
+				seen[ip] = true
+				res = append(res, edgeconfig.EdgeAddr{IP: ip.String(), NodeID: n.ID, Region: n.Region, Weight: max(n.Weight, 1)})
+			}
+		}
+		return res
+	}
+	out = append(out, collect(model.NodeActive)...)
+	draining := collect(model.NodeDraining)
+	warning := ""
+	if len(out) == 0 && len(draining) > 0 {
+		out = draining
+		warning = "every node with addresses is draining; draining nodes stay in steering answers so they never become empty"
+	}
+	slices.SortStableFunc(out, func(a, b edgeconfig.EdgeAddr) int {
+		ia, ea := netip.ParseAddr(a.IP)
+		ib, eb := netip.ParseAddr(b.IP)
+		if ea != nil || eb != nil {
+			return strings.Compare(a.IP, b.IP)
+		}
+		return ia.Compare(ib)
+	})
+	return out, warning
+}

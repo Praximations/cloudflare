@@ -1,0 +1,565 @@
+// Package tunnel terminates secure tunnels on the edge (contract C10).
+//
+// Connectors run next to customer services and dial OUT to edges, so a
+// service needs no inbound reachability. Origins address a tunnel as
+// "tunnel:<id>"; the proxy dispatches requests for them through
+// Registry.RoundTripper, which multiplexes them as HTTP/2 streams over a
+// connector's connection.
+//
+// # Protocol v1
+//
+//  1. The connector dials the edge tunnel listener over TLS with ALPN
+//     "platform-tunnel/1" and verifies the edge certificate.
+//  2. It sends one JSON line (at most 4 KiB):
+//     {"v":1,"tunnel_id":…,"secret":…,"connector_id":…,"version":…}
+//  3. The edge checks sha256(secret) against Tunnel.SecretSHA256 of a tunnel
+//     in its current config (constant-time) and answers {"ok":true} or
+//     {"ok":false,"error":…}, closing the connection on failure.
+//  4. Roles then flip relative to the TCP direction: the EDGE is the HTTP/2
+//     client and the CONNECTOR the HTTP/2 server, so the edge opens a stream
+//     per proxied request.
+//
+// The edge pings every connection (HTTP/2 PING, default every 15s). A failed
+// ping or a closed connection removes it at once; requests then use the
+// tunnel's other connections. TLS handshake plus hello is bounded by
+// HandshakeTimeout, and concurrent handshakes are bounded.
+//
+// # Failure behaviour
+//
+// Authentication fails closed: before the first Update no tunnel exists and
+// every connector is rejected. Removing a tunnel or rotating its secret
+// detaches its connections (draining in-flight requests briefly). A tunnel
+// with no usable connection is reported as not connected, so the proxy
+// answers 502 (or tries another origin); the edge never waits for the
+// control plane or for a connector to come back.
+//
+// Websocket and other HTTP upgrades are not supported over tunnels in v1
+// (HTTP/2 cannot carry them without RFC 8441); such requests get 501.
+package tunnel
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"crypto/tls"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"slices"
+	"sort"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"golang.org/x/net/http2"
+
+	"github.com/Praximations/cloudflare/internal/edgeconfig"
+)
+
+// Options configures a Registry.
+type Options struct {
+	Logger *slog.Logger
+	// TLSConfig is the server config of the tunnel listener (certificates).
+	// Serve requires it. NextProtos is replaced by ALPN; a config returned by
+	// GetConfigForClient must offer ALPN itself.
+	TLSConfig *tls.Config
+	// HandshakeTimeout bounds the TLS handshake plus the hello exchange.
+	// Default 10s.
+	HandshakeTimeout time.Duration
+	// PingInterval is how often each connection is pinged. Default 15s. A
+	// ping that is not answered within min(max(PingInterval, 1s), 15s)
+	// removes the connection.
+	PingInterval time.Duration
+	// MaxConnsPerTunnel bounds the connections of one tunnel. Default 16.
+	MaxConnsPerTunnel int
+	// Now is used for informational timestamps only; network deadlines use
+	// the real clock. Default time.Now.
+	Now func() time.Time
+}
+
+const (
+	defaultHandshakeTimeout  = 10 * time.Second
+	defaultPingInterval      = 15 * time.Second
+	defaultMaxConnsPerTunnel = 16
+
+	maxConcurrentHandshakes      = 64
+	defaultResponseHeaderTimeout = 100 * time.Second // matches the proxy's origin default
+	defaultDrainTimeout          = 5 * time.Second   // in-flight grace for revoked connections
+	maxResponseHeaderBytes       = 1 << 20
+	writeByteTimeout             = 30 * time.Second
+)
+
+// ErrClosed is returned by Serve after Close.
+var ErrClosed = errors.New("tunnel: registry closed")
+
+// Registry holds the tunnel connections of one edge. It is long-lived
+// (outside config snapshots): Update feeds it each snapshot's tunnels, and
+// connections survive snapshot swaps that keep their tunnel and secret.
+type Registry struct {
+	o   Options
+	log *slog.Logger
+	tls *tls.Config // derived listener config; nil when Options.TLSConfig is nil
+	h2  *http2.Transport
+
+	ctx    context.Context // cancelled by Close
+	cancel context.CancelFunc
+	hsSem  chan struct{} // bounds concurrent handshakes
+	wg     sync.WaitGroup
+
+	pingTimeout   time.Duration
+	headerTimeout time.Duration // response header timeout per request
+	drainTimeout  time.Duration
+
+	// pools is the lock-free read side used on the request path: tunnel ID
+	// -> immutable pool. Rebuilt under mu on every change.
+	pools atomic.Pointer[map[string]*pool]
+
+	mu        sync.Mutex
+	closed    bool
+	tunnels   map[string][32]byte // current config: tunnel ID -> sha256(secret)
+	conns     map[string][]*conn  // live connections per tunnel
+	pending   map[string]int      // authenticated handshakes not yet registered
+	rr        map[string]*atomic.Uint64
+	listeners map[net.Listener]struct{}
+	nextID    uint64
+}
+
+// pool is an immutable view of one tunnel's connections. next is shared
+// across rebuilds so round robin continues smoothly.
+type pool struct {
+	conns []*conn
+	next  *atomic.Uint64
+}
+
+// NewRegistry returns a Registry with defaults applied to o. It accepts no
+// connector until the first Update.
+func NewRegistry(o Options) *Registry {
+	if o.Logger == nil {
+		o.Logger = slog.Default()
+	}
+	if o.HandshakeTimeout <= 0 {
+		o.HandshakeTimeout = defaultHandshakeTimeout
+	}
+	if o.PingInterval <= 0 {
+		o.PingInterval = defaultPingInterval
+	}
+	if o.MaxConnsPerTunnel <= 0 {
+		o.MaxConnsPerTunnel = defaultMaxConnsPerTunnel
+	}
+	if o.Now == nil {
+		o.Now = time.Now
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	r := &Registry{
+		o:             o,
+		log:           o.Logger.With("component", "tunnel"),
+		ctx:           ctx,
+		cancel:        cancel,
+		hsSem:         make(chan struct{}, maxConcurrentHandshakes),
+		pingTimeout:   min(max(o.PingInterval, time.Second), 15*time.Second),
+		headerTimeout: defaultResponseHeaderTimeout,
+		drainTimeout:  defaultDrainTimeout,
+		tunnels:       map[string][32]byte{},
+		conns:         map[string][]*conn{},
+		pending:       map[string]int{},
+		rr:            map[string]*atomic.Uint64{},
+		listeners:     map[net.Listener]struct{}{},
+		h2: &http2.Transport{
+			DisableCompression:         true, // pass Accept-Encoding/Content-Encoding through untouched
+			StrictMaxConcurrentStreams: true, // queue on a full connection instead of failing
+			MaxHeaderListSize:          maxResponseHeaderBytes,
+			WriteByteTimeout:           writeByteTimeout,
+			// No ReadIdleTimeout/IdleConnTimeout: the registry pings itself
+			// and tunnel connections are never idle-closed.
+		},
+	}
+	if o.TLSConfig != nil {
+		c := o.TLSConfig.Clone()
+		c.NextProtos = []string{ALPN}
+		if c.MinVersion < tls.VersionTLS12 {
+			c.MinVersion = tls.VersionTLS12
+		}
+		r.tls = c
+	}
+	empty := map[string]*pool{}
+	r.pools.Store(&empty)
+	return r
+}
+
+// Update installs the tunnels of a new snapshot. Connections of tunnels that
+// disappeared, or whose secret changed, are detached immediately (no new
+// requests) and closed after a short drain. Entries with an invalid ID or
+// secret hash are ignored (and logged): their connectors are rejected.
+func (r *Registry) Update(tunnels []edgeconfig.Tunnel) {
+	next := make(map[string][32]byte, len(tunnels))
+	for _, t := range tunnels {
+		if t.ID == "" || !printable(t.ID, maxIDLen) {
+			r.log.Warn("ignoring tunnel with an invalid ID", "tunnel", truncate(t.ID, maxIDLen))
+			continue
+		}
+		b, err := hex.DecodeString(t.SecretSHA256)
+		if err != nil || len(b) != sha256.Size {
+			r.log.Warn("ignoring tunnel with an invalid secret hash", "tunnel", t.ID)
+			continue
+		}
+		next[t.ID] = [32]byte(b)
+	}
+
+	type revoked struct {
+		c      *conn
+		reason string
+	}
+	var kill []revoked
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return
+	}
+	r.tunnels = next
+	for id, cs := range r.conns {
+		want, ok := next[id]
+		for _, c := range cs {
+			switch {
+			case !ok:
+				kill = append(kill, revoked{c, "tunnel removed from config"})
+			case c.secret != want:
+				kill = append(kill, revoked{c, "tunnel secret rotated"})
+			}
+		}
+	}
+	for _, k := range kill {
+		r.removeLocked(k.c)
+	}
+	if len(kill) > 0 {
+		r.publishLocked()
+	}
+	r.mu.Unlock()
+
+	for _, k := range kill {
+		k.c.kill(k.reason, true)
+	}
+}
+
+// Serve accepts tunnel connections on ln until Close; it always closes ln.
+// Each connection gets a TLS handshake and the hello exchange within
+// HandshakeTimeout; at most a fixed number of handshakes run at once (the
+// rest wait in the listen backlog). Serve may be called for several
+// listeners. It returns ErrClosed after Close.
+func (r *Registry) Serve(ln net.Listener) error {
+	if r.tls == nil {
+		_ = ln.Close()
+		return errors.New("tunnel: Options.TLSConfig is required")
+	}
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		_ = ln.Close()
+		return ErrClosed
+	}
+	r.listeners[ln] = struct{}{}
+	r.mu.Unlock()
+	defer func() {
+		r.mu.Lock()
+		delete(r.listeners, ln)
+		r.mu.Unlock()
+		_ = ln.Close()
+	}()
+
+	var delay time.Duration
+	for {
+		select {
+		case r.hsSem <- struct{}{}:
+		case <-r.ctx.Done():
+			return ErrClosed
+		}
+		nc, err := ln.Accept()
+		if err != nil {
+			<-r.hsSem
+			if r.ctx.Err() != nil {
+				return ErrClosed
+			}
+			if te, ok := err.(interface{ Temporary() bool }); ok && te.Temporary() {
+				delay = min(max(2*delay, 5*time.Millisecond), time.Second)
+				r.log.Warn("tunnel listener accept error; retrying", "error", err, "delay", delay)
+				t := time.NewTimer(delay)
+				select {
+				case <-t.C:
+				case <-r.ctx.Done():
+					t.Stop()
+					return ErrClosed
+				}
+				continue
+			}
+			return err
+		}
+		delay = 0
+		r.mu.Lock()
+		if r.closed {
+			r.mu.Unlock()
+			_ = nc.Close()
+			<-r.hsSem
+			return ErrClosed
+		}
+		r.wg.Add(1)
+		r.mu.Unlock()
+		go r.serveConn(nc)
+	}
+}
+
+// serveConn owns one accepted connection for its whole life: handshake,
+// registration, then the ping loop. It recovers panics (D6): a fault on one
+// connection closes that connection only.
+func (r *Registry) serveConn(nc net.Conn) {
+	defer r.wg.Done()
+	released := false
+	release := func() {
+		if !released {
+			released = true
+			<-r.hsSem
+		}
+	}
+	defer release()
+	defer func() {
+		if p := recover(); p != nil {
+			r.log.Error("tunnel connection panicked; closing it", "panic", fmt.Sprint(p), "remote", nc.RemoteAddr().String())
+			_ = nc.Close()
+		}
+	}()
+
+	c, err := r.handshake(nc)
+	release()
+	if err != nil {
+		return
+	}
+	r.run(c)
+}
+
+// handshake runs TLS and the hello exchange, then creates the HTTP/2 client
+// connection and registers it. On error nc is closed and the cause logged.
+func (r *Registry) handshake(nc net.Conn) (*conn, error) {
+	remote := nc.RemoteAddr().String()
+	stop := context.AfterFunc(r.ctx, func() { _ = nc.Close() }) // Close aborts handshakes
+	fail := func(err error) (*conn, error) {
+		stop()
+		_ = nc.Close()
+		return nil, err
+	}
+	_ = nc.SetDeadline(time.Now().Add(r.o.HandshakeTimeout))
+
+	tc := tls.Server(nc, r.tls)
+	if err := tc.Handshake(); err != nil {
+		r.log.Debug("tunnel tls handshake failed", "remote", remote, "error", err)
+		return fail(err)
+	}
+	if tc.ConnectionState().NegotiatedProtocol != ALPN {
+		r.log.Info("tunnel connection rejected", "remote", remote, "reason", "alpn not negotiated")
+		reject(tc, rejALPN)
+		return fail(errors.New(rejALPN))
+	}
+	line, err := readLine(tc, maxHelloSize)
+	if err != nil {
+		r.log.Info("tunnel connection rejected", "remote", remote, "reason", "bad hello", "error", err)
+		if errors.Is(err, errLineTooLong) {
+			reject(tc, rejMalformed)
+		}
+		return fail(err)
+	}
+	h, why := parseHello(line)
+	if why != "" {
+		r.log.Info("tunnel connection rejected", "remote", remote, "reason", why)
+		reject(tc, why)
+		return fail(errors.New(why))
+	}
+	log := r.log.With("tunnel", h.TunnelID, "connector", h.ConnectorID, "remote", remote)
+	secret, why, detail := r.authenticate(h)
+	if why != "" {
+		log.Warn("tunnel connection rejected", "reason", detail)
+		reject(tc, why)
+		return fail(errors.New(why))
+	}
+	// From here a connection slot is reserved; register or unreserve.
+	if err := writeLine(tc, reply{OK: true}); err != nil {
+		r.unreserve(h.TunnelID)
+		log.Info("tunnel hello reply failed", "error", err)
+		return fail(err)
+	}
+	_ = nc.SetDeadline(time.Time{})
+
+	wc := &watchedConn{Conn: tc, dead: make(chan struct{})}
+	cc, err := r.h2.NewClientConn(wc)
+	if err != nil {
+		r.unreserve(h.TunnelID)
+		log.Info("tunnel http2 setup failed", "error", err)
+		return fail(err)
+	}
+	if !stop() { // Close raced with the handshake
+		r.unreserve(h.TunnelID)
+		_ = cc.Close()
+		return nil, ErrClosed
+	}
+	c := &conn{
+		tunnelID:    h.TunnelID,
+		connectorID: h.ConnectorID,
+		version:     h.Version,
+		remote:      remote,
+		secret:      secret,
+		since:       r.o.Now(),
+		cc:          cc,
+		wc:          wc,
+		stop:        make(chan struct{}),
+	}
+	if err := r.register(c); err != nil {
+		log.Info("tunnel connection dropped before registration", "reason", err.Error())
+		_ = cc.Close()
+		return nil, err
+	}
+	return c, nil
+}
+
+// authenticate checks h against the current config and reserves a
+// connection slot. On failure it returns the wire reason and a log detail.
+func (r *Registry) authenticate(h hello) (secret [32]byte, why, detail string) {
+	got := sha256.Sum256([]byte(h.Secret))
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return secret, rejShuttingDown, "registry closed"
+	}
+	want, known := r.tunnels[h.TunnelID]
+	// Compare even for unknown tunnels so both failures cost the same.
+	match := subtle.ConstantTimeCompare(got[:], want[:]) == 1
+	switch {
+	case !known:
+		return secret, rejAuth, "unknown tunnel"
+	case !match:
+		return secret, rejAuth, "bad secret"
+	case len(r.conns[h.TunnelID])+r.pending[h.TunnelID] >= r.o.MaxConnsPerTunnel:
+		return secret, rejTooMany, "connection limit reached"
+	}
+	r.pending[h.TunnelID]++
+	return want, "", ""
+}
+
+func (r *Registry) unreserve(tunnelID string) {
+	r.mu.Lock()
+	r.unreserveLocked(tunnelID)
+	r.mu.Unlock()
+}
+
+func (r *Registry) unreserveLocked(tunnelID string) {
+	if r.pending[tunnelID] <= 1 {
+		delete(r.pending, tunnelID)
+	} else {
+		r.pending[tunnelID]--
+	}
+}
+
+var errRevoked = errors.New("tunnel removed or secret rotated during handshake")
+
+// register makes c available to requests, consuming its reservation. It
+// re-checks the config: an Update may have revoked the credentials while
+// the handshake was finishing.
+func (r *Registry) register(c *conn) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.unreserveLocked(c.tunnelID)
+	if r.closed {
+		return ErrClosed
+	}
+	if want, ok := r.tunnels[c.tunnelID]; !ok || want != c.secret {
+		return errRevoked
+	}
+	r.nextID++
+	c.id = r.nextID
+	r.conns[c.tunnelID] = append(slices.Clip(r.conns[c.tunnelID]), c)
+	r.publishLocked()
+	return nil
+}
+
+// remove detaches c from the request path. It is idempotent.
+func (r *Registry) remove(c *conn) {
+	r.mu.Lock()
+	if r.removeLocked(c) {
+		r.publishLocked()
+	}
+	r.mu.Unlock()
+}
+
+func (r *Registry) removeLocked(c *conn) bool {
+	cs := r.conns[c.tunnelID]
+	i := slices.Index(cs, c)
+	if i < 0 {
+		return false
+	}
+	rest := make([]*conn, 0, len(cs)-1)
+	rest = append(append(rest, cs[:i]...), cs[i+1:]...)
+	if len(rest) == 0 {
+		delete(r.conns, c.tunnelID)
+	} else {
+		r.conns[c.tunnelID] = rest
+	}
+	return true
+}
+
+// publishLocked rebuilds the lock-free request-path view.
+func (r *Registry) publishLocked() {
+	m := make(map[string]*pool, len(r.conns))
+	for id, cs := range r.conns {
+		ctr := r.rr[id]
+		if ctr == nil {
+			ctr = new(atomic.Uint64)
+			r.rr[id] = ctr
+		}
+		m[id] = &pool{conns: slices.Clone(cs), next: ctr}
+	}
+	for id := range r.rr {
+		if _, ok := m[id]; !ok {
+			delete(r.rr, id)
+		}
+	}
+	r.pools.Store(&m)
+}
+
+func (r *Registry) pool(tunnelID string) *pool { return (*r.pools.Load())[tunnelID] }
+
+// Connected returns the IDs of tunnels with at least one live connection,
+// sorted (for edge status reports).
+func (r *Registry) Connected() []string {
+	m := *r.pools.Load()
+	out := make([]string, 0, len(m))
+	for id, p := range m {
+		if len(p.conns) > 0 {
+			out = append(out, id)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// Close stops every Serve loop, closes all tunnel connections (in-flight
+// requests fail) and waits for the registry's goroutines to exit.
+func (r *Registry) Close() error {
+	r.mu.Lock()
+	if !r.closed {
+		r.closed = true
+		r.cancel()
+		for ln := range r.listeners {
+			_ = ln.Close()
+		}
+		clear(r.conns)
+		clear(r.pending)
+		r.publishLocked()
+	}
+	r.mu.Unlock()
+	r.wg.Wait()
+	return nil
+}
+
+func truncate(s string, n int) string {
+	if len(s) > n {
+		return s[:n]
+	}
+	return s
+}

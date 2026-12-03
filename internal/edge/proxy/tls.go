@@ -9,9 +9,16 @@ import (
 // The SNI is normalised and matched to a zone by longest suffix; no zone, or
 // a zone with ssl_mode "off", fails the handshake. The returned config's
 // GetCertificate picks a certificate from the snapshot's index.
+//
+// For a zone with Access.ClientCAs the config requests a client certificate
+// (tls.VerifyClientCertIfGiven): a certificate that does not verify against
+// the zone's CAs fails the handshake, no certificate is accepted, and a
+// verified one reaches later stages as r.TLS.VerifiedChains (the
+// tls.client.* policy signals). Other zones never request one.
 func (v *View) GetConfigForClient(hello *tls.ClientHelloInfo) (cfg *tls.Config, err error) {
 	defer func() {
 		if p := recover(); p != nil {
+			v.countPanic()
 			v.rt.log.Error("panic selecting TLS config", "panic", fmt.Sprint(p))
 			cfg, err = nil, fmt.Errorf("proxy: internal error")
 		}
@@ -30,12 +37,16 @@ func (v *View) GetConfigForClient(hello *tls.ClientHelloInfo) (cfg *tls.Config, 
 	if z.mode == sslOff {
 		return nil, fmt.Errorf("proxy: TLS is off for zone %s", z.name)
 	}
+	if z.mtls {
+		v.rotateTicketKeys(z)
+	}
 	return z.tls, nil
 }
 
 func (v *View) getCertificate(hello *tls.ClientHelloInfo) (cert *tls.Certificate, err error) {
 	defer func() {
 		if p := recover(); p != nil {
+			v.countPanic()
 			v.rt.log.Error("panic selecting certificate", "panic", fmt.Sprint(p))
 			cert, err = nil, fmt.Errorf("proxy: internal error")
 		}

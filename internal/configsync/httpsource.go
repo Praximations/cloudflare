@@ -48,11 +48,12 @@ type HTTPSourceOptions struct {
 	AllowInsecure bool
 }
 
-// HTTPSource is a Source that long-polls a Hub's Handler over HTTP.
+// HTTPSource is a Source (and FeedSource) that long-polls a Hub's Handler
+// over HTTP.
 type HTTPSource struct {
 	pollURL string
+	feedURL string
 	edgeID  string
-	token   string
 	client  *http.Client
 	wait    time.Duration
 	minGap  time.Duration // minimum interval between empty polls
@@ -60,6 +61,7 @@ type HTTPSource struct {
 	contact atomic.Int64 // unix nanos of the last successful poll (200 or 204)
 
 	mu     sync.Mutex
+	token  string  // bearer token; replaced by SetToken after a rotation
 	status *Status // latest reported status, sent with every poll
 }
 
@@ -85,6 +87,7 @@ func NewHTTPSource(o HTTPSourceOptions) (*HTTPSource, error) {
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	return &HTTPSource{
 		pollURL: base.JoinPath(PollPath).String(),
+		feedURL: base.JoinPath(FeedPath).String(),
 		edgeID:  o.EdgeID,
 		token:   o.Token,
 		client:  &client,
@@ -117,6 +120,20 @@ func isLoopback(host string) bool {
 	}
 	ip := net.ParseIP(host)
 	return ip != nil && ip.IsLoopback()
+}
+
+// SetToken replaces the bearer token sent with every following request,
+// e.g. after the edge rotated its node token. "" sends none.
+func (s *HTTPSource) SetToken(token string) {
+	s.mu.Lock()
+	s.token = token
+	s.mu.Unlock()
+}
+
+func (s *HTTPSource) currentToken() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.token
 }
 
 // Report stores st to be sent with every following poll. An empty
@@ -216,6 +233,7 @@ func (s *HTTPSource) newRequest(ctx context.Context, have Version) (*http.Reques
 		Status: s.status,
 		WaitMS: s.wait.Milliseconds(),
 	})
+	token := s.token
 	s.mu.Unlock()
 	if err != nil {
 		return nil, nil, fmt.Errorf("configsync: encode poll: %w", err)
@@ -231,8 +249,8 @@ func (s *HTTPSource) newRequest(ctx context.Context, have Version) (*http.Reques
 	// Setting Accept-Encoding ourselves turns off the transport's
 	// transparent decompression; decodeResponse gunzips explicitly.
 	req.Header.Set("Accept-Encoding", "gzip")
-	if s.token != "" {
-		req.Header.Set("Authorization", "Bearer "+s.token)
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
 	}
 	return req, cancel, nil
 }
