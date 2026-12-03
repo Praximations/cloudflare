@@ -82,10 +82,43 @@ type Revert struct {
 
 // Source is the edge's view of the control plane.
 type Source interface {
-	// Next blocks until a config newer than have exists (have = last FETCHED
-	// version, so a config that failed to load is not refetched in a hot
-	// loop), or ctx ends.
+	// Next blocks until the config this edge should run differs from have
+	// (have = last FETCHED version, so a config that failed to load is not
+	// refetched in a hot loop), or ctx ends. Normally the result is newer.
+	// During a staged rollout the source serves each edge its *target*
+	// revision, so after an aborted rollout the result can be an OLDER
+	// revision of the same epoch; edges must apply it (revert is the only
+	// fast global path, D3).
 	Next(ctx context.Context, have Version) (*edgeconfig.Config, error)
 	// Report sends edge status (HTTPSource piggybacks it on the next poll).
 	Report(ctx context.Context, st Status) error
+}
+
+// Feed is a bounded observed-state feed (contract C4): fast-changing facts
+// (which edges are down) that cannot wait for a staged config rollout.
+// Consumers enforce floors and max-staleness, so a wrong or stale feed can
+// never withdraw more than a bounded share of capacity (Jul 14 2025 lesson).
+type Feed struct {
+	Epoch     string    `json:"epoch"`
+	Seq       uint64    `json:"seq"` // increases with every change within an epoch
+	Generated time.Time `json:"generated"`
+	// MaxStale: consumers ignore a feed older than this (fail open to the
+	// full set). 0 means the consumer default (5m).
+	MaxStale edgeconfig.Duration `json:"max_stale,omitempty"`
+	// Down lists edge node IDs (EdgeAddr.NodeID) that should not be handed
+	// out in steering answers, sorted. Bounded by MaxEdges.
+	Down []string `json:"down,omitempty"`
+}
+
+// FeedSource delivers feeds. Implemented by Hub and HTTPSource.
+type FeedSource interface {
+	// NextFeed blocks until a feed with (Epoch, Seq) different from have
+	// exists, or ctx ends.
+	NextFeed(ctx context.Context, have FeedVersion) (*Feed, error)
+}
+
+// FeedVersion identifies a feed.
+type FeedVersion struct {
+	Epoch string `json:"epoch"`
+	Seq   uint64 `json:"seq"`
 }
