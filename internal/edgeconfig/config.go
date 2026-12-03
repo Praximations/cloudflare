@@ -40,10 +40,34 @@ type Config struct {
 	Generated time.Time `json:"generated"` // informational
 
 	Platform       Platform        `json:"platform"`
-	Zones          []Zone          `json:"zones"`           // sorted by Name
-	Pools          []Pool          `json:"pools"`           // sorted by ID
-	Certs          []Cert          `json:"certs"`           // sorted by ID
+	Zones          []Zone          `json:"zones"`                     // sorted by Name
+	Pools          []Pool          `json:"pools"`                     // sorted by ID
+	Certs          []Cert          `json:"certs"`                     // sorted by ID
 	HTTPChallenges []HTTPChallenge `json:"http_challenges,omitempty"` // sorted by Host, Token
+
+	// Lists are named IP / string sets referenced by policy expressions ($name).
+	Lists []List `json:"lists,omitempty"` // sorted by Name
+	// ManagedRulesets are platform-maintained rule sets (e.g. the managed WAF)
+	// executed by zones through an "execute" rule. Shipped once, not per zone.
+	ManagedRulesets []ManagedRuleset `json:"managed_rulesets,omitempty"` // sorted by ID
+	// Tunnels are the secure tunnels connectors may attach to this edge.
+	Tunnels []Tunnel `json:"tunnels,omitempty"` // sorted by ID
+
+	// MaxStale: the edge raises a "stale" alarm when it has not confirmed with
+	// its source that it runs the current config for longer than this.
+	// 0 means the edge default (24h). It never stops serving because of it.
+	MaxStale Duration `json:"max_stale,omitempty"`
+	// Signatures over Digest. Edges configured with trusted keys reject
+	// unsigned or wrongly signed configs, so any mirror may serve them.
+	// Excluded from the digest.
+	Signatures []Signature `json:"signatures,omitempty"`
+}
+
+// Signature is a detached signature over Config.Digest (the hex string's bytes).
+type Signature struct {
+	KeyID string `json:"key_id"`
+	Alg   string `json:"alg"` // "ed25519"
+	Sig   string `json:"sig"` // base64 (std encoding)
 }
 
 // Platform holds platform-wide parameters every edge must agree on.
@@ -80,11 +104,187 @@ type Zone struct {
 	Proxied []ProxiedName `json:"proxied,omitempty"` // sorted by Name
 	// Hosts are hostnames the edge serves over HTTP(S) for this zone.
 	Hosts []Host `json:"hosts,omitempty"` // sorted by Name
+
+	// Policy holds the zone's rule phases (security, rate limiting, cache
+	// rules). nil means no rules.
+	Policy *Policy `json:"policy,omitempty"`
+	// Cache configures edge caching. nil means caching is off for the zone.
+	Cache *Cache `json:"cache,omitempty"`
+	// Access holds credential verifiers that produce the auth.* and
+	// tls.client.* policy signals. nil means none.
+	Access *Access `json:"access,omitempty"`
+}
+
+// ---- policy ----------------------------------------------------------------
+
+// Policy is a zone's compiled rule pipeline. Phases appear in pipeline order
+// (see internal/policy for phase and action semantics); empty phases are
+// omitted.
+type Policy struct {
+	Phases []Phase `json:"phases"`
+	// FailMode applies when a phase cannot be evaluated (rule failed to
+	// compile at the edge, runtime budget exhausted, internal error):
+	// "open" (default: skip the phase, alert) or "closed" (block with 503).
+	FailMode string `json:"fail_mode,omitempty"`
+	// ChallengeKey is the base64 HMAC key that signs challenge clearance
+	// cookies for this zone. Shared by all edges so clearance is portable.
+	ChallengeKey string `json:"challenge_key,omitempty"`
+	// Bot configures the bot-score signal. nil = scoring off (bot.score is unknown).
+	Bot *BotConfig `json:"bot,omitempty"`
+}
+
+// Phase is an ordered list of rules.
+type Phase struct {
+	Name  string `json:"name"`
+	Rules []Rule `json:"rules"`
+}
+
+// Rule is one compiled rule. The expression is re-compiled by the edge with
+// the same internal/policy compiler the control plane validated it with.
+type Rule struct {
+	ID         string        `json:"id"`
+	Expression string        `json:"expression"`
+	Action     string        `json:"action"`
+	Params     *ActionParams `json:"params,omitempty"`
+	// Simulate records what the rule would have done (trace, metrics) without acting.
+	Simulate bool `json:"simulate,omitempty"`
+}
+
+// ActionParams carries action-specific parameters; only the field matching
+// Action is set.
+type ActionParams struct {
+	Status    int          `json:"status,omitempty"`     // block: 4xx status (default 403)
+	Phases    []string     `json:"phases,omitempty"`     // skip: later phases to skip
+	RateLimit *RateLimit   `json:"rate_limit,omitempty"` // rate_limit
+	Cache     *CacheAction `json:"cache,omitempty"`      // cache
+	Execute   *Execute     `json:"execute,omitempty"`    // execute (managed rulesets)
+}
+
+// RateLimit counts requests matching the rule per key and mitigates keys
+// over the limit. Counters are local to each edge.
+type RateLimit struct {
+	// Characteristics are field references forming the counter key,
+	// e.g. ["ip.src"] or ["ip.src", "http.request.headers[\"x-api-key\"]"].
+	Characteristics []string `json:"characteristics"`
+	Period          Duration `json:"period"`            // counting window
+	Requests        int      `json:"requests"`          // allowed per Period per key
+	Mitigation      string   `json:"mitigation"`        // "block" | "challenge"
+	Timeout         Duration `json:"timeout,omitempty"` // mitigation duration; 0 = until the window allows again
+}
+
+// CacheAction is the outcome of a cache-phase rule.
+type CacheAction struct {
+	Bypass      bool     `json:"bypass,omitempty"`       // never serve from or store in cache
+	EdgeTTL     Duration `json:"edge_ttl,omitempty"`     // overrides origin freshness at the edge
+	BrowserTTL  Duration `json:"browser_ttl,omitempty"`  // overrides max-age sent to visitors
+	IgnoreQuery bool     `json:"ignore_query,omitempty"` // cache key ignores the query string
+}
+
+// Execute runs a managed ruleset with zone-specific overrides.
+type Execute struct {
+	Ruleset  string   `json:"ruleset"`            // ManagedRuleset.ID
+	Mode     string   `json:"mode"`               // "block" (use each rule's action) | "log" (log only)
+	Paranoia int      `json:"paranoia,omitempty"` // run rules with Paranoia <= this (default 1)
+	Disabled []string `json:"disabled,omitempty"` // managed rule IDs to skip
+}
+
+// ManagedRuleset is a versioned, platform-maintained rule set.
+type ManagedRuleset struct {
+	ID      string        `json:"id"`
+	Version string        `json:"version"`
+	Rules   []ManagedRule `json:"rules"`
+}
+
+// ManagedRule is one rule of a managed ruleset.
+type ManagedRule struct {
+	ID          string   `json:"id"`
+	Description string   `json:"description"`
+	Expression  string   `json:"expression"`
+	Action      string   `json:"action"` // "block" | "log"
+	Paranoia    int      `json:"paranoia"`
+	Tags        []string `json:"tags,omitempty"`
+}
+
+// BotConfig parameterises the heuristic bot scorer. It is a generated
+// artifact like any other and goes through the same rollout gates.
+type BotConfig struct {
+	Version       string   `json:"version"`
+	BadUserAgents []string `json:"bad_user_agents,omitempty"` // lowercase substrings indicating automation
+}
+
+// List is a named set referenced from expressions as $name.
+type List struct {
+	Name  string   `json:"name"`
+	Kind  string   `json:"kind"`  // "ip" (addresses / CIDR prefixes) | "string"
+	Items []string `json:"items"` // sorted, deduplicated
+}
+
+// ---- cache -----------------------------------------------------------------
+
+// Cache configures edge caching for a zone. Freshness follows the origin's
+// Cache-Control / Expires headers unless a cache-phase rule overrides it.
+type Cache struct {
+	MaxObjectSize        int64    `json:"max_object_size"` // bytes; larger responses are streamed, not stored
+	QueryString          string   `json:"query_string"`    // "include" | "sort" | "ignore"
+	StaleWhileRevalidate Duration `json:"stale_while_revalidate,omitempty"`
+	StaleIfError         Duration `json:"stale_if_error,omitempty"` // serve stale when the origin fails
+	// PurgedBefore invalidates every entry stored before it ("purge everything").
+	PurgedBefore time.Time `json:"purged_before,omitempty"`
+	// Purges are recent targeted purges; entries stored before At that match are invalid.
+	Purges []Purge `json:"purges,omitempty"`
+}
+
+// Purge invalidates cached entries by URL, prefix, cache tag or host.
+type Purge struct {
+	Kind   string    `json:"kind"`   // "url" | "prefix" | "tag" | "host"
+	Values []string  `json:"values"` // url/prefix: "host/path[?query]" without scheme
+	At     time.Time `json:"at"`
+}
+
+// ---- access ----------------------------------------------------------------
+
+// Access configures credential verification for a zone. Verification is
+// local to the edge (no per-request calls to identity providers); rules in
+// the access phase decide what to do with the resulting signals.
+type Access struct {
+	JWT           []JWTValidator `json:"jwt,omitempty"`
+	ServiceTokens []ServiceToken `json:"service_tokens,omitempty"`
+	// ClientCAs (PEM) enables requesting client certificates for this zone's
+	// hosts; verified certificates set tls.client.verified.
+	ClientCAs string `json:"client_cas,omitempty"`
+}
+
+// JWTValidator verifies JSON Web Tokens against a static key set.
+type JWTValidator struct {
+	Name      string   `json:"name"`
+	Issuer    string   `json:"issuer"`
+	Audiences []string `json:"audiences,omitempty"`
+	JWKS      string   `json:"jwks"`             // JSON Web Key Set document
+	Header    string   `json:"header,omitempty"` // default "Authorization" (Bearer scheme)
+	Cookie    string   `json:"cookie,omitempty"` // optional cookie carrying the token
+}
+
+// ServiceToken authenticates machines with a client ID and secret.
+type ServiceToken struct {
+	ID           string    `json:"id"`
+	Name         string    `json:"name"`
+	SecretSHA256 string    `json:"secret_sha256"` // hex
+	ExpiresAt    time.Time `json:"expires_at,omitempty"`
+}
+
+// ---- tunnels ---------------------------------------------------------------
+
+// Tunnel is a secure tunnel that outbound-only connectors attach to.
+// Origins address it as "tunnel:<ID>".
+type Tunnel struct {
+	ID           string `json:"id"`
+	Name         string `json:"name"`
+	SecretSHA256 string `json:"secret_sha256"` // hex; connectors present the secret
 }
 
 // ZoneSettings is the edge-relevant subset of zone settings.
 type ZoneSettings struct {
-	SSLMode        string `json:"ssl_mode"`        // off | flexible | full | strict
+	SSLMode        string `json:"ssl_mode"` // off | flexible | full | strict
 	AlwaysUseHTTPS bool   `json:"always_use_https"`
 	MinTLSVersion  string `json:"min_tls_version"` // "1.2" | "1.3"
 	WebSockets     bool   `json:"websockets"`
@@ -239,13 +439,14 @@ func (e *SchemaError) Error() string {
 	return fmt.Sprintf("edgeconfig: unsupported schema %d (this build supports %d..%d)", e.Got, MinSchema, SchemaVersion)
 }
 
-// ComputeDigest returns the hex sha256 of c's content, ignoring Rev, Digest
-// and Generated, so two compilations of identical content share a digest.
+// ComputeDigest returns the hex sha256 of c's content, ignoring Rev, Digest,
+// Generated and Signatures, so two compilations of identical content share a digest.
 func ComputeDigest(c *Config) string {
 	cp := *c
 	cp.Rev = 0
 	cp.Digest = ""
 	cp.Generated = time.Time{}
+	cp.Signatures = nil
 	b, err := json.Marshal(&cp)
 	if err != nil {
 		panic("edgeconfig: marshal for digest: " + err.Error())

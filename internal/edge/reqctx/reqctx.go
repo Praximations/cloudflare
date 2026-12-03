@@ -40,13 +40,52 @@ type Info struct {
 	PoolID    string // pool actually used (dispatch)
 	OriginKey string // origin actually used (dispatch)
 
-	CacheStatus string // HIT | MISS | EXPIRED | STALE | BYPASS | "" (cache)
+	CacheStatus string // HIT | MISS | EXPIRED | STALE | REVALIDATED | BYPASS | "" (cache)
 	EdgeError   string // machine-readable error class if the edge generated the response
 
-	tracing atomic.Bool // lock-free fast path: stages may check Tracing() on every request
-	mu      sync.Mutex
-	trace   []TraceEntry
-	signals map[string]any
+	// Cache is the outcome of the cache policy phase (policy stage), consumed
+	// by the cache stage. nil means "no rule matched": use zone defaults.
+	Cache *CacheDirective
+
+	tracing   atomic.Bool // lock-free fast path: stages may check Tracing() on every request
+	mu        sync.Mutex
+	trace     []TraceEntry
+	decisions []Decision
+	signals   map[string]any
+}
+
+// CacheDirective is what a cache-phase rule decided for this request.
+type CacheDirective struct {
+	RuleID      string
+	Bypass      bool
+	EdgeTTL     time.Duration // 0 = follow the origin
+	BrowserTTL  time.Duration // 0 = pass the origin's Cache-Control through
+	IgnoreQuery bool
+}
+
+// Decision records a policy action taken (or simulated) for this request.
+// Every terminating action carries the rule ID and config revision, so a
+// block or challenge can always be attributed.
+type Decision struct {
+	Phase     string `json:"phase"`
+	RuleID    string `json:"rule_id"`
+	Action    string `json:"action"`
+	Simulated bool   `json:"simulated,omitempty"`
+	ConfigRev uint64 `json:"config_rev"`
+}
+
+// AddDecision appends a policy decision.
+func (i *Info) AddDecision(d Decision) {
+	i.mu.Lock()
+	i.decisions = append(i.decisions, d)
+	i.mu.Unlock()
+}
+
+// Decisions returns a copy of the recorded policy decisions.
+func (i *Info) Decisions() []Decision {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return append([]Decision(nil), i.decisions...)
 }
 
 // TraceEntry records one decision, for debugging ("why was this blocked?").
