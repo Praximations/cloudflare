@@ -48,7 +48,7 @@ func (s *Service) CreateJoinToken(ctx context.Context, desc string, ttl time.Dur
 		return "", nil, 0, err
 	}
 	rev, err := s.store.Update(ctx, func(tx store.Tx) error {
-		if err := makeRoomForJoinToken(tx, now); err != nil {
+		if err := makeRoomForJoinToken(tx, now, s.fleet.maxJoinTokens); err != nil {
 			return err
 		}
 		return store.Create(tx, model.KindJoinToken, jt)
@@ -60,11 +60,11 @@ func (s *Service) CreateJoinToken(ctx context.Context, desc string, ttl time.Dur
 	return jt.ID + "." + secret, jt.Redacted(), rev, nil
 }
 
-// makeRoomForJoinToken keeps the stored join tokens under MaxJoinTokens by
-// deleting tokens that can no longer be used.
-func makeRoomForJoinToken(tx store.Tx, now time.Time) error {
+// makeRoomForJoinToken keeps the stored join tokens under limit by deleting
+// tokens that can no longer be used (expired or used up).
+func makeRoomForJoinToken(tx store.Tx, now time.Time, limit int) error {
 	tokens, err := store.List[*model.JoinToken](tx, model.KindJoinToken, "")
-	if err != nil || len(tokens) < MaxJoinTokens {
+	if err != nil || len(tokens) < limit {
 		return err
 	}
 	left := len(tokens)
@@ -76,7 +76,7 @@ func makeRoomForJoinToken(tx store.Tx, now time.Time) error {
 			left--
 		}
 	}
-	if left >= MaxJoinTokens {
+	if left >= limit {
 		return model.Invalid("", "there are %d usable join tokens (the limit); delete some first", left)
 	}
 	return nil
@@ -109,12 +109,17 @@ func (s *Service) GetJoinToken(ctx context.Context, id string) (*model.JoinToken
 }
 
 // DeleteJoinToken revokes join token id. Nodes it enrolled are unaffected.
-func (s *Service) DeleteJoinToken(ctx context.Context, id string) (model.Rev, error) {
+// version, if not 0, must match the token's version (If-Match).
+func (s *Service) DeleteJoinToken(ctx context.Context, id string, version uint64) (model.Rev, error) {
 	return s.store.Update(ctx, func(tx store.Tx) error {
-		if _, err := store.Get[*model.JoinToken](tx, model.KindJoinToken, id); err != nil {
+		jt, err := store.Get[*model.JoinToken](tx, model.KindJoinToken, id)
+		if err != nil {
 			return err
 		}
-		return store.Delete(tx, model.KindJoinToken, id, 0)
+		if err := checkVersion(version, jt.Version); err != nil {
+			return err
+		}
+		return store.Delete(tx, model.KindJoinToken, id, jt.Version)
 	})
 }
 
@@ -240,8 +245,9 @@ func orDefault(v, def string) string {
 // ErrUnauthorized; successful rotations are limited to 10 per minute per
 // node.
 func (s *Service) RotateNodeToken(ctx context.Context, nodeID, presented string) (*configsync.Identity, error) {
-	if presented == "" || len(presented) > configsync.MaxTokenLen || nodeID == "" || len(nodeID) > configsync.MaxEdgeIDLen {
-		secretMatches("", presented)
+	// The in-memory index answers wrong tokens without taking the store's
+	// write lock; the transaction below checks again against the store.
+	if !s.Authorize(presented, nodeID) {
 		return nil, errTokenDenied
 	}
 	now := s.now()

@@ -370,6 +370,100 @@ The CP certificate manager handles certificates that are `pending`, or
 5. `GET /api/v1/config/status?wait_rev=N` blocks until every live edge has
    applied revision N. Tests use it.
 
+### 6f. Fleet
+
+Nodes are desired state (`model.Node`, kind `nodes`). An edge's node ID is
+also its edge ID. The control-plane side lives in `control/fleet*.go`. The
+wire protocol lives in `configsync`, so edges never import `control` or
+`model`. Scaling foundations are in `fleet`.
+
+1. **Enrollment (C3).** An admin creates a join token with
+   `POST /api/v1/join_tokens {description, ttl (default 1h, max 7d),
+   max_uses (default 1, max 1000), defaults}`.
+   - The plaintext `jt_<id>.<secret>` is shown once. Only the secret's
+     SHA-256 is stored.
+   - The edge calls `configsync.Enroll`, which sends
+     `POST /edge/v1/enroll {join_token, name, region, provider, cell, addrs,
+     labels, version}`.
+   - The control plane checks the secret in constant time, then checks
+     expiry and the use count. It increments the use count in the same
+     transaction that creates the node, which starts `active`.
+     - Placement left empty in the request comes from the token's defaults.
+     - The cohort comes only from the token, so an edge cannot put itself in
+       the canary cohort.
+   - Every token refusal is the same 401, so the endpoint is no oracle.
+     Validation errors (422) and a taken name (409) are reported only to a
+     caller holding a valid token, and do not use up the token.
+   - Attempts are limited to 10 per minute per client address, or per /64
+     for IPv6. The table holds at most 10k addresses; when it is full, new
+     addresses are refused (fail closed).
+2. **Identity.** The answer is an `Identity {node_id, token, issued_at,
+   expires_at}`. The edge stores it with `SaveIdentity` (atomic, mode 0600).
+   - The node token is 32 random bytes, and only its SHA-256 is stored. It
+     lives `NodeTokenTTL` (default 30 days).
+   - Edges rotate at half-life with `configsync.Rotate`, which calls
+     `POST /edge/v1/rotate` with the current token as bearer. The old token
+     stops working at once.
+   - Admins re-provision with `POST /api/v1/nodes/{id}/rotate_token`.
+   - The Hub authenticates poll and feed requests per edge through
+     `HubOptions.Authorize = svc.Authorize`. Behind it is an in-memory index
+     of node ID → token digest and expiry. It is rebuilt from the store at
+     start and on every publish, and patched on every node write. Lookups
+     compare in constant time.
+   - Disabling or deleting a node revokes its token immediately. Re-enabling
+     a node needs a new token.
+   - Without `Authorize`, the shared `EdgeToken` mode still works (dev and
+     simple deployments).
+   - An expired identity blocks config fetch and reporting, never serving.
+3. **Drain and steering inputs.** The publisher compiles
+   `Platform.EdgeAddrs` from two sources, sorted by IP:
+   - the static platform addresses;
+   - one entry per address of every `active` node, carrying `NodeID`,
+     `Region` and `Weight`.
+
+   Drain (`POST /nodes/{id}/drain`, and `undrain`) is desired state. It
+   travels through the normal staged snapshot pipeline:
+   - The node keeps serving and fetching config, but its addresses leave
+     steering answers. This makes scale-in make-before-break.
+   - **Floor:** if no active node and no static address covers an address
+     family (IPv4 or IPv6), the addresses that draining nodes have in that
+     family stay in the answers. `ConfigStatus.warnings` reports this.
+     Steering answers therefore never become empty while any non-disabled
+     node has addresses.
+   - Disabled nodes are always excluded, and drain and undrain refuse them.
+4. **Health feed (C4).** Every `FeedInterval` (default 5s) the fleet loop
+   publishes `Feed.Down`: the active nodes with addresses whose edge the Hub
+   does not see as live.
+   - Edges fetch it through `POST /edge/v1/feed`, using `Hub.NextFeed` or
+     `HTTPSource.NextFeed`, outside the staged rollout.
+   - Grace periods: nothing is marked down during the first `LiveWindow`
+     (90s) after the control plane starts. The same applies to each node
+     during the first `LiveWindow` after it enrolls.
+   - At most max(1, ⌈34%⌉) of the nodes with addresses are *added* to
+     `Down` per minute. Removals are immediate.
+   - The feed is republished (`Seq`+1) on every change and at least every
+     60s as a heartbeat, with `MaxStale` 5m. Edges can therefore tell a
+     fresh feed from a stale one.
+   - Edges enforce the floors on their side: at least k addresses, never
+     empty, and a cap on how much is removed per interval. A stale feed is
+     ignored. A wrong feed therefore cannot withdraw more than a bounded
+     share of capacity.
+5. **Scaling (C11, dry run only).** `fleet.Provider` adapters implement
+   list, create and destroy.
+   - `StaticProvider` covers manually managed fleets.
+   - `ExecProvider` runs any cloud CLI with JSON on stdin and stdout. It
+     uses no shell, a timeout, and at most 1 MiB of output.
+   - `fleet.Plan` is a pure function. It creates the shortfall per
+     (provider, region) target. It drains, rather than destroys, any
+     instance whose node is active. It destroys draining nodes' instances
+     first, then pending ones, then the newest.
+   - Plans are bounded by `Guards`: at most `MaxActions` actions,
+     `MaxDestroyPercent` per group and `KeepMinPerRegion`. An empty target
+     list plans nothing.
+   - `GET /api/v1/fleet/plan` shows the plan. Plans are not executed yet. A
+     reconcile loop will execute them behind a flag once the dry run has
+     been exercised.
+
 ---
 
 ## 7. Control-plane REST API (`/api/v1`)

@@ -61,8 +61,10 @@ type server struct {
 }
 
 // New returns the HTTP handler of the control plane: the REST API under
-// /api/v1/ (bearer token required), GET /healthz (no authentication) and,
-// if Options.Hub is set, the edge endpoints under /edge/v1/.
+// /api/v1/ (bearer token required), GET /healthz (no authentication), if
+// Options.Hub is set, the Hub's edge endpoints under /edge/v1/ (poll and
+// feed), and the edge enrollment endpoints /edge/v1/enroll and
+// /edge/v1/rotate (fleet_edge.go; join and node tokens, no admin token).
 func New(o Options) http.Handler {
 	if o.Logger == nil {
 		o.Logger = slog.Default()
@@ -90,6 +92,7 @@ func New(o Options) http.Handler {
 	if o.Hub != nil {
 		root.Handle("/edge/v1/", o.Hub.Handler())
 	}
+	s.edgeRoutes(root)
 	return s.accessLog(root)
 }
 

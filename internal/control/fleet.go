@@ -33,11 +33,15 @@ import (
 //	hub := configsync.NewHub(configsync.HubOptions{
 //		Authorize: func(token, edgeID string) bool { return svc.Authorize(token, edgeID) },
 //	})
-//	svc, err := control.New(control.Options{Store: st, Hub: hub, ...})
+//	var err error
+//	svc, err = control.New(control.Options{Store: st, Hub: hub, ...}) // "=", not ":=", or the hook sees nil forever
 //
-// (assign svc before the Hub's handler starts serving). Without Authorize
-// the Hub keeps its shared-token mode (HubOptions.EdgeToken), for dev and
-// simple deployments.
+// Assign svc before the Hub's handler starts serving (starting the server
+// goroutine afterwards also orders the write before every read). Then
+// mount api.New(api.Options{Service: svc, Hub: hub, ...}): it serves the
+// Hub's poll and feed endpoints and the enrollment endpoints. Without
+// Authorize the Hub keeps its shared-token mode (HubOptions.EdgeToken), for
+// dev and simple deployments.
 
 // Errors of the fleet operations, besides the common ones.
 var (
@@ -92,6 +96,9 @@ type fleetState struct {
 	feedInterval time.Duration
 	planner      *fleet.PlannerConfig
 	rand         io.Reader // token entropy; replaceable in tests
+	// maxJoinTokens bounds stored join tokens (MaxJoinTokens; replaceable
+	// in tests).
+	maxJoinTokens int
 
 	enrollLimit *rateLimiter
 	rotateLimit *rateLimiter
@@ -131,14 +138,15 @@ func newFleetState(o Options) (*fleetState, error) {
 		}
 	}
 	f := &fleetState{
-		tokenTTL:     o.NodeTokenTTL,
-		feedInterval: o.FeedInterval,
-		planner:      o.Planner,
-		rand:         rand.Reader,
-		enrollLimit:  newRateLimiter(attemptsPerMinute, maxRateTable),
-		rotateLimit:  newRateLimiter(attemptsPerMinute, maxRateTable),
-		auth:         make(map[string]authEntry),
-		down:         make(map[string]bool),
+		tokenTTL:      o.NodeTokenTTL,
+		feedInterval:  o.FeedInterval,
+		planner:       o.Planner,
+		rand:          rand.Reader,
+		maxJoinTokens: MaxJoinTokens,
+		enrollLimit:   newRateLimiter(attemptsPerMinute, maxRateTable),
+		rotateLimit:   newRateLimiter(attemptsPerMinute, maxRateTable),
+		auth:          make(map[string]authEntry),
+		down:          make(map[string]bool),
 	}
 	if f.tokenTTL == 0 {
 		f.tokenTTL = defaultNodeTokenTTL

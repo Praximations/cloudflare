@@ -136,6 +136,11 @@ func nodeView(n *model.Node, edges map[string]configsync.EdgeState, down map[str
 // is refused at once and stays invalid if the node is re-enabled, until an
 // administrator issues a new one (RotateNodeTokenAdmin).
 func (s *Service) UpdateNode(ctx context.Context, id string, p NodePatch, version uint64) (*model.Node, model.Rev, error) {
+	// An explicit state must be valid: Normalize would turn "" into active
+	// and so silently re-enable a disabled node.
+	if p.State != nil && !p.State.Valid() {
+		return nil, 0, model.Invalid("state", "must be active, draining or disabled")
+	}
 	return s.writeNode(ctx, id, func(n *model.Node) error {
 		if err := checkVersion(version, n.Version); err != nil {
 			return err
@@ -145,13 +150,48 @@ func (s *Service) UpdateNode(ctx context.Context, id string, p NodePatch, versio
 	})
 }
 
-// SetNodeState sets node id's state: drain ("draining"), undrain
-// ("active") or disable ("disabled").
+// SetNodeState sets node id's state to active, draining or disabled,
+// whatever it was. Disabling revokes the node's token (see UpdateNode).
 func (s *Service) SetNodeState(ctx context.Context, id string, state model.NodeState) (*model.Node, model.Rev, error) {
 	if !state.Valid() {
 		return nil, 0, model.Invalid("state", "must be active, draining or disabled")
 	}
 	return s.UpdateNode(ctx, id, NodePatch{State: &state}, 0)
+}
+
+// DrainNode sets an active (or already draining) node to draining: it keeps
+// serving and fetching config, but its addresses leave steering answers
+// with the next config (make-before-break). A disabled node is refused,
+// since draining would put its addresses back into consideration;
+// re-enable it explicitly with UpdateNode. version, if not 0, must match.
+func (s *Service) DrainNode(ctx context.Context, id string, version uint64) (*model.Node, model.Rev, error) {
+	return s.transitionNode(ctx, id, version, model.NodeDraining)
+}
+
+// UndrainNode sets a draining (or already active) node back to active. A
+// disabled node is refused; re-enable it explicitly with UpdateNode.
+// version, if not 0, must match.
+func (s *Service) UndrainNode(ctx context.Context, id string, version uint64) (*model.Node, model.Rev, error) {
+	return s.transitionNode(ctx, id, version, model.NodeActive)
+}
+
+func (s *Service) transitionNode(ctx context.Context, id string, version uint64, to model.NodeState) (*model.Node, model.Rev, error) {
+	return s.writeNode(ctx, id, func(n *model.Node) error {
+		if err := checkVersion(version, n.Version); err != nil {
+			return err
+		}
+		if n.State == model.NodeDisabled {
+			return model.Invalid("state", "node %s is disabled; re-enable it by setting its state explicitly", n.ID)
+		}
+		n.State = to
+		return nil
+	})
+}
+
+// NodeViewOf returns the view of n with what the Hub currently observes.
+func (s *Service) NodeViewOf(n *model.Node) NodeView {
+	edges, down := s.observed()
+	return nodeView(n, edges, down)
 }
 
 // DeleteNode removes node id; its token stops working at once. version, if
@@ -322,22 +362,33 @@ func (f *fleetState) warnings() []string {
 // every active node (NodeID, Region and Weight from the node). Draining
 // nodes are left out (drain is desired state and travels with the
 // snapshot), except that the result is never empty while a non-disabled
-// node has addresses: if leaving the draining nodes out would empty it,
-// they stay in and a warning says so. Disabled nodes are always left out.
-// An address that appears twice is used once: a static entry wins, then
-// the active node with the lowest ID.
+// node has addresses. The floor holds per address family, so that A
+// answers (IPv4-only clients) cannot vanish while AAAA answers remain: if
+// leaving the draining nodes out would leave no address of a family that
+// draining nodes have, their addresses of that family stay in and the
+// returned warning says so. Disabled nodes are always left out. An address
+// that appears twice is used once: a static entry wins, then the active
+// node with the lowest ID.
 func steeringAddrs(static []edgeconfig.EdgeAddr, nodes []*model.Node) ([]edgeconfig.EdgeAddr, string) {
 	seen := make(map[netip.Addr]bool)
+	var have4, have6 bool // the result holds an address of the family
+	note := func(ip netip.Addr) {
+		seen[ip] = true
+		have4 = have4 || ip.Is4()
+		have6 = have6 || ip.Is6()
+	}
 	out := make([]edgeconfig.EdgeAddr, 0, len(static))
 	for _, a := range static {
 		if ip, err := netip.ParseAddr(a.IP); err == nil {
-			seen[ip.Unmap()] = true
+			note(ip.Unmap())
 		}
 		out = append(out, a)
 	}
 	sorted := slices.DeleteFunc(slices.Clone(nodes), func(n *model.Node) bool { return n == nil })
 	slices.SortFunc(sorted, func(a, b *model.Node) int { return strings.Compare(a.ID, b.ID) })
-	collect := func(state model.NodeState) []edgeconfig.EdgeAddr {
+	// collect returns the not yet seen addresses of the nodes in state
+	// whose family passes want.
+	collect := func(state model.NodeState, want func(netip.Addr) bool) []edgeconfig.EdgeAddr {
 		var res []edgeconfig.EdgeAddr
 		for _, n := range sorted {
 			if n.State != state {
@@ -349,21 +400,34 @@ func steeringAddrs(static []edgeconfig.EdgeAddr, nodes []*model.Node) ([]edgecon
 					continue // validated on write; never let one bad record block publishing
 				}
 				ip = ip.Unmap()
-				if seen[ip] {
+				if seen[ip] || !want(ip) {
 					continue
 				}
-				seen[ip] = true
+				note(ip)
 				res = append(res, edgeconfig.EdgeAddr{IP: ip.String(), NodeID: n.ID, Region: n.Region, Weight: max(n.Weight, 1)})
 			}
 		}
 		return res
 	}
-	out = append(out, collect(model.NodeActive)...)
-	draining := collect(model.NodeDraining)
+	out = append(out, collect(model.NodeActive, func(netip.Addr) bool { return true })...)
+	var kept []string
+	if !have4 {
+		if d := collect(model.NodeDraining, netip.Addr.Is4); len(d) > 0 {
+			out = append(out, d...)
+			kept = append(kept, "IPv4")
+		}
+	}
+	if !have6 {
+		if d := collect(model.NodeDraining, netip.Addr.Is6); len(d) > 0 {
+			out = append(out, d...)
+			kept = append(kept, "IPv6")
+		}
+	}
 	warning := ""
-	if len(out) == 0 && len(draining) > 0 {
-		out = draining
-		warning = "every node with addresses is draining; draining nodes stay in steering answers so they never become empty"
+	if len(kept) > 0 {
+		fam := strings.Join(kept, " and ")
+		warning = "no active node or static edge address has " + fam + " addresses; the " + fam +
+			" addresses of draining nodes stay in steering answers so that they never become empty"
 	}
 	slices.SortStableFunc(out, func(a, b edgeconfig.EdgeAddr) int {
 		ia, ea := netip.ParseAddr(a.IP)
