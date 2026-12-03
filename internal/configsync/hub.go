@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -376,5 +377,13 @@ func cloneStatus(st Status) Status {
 		st.Rejected = &r
 	}
 	st.Unhealthy = slices.Clone(st.Unhealthy)
+	st.Labels = maps.Clone(st.Labels)
+	st.Alarms = slices.Clone(st.Alarms)
+	if st.Reverted != nil {
+		r := *st.Reverted
+		st.Reverted = &r
+	}
+	st.Tunnels = slices.Clone(st.Tunnels)
+	st.Summary = slices.Clone(st.Summary)
 	return st
 }

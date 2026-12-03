@@ -11,6 +11,7 @@ package configsync
 
 import (
 	"context"
+	"encoding/json"
 	"time"
 
 	"github.com/Praximations/cloudflare/internal/edgeconfig"
@@ -56,6 +57,10 @@ type Status struct {
 	Reverted *Revert `json:"reverted,omitempty"`
 	// Tunnels lists tunnel IDs with at least one live connector on this edge.
 	Tunnels []string `json:"tunnels,omitempty"`
+	// Summary is the edge's telemetry summary for the last reporting
+	// interval (contract C5: mergeable sketches with sample rates). Opaque
+	// here; bounded to 64 KiB by the edge. Analytics aggregation decodes it.
+	Summary json.RawMessage `json:"summary,omitempty"`
 }
 
 // GateMetrics are request-path health counters since a config was applied.
