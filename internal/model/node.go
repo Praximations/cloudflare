@@ -67,7 +67,8 @@ type Node struct {
 	Cohort   string            `json:"cohort,omitempty"` // "canary" or ""
 	Labels   map[string]string `json:"labels,omitempty"`
 	// Addrs are the public IPs handed out for proxied names while the node
-	// is active: canonical, sorted, unique, at most MaxNodeAddrs. Empty
+	// is active: canonical, sorted, unique, at most MaxNodeAddrs, and never
+	// unspecified, loopback, link-local, multicast or broadcast. Empty
 	// means the node serves no steered traffic (e.g. a tunnel-only node).
 	Addrs  []string  `json:"addrs,omitempty"`
 	State  NodeState `json:"state"`
@@ -265,7 +266,7 @@ func validateAddrs(ve *ValidationError, field string, addrs []string) {
 			continue
 		case ip.Unmap().String() != a:
 			ve.Add(f, "must be canonical (%q)", ip.Unmap().String())
-		case ip.IsUnspecified() || ip.IsMulticast():
+		case !servable(ip):
 			ve.Add(f, "%s cannot be handed out to clients", a)
 		}
 		if seen[a] {
@@ -273,6 +274,19 @@ func validateAddrs(ve *ValidationError, field string, addrs []string) {
 		}
 		seen[a] = true
 	}
+}
+
+// broadcast4 is the IPv4 limited broadcast address.
+var broadcast4 = netip.AddrFrom4([4]byte{255, 255, 255, 255})
+
+// servable reports whether ip may be handed out in DNS answers to clients:
+// not unspecified, loopback, link-local (169.254/16, fe80::/10, which holds
+// cloud metadata endpoints), multicast or broadcast. Private ranges are
+// allowed, for private-network deployments.
+func servable(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	return !ip.IsUnspecified() && !ip.IsLoopback() && !ip.IsLinkLocalUnicast() &&
+		!ip.IsMulticast() && ip != broadcast4
 }
 
 // validatePlacement checks region, provider, cell, cohort and labels.
