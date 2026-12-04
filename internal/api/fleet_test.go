@@ -61,6 +61,7 @@ func newFleetAPI(t *testing.T, mod ...func(*control.Options)) *fleetEnv {
 		Logger:    quietLogger(),
 		Now:       clk.Now,
 		Authorize: func(token, edgeID string) bool { return svc.Authorize(token, edgeID) },
+		Cohort:    func(edgeID string) (string, bool) { return svc.NodeCohort(edgeID) },
 	})
 	o := control.Options{
 		Store: st,
@@ -98,6 +99,23 @@ func newFleetAPI(t *testing.T, mod ...func(*control.Options)) *fleetEnv {
 		st.Close()
 	})
 	return &fleetEnv{apiEnv: &apiEnv{srv: srv, svc: svc, hub: hub, store: st}, clk: clk}
+}
+
+// waitFirstFeed advances the clock until the fleet loop's start grace
+// period (LiveWindow) is over and it has published a feed.
+func (e *fleetEnv) waitFirstFeed(t *testing.T) *configsync.Feed {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if f := e.hub.CurrentFeed(); f != nil {
+			return f
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("no feed was published")
+		}
+		e.clk.Advance(10 * time.Second)
+		time.Sleep(5 * time.Millisecond)
+	}
 }
 
 // joinToken creates a join token through the API and returns its plaintext.
@@ -425,10 +443,7 @@ func TestFleetPerNodeAuth(t *testing.T) {
 	}
 	// The feed endpoint authenticates the same way.
 	feedBody := func(id string) string { return fmt.Sprintf(`{"edge_id":%q,"have":{},"wait_ms":0}`, id) }
-	deadline := time.Now().Add(5 * time.Second)
-	for e.hub.CurrentFeed() == nil && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
+	e.waitFirstFeed(t)
 	e.doAuth(t, "Bearer "+a.Token, "POST", configsync.FeedPath, feedBody(a.NodeID)).want(t, http.StatusOK)
 	e.doAuth(t, "Bearer "+a.Token, "POST", configsync.FeedPath, feedBody(b.NodeID)).want(t, http.StatusUnauthorized)
 	// The admin token is not an edge credential.
@@ -642,22 +657,14 @@ func TestFleetNodesAndDrain(t *testing.T) {
 func TestFleetFeedAPI(t *testing.T) {
 	ctx := context.Background()
 	e := newFleetAPI(t)
-	id := e.enroll(t, "edge-1", "192.0.2.1")
 
-	// The fleet loop publishes a feed; the admin endpoint shows it.
+	// Nothing is published during the start grace period; then the fleet
+	// loop publishes a feed and the admin endpoint shows it.
+	e.do(t, "GET", "/api/v1/fleet/feed", nil).want(t, http.StatusNotFound)
+	e.waitFirstFeed(t)
+	id := e.enroll(t, "edge-1", "192.0.2.1")
 	var f configsync.Feed
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		r := e.do(t, "GET", "/api/v1/fleet/feed", nil)
-		if r.status == http.StatusOK {
-			r.decode(t, &f)
-			break
-		}
-		if r.status != http.StatusNotFound || time.Now().After(deadline) {
-			t.Fatalf("feed: %d %s", r.status, r.body)
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	e.do(t, "GET", "/api/v1/fleet/feed", nil).want(t, http.StatusOK).decode(t, &f)
 	if f.Epoch != e.store.Epoch() || f.Seq == 0 || len(f.Down) != 0 || f.MaxStale != edgeconfig.Duration(5*time.Minute) {
 		t.Fatalf("feed = %+v", f)
 	}
@@ -705,6 +712,52 @@ func TestFleetFeedAPI(t *testing.T) {
 		if down, err = src.NextFeed(fctx, configsync.FeedOf(down)); err != nil {
 			t.Fatalf("NextFeed (recovered): %v", err)
 		}
+	}
+}
+
+// Disabling a node is itself a store write whose publish wakes the node's
+// held poll; the revoked edge must get 401, not that config.
+func TestFleetRevokedDuringHeldPoll(t *testing.T) {
+	e := newFleetAPI(t)
+	id := e.enroll(t, "edge-1", "192.0.2.1")
+	// Wait for the revision that includes the enrollment itself; an older one
+	// would make the poll below return at once instead of being held.
+	cfg := e.waitConfig(t, uint64(e.store.Rev()))
+	type result struct {
+		status int
+		err    error
+	}
+	done := make(chan result, 1)
+	go func() {
+		body := fmt.Sprintf(`{"edge_id":%q,"have":{"epoch":%q,"rev":%d},"wait_ms":10000}`, id.NodeID, cfg.Epoch, cfg.Rev)
+		req, err := http.NewRequest("POST", e.srv.URL+configsync.PollPath, strings.NewReader(body))
+		if err != nil {
+			done <- result{err: err}
+			return
+		}
+		req.Header.Set("Authorization", "Bearer "+id.Token)
+		resp, err := e.srv.Client().Do(req)
+		if err != nil {
+			done <- result{err: err}
+			return
+		}
+		resp.Body.Close()
+		done <- result{status: resp.StatusCode}
+	}()
+	time.Sleep(50 * time.Millisecond) // the poll is held: nothing newer yet
+	select {
+	case r := <-done:
+		t.Fatalf("poll returned early: %+v", r)
+	default:
+	}
+	e.do(t, "PATCH", "/api/v1/nodes/"+id.NodeID, `{"state":"disabled"}`).write(t, http.StatusOK)
+	select {
+	case r := <-done:
+		if r.err != nil || r.status != http.StatusUnauthorized {
+			t.Fatalf("held poll of the disabled node = %+v, want 401", r)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the held poll was not answered after the node was disabled")
 	}
 }
 

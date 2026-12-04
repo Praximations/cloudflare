@@ -8,8 +8,11 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"regexp"
 	"strings"
 	"time"
+
+	"github.com/Praximations/cloudflare/internal/model"
 )
 
 // ExecProvider adapts any infrastructure provider through an external
@@ -33,8 +36,15 @@ import (
 // "created":"RFC 3339"}; "provider" is overwritten with the provider's
 // name. Output beyond MaxExecOutput, unknown states and more than
 // MaxInstances instances are errors. The bootstrap payload travels only on
-// stdin (never on the command line) and is redacted from error messages;
-// the command must not echo it.
+// stdin (never on the command line) and is redacted from error messages,
+// as is anything shaped like a join token; the command should still not
+// echo it.
+//
+// The command runs in its own process group (on unix), and a timeout kills
+// the whole group, so a wrapper script's children cannot finish an
+// operation after it was reported as timed out. A timeout still does not
+// prove that the provider did nothing: check with list before retrying a
+// create.
 type ExecProvider struct {
 	// ProviderName is returned by Name. Required.
 	ProviderName string
@@ -52,7 +62,11 @@ const MaxExecOutput = 1 << 20
 
 const (
 	defaultExecTimeout = 2 * time.Minute
-	maxExecStderr      = 1 << 10
+	// maxExecStderr bounds the stderr excerpt in error messages. More is
+	// captured (execStderrCapture) so that secrets can be redacted before
+	// the excerpt is cut.
+	maxExecStderr     = 1 << 10
+	execStderrCapture = 64 << 10
 	// execWaitDelay bounds how long Wait waits for the output pipes after
 	// the process was killed (a child may still hold them open).
 	execWaitDelay = time.Second
@@ -145,11 +159,12 @@ func (p *ExecProvider) run(ctx context.Context, op string, in any, secret string
 		cmd.Env = append(os.Environ(), p.Env...)
 	}
 	stdout := &capWriter{max: MaxExecOutput}
-	stderr := &capWriter{max: maxExecStderr}
+	stderr := &capWriter{max: execStderrCapture}
 	cmd.Stdin = bytes.NewReader(stdin)
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 	cmd.WaitDelay = execWaitDelay
+	killGroupOnCancel(cmd)
 
 	err = cmd.Run()
 	switch {
@@ -159,7 +174,7 @@ func (p *ExecProvider) run(ctx context.Context, op string, in any, secret string
 		}
 		return nil, fmt.Errorf("fleet: %s %s: %w", p.ProviderName, op, ctx.Err())
 	case err != nil:
-		msg := redact(strings.TrimSpace(stderr.buf.String()), secret)
+		msg := redactStderr(stderr.buf.Bytes(), stderr.overflow, secret)
 		return nil, fmt.Errorf("fleet: %s %s: %v: %s", p.ProviderName, op, err, msg)
 	case stdout.overflow:
 		return nil, fmt.Errorf("fleet: %s %s: output exceeds %d bytes", p.ProviderName, op, MaxExecOutput)
@@ -187,15 +202,37 @@ func (w *capWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// redact removes secret from msg, both verbatim and in its JSON-escaped
-// form (as a command echoing its stdin would print it).
-func redact(msg, secret string) string {
-	if secret == "" {
-		return msg
+const redactedMark = "[redacted]"
+
+// joinTokenPattern matches plaintext join tokens ("jt_<id>.<secret>").
+var joinTokenPattern = regexp.MustCompile(regexp.QuoteMeta(model.PrefixJoinToken+"_") + `[0-9A-Za-z]+\.[0-9A-Za-z_-]+`)
+
+// redactStderr returns the error excerpt of captured stderr: secret
+// redacted (verbatim and in its JSON-escaped form, as a command echoing
+// its stdin prints it), join tokens redacted, then cut to maxExecStderr
+// bytes. Redaction comes first, so a secret longer than the excerpt is
+// still found. overflow reports that the capture was cut; as that may
+// have cut a copy of the secret, the tail where one could start is dropped.
+func redactStderr(b []byte, overflow bool, secret string) string {
+	msg := strings.TrimSpace(string(b))
+	var forms []string
+	if secret != "" {
+		forms = append(forms, secret)
+		if j, err := json.Marshal(secret); err == nil && len(j) > 2 && string(j[1:len(j)-1]) != secret {
+			forms = append(forms, string(j[1:len(j)-1]))
+		}
 	}
-	msg = strings.ReplaceAll(msg, secret, "[redacted]")
-	if b, err := json.Marshal(secret); err == nil && len(b) > 2 {
-		msg = strings.ReplaceAll(msg, string(b[1:len(b)-1]), "[redacted]")
+	longest := 0
+	for _, f := range forms {
+		msg = strings.ReplaceAll(msg, f, redactedMark)
+		longest = max(longest, len(f))
+	}
+	if overflow && longest > 1 {
+		msg = strings.ToValidUTF8(msg[:max(0, len(msg)-(longest-1))], "") + redactedMark
+	}
+	msg = strings.TrimSpace(joinTokenPattern.ReplaceAllString(msg, redactedMark))
+	if len(msg) > maxExecStderr {
+		msg = strings.ToValidUTF8(msg[:maxExecStderr], "")
 	}
 	return msg
 }

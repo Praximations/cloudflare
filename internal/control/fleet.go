@@ -32,6 +32,7 @@ import (
 //	var svc *control.Service
 //	hub := configsync.NewHub(configsync.HubOptions{
 //		Authorize: func(token, edgeID string) bool { return svc.Authorize(token, edgeID) },
+//		Cohort:    func(edgeID string) (string, bool) { return svc.NodeCohort(edgeID) },
 //	})
 //	var err error
 //	svc, err = control.New(control.Options{Store: st, Hub: hub, ...}) // "=", not ":=", or the hook sees nil forever
@@ -41,7 +42,9 @@ import (
 // mount api.New(api.Options{Service: svc, Hub: hub, ...}): it serves the
 // Hub's poll and feed endpoints and the enrollment endpoints. Without
 // Authorize the Hub keeps its shared-token mode (HubOptions.EdgeToken), for
-// dev and simple deployments.
+// dev and simple deployments. The Cohort hook makes the registry, not the
+// edge's own report, decide each node's rollout cohort (Hub.Edges, which
+// the rollout reads); without it edges report their cohort themselves.
 
 // Errors of the fleet operations, besides the common ones.
 var (
@@ -104,7 +107,9 @@ type fleetState struct {
 	rotateLimit *rateLimiter
 
 	// writeMu serialises node writes with their auth-index updates, so the
-	// index sees node changes in commit order.
+	// index sees node changes in commit order, and with full loads of the
+	// index (refreshAuth), so that no write falls between a load's read and
+	// its install.
 	writeMu sync.Mutex
 
 	authMu     sync.RWMutex
@@ -112,20 +117,31 @@ type fleetState struct {
 	authRev    model.Rev
 	auth       map[string]authEntry // node ID -> credential
 
+	loadMu  sync.Mutex
+	loading *authLoad // the in-flight first load of the index, if any
+
 	mu           sync.Mutex
-	started      time.Time       // fleet loop start (feed grace period)
-	down         map[string]bool // current feed's down set
-	adds         []time.Time     // additions to down within downAddWindow
-	seq          uint64          // last published feed Seq
-	lastFeed     time.Time       // when the last feed was published
-	steerWarning string          // ConfigStatus warning from the last steering computation
+	started      time.Time            // fleet loop start (feed grace period)
+	down         map[string]bool      // current feed's down set
+	gone         map[string]model.Rev // down nodes deleted or without addrs -> store rev first seen so
+	adds         []time.Time          // additions of steered nodes to down within downAddWindow
+	seq          uint64               // last published feed Seq
+	lastFeed     time.Time            // when the last feed was published
+	steerWarning string               // ConfigStatus warning from the last steering computation
 }
 
-// authEntry is what Authorize needs to know about one node.
+// authEntry is what Authorize and NodeCohort need to know about one node.
 type authEntry struct {
 	sum     [sha256.Size]byte
 	expires time.Time
 	ok      bool // has a token and is not disabled
+	cohort  string
+}
+
+// authLoad is a load of the auth index that concurrent callers share.
+type authLoad struct {
+	done chan struct{} // closed when err is set
+	err  error
 }
 
 func newFleetState(o Options) (*fleetState, error) {
@@ -147,6 +163,7 @@ func newFleetState(o Options) (*fleetState, error) {
 		rotateLimit:   newRateLimiter(attemptsPerMinute, maxRateTable),
 		auth:          make(map[string]authEntry),
 		down:          make(map[string]bool),
+		gone:          make(map[string]model.Rev),
 	}
 	if f.tokenTTL == 0 {
 		f.tokenTTL = defaultNodeTokenTTL
@@ -171,7 +188,7 @@ func (s *Service) Authorize(token, edgeID string) bool {
 	f := s.fleet
 	if !f.authReady() {
 		ctx, cancel := context.WithTimeout(context.Background(), authLoadTimeout)
-		err := s.refreshAuth(ctx)
+		err := s.loadAuth(ctx)
 		cancel()
 		if err != nil {
 			s.log.Error("node auth index unavailable; refusing edge", "err", err)
@@ -186,14 +203,70 @@ func (s *Service) Authorize(token, edgeID string) bool {
 	return found && match && e.ok && s.now().Before(e.expires)
 }
 
+// NodeCohort returns the registry's rollout cohort of node edgeID, for
+// configsync.HubOptions.Cohort (see the wiring note above). ok is false
+// for an edge that is not a node, which keeps the cohort it reports. While
+// the node index is not loaded every edge gets the default cohort, so none
+// can put itself in the canary cohort. Safe on a nil Service.
+func (s *Service) NodeCohort(edgeID string) (cohort string, ok bool) {
+	if s == nil {
+		return "", true
+	}
+	f := s.fleet
+	f.authMu.RLock()
+	defer f.authMu.RUnlock()
+	if !f.authLoaded {
+		return "", true
+	}
+	e, found := f.auth[edgeID]
+	return e.cohort, found
+}
+
 func (f *fleetState) authReady() bool {
 	f.authMu.RLock()
 	defer f.authMu.RUnlock()
 	return f.authLoaded
 }
 
-// refreshAuth rebuilds the auth index from the store.
+// loadAuth loads the auth index unless it is loaded. Concurrent callers
+// share one load, so edges reconnecting to a restarted control plane do
+// not each list the registry; a caller whose ctx ends stops waiting. The
+// caller must not hold writeMu.
+func (s *Service) loadAuth(ctx context.Context) error {
+	f := s.fleet
+	f.loadMu.Lock()
+	if f.authReady() {
+		f.loadMu.Unlock()
+		return nil
+	}
+	if l := f.loading; l != nil {
+		f.loadMu.Unlock()
+		select {
+		case <-l.done:
+			return l.err
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	l := &authLoad{done: make(chan struct{})}
+	f.loading = l
+	f.loadMu.Unlock()
+
+	l.err = s.refreshAuth(ctx)
+	f.loadMu.Lock()
+	f.loading = nil
+	f.loadMu.Unlock()
+	close(l.done)
+	return l.err
+}
+
+// refreshAuth rebuilds the auth index from the store. It holds writeMu, so
+// no node write commits between its read and its install. The caller must
+// not hold writeMu.
 func (s *Service) refreshAuth(ctx context.Context) error {
+	f := s.fleet
+	f.writeMu.Lock()
+	defer f.writeMu.Unlock()
 	var (
 		nodes []*model.Node
 		rev   model.Rev
@@ -207,13 +280,17 @@ func (s *Service) refreshAuth(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	s.fleet.installAuth(rev, nodes)
+	f.installAuth(rev, nodes, true)
 	return nil
 }
 
 // installAuth replaces the auth index with nodes as of rev, unless the
-// index already reflects a later revision.
-func (f *fleetState) installAuth(rev model.Rev, nodes []*model.Node) {
+// index already reflects a later revision. Only a caller holding writeMu
+// (serialized) may load an index that is not loaded yet: a snapshot read
+// without it may predate a node write whose patch was skipped because the
+// index was not loaded. Once loaded, patches carry revisions, so any
+// snapshot is safe.
+func (f *fleetState) installAuth(rev model.Rev, nodes []*model.Node, serialized bool) {
 	idx := make(map[string]authEntry, len(nodes))
 	for _, n := range nodes {
 		if n != nil {
@@ -222,7 +299,7 @@ func (f *fleetState) installAuth(rev model.Rev, nodes []*model.Node) {
 	}
 	f.authMu.Lock()
 	defer f.authMu.Unlock()
-	if f.authLoaded && rev < f.authRev {
+	if f.authLoaded && rev < f.authRev || !f.authLoaded && !serialized {
 		return
 	}
 	f.auth, f.authRev, f.authLoaded = idx, rev, true
@@ -247,7 +324,7 @@ func (f *fleetState) patchAuth(rev model.Rev, id string, n *model.Node) {
 }
 
 func authEntryOf(n *model.Node) authEntry {
-	e := authEntry{expires: n.TokenExpiresAt}
+	e := authEntry{expires: n.TokenExpiresAt, cohort: n.Cohort}
 	b, err := hex.DecodeString(n.TokenSHA256)
 	if err == nil && len(b) == sha256.Size {
 		copy(e.sum[:], b)

@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -245,7 +246,16 @@ func TestHTTPSourceNextFeedResponses(t *testing.T) {
 }
 
 func TestHTTPSourceNextFeedPacingAndCancel(t *testing.T) {
-	h, srv := startHub(t, HubOptions{MaxWait: time.Millisecond}, nil)
+	var polls atomic.Int32
+	count := func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			polls.Add(1)
+			next.ServeHTTP(w, r)
+		})
+	}
+	// The server answers 204 almost at once, so only the client's pacing
+	// keeps it from spinning.
+	h, srv := startHub(t, HubOptions{MaxWait: time.Millisecond}, count)
 	h.PublishFeed(testFeed("e1", 1))
 	src := newTestSource(t, srv, "", 100*time.Millisecond)
 	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
@@ -257,6 +267,9 @@ func TestHTTPSourceNextFeedPacingAndCancel(t *testing.T) {
 	}
 	if d := time.Since(start); d > 5*time.Second {
 		t.Fatalf("NextFeed overran its deadline: %v", d)
+	}
+	if n := polls.Load(); n < 1 || n > 5 {
+		t.Fatalf("%d feed polls in 250ms with 100ms spacing", n)
 	}
 }
 
@@ -379,7 +392,56 @@ func TestHubAuthorizeHTTPSource(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if len(calls) != 1 || calls[0] != "node-token|edge-1" {
+	// Once when the request arrives and once before the config is written.
+	if len(calls) != 2 || calls[0] != "node-token|edge-1" || calls[1] != calls[0] {
 		t.Fatalf("Authorize calls = %v", calls)
+	}
+}
+
+// An edge revoked while its long poll is held (disabling a node is itself
+// a store write, whose publish wakes the poll) must not receive what the
+// wake-up would deliver.
+func TestHubReauthorizesAfterWait(t *testing.T) {
+	tests := []struct {
+		name string
+		path string
+		have string
+		next func(h *Hub)
+	}{
+		{"poll", PollPath, `{"epoch":"e1","rev":1}`, func(h *Hub) { h.Publish(testConfig("e1", 2, "b")) }},
+		{"feed", FeedPath, `{"epoch":"e1","seq":1}`, func(h *Hub) { h.PublishFeed(testFeed("e1", 2, "nd_x")) }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var allowed atomic.Bool
+			allowed.Store(true)
+			authz := func(token, edgeID string) bool { return allowed.Load() && token == "tok-a" && edgeID == "nd_a" }
+			h, srv := startHub(t, HubOptions{Authorize: authz}, nil)
+			h.Publish(testConfig("e1", 1, "a"))
+			h.PublishFeed(testFeed("e1", 1))
+			ch := async(func() (*http.Response, error) {
+				body := `{"edge_id":"nd_a","have":` + tt.have + `,"wait_ms":10000}`
+				req, err := http.NewRequest(http.MethodPost, srv.URL+tt.path, strings.NewReader(body))
+				if err != nil {
+					return nil, err
+				}
+				req.Header.Set("Authorization", "Bearer tok-a")
+				resp, err := srv.Client().Do(req)
+				if err == nil {
+					drainClose(resp.Body)
+				}
+				return resp, err
+			})
+			assertPending(t, ch) // held: nothing newer yet
+			allowed.Store(false) // the node is revoked...
+			tt.next(h)           // ...and the write's publish wakes the poll
+			r := await(t, ch, 5*time.Second)
+			if r.err != nil {
+				t.Fatal(r.err)
+			}
+			if r.v.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("status = %d, want 401 for an edge revoked during the wait", r.v.StatusCode)
+			}
+		})
 	}
 }

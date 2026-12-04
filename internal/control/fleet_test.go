@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"net/netip"
 	"reflect"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -528,6 +530,167 @@ func TestAuthorizeIndexLoadsFromStore(t *testing.T) {
 	}
 }
 
+// pausingStore pauses the first View after it is armed, once the
+// snapshot has been read, until resume is closed; it counts Views.
+type pausingStore struct {
+	store.Store
+	views  atomic.Int32
+	armed  atomic.Bool
+	paused chan struct{}
+	resume chan struct{}
+}
+
+func newPausingStore(st store.Store) *pausingStore {
+	return &pausingStore{Store: st, paused: make(chan struct{}), resume: make(chan struct{})}
+}
+
+func (p *pausingStore) View(ctx context.Context, fn func(store.Tx) error) error {
+	err := p.Store.View(ctx, fn)
+	p.views.Add(1)
+	if p.armed.CompareAndSwap(true, false) {
+		close(p.paused)
+		<-p.resume
+	}
+	return err
+}
+
+// A node write that commits while the lazy first load of the auth index
+// is reading the store must not be lost when the load installs its older
+// snapshot: a disabled node's token would stay valid.
+func TestAuthLazyLoadSerializedWithWrites(t *testing.T) {
+	ctx := context.Background()
+	clk := newFakeClock()
+	e := newFleetEnv(t, clk)
+	id := e.enroll(t, "edge-1", "192.0.2.1")
+
+	ps := newPausingStore(e.store)
+	svc2, err := New(Options{Store: ps, Hub: e.hub, Platform: testPlatform(), Logger: quietLogger(), Now: clk.Now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ps.armed.Store(true)
+	loaded := make(chan bool, 1)
+	go func() { loaded <- svc2.Authorize(id.Token, id.NodeID) }() // lazy load; pauses after reading
+	<-ps.paused
+	disabled := make(chan error, 1)
+	go func() {
+		_, _, err := svc2.SetNodeState(ctx, id.NodeID, model.NodeDisabled)
+		disabled <- err
+	}()
+	select { // unfixed, the write commits (and skips the unloaded index) now
+	case err := <-disabled:
+		disabled <- err
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(ps.resume)
+	if !<-loaded {
+		t.Fatal("the node was refused before it was disabled")
+	}
+	if err := <-disabled; err != nil {
+		t.Fatal(err)
+	}
+	if svc2.Authorize(id.Token, id.NodeID) {
+		t.Fatal("a disabled node's token is still accepted: the lazy load lost the write")
+	}
+}
+
+// Edges reconnecting to a restarted control plane share one load of the
+// auth index instead of each listing the whole registry.
+func TestAuthLazyLoadSingleflight(t *testing.T) {
+	clk := newFakeClock()
+	e := newFleetEnv(t, clk)
+	id := e.enroll(t, "edge-1", "192.0.2.1")
+
+	ps := newPausingStore(e.store)
+	svc2, err := New(Options{Store: ps, Hub: e.hub, Platform: testPlatform(), Logger: quietLogger(), Now: clk.Now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ps.views.Store(0)
+	ps.armed.Store(true)
+	const n = 20
+	results := make(chan bool, n)
+	for range n {
+		go func() { results <- svc2.Authorize(id.Token, id.NodeID) }()
+	}
+	<-ps.paused
+	time.Sleep(50 * time.Millisecond) // let the others pile up
+	close(ps.resume)
+	for range n {
+		if !<-results {
+			t.Fatal("a concurrent Authorize refused a valid token")
+		}
+	}
+	if v := ps.views.Load(); v != 1 {
+		t.Fatalf("%d concurrent Authorize calls read the registry %d times, want once", n, v)
+	}
+}
+
+// Wired as documented (HubOptions.Cohort = svc.NodeCohort), the registry,
+// not the edge, decides a node's rollout cohort: a node cannot put itself
+// in the canary cohort, and PATCH cohort takes effect at once.
+func TestNodeCohort(t *testing.T) {
+	ctx := context.Background()
+	clk := newFakeClock()
+	st := store.NewMemory()
+	t.Cleanup(func() { st.Close() })
+	var svc *Service
+	hub := configsync.NewHub(configsync.HubOptions{
+		Logger: quietLogger(), Now: clk.Now,
+		Cohort: func(id string) (string, bool) { return svc.NodeCohort(id) },
+	})
+	var err error
+	svc, err = New(Options{Store: st, Hub: hub, Platform: testPlatform(), Logger: quietLogger(), Now: clk.Now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := &testEnv{svc: svc, store: st, hub: hub}
+
+	if c, ok := svc.NodeCohort("nd_any"); c != "" || !ok {
+		t.Fatalf("before the index is loaded: NodeCohort = %q, %v; want the default cohort", c, ok)
+	}
+	plain, _ := e.joinToken(t, 1, model.NodeDefaults{Cohort: model.CohortCanary})
+	canary, err := svc.Enroll(ctx, configsync.EnrollRequest{JoinToken: plain, Name: "canary", Addrs: []string{"192.0.2.1"}}, "192.0.2.200")
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := e.enroll(t, "other", "192.0.2.2")
+	if err := svc.refreshAuth(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, st := range []configsync.Status{
+		{EdgeID: canary.NodeID},
+		{EdgeID: other.NodeID, Cohort: model.CohortCanary},  // claims canary
+		{EdgeID: "edge-static", Cohort: model.CohortCanary}, // not a node: its report stands
+	} {
+		if err := hub.Report(ctx, st); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cohorts := func() map[string]string {
+		out := map[string]string{}
+		for _, e := range hub.Edges() {
+			out[e.EdgeID] = e.Cohort
+		}
+		return out
+	}
+	want := map[string]string{canary.NodeID: "canary", other.NodeID: "", "edge-static": "canary"}
+	if got := cohorts(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("cohorts = %v, want %v", got, want)
+	}
+	co := model.CohortCanary
+	if _, _, err := svc.UpdateNode(ctx, other.NodeID, NodePatch{Cohort: &co}, 0); err != nil {
+		t.Fatal(err)
+	}
+	if got := cohorts()[other.NodeID]; got != "canary" {
+		t.Fatalf("after PATCH cohort: %q", got)
+	}
+	var nilSvc *Service
+	if c, ok := nilSvc.NodeCohort(other.NodeID); c != "" || !ok {
+		t.Fatalf("nil Service: NodeCohort = %q, %v", c, ok)
+	}
+}
+
 func TestAuthIndexOrdering(t *testing.T) {
 	f, err := newFleetState(Options{})
 	if err != nil {
@@ -541,13 +704,17 @@ func TestAuthIndexOrdering(t *testing.T) {
 	if f.authLoaded || len(f.auth) != 0 {
 		t.Fatal("a patch before the first load must be ignored")
 	}
-	f.installAuth(10, []*model.Node{n("nd_a", sumA)})
+	f.installAuth(10, []*model.Node{n("nd_a", sumA)}, false) // the publisher's snapshot: never the first load
+	if f.authLoaded {
+		t.Fatal("an unserialized snapshot loaded the index")
+	}
+	f.installAuth(10, []*model.Node{n("nd_a", sumA)}, true)
 	f.patchAuth(9, "nd_a", nil) // covered by the load at 10
 	if _, ok := f.auth["nd_a"]; !ok {
 		t.Fatal("an older patch undid a newer load")
 	}
 	f.patchAuth(11, "nd_b", n("nd_b", sumA))
-	f.installAuth(10, nil) // older than the index: ignored
+	f.installAuth(10, nil, false) // older than the index: ignored
 	if _, ok := f.auth["nd_b"]; !ok || f.authRev != 11 {
 		t.Fatal("an older full load replaced a newer index")
 	}
@@ -732,12 +899,39 @@ type feedEnv struct {
 	clk *fakeClock
 }
 
+// newFeedEnv returns a feed env whose loop has started and whose start
+// grace period is over.
 func newFeedEnv(t *testing.T) *feedEnv {
 	t.Helper()
 	clk := newFakeClock()
 	e := newFleetEnv(t, clk)
 	e.svc.startFleet()
+	clk.Advance(e.hub.LiveWindow())
 	return &feedEnv{testEnv: e, clk: clk}
+}
+
+// putNodes stores nodes directly (no enrollment, so no enrollment grace).
+func (e *feedEnv) putNodes(t *testing.T, nodes ...*model.Node) {
+	t.Helper()
+	if _, err := e.store.Update(context.Background(), func(tx store.Tx) error {
+		for _, n := range nodes {
+			if err := store.Create(tx, model.KindNode, n); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// applied reports that edge id runs the latest committed revision.
+func (e *feedEnv) applied(t *testing.T, id string) {
+	t.Helper()
+	st := configsync.Status{EdgeID: id, Applied: configsync.Version{Epoch: e.store.Epoch(), Rev: uint64(e.store.Rev())}}
+	if err := e.hub.Report(context.Background(), st); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // tick runs one fleet iteration and returns the current feed.
@@ -806,22 +1000,33 @@ func TestFeedDownAfterLiveWindow(t *testing.T) {
 }
 
 func TestFeedGracePeriods(t *testing.T) {
-	e := newFeedEnv(t)
+	ctx := context.Background()
+	clk := newFakeClock()
+	e := &feedEnv{testEnv: newFleetEnv(t, clk), clk: clk}
+	e.svc.startFleet()
 	silent := e.enroll(t, "silent", "192.0.2.1") // never polls
 
+	// Nothing at all is published during the start grace period.
 	e.clk.Advance(89 * time.Second)
-	if f := e.tick(t); len(f.Down) != 0 {
-		t.Fatalf("node marked down during the start grace period: %v", f.Down)
+	e.svc.fleetTick(ctx)
+	if f := e.hub.CurrentFeed(); f != nil {
+		t.Fatalf("feed published during the start grace period: %+v", f)
+	}
+	e.clk.Advance(time.Second)
+	if f := e.tick(t); !reflect.DeepEqual(f.Down, []string{silent.NodeID}) {
+		t.Fatalf("down = %v, want the silent node after the grace period", f.Down)
 	}
 	// Restarting the loop restarts the grace period.
 	e.svc.startFleet()
 	e.clk.Advance(80 * time.Second)
-	if f := e.tick(t); len(f.Down) != 0 {
-		t.Fatalf("node marked down during the restart grace period: %v", f.Down)
+	before := e.hub.CurrentFeed()
+	e.svc.fleetTick(ctx)
+	if f := e.hub.CurrentFeed(); f.Seq != before.Seq {
+		t.Fatalf("feed republished during the restart grace period: %+v", f)
 	}
 	e.clk.Advance(20 * time.Second)
-	if f := e.tick(t); !reflect.DeepEqual(f.Down, []string{silent.NodeID}) {
-		t.Fatalf("down = %v, want the silent node after the grace period", f.Down)
+	if f := e.tick(t); !reflect.DeepEqual(f.Down, []string{silent.NodeID}) || f.Seq <= before.Seq {
+		t.Fatalf("feed = %+v, want the silent node with a newer seq after the grace period", f)
 	}
 
 	// A node enrolled later gets its own grace period.
@@ -848,29 +1053,142 @@ func sortedIDs(ids ...string) []string {
 	return out
 }
 
-func TestFeedOnlyActiveNodesWithAddrs(t *testing.T) {
+// A restarted control plane has not heard from the edges yet, so during
+// its start grace period it publishes nothing: edges keep their last feed
+// and its down list, instead of taking a newer one that forgot dead nodes.
+func TestFeedRestartKeepsDownList(t *testing.T) {
 	ctx := context.Background()
 	e := newFeedEnv(t)
-	active := e.enroll(t, "active", "192.0.2.1")
-	draining := e.enroll(t, "draining", "192.0.2.2")
+	live := e.enroll(t, "live", "192.0.2.1")
+	dead1 := e.enroll(t, "dead-1", "192.0.2.2")
+	dead2 := e.enroll(t, "dead-2", "192.0.2.3")
+	e.clk.Advance(2 * time.Minute)
+	e.report(t, live.NodeID)
+	before := e.tick(t)
+	wantDown := sortedIDs(dead1.NodeID, dead2.NodeID)
+	if !reflect.DeepEqual(before.Down, wantDown) {
+		t.Fatalf("down = %v, want %v", before.Down, wantDown)
+	}
+
+	// The loop restarts in-process: the Hub keeps serving the last feed.
+	e.svc.startFleet()
+	e.clk.Advance(30 * time.Second)
+	e.report(t, live.NodeID)
+	e.svc.fleetTick(ctx)
+	if f := e.hub.CurrentFeed(); f.Seq != before.Seq || !reflect.DeepEqual(f.Down, wantDown) {
+		t.Fatalf("feed during the restart grace period = %+v, want %+v unchanged", f, before)
+	}
+
+	// A new control plane (Hub and Service) on the same store.
+	hub2 := configsync.NewHub(configsync.HubOptions{Logger: quietLogger(), Now: e.clk.Now})
+	svc2, err := New(Options{Store: e.store, Hub: hub2, Platform: testPlatform(), Logger: quietLogger(), Now: e.clk.Now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc2.startFleet()
+	for range 3 {
+		e.clk.Advance(29 * time.Second)
+		if err := hub2.Report(ctx, configsync.Status{EdgeID: live.NodeID}); err != nil {
+			t.Fatal(err)
+		}
+		svc2.fleetTick(ctx)
+		if f := hub2.CurrentFeed(); f != nil {
+			t.Fatalf("new control plane published %+v during its start grace period", f)
+		}
+	}
+	e.clk.Advance(5 * time.Second)
+	svc2.fleetTick(ctx)
+	if f := hub2.CurrentFeed(); f == nil || f.Seq <= before.Seq || !reflect.DeepEqual(f.Down, wantDown) {
+		t.Fatalf("first feed after the grace period = %+v, want %v with seq > %d", f, wantDown, before.Seq)
+	}
+}
+
+// Down masks addresses, so it lists every node with addresses whose edge
+// is not live, whatever its state. Otherwise an edge still on an older
+// revision would hand out a dead node again as soon as it is drained,
+// disabled or deleted, until the staged rollout of the config without it
+// reaches that edge (or forever, if the rollout halts).
+func TestFeedKeepsDeadNodesWhateverTheirState(t *testing.T) {
+	ctx := context.Background()
+	e := newFeedEnv(t)
+	watcher := e.enroll(t, "watcher", "192.0.2.9")
+	dead := e.enroll(t, "dead", "192.0.2.1")
+	drained := e.enroll(t, "drained", "192.0.2.2")
 	disabled := e.enroll(t, "disabled", "192.0.2.3")
 	e.enroll(t, "noaddr")
-	if _, _, err := e.svc.SetNodeState(ctx, draining.NodeID, model.NodeDraining); err != nil {
+	if _, _, err := e.svc.SetNodeState(ctx, drained.NodeID, model.NodeDraining); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := e.svc.SetNodeState(ctx, disabled.NodeID, model.NodeDisabled); err != nil {
 		t.Fatal(err)
 	}
 	e.clk.Advance(2 * time.Minute)
-	if f := e.tick(t); !reflect.DeepEqual(f.Down, []string{active.NodeID}) {
-		t.Fatalf("down = %v, want only the active node", f.Down)
+	e.applied(t, watcher.NodeID)
+	all := sortedIDs(dead.NodeID, drained.NodeID, disabled.NodeID)
+	if f := e.tick(t); !reflect.DeepEqual(f.Down, all) {
+		t.Fatalf("down = %v, want %v", f.Down, all)
 	}
-	// Deleting a node drops it from the feed at once.
-	if _, err := e.svc.DeleteNode(ctx, active.NodeID, 0); err != nil {
+
+	// The operator drains, then disables the dead node: it stays masked.
+	for _, st := range []model.NodeState{model.NodeDraining, model.NodeDisabled} {
+		if _, _, err := e.svc.SetNodeState(ctx, dead.NodeID, st); err != nil {
+			t.Fatal(err)
+		}
+		if f := e.tick(t); !reflect.DeepEqual(f.Down, all) {
+			t.Fatalf("after setting it %s: down = %v, want %v", st, f.Down, all)
+		}
+	}
+
+	// Deleted, or its addresses removed: masked until every live edge runs
+	// a revision without it.
+	if _, err := e.svc.DeleteNode(ctx, dead.NodeID, 0); err != nil {
 		t.Fatal(err)
 	}
-	if f := e.tick(t); len(f.Down) != 0 {
-		t.Fatalf("down = %v after delete", f.Down)
+	none := []string{}
+	if _, _, err := e.svc.UpdateNode(ctx, drained.NodeID, NodePatch{Addrs: &none}, 0); err != nil {
+		t.Fatal(err)
+	}
+	if f := e.tick(t); !reflect.DeepEqual(f.Down, all) {
+		t.Fatalf("right after delete: down = %v, want %v", f.Down, all)
+	}
+	e.applied(t, watcher.NodeID)
+	if f := e.tick(t); !reflect.DeepEqual(f.Down, []string{disabled.NodeID}) {
+		t.Fatalf("once the live edges applied the change: down = %v, want only %s", f.Down, disabled.NodeID)
+	}
+}
+
+// The add budget is a share of the nodes whose addresses are in steering
+// answers (active nodes, and draining ones kept by the floor). A big drain
+// must not let one tick withdraw every active node.
+func TestFeedAddBudgetCountsSteeredNodes(t *testing.T) {
+	e := newFeedEnv(t)
+	mk := func(id string, st model.NodeState, addr string) *model.Node {
+		return &model.Node{Meta: model.Meta{ID: id}, Name: strings.ReplaceAll(id, "_", "-"), State: st, Weight: 1, Addrs: []string{addr}}
+	}
+	var nodes []*model.Node
+	for i := range 10 {
+		nodes = append(nodes, mk(fmt.Sprintf("nd_a%02d", i), model.NodeActive, fmt.Sprintf("198.51.100.%d", i+1)))
+	}
+	for i := range 20 {
+		nodes = append(nodes, mk(fmt.Sprintf("nd_d%02d", i), model.NodeDraining, fmt.Sprintf("203.0.113.%d", i+1)))
+	}
+	// No active node or static address has IPv6: the floor keeps these.
+	nodes = append(nodes, mk("nd_f0", model.NodeDraining, "2001:db8::1"), mk("nd_f1", model.NodeDraining, "2001:db8::2"))
+	e.putNodes(t, nodes...)
+
+	// 12 steered nodes: ceil(34% of 12) = 5 additions; the 20 draining
+	// IPv4 nodes are not in answers, so masking them withdraws nothing.
+	f := e.tick(t)
+	var steered, drainingV4 int
+	for _, id := range f.Down {
+		if strings.HasPrefix(id, "nd_d") {
+			drainingV4++
+		} else {
+			steered++
+		}
+	}
+	if steered != 5 || drainingV4 != 20 {
+		t.Fatalf("down = %v: %d steered nodes (want 5) and %d unsteered (want 20)", f.Down, steered, drainingV4)
 	}
 }
 
@@ -907,28 +1225,52 @@ func TestFeedAddRateLimit(t *testing.T) {
 	fs, _ := newFleetState(Options{})
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	one := []*model.Node{{Meta: model.Meta{ID: "nd_1"}, State: model.NodeActive, Addrs: []string{"192.0.2.1"}}}
-	if f, _ := fs.nextFeed(now, "e", one, nil, time.Minute); !reflect.DeepEqual(f.Down, []string{"nd_1"}) {
+	in := feedInput{now: now, epoch: "e", nodes: one, steered: map[string]bool{"nd_1": true}, liveWindow: time.Minute}
+	if f, _ := fs.nextFeed(in); !reflect.DeepEqual(f.Down, []string{"nd_1"}) {
 		t.Fatalf("single node: %+v", f)
+	}
+}
+
+// The down list never outgrows what a feed may carry: nodes kept only
+// until edges catch up give way first, oldest first.
+func TestFeedGoneNodesBounded(t *testing.T) {
+	fs, _ := newFleetState(Options{})
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	live := []configsync.EdgeState{{Status: configsync.Status{EdgeID: "watcher"}, Live: true}} // never catches up
+	for i := range configsync.MaxEdges {
+		fs.down[fmt.Sprintf("nd_old%05d", i)] = true
+	}
+	var nodes []*model.Node
+	for i := range 3 {
+		nodes = append(nodes, &model.Node{Meta: model.Meta{ID: fmt.Sprintf("nd_new%d", i)}, State: model.NodeDraining, Addrs: []string{fmt.Sprintf("192.0.2.%d", i+1)}})
+	}
+	f, _ := fs.nextFeed(feedInput{now: now, epoch: "e", rev: 7, nodes: nodes, edges: live, liveWindow: time.Minute})
+	if f == nil || len(f.Down) != configsync.MaxEdges || f.Down[0] != "nd_new0" || !slices.Contains(f.Down, "nd_new2") || slices.Contains(f.Down, "nd_old00000") {
+		t.Fatalf("down list of %d entries starting %v", len(f.Down), f.Down[:3])
 	}
 }
 
 func TestFeedSeqSurvivesRestart(t *testing.T) {
 	e := newFeedEnv(t)
 	f1 := e.tick(t)
-	if f1.Seq < uint64(e.clk.Now().UnixMilli()) {
+	if f1.Seq < uint64(e.clk.Now().Add(-e.hub.LiveWindow()).UnixMilli()) {
 		t.Fatalf("seq %d not seeded from the clock", f1.Seq)
 	}
 	// A restarted loop (or control plane with a slower clock) keeps
 	// increasing the sequence.
 	e.clk.Advance(-time.Hour)
 	e.svc.startFleet()
+	e.clk.Advance(e.hub.LiveWindow())
 	if f2 := e.tick(t); f2.Seq <= f1.Seq {
 		t.Fatalf("seq went from %d to %d across a restart", f1.Seq, f2.Seq)
 	}
 }
 
 func TestRunPublishesFeed(t *testing.T) {
-	e := newEnv(t, func(o *Options) { o.FeedInterval = 10 * time.Millisecond })
+	// A short LiveWindow keeps the start grace period short.
+	hub := configsync.NewHub(configsync.HubOptions{Logger: quietLogger(), LiveWindow: 50 * time.Millisecond})
+	e := newEnv(t, func(o *Options) { o.FeedInterval = 10 * time.Millisecond; o.Hub = hub })
+	e.hub = hub
 	e.run(t)
 	waitFor(t, 5*time.Second, "first feed", func() bool { return e.hub.CurrentFeed() != nil })
 	if f := e.svc.FleetFeed(); f == nil || f.Epoch != e.store.Epoch() {

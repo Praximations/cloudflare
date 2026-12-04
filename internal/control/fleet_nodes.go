@@ -46,7 +46,7 @@ type NodeObserved struct {
 	Applied   configsync.Version  `json:"applied"`
 	Rejected  *configsync.Version `json:"rejected,omitempty"`
 	Error     string              `json:"error,omitempty"`
-	Cohort    string              `json:"cohort,omitempty"`
+	Cohort    string              `json:"cohort,omitempty"` // the registry's with the Hub's Cohort hook (fleet.go)
 	Labels    map[string]string   `json:"labels,omitempty"`
 	Alarms    []string            `json:"alarms,omitempty"`
 	Reverted  *configsync.Revert  `json:"reverted,omitempty"`
@@ -331,11 +331,11 @@ func (s *Service) loadNodes(ctx context.Context) ([]*model.Node, error) {
 // ---- steering inputs ---------------------------------------------------------
 
 // fleetInputs is called by the publisher with the nodes of revision rev.
-// It refreshes the auth index from them and returns the platform edge
+// It refreshes a loaded auth index from them and returns the platform edge
 // addresses to compile: the static ones plus the fleet's (steeringAddrs).
 func (s *Service) fleetInputs(rev model.Rev, nodes []*model.Node) []edgeconfig.EdgeAddr {
 	f := s.fleet
-	f.installAuth(rev, nodes)
+	f.installAuth(rev, nodes, false)
 	addrs, warning := steeringAddrs(s.platform.EdgeAddrs, nodes)
 	f.mu.Lock()
 	changed := f.steerWarning != warning

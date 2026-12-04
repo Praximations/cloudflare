@@ -389,8 +389,14 @@ wire protocol lives in `configsync`, so edges never import `control` or
      expiry and the use count. It increments the use count in the same
      transaction that creates the node, which starts `active`.
      - Placement left empty in the request comes from the token's defaults.
-     - The cohort comes only from the token, so an edge cannot put itself in
-       the canary cohort.
+     - The cohort comes only from the token (later from `PATCH`), never from
+       the request. With the Hub's `Cohort` hook wired to `svc.NodeCohort`,
+       this registry cohort replaces the one edges report in `Hub.Edges`,
+       which the rollout reads, so an edge cannot put itself in the canary
+       cohort. Without the hook, edges report their cohort themselves.
+     - Addresses must be servable to clients: unspecified, loopback,
+       link-local (incl. 169.254.169.254), multicast and broadcast
+       addresses are refused. Private ranges are allowed.
    - Every token refusal is the same 401, so the endpoint is no oracle.
      Validation errors (422) and a taken name (409) are reported only to a
      caller holding a valid token, and do not use up the token.
@@ -408,10 +414,14 @@ wire protocol lives in `configsync`, so edges never import `control` or
    - The Hub authenticates poll and feed requests per edge through
      `HubOptions.Authorize = svc.Authorize`. Behind it is an in-memory index
      of node ID → token digest and expiry. It is rebuilt from the store at
-     start and on every publish, and patched on every node write. Lookups
-     compare in constant time.
-   - Disabling or deleting a node revokes its token immediately. Re-enabling
-     a node needs a new token.
+     start and on every publish, and patched on every node write. Full
+     loads are serialized with node writes, and concurrent first loads
+     (edges reconnecting after a restart) share one read. Lookups compare
+     in constant time.
+   - Disabling or deleting a node revokes its token immediately. A held
+     poll or feed request is authorized again before it is answered, so a
+     node revoked while waiting gets 401, not the config its revocation
+     published. Re-enabling a node needs a new token.
    - Without `Authorize`, the shared `EdgeToken` mode still works (dev and
      simple deployments).
    - An expired identity blocks config fetch and reporting, never serving.
@@ -432,15 +442,27 @@ wire protocol lives in `configsync`, so edges never import `control` or
      node has addresses.
    - Disabled nodes are always excluded, and drain and undrain refuse them.
 4. **Health feed (C4).** Every `FeedInterval` (default 5s) the fleet loop
-   publishes `Feed.Down`: the active nodes with addresses whose edge the Hub
-   does not see as live.
+   publishes `Feed.Down`: the nodes with addresses whose edge the Hub does
+   not see as live, whatever their state. Down only masks addresses, so a
+   dead node stays masked when it is drained, disabled or deleted, on edges
+   whose config still has it.
    - Edges fetch it through `POST /edge/v1/feed`, using `Hub.NextFeed` or
      `HTTPSource.NextFeed`, outside the staged rollout.
-   - Grace periods: nothing is marked down during the first `LiveWindow`
-     (90s) after the control plane starts. The same applies to each node
-     during the first `LiveWindow` after it enrolls.
-   - At most max(1, ⌈34%⌉) of the nodes with addresses are *added* to
-     `Down` per minute. Removals are immediate.
+   - Grace periods: nothing at all is published during the first
+     `LiveWindow` (90s) after the control plane starts, so edges keep their
+     last feed (and its down list) rather than take a newer one from a
+     control plane that has not heard from anyone yet. No node is marked
+     down during the first `LiveWindow` after it enrolls.
+   - At most max(1, ⌈34%⌉) of the *steered* nodes (active nodes, and
+     draining nodes kept by the floor) are *added* to `Down` per minute.
+     Nodes outside steering answers are added at once, since masking them
+     withdraws no capacity.
+   - A node seen live again leaves `Down` at once. A node deleted (or
+     stripped of its addresses) while down stays listed until every live
+     edge has applied a revision without it. The list is bounded by
+     `MaxEdges`; such leftovers give way first.
+   - After a restart the down list is rebuilt from what the new control
+     plane observes, at the add rate above.
    - The feed is republished (`Seq`+1) on every change and at least every
      60s as a heartbeat, with `MaxStale` 5m. Edges can therefore tell a
      fresh feed from a stale one.
@@ -452,11 +474,18 @@ wire protocol lives in `configsync`, so edges never import `control` or
    list, create and destroy.
    - `StaticProvider` covers manually managed fleets.
    - `ExecProvider` runs any cloud CLI with JSON on stdin and stdout. It
-     uses no shell, a timeout, and at most 1 MiB of output.
+     uses no shell, a timeout, and at most 1 MiB of output. The command
+     runs in its own process group, which a timeout kills whole; a timeout
+     still does not prove that nothing happened. Error messages carry a
+     1 KiB stderr excerpt, cut only after the bootstrap payload and
+     anything shaped like a join token have been redacted.
    - `fleet.Plan` is a pure function. It creates the shortfall per
      (provider, region) target. It drains, rather than destroys, any
      instance whose node is active. It destroys draining nodes' instances
      first, then pending ones, then the newest.
+   - A running instance that matches no node (by the `instance_id` label or
+     a shared address) is never removed, since it cannot be drained first;
+     the plan reports it as held and takes the next candidate.
    - Plans are bounded by `Guards`: at most `MaxActions` actions,
      `MaxDestroyPercent` per group and `KeepMinPerRegion`. An empty target
      list plans nothing.

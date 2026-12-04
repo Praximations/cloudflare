@@ -86,8 +86,13 @@ func (k groupKey) String() string { return k.provider + "/" + k.region }
 //     or disabled, then pending instances, then the newest. An instance
 //     whose node is active is never destroyed: it gets a "drain" action
 //     instead, and is destroyed by a later plan once its node drains
-//     (make-before-break). Instances are matched to nodes by an address in
-//     common or by the node label "instance_id".
+//     (make-before-break). Instances are matched to nodes by the node label
+//     "instance_id" or by an address in common.
+//   - A running instance that matches no node is never removed, since it
+//     cannot be drained first (matching may have failed: private provider
+//     addresses, a node without addresses or label). It is reported in held
+//     and the next candidate is taken. Pending instances without a node are
+//     destroyed.
 //   - A group never goes below Guards.KeepMinPerRegion, and one plan drains
 //     or destroys at most Guards.MaxDestroyPercent of a group (at least one).
 //   - Creates come first; at most Guards.MaxActions actions are planned.
@@ -142,7 +147,16 @@ func Plan(targets []Target, instances []Instance, nodes []*model.Node, g Guards)
 		limit := max(1, have*g.MaxDestroyPercent/100)
 		slices.SortFunc(insts, func(a, b Instance) int { return compareRemoval(a, b, nodeOf) })
 		removed := 0
-		for _, in := range insts[:surplus] {
+		var unmatched []string // running instances skipped: no node to drain first
+		for _, in := range insts {
+			if removed == surplus {
+				break
+			}
+			n := nodeOf(in)
+			if n == nil && in.State != StatePending {
+				unmatched = append(unmatched, in.ID)
+				continue
+			}
 			if removed >= limit {
 				held = append(held, fmt.Sprintf("%s: %d more removals deferred: at most %d%% of the group (%d) per plan",
 					k, surplus-removed, g.MaxDestroyPercent, limit))
@@ -152,16 +166,32 @@ func Plan(targets []Target, instances []Instance, nodes []*model.Node, g Guards)
 				held = append(held, fmt.Sprintf("%s: %d more removals deferred: at most %d actions per plan", k, surplus-removed, g.MaxActions))
 				break
 			}
-			actions = append(actions, removal(in, nodeOf(in), k, have, t.Count))
+			actions = append(actions, removal(in, n, k, have, t.Count))
 			removed++
 			budget--
+		}
+		if len(unmatched) > 0 {
+			held = append(held, unmatchedHeld(k, unmatched))
 		}
 	}
 	return actions, held
 }
 
-// removal returns the action that removes in: drain its active node, or
-// destroy it.
+// maxHeldIDs bounds the instance IDs one held message lists.
+const maxHeldIDs = 5
+
+// unmatchedHeld explains why running instances without a node were kept.
+func unmatchedHeld(k groupKey, ids []string) string {
+	list := strings.Join(ids[:min(len(ids), maxHeldIDs)], ", ")
+	if len(ids) > maxHeldIDs {
+		list += ", …"
+	}
+	return fmt.Sprintf("%s: %d running instances match no node (%s); not removed, since they cannot be drained first: "+
+		"give their nodes the label %s=<instance ID> or the instance's addresses", k, len(ids), list, InstanceIDLabel)
+}
+
+// removal returns the action that removes in (with node n, or a pending
+// instance without one): drain its active node, or destroy it.
 func removal(in Instance, n *model.Node, k groupKey, have, want int) Action {
 	a := Action{Provider: in.Provider, Region: in.Region, InstanceID: in.ID}
 	if n != nil {

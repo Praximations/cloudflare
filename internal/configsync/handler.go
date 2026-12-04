@@ -34,7 +34,10 @@ type pollRequest struct {
 // to min(wait_ms, MaxWait) until a config newer than the edge's is
 // available: 200 with the gzip-encoded config, or 204 if none arrives in
 // time. Both endpoints authenticate the same way (HubOptions.EdgeToken or
-// HubOptions.Authorize) and answer 401 on failure.
+// HubOptions.Authorize) and answer 401 on failure. With Authorize, the edge
+// is authorized again before a held request is answered, so an edge
+// revoked during the wait (whose revocation's publish wakes the request)
+// receives nothing.
 func (h *Hub) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc(PollPath, h.servePoll)
@@ -74,6 +77,9 @@ func (h *Hub) servePoll(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if !h.edgeAuth(w, token, req.EdgeID) { // again: revoked during the wait?
 		return
 	}
 	writeConfig(w, p)

@@ -133,7 +133,8 @@ func (h *Hub) nextFeed(ctx context.Context, have FeedVersion) (*publishedFeed, e
 
 // serveFeed answers POST FeedPath: it holds the request for up to
 // min(wait_ms, MaxWait) until a feed other than the edge's exists, then
-// answers 200 with the JSON feed, or 204 if none arrives in time. Feed
+// answers 200 with the JSON feed, or 204 if none arrives in time. Like a
+// config poll, the edge is authorized again before a feed is written. Feed
 // polls do not count as liveness; only config polls and reports do.
 func (h *Hub) serveFeed(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
@@ -171,6 +172,9 @@ func (h *Hub) serveFeed(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if !h.edgeAuth(w, token, req.EdgeID) { // again: revoked during the wait?
 		return
 	}
 	hdr := w.Header()

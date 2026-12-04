@@ -6,7 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -44,6 +47,18 @@ func fakeProvider(mode string, args []string) int {
 		return 0
 	case "fail":
 		fmt.Fprintf(os.Stderr, "quota exceeded for %s", in)
+		return 3
+	case "echotoken":
+		// A wrapper that prints only the part of the request it choked on.
+		var req struct {
+			Spec Spec `json:"spec"`
+		}
+		_ = json.Unmarshal(in, &req)
+		for _, line := range strings.Split(req.Spec.Bootstrap, "\n") {
+			if strings.Contains(line, "--token") {
+				fmt.Fprintf(os.Stderr, "cannot parse line %q", line)
+			}
+		}
 		return 3
 	case "garbage":
 		fmt.Print("not json")
@@ -144,6 +159,10 @@ func TestExecProviderCreateAndDestroy(t *testing.T) {
 
 func TestExecProviderFailures(t *testing.T) {
 	const secret = "#cloud-config\njoin: jt_abc.SUPERSECRET"
+	// A bootstrap longer than the stderr excerpt, with the join token near
+	// the start: the excerpt holds the token but not the whole payload.
+	long := "#cloud-config\nruncmd:\n - edge enroll --token jt_abc.SUPERSECRET\n" +
+		strings.Repeat("# padding line to make the payload larger than the excerpt\n", 50)
 	tests := []struct {
 		name    string
 		mode    string
@@ -164,6 +183,14 @@ func TestExecProviderFailures(t *testing.T) {
 			_, err := p.Create(context.Background(), Spec{Region: "r", Bootstrap: secret})
 			return err
 		}, "[redacted]"},
+		{"long bootstrap redacted from errors", "fail", 0, func(p *ExecProvider) error {
+			_, err := p.Create(context.Background(), Spec{Region: "r", Bootstrap: long})
+			return err
+		}, "[redacted]"},
+		{"join token redacted when echoed alone", "echotoken", 0, func(p *ExecProvider) error {
+			_, err := p.Create(context.Background(), Spec{Region: "r", Bootstrap: long})
+			return err
+		}, "--token [redacted]"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -183,6 +210,82 @@ func TestExecProviderFailures(t *testing.T) {
 				t.Fatalf("took %v; the timeout did not bound the run", d)
 			}
 		})
+	}
+}
+
+func TestRedactStderr(t *testing.T) {
+	secret := strings.Repeat("s", 40) + "jt_abc.SECRETPART" + strings.Repeat("t", 3000)
+	tests := []struct {
+		name     string
+		stderr   string
+		overflow bool
+		secret   string
+		want     string // exact result, or "" to only check for leaks
+	}{
+		{name: "no secret", stderr: "  plain failure \n", want: "plain failure"},
+		{name: "verbatim", stderr: "a " + secret + " b", secret: secret, want: "a [redacted] b"},
+		{name: "json escaped", stderr: `x "a\nb" y`, secret: "a\nb", want: "x \"[redacted]\" y"},
+		{name: "join token pattern", stderr: "bad token jt_k3x.Ab-c_9 here", want: "bad token [redacted] here"},
+		{
+			// Complete copies shrink to a marker each, so the copy cut off
+			// by the capture limit would land inside the excerpt.
+			name:     "copy cut by the capture limit",
+			stderr:   strings.Repeat(secret, 3) + secret[:2000],
+			overflow: true,
+			secret:   secret,
+			want:     "[redacted]",
+		},
+		{
+			name: "cut copy behind leading space and join tokens",
+			// Leading space is trimmed and each realistic join token shrinks
+			// to a marker, pulling the cut copy towards the excerpt.
+			stderr:   strings.Repeat(" ", 200) + strings.Repeat("jt_"+strings.Repeat("k", 20)+"."+strings.Repeat("Q", 43)+" ", 20) + secret[:2000],
+			overflow: true,
+			secret:   secret,
+		},
+		{
+			name:     "long output truncated after redaction",
+			stderr:   "jt_a.SECRET " + strings.Repeat("x", 4000),
+			overflow: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := redactStderr([]byte(tt.stderr), tt.overflow, tt.secret)
+			if tt.want != "" && got != tt.want {
+				t.Fatalf("redactStderr = %q, want %q", got, tt.want)
+			}
+			if len(got) > maxExecStderr {
+				t.Fatalf("excerpt is %d bytes, want at most %d", len(got), maxExecStderr)
+			}
+			for _, leak := range []string{"SECRET", "sssssssss", "ttttttttt"} {
+				if strings.Contains(got, leak) {
+					t.Fatalf("excerpt leaks %q: %q", leak, got)
+				}
+			}
+		})
+	}
+}
+
+// A timeout kills the whole process group: a wrapper script's children
+// must not finish the operation after ExecProvider reported a timeout.
+func TestExecProviderTimeoutKillsChildren(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("process groups are unix-only")
+	}
+	marker := filepath.Join(t.TempDir(), "done")
+	p := &ExecProvider{
+		ProviderName: "sh",
+		Command:      []string{"/bin/sh", "-c", `/bin/sh -c 'sleep 1; touch "$MARKER"'; true`},
+		Env:          []string{"MARKER=" + marker},
+		Timeout:      200 * time.Millisecond,
+	}
+	if _, err := p.List(context.Background()); err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("List = %v, want a timeout", err)
+	}
+	time.Sleep(1500 * time.Millisecond) // past the child's sleep
+	if _, err := os.Stat(marker); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("a child of the timed-out command kept running (marker: %v)", err)
 	}
 }
 

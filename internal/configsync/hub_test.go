@@ -195,6 +195,33 @@ func TestHubEdges(t *testing.T) {
 	}
 }
 
+// With HubOptions.Cohort the registry, not the edge, decides the rollout
+// cohort of the edges it knows; the edge's own report counts only for
+// edges it does not know.
+func TestHubCohortOverride(t *testing.T) {
+	registry := map[string]string{"nd_canary": "canary", "nd_plain": ""}
+	h, _ := newTestHub(HubOptions{Cohort: func(id string) (string, bool) {
+		c, ok := registry[id]
+		return c, ok
+	}})
+	mustReport(t, h, Status{EdgeID: "nd_canary"})
+	mustReport(t, h, Status{EdgeID: "nd_plain", Cohort: "canary"}) // claims canary
+	mustReport(t, h, Status{EdgeID: "unknown", Cohort: "canary"})
+	got := map[string]string{}
+	for _, e := range h.Edges() {
+		got[e.EdgeID] = e.Cohort
+	}
+	want := map[string]string{"nd_canary": "canary", "nd_plain": "", "unknown": "canary"}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("cohorts = %v, want %v", got, want)
+	}
+	// A registry change shows at once, without a new report.
+	registry["nd_plain"] = "canary"
+	if e := h.Edges(); e[0].EdgeID != "nd_canary" || e[1].Cohort != "canary" {
+		t.Fatalf("after the registry change: %+v", e)
+	}
+}
+
 func TestHubReportTruncatesStatus(t *testing.T) {
 	h, _ := newTestHub(HubOptions{})
 	long := strings.Repeat("é", maxStatusError) // 2 bytes per rune

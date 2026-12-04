@@ -55,6 +55,12 @@ type HubOptions struct {
 	// Authorize(token, edgeID) reports true, where edgeID is the request's
 	// edge_id. It is called concurrently and must not block for long.
 	Authorize func(token, edgeID string) bool
+	// Cohort, if set, gives the rollout cohort of an edge from a registry
+	// (the control plane's node registry). When ok, cohort replaces the
+	// cohort the edge reports in Edges, so an edge cannot put itself in a
+	// cohort (e.g. canary); otherwise the reported one stays. It is called
+	// concurrently, without the Hub's lock held, and must not block for long.
+	Cohort func(edgeID string) (cohort string, ok bool)
 	// MaxWait caps how long one long-poll request is held open. Default 60s.
 	MaxWait time.Duration
 	// Logger defaults to slog.Default().
@@ -71,6 +77,7 @@ type Hub struct {
 	maxWait    time.Duration
 	tokenSum   *[sha256.Size]byte // nil when authentication is disabled
 	authorize  func(token, edgeID string) bool
+	cohort     func(edgeID string) (string, bool)
 	log        *slog.Logger
 	now        func() time.Time // replaceable in tests
 	recheck    time.Duration    // replaceable in tests
@@ -133,6 +140,7 @@ func NewHub(o HubOptions) *Hub {
 		liveWindow: o.LiveWindow,
 		maxWait:    o.MaxWait,
 		authorize:  o.Authorize,
+		cohort:     o.Cohort,
 		log:        o.Logger.With("component", "configsync.hub"),
 		now:        o.Now,
 		recheck:    maxRecheck,
@@ -349,10 +357,10 @@ func (h *Hub) appliedLocked(rev uint64, now time.Time) (bool, error) {
 	return !pending, nil
 }
 
-// Edges returns the state of every known edge, sorted by EdgeID.
+// Edges returns the state of every known edge, sorted by EdgeID. With
+// HubOptions.Cohort, Cohort is the registry's where it knows the edge.
 func (h *Hub) Edges() []EdgeState {
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	now := h.now()
 	out := make([]EdgeState, 0, len(h.edges))
 	for _, rec := range h.edges {
@@ -361,6 +369,14 @@ func (h *Hub) Edges() []EdgeState {
 			LastSeen: rec.lastSeen,
 			Live:     h.isLive(rec, now),
 		})
+	}
+	h.mu.Unlock()
+	if h.cohort != nil {
+		for i := range out {
+			if c, ok := h.cohort(out[i].EdgeID); ok {
+				out[i].Cohort = c
+			}
+		}
 	}
 	slices.SortFunc(out, func(a, b EdgeState) int { return strings.Compare(a.EdgeID, b.EdgeID) })
 	return out

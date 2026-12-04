@@ -54,6 +54,13 @@ func TestPlan(t *testing.T) {
 		inst("i2", "p", "r", 2, "192.0.2.2"),
 		inst("i3", "p", "r", 3, "192.0.2.3"),
 	}
+	// drained are draining nodes on all of three: nothing is left to drain
+	// first, so their instances may be destroyed.
+	drained := []*model.Node{
+		node("nd_1", model.NodeDraining, "192.0.2.1", nil),
+		node("nd_2", model.NodeDraining, "192.0.2.2", nil),
+		node("nd_3", model.NodeDraining, "192.0.2.3", nil),
+	}
 	tests := []struct {
 		name      string
 		targets   []Target
@@ -88,11 +95,42 @@ func TestPlan(t *testing.T) {
 			want:      []string{"create:p/r"},
 		},
 		{
-			name:      "surplus without nodes destroys newest",
+			name:      "surplus of drained nodes destroys newest",
 			targets:   []Target{{Provider: "p", Region: "r", Count: 2}},
 			instances: three,
+			nodes:     drained,
 			guards:    Guards{MaxDestroyPercent: 100},
 			want:      []string{"destroy:i3"},
+		},
+		{
+			// Without a node the instance cannot be drained first, so it is
+			// never destroyed: matching may have failed (private provider
+			// addresses, a tunnel-only node without the instance_id label).
+			name:      "running instances without a node are held, not destroyed",
+			targets:   []Target{{Provider: "p", Region: "r", Count: 1}},
+			instances: three,
+			guards:    Guards{MaxDestroyPercent: 100},
+			want:      []string{},
+			wantHeld:  []string{"3 running instances match no node (i3, i2, i1)"},
+		},
+		{
+			name:      "an unmatched instance is skipped for one that can be drained",
+			targets:   []Target{{Provider: "p", Region: "r", Count: 1}},
+			instances: []Instance{inst("i1", "p", "r", 1, "10.0.0.1"), inst("i2", "p", "r", 2, "10.0.0.2")},
+			nodes: []*model.Node{
+				node("nd_1", model.NodeActive, "198.51.100.1", map[string]string{InstanceIDLabel: "i1"}),
+				node("nd_2", model.NodeActive, "198.51.100.2", nil),
+			},
+			guards:   Guards{MaxDestroyPercent: 100},
+			want:     []string{"drain:i1"},
+			wantHeld: []string{"1 running instances match no node (i2)"},
+		},
+		{
+			name:      "pending instances without a node are destroyed",
+			targets:   []Target{{Provider: "p", Region: "r", Count: 3}},
+			instances: append([]Instance{pending(inst("i4", "p", "r", 4, ""))}, three...),
+			guards:    Guards{MaxDestroyPercent: 100},
+			want:      []string{"destroy:i4"},
 		},
 		{
 			name:      "active node is drained, not destroyed",
@@ -135,6 +173,7 @@ func TestPlan(t *testing.T) {
 			name:      "keep min per region",
 			targets:   []Target{{Provider: "p", Region: "r", Count: 0}},
 			instances: three,
+			nodes:     drained,
 			guards:    Guards{MaxDestroyPercent: 100, MaxActions: 10},
 			want:      []string{"destroy:i3", "destroy:i2"},
 			wantHeld:  []string{"keeping at least 1"},
@@ -151,6 +190,7 @@ func TestPlan(t *testing.T) {
 			name:      "destroy percent per group, at least one",
 			targets:   []Target{{Provider: "p", Region: "r", Count: 1}},
 			instances: three,
+			nodes:     drained,
 			want:      []string{"destroy:i3"},
 			wantHeld:  []string{"1 more removals deferred: at most 25%"},
 		},
@@ -158,6 +198,7 @@ func TestPlan(t *testing.T) {
 			name:      "max actions, creates first",
 			targets:   []Target{{Provider: "a", Region: "r", Count: 1}, {Provider: "p", Region: "r", Count: 0}},
 			instances: append([]Instance{}, three...),
+			nodes:     drained,
 			guards:    Guards{MaxActions: 1, MaxDestroyPercent: 100},
 			want:      []string{"create:a/r"},
 			wantHeld:  []string{"keeping at least 1", "2 more removals deferred: at most 1 actions"},
@@ -230,8 +271,15 @@ func TestPlanIsDeterministicAndPure(t *testing.T) {
 	targets := []Target{{Provider: "p", Region: "r", Count: 1}, {Provider: "p", Region: "s", Count: 3}}
 	instances := []Instance{inst("i3", "p", "r", 3, ""), inst("i1", "p", "r", 1, ""), inst("i2", "p", "r", 2, "")}
 	orig := append([]Instance(nil), instances...)
-	a1, h1 := Plan(targets, instances, nil, Guards{MaxDestroyPercent: 100})
-	a2, h2 := Plan([]Target{targets[1], targets[0]}, []Instance{instances[2], instances[0], instances[1]}, nil, Guards{MaxDestroyPercent: 100})
+	nodes := []*model.Node{
+		node("nd_1", model.NodeDraining, "", map[string]string{InstanceIDLabel: "i1"}),
+		node("nd_2", model.NodeDraining, "", map[string]string{InstanceIDLabel: "i2"}),
+	}
+	a1, h1 := Plan(targets, instances, nodes, Guards{MaxDestroyPercent: 100})
+	a2, h2 := Plan([]Target{targets[1], targets[0]}, []Instance{instances[2], instances[0], instances[1]}, []*model.Node{nodes[1], nodes[0]}, Guards{MaxDestroyPercent: 100})
+	if got := kinds(a1); !reflect.DeepEqual(got, []string{"create:p/s", "create:p/s", "create:p/s", "destroy:i2", "destroy:i1"}) {
+		t.Fatalf("actions = %v (held %v)", got, h1)
+	}
 	if !reflect.DeepEqual(a1, a2) || !reflect.DeepEqual(h1, h2) {
 		t.Fatalf("plans differ with input order:\n%v %v\n%v %v", a1, h1, a2, h2)
 	}

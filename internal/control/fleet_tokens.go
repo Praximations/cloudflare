@@ -204,8 +204,11 @@ func (s *Service) Enroll(ctx context.Context, req configsync.EnrollRequest, remo
 }
 
 // newNode builds a normalised, active node from an enrollment request and
-// the join token's defaults. The cohort comes only from the token: an edge
-// cannot place itself in the canary cohort.
+// the join token's defaults. The cohort comes only from the token (later
+// from PATCH), never from the request. With the Hub's Cohort hook wired to
+// NodeCohort (fleet.go), this registry cohort replaces the one the edge
+// reports in Hub.Edges, which the rollout reads, so an edge cannot place
+// itself in the canary cohort.
 func newNode(id string, req configsync.EnrollRequest, d model.NodeDefaults, tokenSum string, now time.Time, ttl time.Duration) *model.Node {
 	n := &model.Node{
 		Meta:           model.Meta{ID: id},
