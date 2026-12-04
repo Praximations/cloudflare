@@ -74,6 +74,10 @@ type phaseView struct {
 
 	broken     string // why the phase cannot be evaluated; "" = usable
 	brokenRule string // the rule responsible, if one
+	// usesAuth: a rule reads access signals (auth.*, tls.client.*). Such a
+	// phase is access policy and fails closed whatever the zone's FailMode
+	// (access verification fails closed).
+	usesAuth bool
 }
 
 type ruleView struct {
@@ -322,18 +326,21 @@ func (b *builder) buildZone(z *edgeconfig.Zone) *zoneView {
 		usesChallenge = usesChallenge || challenges
 		zv.phases[idx] = pv
 		if pv.broken != "" {
-			v.warnf("zone %s: phase %s broken (%s fails): %s", zv.name, ph.Name, failModeName(zv, idx), pv.broken)
+			v.warnf("zone %s: phase %s broken (%s fails): %s", zv.name, ph.Name, failModeName(zv, pv), pv.broken)
 		}
 	}
 	zv.challenger = bot.NewChallenger(zv.id, b.challengeKey(zv, p.ChallengeKey, usesChallenge), v.rt.opts.ChallengeDifficulty)
 	return zv
 }
 
-func failModeName(zv *zoneView, idx int) string {
+// failModeName is the failure mode of a phase: the cache phase bypasses
+// the cache; the access phase and phases reading access signals fail
+// closed; other phases follow the zone's FailMode.
+func failModeName(zv *zoneView, pv *phaseView) string {
 	switch {
-	case idx == phCache:
+	case pv.idx == phCache:
 		return "cache bypassed"
-	case idx == phAccess || zv.failClosed:
+	case pv.idx == phAccess || pv.usesAuth || zv.failClosed:
 		return "closed"
 	}
 	return "open"
@@ -394,8 +401,11 @@ func (b *builder) buildPhase(zv *zoneView, idx int, rules []edgeconfig.Rule) (pv
 			b.v.warnf("zone %s: phase %s: duplicate rule ID %q", zv.name, pv.name, rv.id)
 		}
 		seen[rv.id] = true
-		if zv.authBroken && usesAuth(rv) {
-			breakPhase(rv.id, fmt.Sprintf("rule %q uses access signals but access verification is unusable", rv.id))
+		if usesAuth(rv) {
+			pv.usesAuth = true
+			if zv.authBroken {
+				breakPhase(rv.id, fmt.Sprintf("rule %q uses access signals but access verification is unusable", rv.id))
+			}
 		}
 		if rv.action == policy.ActionChallenge || (rv.rl != nil && rv.rl.challenge) {
 			usesChallenge = true

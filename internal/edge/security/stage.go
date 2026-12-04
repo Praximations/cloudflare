@@ -350,7 +350,7 @@ func (ev *evaluator) execute(rv *ruleView, w http.ResponseWriter, r *http.Reques
 // evaluated. It reports whether the request was answered (fail closed).
 func (v *View) phaseFailed(st *reqState, pv *phaseView, w http.ResponseWriter, r *http.Request, f phaseFailure) bool {
 	v.rt.stats.phaseFailures.Add(1)
-	mode := failModeName(st.zone, pv.idx)
+	mode := failModeName(st.zone, pv)
 	v.logFailure(st, pv, f, mode)
 	st.trace("phase %s failed (fail %s): %s", pv.name, mode, f.reason)
 	if mode != "closed" {

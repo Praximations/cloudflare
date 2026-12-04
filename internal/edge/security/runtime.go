@@ -30,9 +30,10 @@
 // reported in Warnings. A phase that cannot be evaluated (broken, step
 // budget exhausted, evaluation error, recovered panic) is handled by the
 // zone's FailMode: "open" skips the phase (counted, logged, traced),
-// "closed" answers 503 policy_unavailable. The access phase always fails
-// closed (D6: access verification is fail-closed), and a failed cache
-// phase makes the request bypass the cache. Rate-limit counters fail open
+// "closed" answers 503 policy_unavailable. The access phase, and any phase
+// whose rules read access signals (auth.*, tls.client.*), always fail
+// closed (D6: access verification is fail-closed); a failed cache phase
+// makes the request bypass the cache. Rate-limit counters fail open
 // when a key cannot be tracked.
 package security
 
