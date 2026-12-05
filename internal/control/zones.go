@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/Praximations/cloudflare/internal/compile"
 	"github.com/Praximations/cloudflare/internal/model"
 	"github.com/Praximations/cloudflare/internal/store"
 )
@@ -32,6 +33,9 @@ func (s *Service) CreateZone(ctx context.Context, name string, settings *model.Z
 	st := model.DefaultZoneSettings()
 	if settings != nil {
 		st = *settings
+	}
+	if err := checkSettings(&st); err != nil {
+		return nil, 0, err
 	}
 	id := model.NewID(model.PrefixZone)
 	certID := model.NewID(model.PrefixCertificate)
@@ -133,6 +137,9 @@ func (s *Service) GetZone(ctx context.Context, id string) (*model.Zone, error) {
 		z, err = getZone(tx, id)
 		return err
 	})
+	if z != nil {
+		z.Settings.Normalize() // zones stored before a setting existed show its default
+	}
 	return z, err
 }
 
@@ -144,6 +151,9 @@ func (s *Service) ListZones(ctx context.Context) ([]*model.Zone, error) {
 		zones, err = store.List[*model.Zone](tx, model.KindZone, "")
 		return err
 	})
+	for _, z := range zones {
+		z.Settings.Normalize()
+	}
 	return zones, err
 }
 
@@ -152,10 +162,8 @@ func (s *Service) ListZones(ctx context.Context) ([]*model.Zone, error) {
 // certificates creates the managed apex certificate when the issuer allows
 // it (the dev CA at once, ACME once the zone is active).
 func (s *Service) UpdateZoneSettings(ctx context.Context, id string, st model.ZoneSettings, version uint64) (*model.Zone, model.Rev, error) {
-	if err := st.Validate(); err != nil {
-		ve := &model.ValidationError{}
-		ve.Merge("settings", err)
-		return nil, 0, ve
+	if err := checkSettings(&st); err != nil {
+		return nil, 0, err
 	}
 	certID := model.NewID(model.PrefixCertificate)
 	var out *model.Zone
@@ -192,7 +200,8 @@ func (s *Service) UpdateZoneSettings(ctx context.Context, id string, st model.Zo
 }
 
 // DeleteZone deletes zone id together with its records, routes,
-// certificates and challenges, in one transaction. version is the expected
+// certificates, challenges, rulesets, access configuration, service tokens
+// and purge state, in one transaction. version is the expected
 // zone version (0 = unconditional). Pools are global and stay.
 func (s *Service) DeleteZone(ctx context.Context, id string, version uint64) (model.Rev, error) {
 	return s.store.Update(ctx, func(tx store.Tx) error {
@@ -203,7 +212,8 @@ func (s *Service) DeleteZone(ctx context.Context, id string, version uint64) (mo
 		if err := checkVersion(version, z.Version); err != nil {
 			return err
 		}
-		for _, kind := range []string{model.KindRecord, model.KindRoute, model.KindCertificate, model.KindChallenge} {
+		for _, kind := range []string{model.KindRecord, model.KindRoute, model.KindCertificate, model.KindChallenge,
+			model.KindRuleset, model.KindAccessConfig, model.KindServiceToken, model.KindPurgeState} {
 			if err := deleteScope(tx, kind, z.ID); err != nil {
 				return err
 			}
@@ -296,4 +306,21 @@ func nameSet(names []string) []string {
 	}
 	slices.Sort(out)
 	return slices.Compact(out)
+}
+
+// checkSettings normalises st (filling defaults for zero values) and
+// validates it, including that disabled managed WAF rules exist. Errors
+// are fields under "settings".
+func checkSettings(st *model.ZoneSettings) error {
+	st.Normalize()
+	ve := &model.ValidationError{}
+	if err := st.Validate(); err != nil {
+		ve.Merge("settings", err)
+		return ve
+	}
+	if err := compile.CheckSettings(*st); err != nil {
+		ve.Merge("settings", err)
+		return ve
+	}
+	return nil
 }

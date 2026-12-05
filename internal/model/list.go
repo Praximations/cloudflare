@@ -28,6 +28,7 @@ const (
 	MaxLists           = 1000
 	MaxListItems       = 100_000 // policy.MaxListItems
 	MaxListItemLen     = 1024    // bytes per string item
+	MaxListBytes       = 8 << 20 // summed bytes of a list's items (the stored document stays far below the store's 16 MiB)
 	MaxListDescription = 1024
 	// MaxListItemsChange bounds the items added plus removed by one
 	// incremental update.
@@ -132,6 +133,7 @@ func NormalizeListItems(kind string, items []string) ([]string, error) {
 		return out, nil
 	case ListKindString:
 		out := make([]string, 0, len(items))
+		total := 0
 		for i, it := range items {
 			switch {
 			case it == "":
@@ -142,10 +144,14 @@ func NormalizeListItems(kind string, items []string) ([]string, error) {
 				bad(i, "not valid UTF-8")
 			default:
 				out = append(out, it)
+				total += len(it)
 			}
 		}
 		if err := ve.Err(); err != nil {
 			return nil, err
+		}
+		if total > MaxListBytes {
+			return nil, Invalid("items", "hold %d bytes; the limit is %d", total, MaxListBytes)
 		}
 		slices.Sort(out)
 		return slices.Compact(out), nil

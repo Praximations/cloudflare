@@ -2,7 +2,7 @@
   "schema": 1,
   "epoch": "ep-test",
   "rev": 7,
-  "digest": "adef7b4ce8fb43233c95301af107b05196f38d26dbd09c1a7fe5a4da522ac717",
+  "digest": "8edf21a91bbf19c0e9a384e5d200abb87f04f46cf9d7901af9b17fd1dbac4ddc",
   "generated": "2026-03-01T12:00:00Z",
   "platform": {
     "edge_addrs": [
@@ -38,7 +38,12 @@
         "_acme-challenge.example.com. 60 IN TXT \"dnsvalue1\"",
         "_acme-challenge.example.com. 300 IN TXT \"user-owned\"",
         "_acme-challenge.www.example.com. 60 IN TXT \"quote\\\"and\\\\backslash\""
-      ]
+      ],
+      "cache": {
+        "max_object_size": 33554432,
+        "query_string": "include",
+        "purged_before": "0001-01-01T00:00:00Z"
+      }
     }
   ],
   "pools": [],

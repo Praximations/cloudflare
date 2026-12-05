@@ -109,6 +109,8 @@ type Service struct {
 	lastChecked map[string]time.Time // zone ID -> time of the last delegation check
 
 	fleet *fleetState // node registry, auth index and health feed (fleet.go)
+
+	secret platformSecret // challenge-key derivation secret (secret.go)
 }
 
 // New validates o and returns a Service.
@@ -217,6 +219,11 @@ func (s *Service) Run(ctx context.Context) error {
 			defer wg.Done()
 			loop(ctx)
 		}()
+	}
+	// Create the platform secret before the first publish (secret.go);
+	// on failure the publisher retries and reports the error.
+	if _, err := s.platformSecret(ctx); err != nil && ctx.Err() == nil {
+		s.log.Error("platform secret unavailable", "err", err)
 	}
 	start(s.runPublisher)
 	start(s.runCertManager)

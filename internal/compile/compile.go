@@ -53,6 +53,11 @@ type Platform struct {
 	Hostmaster   string                // SOA rname mailbox as a name, e.g. "hostmaster.platform.test"
 	ProxiedTTL   uint32                // default 300
 	CDNLoopToken string                // default "platform"
+	// Secret is the platform secret (control/secret.go). Each zone's
+	// challenge-clearance key is derived from it (ChallengeKey); the
+	// secret itself is never published. Without it zones get no
+	// ChallengeKey and edges fall back to edge-local keys.
+	Secret []byte
 }
 
 // WithDefaults returns a copy of p with defaults applied and host names
@@ -97,14 +102,24 @@ type Input struct {
 	Pools      []*model.Pool
 	Certs      []*model.Certificate
 	Challenges []*model.Challenge
+
+	// Security, cache, access and tunnel features (policy.go, cache.go,
+	// access.go, tunnel.go). Objects of unknown zones are ignored.
+	Rulesets      []*model.Ruleset
+	Lists         []*model.List
+	AccessConfigs []*model.AccessConfig
+	ServiceTokens []*model.ServiceToken
+	Tunnels       []*model.Tunnel
+	PurgeStates   []*model.PurgeState
 }
 
 // Compile builds the edge configuration for in.
 //
 // Every zone is compiled regardless of its status. Records, routes,
-// certificates and challenges whose zone is not in in.Zones are ignored.
-// Only pools referenced by a compiled route are included. Nil entries in the
-// input slices are skipped.
+// certificates, challenges and per-zone feature objects whose zone is not in
+// in.Zones are ignored. Only pools referenced by a compiled route, lists
+// referenced by a compiled rule and managed rulesets some zone executes are
+// included; every tunnel is. Nil entries in the input slices are skipped.
 func Compile(in *Input) (*edgeconfig.Config, error) {
 	if in == nil {
 		return nil, errors.New("compile: nil input")
@@ -126,7 +141,11 @@ func Compile(in *Input) (*edgeconfig.Config, error) {
 	for _, z := range zones {
 		known[z.ID] = true
 	}
-	compiledZones, compiledPools, err := compileZones(in, p, zones, pools, known)
+	feats, err := newFeatures(in, known)
+	if err != nil {
+		return nil, err
+	}
+	compiledZones, compiledPools, err := compileZones(in, p, zones, pools, known, feats)
 	if err != nil {
 		return nil, err
 	}
@@ -145,6 +164,9 @@ func Compile(in *Input) (*edgeconfig.Config, error) {
 		Certs:          compileCerts(in.Certs, known),
 		HTTPChallenges: compileHTTPChallenges(in.Challenges, known, in.Now),
 	}
+	if err := feats.finish(cfg); err != nil {
+		return nil, err
+	}
 	cfg.Digest = edgeconfig.ComputeDigest(cfg)
 	return cfg, nil
 }
@@ -152,7 +174,7 @@ func Compile(in *Input) (*edgeconfig.Config, error) {
 // compileZones compiles every customer zone and the platform zone (if any)
 // and returns them sorted by name, with the pools they need sorted by ID.
 // Proxied CNAMEs are followed through the records of all zones.
-func compileZones(in *Input, p Platform, zones []*model.Zone, pools map[string]*model.Pool, known map[string]bool) ([]edgeconfig.Zone, []edgeconfig.Pool, error) {
+func compileZones(in *Input, p Platform, zones []*model.Zone, pools map[string]*model.Pool, known map[string]bool, feats *features) ([]edgeconfig.Zone, []edgeconfig.Pool, error) {
 	records := groupByZone(in.Records, known, func(r *model.Record) string { return r.ZoneID })
 	routes := groupByZone(in.Routes, known, func(r *model.Route) string { return r.ZoneID })
 	challenges := groupByZone(in.Challenges, known, func(c *model.Challenge) string { return c.ZoneID })
@@ -174,11 +196,13 @@ func compileZones(in *Input, p Platform, zones []*model.Zone, pools map[string]*
 			challenges: challenges[z.ID],
 			now:        in.Now,
 			index:      index,
+			features:   feats.forZone(z.ID),
 		}
 		cz, zpools, err := zc.compile()
 		if err != nil {
 			return nil, nil, err
 		}
+		feats.record(zc)
 		out = append(out, cz)
 		maps.Copy(compiledPools, zpools)
 	}
@@ -204,7 +228,20 @@ func compileZones(in *Input, p Platform, zones []*model.Zone, pools map[string]*
 // cheap check in which targets in other zones stay hostnames; passing every
 // zone's records yields exactly the zone and pools Compile would produce,
 // including cross-zone CNAME loop detection.
+//
+// CompileZone compiles the zone without feature objects: the policy holds
+// only the rules the zone settings imply, and tunnel references are not
+// checked. Use CompileZoneWith to include them.
 func CompileZone(p Platform, z *model.Zone, recs []*model.Record, routes []*model.Route, pools map[string]*model.Pool, chs []*model.Challenge, now time.Time) (edgeconfig.Zone, []edgeconfig.Pool, error) {
+	return CompileZoneWith(p, z, recs, routes, pools, chs, now, ZoneFeatures{})
+}
+
+// CompileZoneWith is CompileZone with the zone's feature objects (rulesets,
+// access configuration, service tokens, purge state), the kinds of the
+// existing lists and the existing tunnels. Feature objects of other zones
+// are ignored. With f it yields exactly the zone Compile would produce from
+// the same objects.
+func CompileZoneWith(p Platform, z *model.Zone, recs []*model.Record, routes []*model.Route, pools map[string]*model.Pool, chs []*model.Challenge, now time.Time, f ZoneFeatures) (edgeconfig.Zone, []edgeconfig.Pool, error) {
 	if z == nil {
 		return edgeconfig.Zone{}, nil, errors.New("compile: nil zone")
 	}
@@ -218,6 +255,7 @@ func CompileZone(p Platform, z *model.Zone, recs []*model.Record, routes []*mode
 		challenges: groupByZone(chs, own, func(c *model.Challenge) string { return c.ZoneID })[z.ID],
 		now:        now,
 		index:      newAddrIndex(recs),
+		features:   f,
 	}
 	cz, zpools, err := zc.compile()
 	if err != nil {

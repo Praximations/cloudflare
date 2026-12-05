@@ -2,7 +2,7 @@
   "schema": 1,
   "epoch": "ep-test",
   "rev": 7,
-  "digest": "f88227179ea41e271c3647199a9583cc70463317389fc58fa413416b2c849c1e",
+  "digest": "137ca93775b24317306824328f9a50d26d89c8eab560f8af269aec6a1f4a61ae",
   "generated": "2026-03-01T12:00:00Z",
   "platform": {
     "edge_addrs": [
@@ -35,7 +35,12 @@
         "example.com. 3600 IN SOA ns1.platform.test. hostmaster.invalid. 1 10000 2400 604800 300",
         "example.com. 86400 IN NS ns1.platform.test.",
         "example.com. 86400 IN NS ns2.platform.test."
-      ]
+      ],
+      "cache": {
+        "max_object_size": 33554432,
+        "query_string": "include",
+        "purged_before": "0001-01-01T00:00:00Z"
+      }
     }
   ],
   "pools": [],

@@ -12,7 +12,8 @@ import (
 // recent targeted purges.
 //
 // Retention: targeted purges are kept for PurgeRetention and at most
-// MaxPurgesPerZone records (and MaxPurgeValuesPerZone values) per zone.
+// MaxPurgesPerZone records (and MaxPurgeValuesPerZone values, and
+// MaxPurgeBytesPerZone bytes of values) per zone.
 // A purge that is dropped is folded into the watermark (PurgedBefore =
 // max(PurgedBefore, dropped.At)): everything stored before it is then
 // invalid, which over-purges but never serves an entry a purge covered,
@@ -32,8 +33,9 @@ const (
 const (
 	PurgeRetention        = 7 * 24 * time.Hour
 	MaxPurgesPerZone      = 1000
-	MaxPurgeValuesPerZone = 10_000 // the edge indexes at most this many values per zone
-	MaxPurgeValues        = 100    // per request
+	MaxPurgeValuesPerZone = 10_000  // the edge indexes at most this many values per zone
+	MaxPurgeBytesPerZone  = 4 << 20 // summed bytes of the retained values (bounds the stored document and the snapshot)
+	MaxPurgeValues        = 100     // per request
 	MaxPurgeTagLen        = 1024
 	MaxPurgeURLLen        = 4096
 )
@@ -86,9 +88,10 @@ func (p *PurgeState) Validate() error {
 
 // Pruned returns a copy of p with retention applied at now: purges older
 // than PurgeRetention, purges already covered by the watermark, and the
-// oldest purges beyond MaxPurgesPerZone records or MaxPurgeValuesPerZone
-// values are dropped, each folded into PurgedBefore. Purges are returned
-// oldest first (stable for equal times). p is not modified.
+// oldest purges beyond MaxPurgesPerZone records, MaxPurgeValuesPerZone
+// values or MaxPurgeBytesPerZone bytes are dropped, each folded into
+// PurgedBefore. Purges are returned oldest first (stable for equal times).
+// p is not modified.
 func (p *PurgeState) Pruned(now time.Time) *PurgeState {
 	cp := *p
 	cp.Purges = make([]Purge, 0, len(p.Purges))
@@ -104,13 +107,15 @@ func (p *PurgeState) Pruned(now time.Time) *PurgeState {
 		}
 	}
 	// Count limits: drop the oldest first.
-	values := 0
+	values, size := 0, 0
 	for _, pg := range cp.Purges {
 		values += len(pg.Values)
+		size += valueBytes(pg.Values)
 	}
 	start := 0
-	for start < len(cp.Purges) && (len(cp.Purges)-start > MaxPurgesPerZone || values > MaxPurgeValuesPerZone) {
+	for start < len(cp.Purges) && (len(cp.Purges)-start > MaxPurgesPerZone || values > MaxPurgeValuesPerZone || size > MaxPurgeBytesPerZone) {
 		values -= len(cp.Purges[start].Values)
+		size -= valueBytes(cp.Purges[start].Values)
 		fold(cp.Purges[start].At)
 		start++
 	}
@@ -130,4 +135,12 @@ func (p *PurgeState) Pruned(now time.Time) *PurgeState {
 	}
 	cp.Purges = out
 	return &cp
+}
+
+func valueBytes(vs []string) int {
+	n := 0
+	for _, v := range vs {
+		n += len(v)
+	}
+	return n
 }

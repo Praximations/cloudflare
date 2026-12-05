@@ -90,6 +90,9 @@ func (s *Service) loadInput(ctx context.Context) (*compile.Input, error) {
 		if in.Challenges, err = store.List[*model.Challenge](tx, model.KindChallenge, ""); err != nil {
 			return err
 		}
+		if err := loadFeatureInput(tx, in); err != nil { // rulesets, lists, access, tunnels, purges (rulesets.go)
+			return err
+		}
 		nodes, err = store.List[*model.Node](tx, model.KindNode, "")
 		return err
 	})
@@ -97,6 +100,8 @@ func (s *Service) loadInput(ctx context.Context) (*compile.Input, error) {
 	if err == nil {
 		// Static edge addresses plus those of the fleet's nodes (fleet_nodes.go).
 		in.Platform.EdgeAddrs = s.fleetInputs(in.Rev, nodes)
+		// Zones' challenge keys derive from the platform secret (secret.go).
+		in.Platform.Secret, err = s.platformSecret(ctx)
 	}
 	return in, err
 }

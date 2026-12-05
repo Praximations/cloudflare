@@ -6,6 +6,7 @@ import (
 	"slices"
 
 	"github.com/Praximations/cloudflare/internal/compile"
+	"github.com/Praximations/cloudflare/internal/edgeconfig"
 	"github.com/Praximations/cloudflare/internal/model"
 	"github.com/Praximations/cloudflare/internal/store"
 )
@@ -57,25 +58,45 @@ func (s *Service) dryRunRecords(tx store.Tx, z *model.Zone) error {
 	return nil
 }
 
-// compileZone runs compile.CompileZone for z with recs and the zone's
-// routes, pools and challenges as seen by tx.
+// compileZone runs compile.CompileZoneWith for z with recs and the zone's
+// routes, pools, challenges and feature objects (rulesets, access, service
+// tokens, purges, list kinds, tunnels) as seen by tx.
 func (s *Service) compileZone(tx store.Tx, z *model.Zone, recs []*model.Record) error {
+	_, _, err := s.compileZoneWith(tx, z, recs)
+	return err
+}
+
+// compileZoneWith is compileZone returning the compiled zone and the
+// feature input it was compiled with. A nil recs means the zone's own
+// records.
+func (s *Service) compileZoneWith(tx store.Tx, z *model.Zone, recs []*model.Record) (edgeconfig.Zone, compile.ZoneFeatures, error) {
+	var err error
+	if recs == nil {
+		if recs, err = store.List[*model.Record](tx, model.KindRecord, z.ID); err != nil {
+			return edgeconfig.Zone{}, compile.ZoneFeatures{}, err
+		}
+	}
 	routes, err := store.List[*model.Route](tx, model.KindRoute, z.ID)
 	if err != nil {
-		return err
+		return edgeconfig.Zone{}, compile.ZoneFeatures{}, err
 	}
 	pools, err := routePools(tx, routes)
 	if err != nil {
-		return err
+		return edgeconfig.Zone{}, compile.ZoneFeatures{}, err
 	}
 	chs, err := store.List[*model.Challenge](tx, model.KindChallenge, z.ID)
 	if err != nil {
-		return err
+		return edgeconfig.Zone{}, compile.ZoneFeatures{}, err
 	}
-	if _, _, err := compile.CompileZone(s.platform, z, recs, routes, pools, chs, s.now()); err != nil {
-		return compileError(err)
+	f, err := zoneFeatures(tx, z)
+	if err != nil {
+		return edgeconfig.Zone{}, compile.ZoneFeatures{}, err
 	}
-	return nil
+	cz, _, err := compile.CompileZoneWith(s.platform, z, recs, routes, pools, chs, s.now(), f)
+	if err != nil {
+		return edgeconfig.Zone{}, compile.ZoneFeatures{}, compileError(err)
+	}
+	return cz, f, nil
 }
 
 // routePools loads every pool referenced by routes. A missing pool is a

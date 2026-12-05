@@ -2,7 +2,7 @@
   "schema": 1,
   "epoch": "ep-test",
   "rev": 7,
-  "digest": "1c0b9fafa64df7b4570ee37a33998827b636f05f6af91e909a45b3ccfd0bffb8",
+  "digest": "96d0726e8efb320b5b83cb5ca8e6e0701e7cdb219acb71ff7a09aafeb757e51d",
   "generated": "2026-03-01T12:00:00Z",
   "platform": {
     "edge_addrs": [
@@ -163,7 +163,12 @@
             }
           ]
         }
-      ]
+      ],
+      "cache": {
+        "max_object_size": 33554432,
+        "query_string": "include",
+        "purged_before": "0001-01-01T00:00:00Z"
+      }
     },
     {
       "id": "zn_org",
@@ -197,7 +202,12 @@
             }
           ]
         }
-      ]
+      ],
+      "cache": {
+        "max_object_size": 33554432,
+        "query_string": "include",
+        "purged_before": "0001-01-01T00:00:00Z"
+      }
     }
   ],
   "pools": [

@@ -2,7 +2,7 @@
   "schema": 1,
   "epoch": "ep-test",
   "rev": 7,
-  "digest": "6d9ca92a39113f9ec32b4ae31abd5d22b490b910bafba87d8bab9c787cd118f7",
+  "digest": "bc5d83459baa30e50db6e121daeaf875b63b23aeb96f10c6b9b49d87d8010a86",
   "generated": "2026-03-01T12:00:00Z",
   "platform": {
     "edge_addrs": [
@@ -62,7 +62,12 @@
             }
           ]
         }
-      ]
+      ],
+      "cache": {
+        "max_object_size": 33554432,
+        "query_string": "include",
+        "purged_before": "0001-01-01T00:00:00Z"
+      }
     }
   ],
   "pools": [

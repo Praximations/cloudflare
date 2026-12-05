@@ -34,6 +34,9 @@ func (s *Service) CreatePool(ctx context.Context, p *model.Pool) (*model.Pool, m
 		if err := pl.Validate(); err != nil {
 			return err
 		}
+		if err := checkPoolTunnels(tx, pl); err != nil { // tunnels.go
+			return err
+		}
 		if err := store.Create(tx, model.KindPool, pl); err != nil {
 			return err
 		}
@@ -88,6 +91,9 @@ func (s *Service) UpdatePool(ctx context.Context, p *model.Pool) (*model.Pool, m
 		pl.Meta = cur.Meta
 		pl.Normalize()
 		if err := pl.Validate(); err != nil {
+			return err
+		}
+		if err := checkPoolTunnels(tx, pl); err != nil { // tunnels.go
 			return err
 		}
 		if err := store.Update(tx, model.KindPool, pl); err != nil {

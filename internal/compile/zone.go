@@ -27,6 +27,12 @@ type zoneCompiler struct {
 	challenges []*model.Challenge
 	now        time.Time
 	index      addrIndex // A/AAAA/CNAME records proxied CNAMEs may be followed through
+
+	features ZoneFeatures // rulesets, access, purges, list kinds, tunnels (policy.go)
+	// Filled by compile: the lists and managed rulesets the zone's
+	// compiled policy references (Compile ships only those).
+	usedLists   map[string]bool
+	usedManaged map[string]bool
 }
 
 // compile returns the compiled zone and every pool its routes need, by ID.
@@ -65,6 +71,9 @@ func (zc *zoneCompiler) compile() (edgeconfig.Zone, map[string]edgeconfig.Pool, 
 	}
 	if len(proxiedNames) > 0 {
 		out.Proxied = proxiedNames
+	}
+	if err := zc.compileFeatures(&out, pools); err != nil {
+		return edgeconfig.Zone{}, nil, err
 	}
 	return out, pools, nil
 }

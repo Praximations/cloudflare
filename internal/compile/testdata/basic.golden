@@ -2,7 +2,7 @@
   "schema": 1,
   "epoch": "ep-test",
   "rev": 7,
-  "digest": "df9befbb3dd22610f7ce841f6d9ace814ac2311226ed0c103284dd4c3f50cc86",
+  "digest": "61b3b75c7fa6ba966832816aa477d34b2b95c667587800a31a101a5b9d2fe80e",
   "generated": "2026-03-01T12:00:00Z",
   "platform": {
     "edge_addrs": [
@@ -45,7 +45,12 @@
         "sub.example.com. 300 IN NS ns1.sub-provider.net.",
         "www.example.com. 300 IN A 192.0.2.10",
         "www.example.com. 120 IN A 192.0.2.11"
-      ]
+      ],
+      "cache": {
+        "max_object_size": 33554432,
+        "query_string": "include",
+        "purged_before": "0001-01-01T00:00:00Z"
+      }
     },
     {
       "id": "zn_org",
