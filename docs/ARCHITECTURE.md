@@ -540,6 +540,117 @@ Edge-facing: POST /edge/v1/poll (long-poll; body {edge_id, have, status, wait_ms
   placed in the request context; this is the hook for RBAC later. Edges use a
   separate token.
 
+### Security, cache and access configuration
+
+```
+GET                  /zones/{zone_id}/rulesets                  rulesets of the zone, in pipeline order
+GET|PUT|DELETE       /zones/{zone_id}/rulesets/{phase}          PUT {"rules":[...]} [?dry_run=true] -> 201|200
+POST                 /zones/{zone_id}/rulesets/test             evaluate a sample request (read-only)
+GET|POST             /lists                                     GET returns summaries (item_count, no items); POST [?dry_run=true]
+GET|PUT|DELETE       /lists/{list_id}                           PUT [?dry_run=true]
+POST                 /lists/{list_id}/items                     {"add":[...],"remove":[...]}
+GET|PUT|DELETE       /zones/{zone_id}/access                    PUT creates (201) or replaces (200)
+GET|POST             /zones/{zone_id}/service_tokens            POST -> {client_id, client_secret, service_token}
+GET|DELETE           /zones/{zone_id}/service_tokens/{token_id}
+POST                 /zones/{zone_id}/service_tokens/{token_id}/rotate   -> new client_secret
+GET|POST             /tunnels                                   POST -> {tunnel_id, tunnel_secret, tunnel}
+GET|DELETE           /tunnels/{tunnel_id}
+POST                 /tunnels/{tunnel_id}/rotate_secret         -> new tunnel_secret
+POST                 /zones/{zone_id}/purge_cache               exactly one selector
+GET                  /managed_rulesets                          managed WAF rules (IDs, paranoia, tags)
+```
+
+**Zone settings** (`PATCH /zones/{zone_id}/settings`; nested objects merge):
+
+- `security.fail_mode` `open` (default) | `closed`.
+- `security.bot` `{mode: off|log|challenge|block, threshold: 1..99 (30)}`. A
+  mode other than `off` appends the implicit rule `platform-bot`
+  (`bot.score < threshold and not bot.verified and not bot.cleared`) after
+  the user's firewall rules.
+- `security.waf` `{mode: off|log|block, paranoia: 1..4 (1), disabled: [rule
+  IDs]}`; at most 100 disabled IDs, each must exist in the managed ruleset
+  (`GET /managed_rulesets`). A mode other than `off` adds the implicit
+  `platform-waf` rule (`true`, `execute` `platform-core`) to
+  `firewall_managed`. Detail fields index the normalised (sorted) ID list.
+- `cache` `{enabled, max_object_size: 1..1 GiB (32 MiB), query_string:
+  include|sort|ignore, stale_while_revalidate: 0..24h, stale_if_error:
+  0..7d}`. New zones get `enabled: true`; zones stored before caching existed
+  decode with `enabled: false` and keep caching off until it is enabled
+  (every other new setting normalises to its default).
+
+**Rulesets** (one per zone and phase: `access`, `firewall`,
+`firewall_managed`, `ratelimit`, `cache`):
+
+- At most 200 rules per phase; rule IDs `^[a-z0-9][a-z0-9_-]{0,63}$`, unique
+  within the zone across phases, not starting with `platform-`; generated
+  (`r` + 16 base32 characters) when omitted. `enabled` defaults to true;
+  `simulate` records without acting. Descriptions at most 500 bytes,
+  expressions at most 4096.
+- Every expression (enabled or not) must compile with the existing lists;
+  errors are reported per rule (`rules[i].expression`) with the caret
+  rendering of the policy compiler. The action must be allowed in the phase
+  (`execute` is reserved for the managed WAF). Parameters must match the
+  action: `block` `{status: 400..499 (403)}`; `skip` `{phases: later
+  phases}`; `rate_limit` `{characteristics: 1..5 field references, period:
+  1s..1h, requests: 1..1,000,000, mitigation: block|challenge, timeout:
+  0..24h}`; `cache` `{bypass | edge_ttl, browser_ttl: 0..1y, ignore_query}`.
+  The enabled rules must fit the phase cost limit (1,000,000).
+- The zone is dry-run compiled. The response adds `warnings` (duplicate and
+  shadowed rules over the zone's whole compiled policy; never blocking) and
+  `phase_cost`. `?dry_run=true` validates and compiles but commits nothing:
+  the response has `dry_run: true` and `X-Config-Revision` is the current,
+  unchanged revision.
+- `POST .../rulesets/test` takes `{method, url, headers{}, client_ip, body?,
+  signals{}}` (signals set fields such as `bot.score`; absent signals are
+  unknown) and returns, per phase and rule, `{rule_id, action, result:
+  true|false|unknown, reached}` (managed rules under the execute rule), the
+  `first_terminating` `{phase, rule_id, managed_rule_id?, action}` (or
+  null), and the derived `fields`. Rate-limit rules never terminate here.
+
+**Lists** (global, referenced as `$name`): names `^[a-z][a-z0-9_]{0,63}$`,
+unique; kind `ip` (addresses and CIDR prefixes, normalised, IPv4-mapped
+IPv6 unmapped) or `string` (exact, at most 1024 bytes each); at most
+100,000 items and 8 MiB per list, 64 MiB for all lists, 1000 lists; items
+are de-duplicated and sorted. Deleting a list any rule references (any
+zone, enabled or not) is 409 `in_use`; changing its kind or name while
+referenced is 422. Writes dry-run every zone that references the list and
+report `used_by`. `POST .../items` changes at most 10,000 items; an item may
+not be both added and removed. Only referenced lists are published.
+
+**Access**: one configuration per zone with 1..10 JWT validators (`name`,
+`issuer`, `audiences`, `jwks` with 1..20 public RSA (>= 2048 bits),
+EC P-256/P-384 or Ed25519 keys; symmetric and private keys are rejected;
+`header` default `Authorization`, optional `cookie`) and/or `client_cas`
+(PEM bundle of 1..20 CA certificates). **Service tokens** (at most 100 per
+zone, names unique per zone, optional `expires_at` in the future and at
+most 5 years ahead): the client secret (32 random bytes, base64url) is
+returned only by create and rotate; only its SHA-256 is stored and
+published. Expired tokens are not published (the edge also enforces
+`expires_at`) and cannot be rotated.
+
+**Tunnels** (global): names DNS-label-like and unique; the connector secret
+(32 random bytes, base64url) is shown only on create and `rotate_secret`;
+only its SHA-256 is stored and published. Pool origins `tunnel:<id>` must
+name an existing tunnel (pool writes and dry runs check); deleting a
+referenced tunnel is 409 `in_use`. All tunnels are published.
+
+**Cache purge**: the body has exactly one of `{"purge_everything": true}`,
+`urls`, `prefixes`, `tags` or `hosts` (1..100 values). URLs and prefixes
+are normalised to `host/path[?query]` (http/https scheme and fragment
+dropped, host lowercased without port) and their hosts, like `hosts`, must
+lie in the zone; tags are trimmed, lowercased, at most 1024 bytes. A zone
+keeps targeted purges for 7 days and at most 1000 purges (10,000 values,
+4 MiB); older or excess purges fold into the zone's `purged_before`
+watermark (over-purging, never under-purging). Purges travel to the edges
+in the config snapshot like any other change, so they take effect with
+rollout latency; a fast purge channel is future work.
+
+**Secrets**: the platform secret (32 random bytes, a system item created on
+first start) derives each zone's challenge key
+(`base64(HMAC-SHA256(secret, "challenge|" + zone_id))`); it is never
+returned or logged. Service token and tunnel secrets appear only in their
+create/rotate responses — never in GET or list responses, and never in logs.
+
 ---
 
 ## 8. Concurrency model

@@ -1,0 +1,133 @@
+{
+  "schema": 1,
+  "epoch": "ep-test",
+  "rev": 7,
+  "digest": "6744f4bdbcc2256415dfb4bcab87f78080935f3154a45353eb4f7f404959c486",
+  "generated": "2026-03-01T12:00:00Z",
+  "platform": {
+    "edge_addrs": [
+      {
+        "ip": "203.0.113.3",
+        "node_id": "edge-b"
+      },
+      {
+        "ip": "203.0.113.20"
+      },
+      {
+        "ip": "2001:db8:e::1",
+        "region": "eu"
+      }
+    ],
+    "proxied_ttl": 300,
+    "cdn_loop_token": "platform"
+  },
+  "zones": [
+    {
+      "id": "zn_app",
+      "name": "example.com",
+      "settings": {
+        "ssl_mode": "full",
+        "always_use_https": false,
+        "min_tls_version": "1.2",
+        "websockets": true
+      },
+      "records": [
+        "example.com. 3600 IN SOA ns1.platform.test. hostmaster.invalid. 2 10000 2400 604800 300",
+        "example.com. 86400 IN NS ns1.platform.test.",
+        "example.com. 86400 IN NS ns2.platform.test."
+      ],
+      "cache": {
+        "max_object_size": 33554432,
+        "query_string": "include",
+        "purged_before": "0001-01-01T00:00:00Z"
+      },
+      "access": {
+        "jwt": [
+          {
+            "name": "sso",
+            "issuer": "https://idp.example.com",
+            "audiences": [
+              "api",
+              "web"
+            ],
+            "jwks": "{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"kid\":\"sso-1\",\"x\":\"AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA\"}]}",
+            "header": "Authorization"
+          },
+          {
+            "name": "ci",
+            "issuer": "https://ci.example.com",
+            "jwks": "{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"kid\":\"ci-1\",\"x\":\"AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA\"}]}",
+            "header": "X-CI-Token",
+            "cookie": "ci_token"
+          }
+        ],
+        "service_tokens": [
+          {
+            "id": "st_a",
+            "name": "monitor",
+            "secret_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "expires_at": "0001-01-01T00:00:00Z"
+          },
+          {
+            "id": "st_b",
+            "name": "deploy",
+            "secret_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "expires_at": "2026-03-31T12:00:00Z"
+          }
+        ]
+      }
+    },
+    {
+      "id": "zn_exp",
+      "name": "example.net",
+      "settings": {
+        "ssl_mode": "full",
+        "always_use_https": false,
+        "min_tls_version": "1.2",
+        "websockets": true
+      },
+      "records": [
+        "example.net. 3600 IN SOA ns1.platform.test. hostmaster.invalid. 1 10000 2400 604800 300",
+        "example.net. 86400 IN NS ns1.platform.test.",
+        "example.net. 86400 IN NS ns2.platform.test."
+      ],
+      "cache": {
+        "max_object_size": 33554432,
+        "query_string": "include",
+        "purged_before": "0001-01-01T00:00:00Z"
+      }
+    },
+    {
+      "id": "zn_tok",
+      "name": "example.org",
+      "settings": {
+        "ssl_mode": "full",
+        "always_use_https": false,
+        "min_tls_version": "1.2",
+        "websockets": true
+      },
+      "records": [
+        "example.org. 3600 IN SOA ns1.platform.test. hostmaster.invalid. 1 10000 2400 604800 300",
+        "example.org. 86400 IN NS ns1.platform.test.",
+        "example.org. 86400 IN NS ns2.platform.test."
+      ],
+      "cache": {
+        "max_object_size": 33554432,
+        "query_string": "include",
+        "purged_before": "0001-01-01T00:00:00Z"
+      },
+      "access": {
+        "service_tokens": [
+          {
+            "id": "st_d",
+            "name": "only-token",
+            "secret_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+            "expires_at": "0001-01-01T00:00:00Z"
+          }
+        ]
+      }
+    }
+  ],
+  "pools": [],
+  "certs": []
+}

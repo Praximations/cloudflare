@@ -430,7 +430,7 @@ func buildTestEnv(z *model.Zone, req RuleTestRequest) (policy.Env, map[string]st
 			continue
 		}
 		hdr.Add(name, v)
-		set(`http.request.headers[`+strconv.Quote(name)+`]`, policy.StringValue(v))
+		set(mapRef("http.request.headers", name), policy.StringValue(v))
 	}
 	get := func(name string) string { return hdr.Get(name) }
 	set("http.user_agent", policy.StringValue(get("user-agent")))
@@ -438,14 +438,14 @@ func buildTestEnv(z *model.Zone, req RuleTestRequest) (policy.Env, map[string]st
 	set("http.cookie", policy.StringValue(get("cookie")))
 	set("http.request.content_type", policy.StringValue(get("content-type")))
 	for _, c := range (&http.Request{Header: http.Header{"Cookie": {get("cookie")}}}).Cookies() {
-		key := `http.request.cookies[` + strconv.Quote(c.Name) + `]`
+		key := mapRef("http.request.cookies", c.Name)
 		if _, dup := vals[key]; !dup {
 			set(key, policy.StringValue(c.Value))
 		}
 	}
 	args, _ := url.ParseQuery(query) // best effort, like the edge
 	for k, vs := range args {
-		set(`http.request.args[`+strconv.Quote(k)+`]`, policy.StringValue(strings.Join(vs, ", ")))
+		set(mapRef("http.request.args", k), policy.StringValue(strings.Join(vs, ", ")))
 	}
 	length := int64(-1)
 	if cl := get("content-length"); cl != "" {
@@ -495,6 +495,13 @@ func buildTestEnv(z *model.Zone, req RuleTestRequest) (policy.Env, map[string]st
 		fields[k] = renderValue(v)
 	}
 	return ruleTestEnv{vals: vals}, fields, nil
+}
+
+// mapRef renders the reference to key of map field name exactly as
+// policy.FieldRef.String does, so StaticEnv lookups find it.
+func mapRef(name, key string) string {
+	f, _ := policy.LookupField(name)
+	return policy.FieldRef{Name: name, Key: key, Field: f}.String()
 }
 
 // signalValue decodes a JSON signal value of type t (null is unknown).
