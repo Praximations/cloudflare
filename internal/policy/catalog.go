@@ -218,13 +218,21 @@ const (
 //	ip.src.country             ISO 3166-1 alpha-2; unknown without geo data
 //	ssl                        request arrived over TLS
 //	tls.version                "TLSv1.2" | "TLSv1.3" | "" (plain HTTP)
-//	tls.client.*               client certificate; unknown when none requested
+//	tls.client.*               client certificate; when the zone requests no
+//	                           client certificate: verified=false, subject and
+//	                           fingerprint "" (known, so deny rules fail closed);
+//	                           unknown only when the zone's client CAs are unusable
 //	zone.name                  zone serving the request
 //	bot.score                  1 (automated) .. 99 (human); unknown when scoring is off
 //	bot.verified               known good bot
 //	bot.cleared                visitor holds a valid challenge clearance
 //	auth.*                     access verification signals; auth.method is
-//	                           "jwt" | "service_token" | "mtls" | ""
+//	                           "jwt" | "service_token" | "mtls" | "". Without an
+//	                           access configuration: valid=false, method, subject
+//	                           and claims[k] "" (known). claims[k] is "" whenever
+//	                           no JWT verified. Unknown only when the zone's access
+//	                           configuration is unusable at the edge; phases that
+//	                           read auth.* then fail closed (D6).
 var fieldTable = []Field{
 	{Name: "auth.claims", Type: TString, Map: true, Signal: true, Cost: 10, MaxLen: 1024},
 	{Name: "auth.method", Type: TString, Signal: true, Cost: 10, MaxLen: 16},
