@@ -21,8 +21,11 @@
 //
 // The edge pings every connection (HTTP/2 PING, default every 15s). A failed
 // ping or a closed connection removes it at once; requests then use the
-// tunnel's other connections. TLS handshake plus hello is bounded by
-// HandshakeTimeout, and concurrent handshakes are bounded.
+// tunnel's other connections. A connection that can no longer open streams
+// (it received GOAWAY, or exhausted its stream IDs after ~1e9 requests) is
+// retired at the next ping tick, so its connector reconnects. TLS handshake
+// plus hello is bounded by HandshakeTimeout, and concurrent handshakes are
+// bounded.
 //
 // # Failure behaviour
 //
@@ -62,8 +65,9 @@ import (
 type Options struct {
 	Logger *slog.Logger
 	// TLSConfig is the server config of the tunnel listener (certificates).
-	// Serve requires it. NextProtos is replaced by ALPN; a config returned by
-	// GetConfigForClient must offer ALPN itself.
+	// Serve requires it. NextProtos is replaced by ALPN, also in configs
+	// returned by GetConfigForClient, so the proxy's SNI-based config can be
+	// shared.
 	TLSConfig *tls.Config
 	// HandshakeTimeout bounds the TLS handshake plus the hello exchange.
 	// Default 10s.
@@ -176,16 +180,36 @@ func NewRegistry(o Options) *Registry {
 		},
 	}
 	if o.TLSConfig != nil {
-		c := o.TLSConfig.Clone()
-		c.NextProtos = []string{ALPN}
-		if c.MinVersion < tls.VersionTLS12 {
-			c.MinVersion = tls.VersionTLS12
-		}
-		r.tls = c
+		r.tls = listenerConfig(o.TLSConfig)
 	}
 	empty := map[string]*pool{}
 	r.pools.Store(&empty)
 	return r
+}
+
+// listenerConfig derives the tunnel listener's TLS config from base: only
+// ALPN is negotiated, and TLS 1.2 is the floor.
+func listenerConfig(base *tls.Config) *tls.Config {
+	c := tunnelOnly(base)
+	if get := base.GetConfigForClient; get != nil {
+		c.GetConfigForClient = func(hi *tls.ClientHelloInfo) (*tls.Config, error) {
+			cc, err := get(hi)
+			if cc == nil || err != nil {
+				return cc, err
+			}
+			return tunnelOnly(cc), nil
+		}
+	}
+	return c
+}
+
+func tunnelOnly(base *tls.Config) *tls.Config {
+	c := base.Clone()
+	c.NextProtos = []string{ALPN}
+	if c.MinVersion < tls.VersionTLS12 {
+		c.MinVersion = tls.VersionTLS12
+	}
+	return c
 }
 
 // Update installs the tunnels of a new snapshot. Connections of tunnels that
@@ -379,26 +403,31 @@ func (r *Registry) handshake(nc net.Conn) (*conn, error) {
 		reject(tc, why)
 		return fail(errors.New(why))
 	}
-	// From here a connection slot is reserved; register or unreserve.
+	// From here a connection slot is reserved: register consumes it, every
+	// other way out (a panic included) gives it back.
+	reserved := true
+	defer func() {
+		if reserved {
+			r.unreserve(h.TunnelID)
+		}
+	}()
 	if err := writeLine(tc, reply{OK: true}); err != nil {
-		r.unreserve(h.TunnelID)
 		log.Info("tunnel hello reply failed", "error", err)
 		return fail(err)
 	}
 	_ = nc.SetDeadline(time.Time{})
 
-	wc := &watchedConn{Conn: tc, dead: make(chan struct{})}
+	wc := newWatchedConn(tc, nc)
 	cc, err := r.h2.NewClientConn(wc)
 	if err != nil {
-		r.unreserve(h.TunnelID)
 		log.Info("tunnel http2 setup failed", "error", err)
 		return fail(err)
 	}
 	if !stop() { // Close raced with the handshake
-		r.unreserve(h.TunnelID)
 		_ = cc.Close()
 		return nil, ErrClosed
 	}
+	reserved = false // register consumes the reservation
 	c := &conn{
 		tunnelID:    h.TunnelID,
 		connectorID: h.ConnectorID,

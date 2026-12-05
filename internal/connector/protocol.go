@@ -18,6 +18,7 @@ const (
 	maxLineSize     = 4 << 10 // hello and reply lines, newline included
 	maxIDLen        = 128
 	maxSecretLen    = 1024
+	maxVersionLen   = 64
 )
 
 type hello struct {
@@ -88,4 +89,20 @@ func printable(s string, max int) bool {
 		}
 	}
 	return true
+}
+
+// helloVersion returns v as edges accept it: at most 64 bytes of printable,
+// non-space ASCII, other bytes replaced by '_'. Edges reject a malformed
+// hello, so a release stamped with an odd version string must not be locked
+// out of every edge.
+func helloVersion(v string) string {
+	b := make([]byte, 0, min(len(v), maxVersionLen))
+	for i := 0; i < len(v) && len(b) < maxVersionLen; i++ {
+		c := v[i]
+		if c <= ' ' || c > '~' {
+			c = '_'
+		}
+		b = append(b, c)
+	}
+	return string(b)
 }

@@ -145,7 +145,7 @@ func newRunner(o Options) (*runner, error) {
 	target, _ := url.Parse(o.Service) // validated
 	line, err := encodeHello(hello{
 		V: protocolVersion, TunnelID: o.TunnelID, Secret: o.Secret,
-		ConnectorID: o.ConnectorID, Version: Version,
+		ConnectorID: o.ConnectorID, Version: helloVersion(Version),
 	})
 	if err != nil {
 		return nil, err
