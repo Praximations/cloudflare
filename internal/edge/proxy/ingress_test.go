@@ -436,3 +436,68 @@ func TestNoTLSStateMeansPlain(t *testing.T) {
 		t.Fatalf("status %d over TLS", w.Code)
 	}
 }
+
+func TestIngressRejectsAmbiguousPaths(t *testing.T) {
+	// One path for everyone: a path that the WAF (http.path, decoded and
+	// dot-resolved), the router (decoded, not dot-resolved) and the origin
+	// (raw; Tomcat strips ';' parameters) could read differently is
+	// answered 400 before any of them sees it.
+	v := mustBuild(t, newRT(Options{}), ingressConfig())
+	tests := []struct {
+		target string
+		reject bool
+	}{
+		{"/admin/../internal", true},
+		{"/admin/..%2Finternal", true},
+		{"/admin/..%2finternal", true},
+		{"/public/..;/admin/x", true},
+		{"/admin;x/secret", true},
+		{"/a/./b", true},
+		{"/a/%2e%2e/b", true},
+		{"/a/%2E/b", true},
+		{"/a/.%2e", true},
+		{"/..", true},
+		{"/a/..", true},
+		{"/a%5Cb", true},
+		{"/a%5c..%5cb", true},
+		{`/a\b`, true},
+		{"/admin/x", false},
+		{"/a..b/c.d/.../.x", false},
+		{"/a%2e/b", false},
+		{"/caf%C3%A9?x=../..;%2F", false}, // the query is not a path
+		{"/%252e%252e/x", false},
+		{"/a//b", false},
+		{"/.well-known/acme-challenge/x", false},
+		{"/", false},
+	}
+	for _, tc := range tests {
+		r := httptest.NewRequest(http.MethodGet, tc.target, nil)
+		r.Host = "www.example.com"
+		w, next := serveIngress(v, r)
+		if !tc.reject {
+			if !next.called {
+				t.Errorf("%s: not passed on (status %d)", tc.target, w.Code)
+			}
+			continue
+		}
+		if next.called {
+			t.Errorf("%s: passed on", tc.target)
+			continue
+		}
+		assertEdgeError(t, w, http.StatusBadRequest, reqctx.ErrAmbiguousPath)
+	}
+	// Also for unknown hosts.
+	r := httptest.NewRequest(http.MethodGet, "/a/../b", nil)
+	r.Host = "unknown.test"
+	w, _ := serveIngress(v, r)
+	assertEdgeError(t, w, http.StatusBadRequest, reqctx.ErrAmbiguousPath)
+	// Over the wire, through the whole handler (the router would otherwise
+	// match "/admin/..%2Finternal" against an "/admin" route).
+	srv := newEdge(t, v)
+	for _, target := range []string{"/admin/..%2Finternal", "/admin/../internal", "/public/..;/admin/x", `/a\b`} {
+		resp, _ := rawExchange(t, srv.Listener.Addr().String(), "GET "+target+" HTTP/1.1\r\nHost: www.example.com\r\nConnection: close\r\n\r\n")
+		if resp.StatusCode != http.StatusBadRequest || resp.Header.Get("X-Edge-Error") != reqctx.ErrAmbiguousPath {
+			t.Errorf("%s over the wire: %d %q", target, resp.StatusCode, resp.Header.Get("X-Edge-Error"))
+		}
+	}
+}

@@ -181,4 +181,9 @@ const (
 	ErrPolicyUnavailable = "policy_unavailable"
 	ErrTunnelUnavailable = "tunnel_unavailable"
 	ErrRequestTooLarge   = "request_too_large"
+	// ErrAmbiguousPath (400, ingress): the request path could be read
+	// differently by the WAF, the router and the origin: a dot-segment
+	// ("." or "..", also percent-encoded), an encoded slash or backslash
+	// (%2F, %5C), a raw backslash, or a ';' (path parameters).
+	ErrAmbiguousPath = "ambiguous_path"
 )

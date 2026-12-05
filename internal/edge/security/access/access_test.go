@@ -271,10 +271,11 @@ func TestJWTClaimsAndSources(t *testing.T) {
 	if !v.Verify(r).Valid {
 		t.Error("token in the cookie rejected")
 	}
-	// A bad header token does not hide a good cookie token.
+	// A different token in the header next to the good cookie token is
+	// ambiguous (the origin may read either): not authenticated.
 	r.Header.Set("Authorization", "Bearer garbage")
-	if !v.Verify(r).Valid {
-		t.Error("good cookie token after a bad header token rejected")
+	if res := v.Verify(r); res.Valid || !strings.Contains(strings.Join(res.Details, ";"), "different tokens") {
+		t.Errorf("bad header token next to a good cookie token: %+v", res)
 	}
 	// Custom header, raw token.
 	r = httptest.NewRequest("GET", "/", nil)

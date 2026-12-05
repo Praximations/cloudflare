@@ -47,6 +47,7 @@ func clientIP(remoteAddr string) netip.Addr {
 
 // Ingress is the first pipeline stage. It assigns the request ID and the
 // reqctx.Info, enforces the request bounds (414/431 request_too_large),
+// rejects ambiguous paths (400 ambiguous_path, see ambiguousPath),
 // strips inbound X-Edge-* headers, answers ACME http-01 challenges, resolves
 // the host and zone, and enforces the 421 (unknown host, SNI/zone mismatch),
 // 508 (CDN loop), HTTPS redirect and websocket rules. It also recovers panics
@@ -80,6 +81,10 @@ func (v *View) Ingress(next http.Handler) http.Handler {
 		}
 		if status := v.checkBounds(r); status != 0 {
 			writeEdgeError(rec, r, info, status, reqctx.ErrRequestTooLarge)
+			return
+		}
+		if ambiguousPath(info.Path) || (r.URL != nil && ambiguousPath(r.URL.EscapedPath())) {
+			writeEdgeError(rec, r, info, http.StatusBadRequest, reqctx.ErrAmbiguousPath)
 			return
 		}
 		deleteEdgeHeaders(r.Header)
@@ -208,6 +213,54 @@ func ipString(a netip.Addr) string {
 		return ""
 	}
 	return a.String()
+}
+
+// ambiguousPath reports whether a request path (without the query) could
+// be read differently by the stages that act on it: the security policy
+// (http.path: percent-decoded, dot-segments resolved), the router (prefix
+// match on the decoded path, dot-segments not resolved) and the origin (the
+// raw path, which servers decode, resolve and split in different ways).
+// Rejecting these few forms gives every stage one path:
+//
+//   - a dot-segment, "." or "..", also percent-encoded ("%2e%2e"): resolved
+//     by some origins, not by the router ("/admin/../internal");
+//   - an encoded slash or backslash (%2F, %5C) or a raw backslash: a
+//     separator for some origins and frameworks, data for others;
+//   - a ';' anywhere in the path: Tomcat-style servers strip ";params" from
+//     each segment ("/public/..;/admin" is "/admin" there), so a segment's
+//     name is not what the policy and the router see. This also rejects
+//     legacy ";jsessionid=" URL rewriting.
+//
+// Duplicate slashes are allowed (common in legitimate traffic); "*" and
+// paths that do not start with "/" are not checked.
+func ambiguousPath(p string) bool {
+	if p == "" || p[0] != '/' {
+		return false
+	}
+	if strings.ContainsAny(p, ";\\") {
+		return true
+	}
+	for i := 0; i+2 < len(p); i++ {
+		if p[i] == '%' {
+			switch strings.ToLower(p[i+1 : i+3]) {
+			case "2f", "5c":
+				return true
+			}
+		}
+	}
+	for rest := p[1:]; ; {
+		seg, more, found := strings.Cut(rest, "/")
+		if strings.Contains(seg, ".") || strings.Contains(seg, "%") {
+			switch d := strings.ReplaceAll(strings.ReplaceAll(seg, "%2e", "."), "%2E", "."); d {
+			case ".", "..":
+				return true
+			}
+		}
+		if !found {
+			return false
+		}
+		rest = more
+	}
 }
 
 // cdnLoopContains reports whether a CDN-Loop header (RFC 8586) lists token:

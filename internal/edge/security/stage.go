@@ -8,7 +8,9 @@ import (
 	"strconv"
 
 	"github.com/Praximations/cloudflare/internal/edge/reqctx"
+	"github.com/Praximations/cloudflare/internal/edge/security/access"
 	"github.com/Praximations/cloudflare/internal/edge/security/bot"
+	"github.com/Praximations/cloudflare/internal/edge/security/internal/lenient"
 	"github.com/Praximations/cloudflare/internal/edge/security/ratelimit"
 	"github.com/Praximations/cloudflare/internal/policy"
 )
@@ -64,12 +66,15 @@ func (st *reqState) trace(format string, args ...any) {
 // endpoint, then evaluates the phases access, firewall, firewall_managed
 // and ratelimit of the request's zone (reqctx.Info.ZoneID), in that order,
 // and calls next unless a rule (or a fail-closed phase) answered the
-// request. Requests of zones without rules pass through.
+// request. Requests of zones without rules pass through. Whatever the zone,
+// the request handed to next carries no edge-consumed credential (see
+// stripCredentials).
 func (v *View) Security(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		info := reqctx.From(r.Context())
 		z := v.zones[info.ZoneID]
 		if z == nil || !z.hasPolicy {
+			stripCredentials(r)
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -98,8 +103,48 @@ func (v *View) Security(next http.Handler) http.Handler {
 				}
 			}
 		}
+		if z.cacheCreds {
+			v.precomputeCredentialSignals(st)
+		}
+		stripCredentials(r)
 		next.ServeHTTP(w, r)
 	})
+}
+
+// precomputeCredentialSignals memoises the signals the cache phase may read
+// that derive from credentials stripCredentials removes. A failure (panic)
+// is contained: the signal is then computed later, from the stripped
+// request, and reads as not cleared / not authenticated.
+func (v *View) precomputeCredentialSignals(st *reqState) {
+	defer func() {
+		if p := recover(); p != nil {
+			v.rt.stats.panics.Add(1)
+		}
+	}()
+	st.env.cleared()
+	st.env.authResult()
+}
+
+// stripCredentials removes the credentials the edge consumes and the origin
+// must not see: the service-token headers (a platform secret, possibly sent
+// over a cleartext origin hop) and the clearance cookie. Signals derived
+// from them are memoised in reqctx.Info first where later stages need them.
+func stripCredentials(r *http.Request) {
+	h := r.Header
+	if h == nil {
+		return
+	}
+	delete(h, access.HeaderClientID)
+	delete(h, access.HeaderClientSecret)
+	if vals := h["Cookie"]; len(vals) > 0 {
+		if out, removed := lenient.StripCookie(vals, bot.CookieName); removed {
+			if len(out) == 0 {
+				delete(h, "Cookie")
+			} else {
+				h["Cookie"] = out
+			}
+		}
+	}
 }
 
 // CachePhase returns the cache-phase stage: it evaluates the zone's cache
@@ -275,10 +320,13 @@ func (ev *evaluator) isCleared() bool {
 
 // rateLimit counts the request against the rule's table and mitigates it
 // when the key is over the limit. A key that cannot be tracked is let
-// through (fail open, counted).
+// through (fail open, counted). A visitor cleared by the challenge
+// mitigation is counted in the rule's cleared table instead: one more
+// limit's worth passes, beyond that the request is answered 429.
 func (ev *evaluator) rateLimit(rv *ruleView, w http.ResponseWriter, r *http.Request) phaseResult {
 	st, c := ev.st, &ev.v.rt.stats
-	res := rv.rl.table.Hit(ev.st.env.rateKey(rv.rl.chars), ev.v.rt.now())
+	key, now := ev.st.env.rateKey(rv.rl.chars), ev.v.rt.now()
+	res := rv.rl.table.Hit(key, now)
 	if !res.Tracked {
 		c.untracked.Add(1)
 		st.trace("%s: rule %s: rate-limit key not tracked (tables full); allowed", ev.pv.name, rv.id)
@@ -288,9 +336,16 @@ func (ev *evaluator) rateLimit(rv *ruleView, w http.ResponseWriter, r *http.Requ
 		st.trace("%s: rule %s: rate %.1f of %d", ev.pv.name, rv.id, res.Count, rv.rl.table.Config().Requests)
 		return resContinue
 	}
-	if rv.rl.challenge && ev.isCleared() {
-		st.trace("%s: rule %s: over the limit; visitor cleared", ev.pv.name, rv.id)
-		return resContinue
+	block := !rv.rl.challenge
+	if rv.rl.challenge && rv.rl.cleared != nil && ev.isCleared() {
+		cr := rv.rl.cleared.Hit(key, now)
+		if !cr.Limited {
+			st.trace("%s: rule %s: over the limit; visitor cleared", ev.pv.name, rv.id)
+			return resContinue
+		}
+		// Cleared and over the cleared allowance too: another challenge
+		// would not slow a visitor who can solve them; answer 429.
+		block, res = true, cr
 	}
 	if rv.simulate {
 		c.simulated.Add(1)
@@ -301,7 +356,7 @@ func (ev *evaluator) rateLimit(rv *ruleView, w http.ResponseWriter, r *http.Requ
 	c.rateLimited.Add(1)
 	st.record(ev.pv.name, rv.id, rv.action, false)
 	st.trace("%s: rule %s: over the limit; %s", ev.pv.name, rv.id, rv.rl.mitigation)
-	if rv.rl.challenge {
+	if !block {
 		c.challenges.Add(1)
 		ev.v.writeChallenge(st, w, r, rv.id, reqctx.ErrChallenged)
 		return resDone

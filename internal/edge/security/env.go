@@ -8,19 +8,20 @@ import (
 	"net/http"
 	"net/netip"
 	"net/textproto"
-	"net/url"
 	"strconv"
 	"strings"
 
 	"github.com/Praximations/cloudflare/internal/edge/reqctx"
 	"github.com/Praximations/cloudflare/internal/edge/security/access"
+	"github.com/Praximations/cloudflare/internal/edge/security/internal/lenient"
 	"github.com/Praximations/cloudflare/internal/policy"
 )
 
 // Signal names under which the stage memoises expensive signals in
 // reqctx.Info.Signal. Later stages may read them; the values are
-// policy.Value, except SignalAuth (*access.Result, nil when the zone has no
-// Access section).
+// policy.Value, except SignalAuth (*access.Result: an invalid, empty result
+// when the zone has no Access section; nil when its Access section is
+// unusable).
 const (
 	SignalBody       = "http.request.body"
 	SignalBotScore   = "bot.score"
@@ -38,7 +39,7 @@ type env struct {
 
 	path, rawPath, query *string
 	cookies              map[string]string
-	args                 url.Values
+	args                 map[string]string
 	ip                   netip.Addr
 	ipDone               bool
 	cert                 *access.ClientCert
@@ -281,42 +282,16 @@ func rawPathQuery(target string) string {
 // segments (RFC 3986 §5.2.4). Duplicate slashes are kept. Decoding comes
 // first so that encoded dot-segments ("%2e%2e") and encoded slashes are
 // resolved the way decoding origins resolve them.
+//
+// Behind the proxy's Ingress stage the path never has dot-segments, encoded
+// slashes or backslashes, or ';' parameters (such requests are answered 400
+// ambiguous_path), so this reduces to percent-decoding there and the WAF,
+// the router and the origin agree on the path.
 func normalizePath(raw string) string {
 	if raw == "" || raw[0] != '/' {
 		return raw
 	}
-	return removeDotSegments(percentDecode(raw))
-}
-
-func percentDecode(s string) string {
-	if strings.IndexByte(s, '%') < 0 {
-		return s
-	}
-	b := make([]byte, 0, len(s))
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c == '%' && i+2 < len(s) && isHex(s[i+1]) && isHex(s[i+2]) {
-			b = append(b, unhex(s[i+1])<<4|unhex(s[i+2]))
-			i += 2
-			continue
-		}
-		b = append(b, c)
-	}
-	return string(b)
-}
-
-func isHex(c byte) bool {
-	return c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F'
-}
-
-func unhex(c byte) byte {
-	switch {
-	case c >= '0' && c <= '9':
-		return c - '0'
-	case c >= 'a' && c <= 'f':
-		return c - 'a' + 10
-	}
-	return c - 'A' + 10
+	return removeDotSegments(lenient.Unescape(raw, false))
 }
 
 // removeDotSegments resolves "." and ".." segments of an absolute path,
@@ -365,29 +340,40 @@ func (e *env) header(key string) string {
 	return strings.Join(vals, ", ")
 }
 
-// cookie returns the value of the first cookie named name; "" when absent.
+// cookie returns the value of the cookies named name, several values
+// joined with ", "; "" when absent. The Cookie headers are parsed leniently
+// (internal/lenient): values with quotes, backslashes or non-ASCII bytes
+// and names that are not tokens are kept, as lenient origins keep them, and
+// every cookie of a name is inspected whichever one the origin uses.
 func (e *env) cookie(name string) string {
 	if e.cookies == nil {
-		e.cookies = map[string]string{}
-		for _, c := range e.r.Cookies() {
-			if _, ok := e.cookies[c.Name]; !ok {
-				e.cookies[c.Name] = c.Value
-			}
-		}
+		e.cookies = joinPairs(lenient.Cookies(e.r.Header["Cookie"], 0))
 	}
 	return e.cookies[name]
 }
 
 // arg returns a decoded query argument, multiple values joined with ", ";
-// "" when absent. Malformed pairs are skipped.
+// "" when absent. The query is parsed leniently (internal/lenient): pairs
+// are split on '&' only, '+' is a space, and an invalid escape is kept
+// verbatim rather than dropping the pair.
 func (e *env) arg(name string) string {
 	if e.args == nil {
-		e.args, _ = url.ParseQuery(e.rawQuery())
-		if e.args == nil {
-			e.args = url.Values{}
+		e.args = joinPairs(lenient.Query(e.rawQuery()))
+	}
+	return e.args[name]
+}
+
+// joinPairs maps each name to its values joined with ", ", in order.
+func joinPairs(pairs []lenient.Pair) map[string]string {
+	m := make(map[string]string, len(pairs))
+	for _, p := range pairs {
+		if prev, ok := m[p.Name]; ok {
+			m[p.Name] = prev + ", " + p.Value
+		} else {
+			m[p.Name] = p.Value
 		}
 	}
-	return strings.Join(e.args[name], ", ")
+	return m
 }
 
 // ---- body ----------------------------------------------------------------------
@@ -398,25 +384,28 @@ func (e *env) body() policy.Value {
 	return v
 }
 
-// readBody buffers at most MaxBodyInspect bytes of the body and restores
-// r.Body so that later stages (and the origin) receive the whole body. The
-// body is not read, and the field is unknown, when it is declared larger
-// than MaxInspectContentLength, is not of a text-like media type, or is
-// content-encoded. A read error also makes it unknown; the restored body
-// then returns the same error to the next reader.
+// readBody buffers at most MaxBodyInspect bytes of the body (the prefix
+// http.request.body exposes, whatever the body's declared length) and
+// restores r.Body so that later stages (and the origin) receive the whole
+// body. The body is not read, and the field is unknown, when it is
+// compressed (a gzip, deflate, br, zstd or compress coding among its
+// Content-Encoding values) or is of a single, non-text media type. An
+// unrecognised coding is inspected raw (no origin can decode it, so it sees
+// the raw bytes or rejects the request), and so is a body whose Content-Type
+// is missing or ambiguous (several values). A read error also makes it
+// unknown; the restored body then returns the same error to the next
+// reader. Rules that must not let an uninspectable body through can test
+// `not known(http.request.body)`.
 func (e *env) readBody() policy.Value {
 	r := e.r
 	unknown := policy.UnknownValue(policy.TString)
 	if r.Body == nil || r.Body == http.NoBody || r.ContentLength == 0 {
 		return policy.StringValue("")
 	}
-	if r.ContentLength > MaxInspectContentLength {
+	if compressed(r.Header.Values("Content-Encoding")) {
 		return unknown
 	}
-	if ce := strings.TrimSpace(r.Header.Get("Content-Encoding")); ce != "" && !strings.EqualFold(ce, "identity") {
-		return unknown
-	}
-	if !textLike(r.Header.Get("Content-Type")) {
+	if !inspectable(r.Header.Values("Content-Type")) {
 		return unknown
 	}
 	n := e.v.rt.opts.MaxBodyInspect
@@ -442,6 +431,31 @@ type replayBody struct {
 }
 
 func (b *replayBody) Close() error { return b.body.Close() }
+
+// compressed reports whether any of the Content-Encoding values lists a
+// compression coding the edge does not decode.
+func compressed(values []string) bool {
+	for _, v := range values {
+		for _, c := range strings.Split(v, ",") {
+			switch strings.ToLower(strings.TrimSpace(c)) {
+			case "gzip", "x-gzip", "deflate", "br", "zstd", "compress", "x-compress":
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// inspectable reports whether a body with these Content-Type values is
+// inspected: unless there is exactly one value and it names a non-text
+// media type. Several values, or one with a comma, are ambiguous (origins
+// pick different ones) and are inspected.
+func inspectable(values []string) bool {
+	if len(values) != 1 || strings.Contains(values[0], ",") {
+		return true
+	}
+	return textLike(values[0])
+}
 
 // textLike reports whether a body of this media type is worth inspecting.
 // A missing Content-Type counts as text-like, so omitting it does not hide
@@ -487,10 +501,18 @@ func (e *env) cleared() policy.Value {
 	return v
 }
 
+// authResult is the request's access verification result (memoised as
+// SignalAuth). Without an Access section no credential can verify: the
+// result is known and invalid. nil (auth.* unknown) only when the zone's
+// Access section is unusable; phases reading auth.* are then broken and
+// fail closed.
 func (e *env) authResult() *access.Result {
 	res, _ := e.info.Signal(SignalAuth, func() any {
-		if e.zone.access == nil {
+		switch {
+		case e.zone.authBroken:
 			return (*access.Result)(nil)
+		case e.zone.access == nil:
+			return &access.Result{Details: []string{"the zone has no access configuration"}}
 		}
 		res := e.zone.access.Verify(e.r)
 		if e.info.Tracing() {
@@ -516,27 +538,30 @@ func (e *env) auth(ref policy.FieldRef) policy.Value {
 	case "auth.subject":
 		return policy.StringValue(res.Subject)
 	case "auth.claims":
-		if res.Method != access.MethodJWT {
-			return policy.UnknownValue(policy.TString)
-		}
+		// A request without a verified JWT has no claims: "" like a
+		// claim missing from a verified token, so `!=` and `not` rules on
+		// claims fail closed.
 		return policy.StringValue(res.Claims[ref.Key])
 	}
 	return policy.UnknownValue(ref.Field.Type)
 }
 
+// clientCert returns a tls.client.* signal. When the zone requests no
+// client certificate none can be verified: verified is false and the
+// subject and fingerprint are "". The signals are unknown only when the
+// zone's Access section is unusable (phases reading them are broken).
 func (e *env) clientCert(name string) policy.Value {
-	if e.cert == nil {
-		cc := e.zone.access.ClientCert(e.r)
-		e.cert = &cc
-	}
-	cc := e.cert
-	if !cc.Requested {
-		switch name {
-		case "tls.client.verified":
+	if e.zone.authBroken {
+		if name == "tls.client.verified" {
 			return policy.UnknownValue(policy.TBool)
 		}
 		return policy.UnknownValue(policy.TString)
 	}
+	if e.cert == nil {
+		cc := e.zone.access.ClientCert(e.r) // nil Verifier: nothing requested
+		e.cert = &cc
+	}
+	cc := e.cert
 	switch name {
 	case "tls.client.verified":
 		return policy.BoolValue(cc.Verified)

@@ -62,8 +62,13 @@ type zoneView struct {
 
 	challenger *bot.Challenger
 	scorer     *bot.Scorer      // nil: bot scoring off (bot.score unknown)
-	access     *access.Verifier // nil: no Access section (auth.* unknown)
-	authBroken bool             // the Access section failed to compile
+	access     *access.Verifier // nil: no usable Access section
+	authBroken bool             // the Access section failed to compile (auth.*, tls.client.* unknown)
+
+	// cacheCreds: the cache phase reads signals derived from credentials
+	// that Security removes before handing the request on (bot.cleared,
+	// auth.*); Security computes them first.
+	cacheCreds bool
 }
 
 type phaseView struct {
@@ -74,7 +79,8 @@ type phaseView struct {
 
 	broken     string // why the phase cannot be evaluated; "" = usable
 	brokenRule string // the rule responsible, if one
-	// usesAuth: a rule reads access signals (auth.*, tls.client.*). Such a
+	// usesAuth: a rule may read access signals (auth.*, tls.client.*),
+	// judged from the rules' source (see scanRefs), compiled or not. Such a
 	// phase is access policy and fails closed whatever the zone's FailMode
 	// (access verification fails closed).
 	usesAuth bool
@@ -95,7 +101,12 @@ type ruleView struct {
 }
 
 type rateLimitRule struct {
-	table      *ratelimit.Table
+	table *ratelimit.Table
+	// cleared counts the requests of visitors cleared by the challenge
+	// mitigation while over the limit (same parameters): a cleared visitor
+	// gets one more limit's worth, then is rate limited. nil unless
+	// challenge.
+	cleared    *ratelimit.Table
 	chars      []policy.FieldRef
 	challenge  bool // mitigation "challenge" (else "block")
 	mitigation string
@@ -120,6 +131,7 @@ type managedSet struct {
 	rules  []*managedRule
 	byID   map[string]bool // bare rule IDs
 	broken string
+	refs   fieldRefs // what its rules may read (from the source, compiled or not)
 }
 
 // builder carries the shared state of one Build.
@@ -222,6 +234,9 @@ func (b *builder) buildManaged(sets []edgeconfig.ManagedRuleset) {
 			continue
 		}
 		ms := &managedSet{id: rs.ID, byID: map[string]bool{}}
+		for _, r := range rs.Rules {
+			ms.refs = ms.refs.or(scanRefs(r.Expression))
+		}
 		b.managed[rs.ID] = ms
 		if err := b.compileManaged(ms, rs); err != nil {
 			ms.broken, ms.rules = err.Error(), nil
@@ -316,10 +331,12 @@ func (b *builder) buildZone(z *edgeconfig.Zone) *zoneView {
 			v.warnf("zone %s: unknown phase %q ignored", zv.name, ph.Name)
 			continue
 		}
-		if zv.phases[idx] != nil {
-			zv.phases[idx].broken = "phase defined twice"
-			zv.phases[idx].brokenRule = ""
-			v.warnf("zone %s: phase %s defined twice; phase broken", zv.name, ph.Name)
+		if prev := zv.phases[idx]; prev != nil {
+			// Either definition may be the intended one: if either reads
+			// access signals, the broken phase fails closed.
+			prev.broken, prev.brokenRule, prev.rules = "phase defined twice", "", nil
+			prev.usesAuth = prev.usesAuth || b.rulesRefs(ph.Rules).access()
+			v.warnf("zone %s: phase %s defined twice; phase broken (%s fails)", zv.name, ph.Name, failModeName(zv, prev))
 			continue
 		}
 		pv, challenges := b.buildPhase(zv, idx, ph.Rules)
@@ -327,6 +344,10 @@ func (b *builder) buildZone(z *edgeconfig.Zone) *zoneView {
 		zv.phases[idx] = pv
 		if pv.broken != "" {
 			v.warnf("zone %s: phase %s broken (%s fails): %s", zv.name, ph.Name, failModeName(zv, pv), pv.broken)
+		}
+		if idx == phCache {
+			refs := b.rulesRefs(ph.Rules)
+			zv.cacheCreds = refs.auth || refs.cleared
 		}
 	}
 	zv.challenger = bot.NewChallenger(zv.id, b.challengeKey(zv, p.ChallengeKey, usesChallenge), v.rt.opts.ChallengeDifficulty)
@@ -375,7 +396,9 @@ func (b *builder) fallbackKey(zoneID string) []byte {
 }
 
 // buildPhase compiles one phase. A rule that cannot be compiled breaks the
-// phase (the remaining rules are still compiled, for the warnings).
+// phase (the remaining rules are still compiled, for the warnings). The
+// phase's static cost, the managed rules it executes included, is bounded
+// by policy.MaxPhaseCost.
 func (b *builder) buildPhase(zv *zoneView, idx int, rules []edgeconfig.Rule) (pv *phaseView, usesChallenge bool) {
 	pv = &phaseView{idx: idx, name: phaseNames[idx]}
 	breakPhase := func(rule, why string) {
@@ -383,15 +406,22 @@ func (b *builder) buildPhase(zv *zoneView, idx int, rules []edgeconfig.Rule) (pv
 			pv.broken, pv.brokenRule = why, rule
 		}
 	}
+	// Decided before compiling anything, from every rule's source: a rule
+	// that does not compile here may still be access policy.
+	refs := b.rulesRefs(rules)
+	pv.usesAuth = refs.access()
+	b.warnAccessRefs(zv, pv.name, refs)
 	if len(rules) > maxRulesPerPhase {
 		breakPhase("", fmt.Sprintf("%d rules exceed the limit of %d", len(rules), maxRulesPerPhase))
 		return pv, false
 	}
 	seen := make(map[string]bool, len(rules))
 	var progs []*policy.Program
-	budget := 0
 	for i := range rules {
 		r := &rules[i]
+		if zv.authBroken && b.ruleRefs(r).access() {
+			breakPhase(r.ID, fmt.Sprintf("rule %q uses access signals but access verification is unusable", r.ID))
+		}
 		rv, err := b.buildRule(zv, idx, r)
 		if err != nil {
 			breakPhase(r.ID, fmt.Sprintf("rule %q: %v", r.ID, err))
@@ -401,52 +431,132 @@ func (b *builder) buildPhase(zv *zoneView, idx int, rules []edgeconfig.Rule) (pv
 			b.v.warnf("zone %s: phase %s: duplicate rule ID %q", zv.name, pv.name, rv.id)
 		}
 		seen[rv.id] = true
-		if usesAuth(rv) {
-			pv.usesAuth = true
-			if zv.authBroken {
-				breakPhase(rv.id, fmt.Sprintf("rule %q uses access signals but access verification is unusable", rv.id))
-			}
-		}
 		if rv.action == policy.ActionChallenge || (rv.rl != nil && rv.rl.challenge) {
 			usesChallenge = true
 		}
 		progs = append(progs, rv.prog)
-		budget += rv.prog.Cost()
 		if rv.exec != nil {
 			for _, m := range rv.exec.rules {
-				budget += m.prog.Cost()
+				progs = append(progs, m.prog)
 			}
 		}
 		pv.rules = append(pv.rules, rv)
 	}
-	if _, err := policy.PhaseCost(progs...); err != nil {
+	budget, err := policy.PhaseCost(progs...)
+	if err != nil {
 		breakPhase("", err.Error())
 	}
 	if pb := b.v.rt.opts.PhaseBudget; pb > 0 {
 		budget = min(budget, pb)
 	}
-	pv.budget = budget
+	pv.budget = min(budget, policy.MaxPhaseCost)
 	if pv.broken != "" {
 		pv.rules = nil
 	}
 	return pv, usesChallenge
 }
 
-// usesAuth reports whether a rule reads access signals (in its expression
-// or its rate-limit key).
-func usesAuth(rv *ruleView) bool {
-	isAuth := func(f string) bool { return strings.HasPrefix(f, "auth.") || strings.HasPrefix(f, "tls.client.") }
-	if slices.ContainsFunc(rv.prog.Fields(), isAuth) {
-		return true
+// warnAccessRefs warns about rules reading access signals the zone cannot
+// produce: they read false and "" (no request authenticates).
+func (b *builder) warnAccessRefs(zv *zoneView, phase string, refs fieldRefs) {
+	if zv.authBroken {
+		return
 	}
-	if rv.rl != nil {
-		for _, c := range rv.rl.chars {
-			if isAuth(c.Name) {
-				return true
+	if refs.auth && zv.access == nil {
+		b.v.warnf("zone %s: phase %s: rules read auth.* but the zone has no access configuration; no request authenticates (auth.valid is false)", zv.name, phase)
+	}
+	if refs.cert && !zv.access.MTLS() {
+		b.v.warnf("zone %s: phase %s: rules read tls.client.* but the zone has no client CAs; no certificate verifies (tls.client.verified is false)", zv.name, phase)
+	}
+}
+
+// fieldRefs records which signals an expression may read.
+type fieldRefs struct {
+	auth    bool // auth.*
+	cert    bool // tls.client.*
+	cleared bool // bot.cleared
+}
+
+func (f fieldRefs) or(g fieldRefs) fieldRefs {
+	return fieldRefs{auth: f.auth || g.auth, cert: f.cert || g.cert, cleared: f.cleared || g.cleared}
+}
+
+// access reports whether access signals (auth.*, tls.client.*) are read.
+func (f fieldRefs) access() bool { return f.auth || f.cert }
+
+// rulesRefs is ruleRefs over a phase's rules.
+func (b *builder) rulesRefs(rules []edgeconfig.Rule) fieldRefs {
+	var f fieldRefs
+	for i := range rules {
+		f = f.or(b.ruleRefs(&rules[i]))
+	}
+	return f
+}
+
+// ruleRefs reports what a rule may read: its expression, its rate-limit
+// characteristics and the managed rules it executes, judged from source
+// (compiled or not).
+func (b *builder) ruleRefs(r *edgeconfig.Rule) fieldRefs {
+	f := scanRefs(r.Expression)
+	if p := r.Params; p != nil {
+		if p.RateLimit != nil {
+			for _, c := range p.RateLimit.Characteristics {
+				f = f.or(scanRefs(c))
+			}
+		}
+		if p.Execute != nil {
+			if ms := b.managed[p.Execute.Ruleset]; ms != nil {
+				f = f.or(ms.refs)
 			}
 		}
 	}
-	return false
+	return f
+}
+
+// scanRefs finds the field names an expression's source may reference. It
+// tokenises like the policy lexer (string literals and $list names are
+// skipped; a word is a run of name characters, '.', ':' and '/') but needs
+// no lists and no schema, so it also works for an expression that does not
+// compile at this edge (an unusable list, a field this edge does not know).
+func scanRefs(src string) fieldRefs {
+	var f fieldRefs
+	for i := 0; i < len(src); {
+		c := src[i]
+		switch {
+		case c == '"':
+			for i++; i < len(src) && src[i] != '"'; i++ {
+				if src[i] == '\\' {
+					i++
+				}
+			}
+			i++
+		case c == '$':
+			for i++; i < len(src) && isNameChar(src[i]); i++ {
+			}
+		case isNameChar(c) || c == '.' || c == ':' || c == '/':
+			j := i
+			for j < len(src) && (isNameChar(src[j]) || src[j] == '.' || src[j] == ':' || src[j] == '/') {
+				j++
+			}
+			w := strings.ToLower(strings.TrimLeft(src[i:j], ".:/"))
+			switch {
+			case w == "auth" || strings.HasPrefix(w, "auth."):
+				f.auth = true
+			case w == "tls.client" || strings.HasPrefix(w, "tls.client."):
+				f.cert = true
+			case w == "bot.cleared":
+				f.cleared = true
+			}
+			i = j
+		default:
+			i++
+		}
+	}
+	return f
+}
+
+func isNameChar(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_'
 }
 
 func (b *builder) buildRule(zv *zoneView, idx int, r *edgeconfig.Rule) (*ruleView, error) {
@@ -548,11 +658,15 @@ func (b *builder) buildRateLimit(zv *zoneView, ruleID string, p *edgeconfig.Rate
 	h := sha256.New()
 	fmt.Fprintf(h, "%q|%d|%d|%d|%s", canon, int64(period), p.Requests, int64(timeout), p.Mitigation)
 	id := zv.id + "\x00" + ruleID + "\x00" + hex.EncodeToString(h.Sum(nil))
-	t, ok := b.v.rt.limits.Acquire(b.gen, id, ratelimit.Config{Period: period, Requests: p.Requests, Timeout: timeout})
+	cfg := ratelimit.Config{Period: period, Requests: p.Requests, Timeout: timeout}
+	t, ok := b.v.rt.limits.Acquire(b.gen, id, cfg)
 	if !ok {
 		return nil, errors.New("invalid rate limit parameters")
 	}
 	rl.table = t
+	if rl.challenge {
+		rl.cleared, _ = b.v.rt.limits.Acquire(b.gen, id+"\x00cleared", cfg)
+	}
 	return rl, nil
 }
 

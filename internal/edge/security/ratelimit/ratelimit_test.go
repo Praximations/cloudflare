@@ -221,32 +221,125 @@ func TestEvictionKeepsRecentlyUsed(t *testing.T) {
 	}
 }
 
-func TestGlobalCapFailsOpen(t *testing.T) {
+func TestFullRegistryEvictsFromTheLargestTable(t *testing.T) {
+	// Was TestGlobalCapFailsOpen: a full registry used to leave a table
+	// with nothing of its own to evict untracked (fail open).
 	reg := NewRegistry(Options{MaxKeys: 1000, MaxTotalKeys: 2})
 	gen := reg.NextGen()
 	a, _ := reg.Acquire(gen, "a", Config{Period: time.Minute, Requests: 1})
 	b, _ := reg.Acquire(gen, "b", Config{Period: time.Minute, Requests: 1})
 	a.Hit(key("1"), t0)
 	a.Hit(key("2"), t0)
-	// The registry is full and b has nothing to evict: untracked, allowed.
-	for i := 0; i < 3; i++ {
-		if r := b.Hit(key("x"), t0); r.Limited || r.Tracked {
-			t.Fatalf("hit %d on a full registry: %+v", i, r)
-		}
+	// The registry is full; b is under its share and takes a's least
+	// recently used key.
+	if r := b.Hit(key("x"), t0); r.Limited || !r.Tracked {
+		t.Fatalf("first hit of b on a full registry: %+v", r)
 	}
-	if s := reg.Stats(); s.Untracked != 3 || s.Keys != 2 {
-		t.Errorf("stats = %+v", s)
+	if r := b.Hit(key("x"), t0); !r.Limited {
+		t.Fatalf("second hit of b not limited: %+v", r)
 	}
-	// a evicts its own keys to make room (in the shard of key "1").
-	k3 := key("3")
-	for i := 0; k3[0]%nShards != key("1")[0]%nShards; i++ {
-		k3 = key(fmt.Sprint("3-", i))
+	if s := reg.Stats(); s.Untracked != 0 || s.Keys != 2 || a.Len() != 1 || b.Len() != 1 {
+		t.Errorf("stats = %+v, a %d keys, b %d keys", s, a.Len(), b.Len())
 	}
-	if r := a.Hit(k3, t0); !r.Tracked {
+	// a holds its share: a new key of a evicts a's own key, wherever it is.
+	if r := a.Hit(key("3"), t0); !r.Tracked {
 		t.Error("a could not evict its own key")
 	}
-	if s := reg.Stats(); s.Keys != 2 {
-		t.Errorf("keys = %d, want 2", s.Keys)
+	if s := reg.Stats(); s.Keys != 2 || a.Len() != 1 || b.Len() != 1 {
+		t.Errorf("stats = %+v, a %d keys, b %d keys", s, a.Len(), b.Len())
+	}
+}
+
+func TestNoCrossTableFailOpen(t *testing.T) {
+	// One tenant floods three tables with distinct keys; another tenant's
+	// sparse table must still track and limit its keys.
+	reg := NewRegistry(Options{MaxKeys: 800, MaxTotalKeys: 1600})
+	gen := reg.NextGen()
+	var flood []*Table
+	for i := range 3 {
+		tb, _ := reg.Acquire(gen, fmt.Sprint("flood", i), Config{Period: time.Minute, Requests: 1000})
+		flood = append(flood, tb)
+	}
+	victim, _ := reg.Acquire(gen, "victim", Config{Period: time.Minute, Requests: 2})
+	for i := range 3000 {
+		for _, tb := range flood {
+			tb.Hit(key(fmt.Sprint(i)), t0)
+		}
+	}
+	var got []bool
+	for range 6 {
+		r := victim.Hit(key("198.51.100.7"), t0)
+		got = append(got, r.Limited)
+	}
+	if fmt.Sprint(got) != "[false false true true true true]" {
+		t.Errorf("victim limited = %v", got)
+	}
+	// The flood keeps churning without evicting the victim's key.
+	for i := 3000; i < 6000; i++ {
+		flood[i%3].Hit(key(fmt.Sprint(i)), t0)
+	}
+	if r := victim.Hit(key("198.51.100.7"), t0); !r.Limited {
+		t.Errorf("victim key lost under churn: %+v", r)
+	}
+	if s := reg.Stats(); s.Untracked != 0 || s.Keys > 1600 {
+		t.Errorf("stats = %+v", s)
+	}
+}
+
+func TestIdleKeysExpire(t *testing.T) {
+	reg, tb := mkTable(t, Options{MaxKeys: 1000}, Config{Period: time.Second, Requests: 1, Timeout: time.Hour})
+	var shard0 []Key
+	for i := 0; len(shard0) < 6; i++ {
+		if k := key(fmt.Sprint(i)); k[0]%nShards == 0 {
+			shard0 = append(shard0, k)
+		}
+	}
+	for _, k := range shard0[:4] {
+		tb.Hit(k, t0)
+	}
+	tb.Hit(shard0[0], t0) // mitigated for an hour
+	// Two periods later the other keys are idle (both windows slid out):
+	// a new key reclaims them.
+	tb.Hit(shard0[4], t0.Add(3*time.Second))
+	tb.Hit(shard0[5], t0.Add(3*time.Second))
+	if n := tb.Len(); n != 3 {
+		t.Errorf("Len = %d, want 3 (the mitigated key and the two new ones)", n)
+	}
+	if r := tb.Hit(shard0[0], t0.Add(4*time.Second)); !r.Limited {
+		t.Errorf("mitigated key expired: %+v", r)
+	}
+	if s := reg.Stats(); s.Expired != 3 || s.Keys != 3 {
+		t.Errorf("stats = %+v", s)
+	}
+}
+
+func TestConcurrentTablesAtTheCap(t *testing.T) {
+	reg := NewRegistry(Options{MaxKeys: 400, MaxTotalKeys: 600})
+	gen := reg.NextGen()
+	var tables []*Table
+	for i := range 4 {
+		tb, _ := reg.Acquire(gen, fmt.Sprint(i), Config{Period: time.Minute, Requests: 5})
+		tables = append(tables, tb)
+	}
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range 2000 {
+				tables[(g+i)%4].Hit(key(fmt.Sprint(g, "-", i)), t0)
+				if i%100 == 0 && g == 0 {
+					reg.Prune(reg.NextGen() - 1) // concurrent builds
+					for j, tb := range tables {
+						reg.Acquire(reg.NextGen(), fmt.Sprint(j), tb.Config())
+					}
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if s := reg.Stats(); s.Keys > 600+overshootSlack(600) || s.Untracked != 0 {
+		t.Errorf("stats = %+v", s)
 	}
 }
 

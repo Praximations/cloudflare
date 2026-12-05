@@ -10,10 +10,24 @@
 // timeout, until the sliding window allows a request again); limited
 // requests are not counted, so the estimate decays while a key is mitigated.
 //
-// Tables are bounded: each holds at most MaxKeys keys (least recently used
-// keys are evicted first) and all tables of a Registry share MaxTotalKeys.
-// A key that cannot be tracked is not limited (fail open) and is counted in
-// Stats.Untracked.
+// Tables are bounded: each holds at most MaxKeys keys and all tables of a
+// Registry share MaxTotalKeys. Room is made, in this order, by
+//
+//   - expiring idle keys: a key whose both windows have slid out and that is
+//     not mitigated is equivalent to an absent key, so dropping it loses
+//     nothing (checked at the least recently used end of the shard on every
+//     insert);
+//   - evicting the least recently used key of the table itself when the
+//     table is full, or when the registry is full and the table holds at
+//     least its fair share (MaxTotalKeys divided by the registered tables);
+//   - when the registry is full and the table is under its share, evicting
+//     a key of the largest table.
+//
+// So every table is guaranteed its share and one tenant flooding its own
+// tables cannot make another tenant's limits fail open; at worst it churns
+// its own keys. A key is untracked (not limited, counted in Stats.Untracked)
+// only if no victim shard could be locked without waiting and the small
+// overshoot allowance of the total bound is used up.
 //
 // Windows are aligned to the Unix epoch, so every edge and every config
 // revision agree on window boundaries, and keys are hashes of the rule's
@@ -36,6 +50,8 @@ const (
 	DefaultMaxKeys      = 100_000   // keys per table
 	DefaultMaxTotalKeys = 1_000_000 // keys across all tables of a registry
 	nShards             = 16
+	maxExpirePerInsert  = 2 // idle keys dropped per insert
+	maxExpireScan       = 4 // entries examined per insert
 )
 
 // Key identifies one counter: a SHA-256 over the characteristic values (see
@@ -96,13 +112,21 @@ type Stats struct {
 	Tables    int    // tables currently registered
 	Keys      int64  // keys tracked by registered tables
 	Evictions uint64 // keys evicted to make room
+	Expired   uint64 // idle keys dropped
 	Untracked uint64 // hits that could not be tracked (fail open)
 	Limited   uint64 // hits answered as limited
 }
 
+// overshootSlack is how far beyond MaxTotalKeys inserts may go when no
+// victim could be locked without waiting.
+func overshootSlack(maxTotal int) int64 { return int64(max(nShards, maxTotal/64)) }
+
 // Registry owns the tables of a process. Tables outlive config snapshots:
 // a build acquires the tables of its rules by stable ID, and Prune forgets
 // the tables no recent build acquired.
+//
+// Lock order: Registry.mu is never held while a shard lock is taken; a
+// shard lock is held while another table's shard is only ever TryLocked.
 type Registry struct {
 	opts Options
 
@@ -110,8 +134,13 @@ type Registry struct {
 	tables map[string]*Table
 	gen    uint64
 
+	list   atomic.Pointer[[]*Table] // registered tables (copy on write under mu)
+	victim atomic.Pointer[Table]    // hint: a table over its share
+	cursor atomic.Uint32            // rotates the first shard tried on a victim
+
 	total     atomic.Int64 // keys in registered tables
 	evictions atomic.Uint64
+	expired   atomic.Uint64
 	untracked atomic.Uint64
 	limited   atomic.Uint64
 }
@@ -124,7 +153,9 @@ func NewRegistry(o Options) *Registry {
 	if o.MaxTotalKeys <= 0 {
 		o.MaxTotalKeys = DefaultMaxTotalKeys
 	}
-	return &Registry{opts: o, tables: make(map[string]*Table)}
+	g := &Registry{opts: o, tables: make(map[string]*Table)}
+	g.list.Store(&[]*Table{})
+	return g
 }
 
 // NextGen starts a new build generation and returns it.
@@ -144,18 +175,21 @@ func (g *Registry) Acquire(gen uint64, id string, c Config) (t *Table, ok bool) 
 	if !c.valid() {
 		return nil, false
 	}
+	var old *Table
 	g.mu.Lock()
-	defer g.mu.Unlock()
 	t = g.tables[id]
 	if t == nil || t.cfg != c {
-		if t != nil {
-			t.detach()
-		}
+		old = t
 		t = newTable(g, c)
 		g.tables[id] = t
+		g.publishLocked()
 	}
 	if gen > t.gen {
 		t.gen = gen
+	}
+	g.mu.Unlock()
+	if old != nil {
+		old.detach()
 	}
 	return t, true
 }
@@ -165,27 +199,80 @@ func (g *Registry) Acquire(gen uint64, id string, c Config) (t *Table, ok bool) 
 // Views that still hold a pruned table keep using it; its keys no longer
 // count against MaxTotalKeys.
 func (g *Registry) Prune(gen uint64) {
+	var gone []*Table
 	g.mu.Lock()
-	defer g.mu.Unlock()
 	for id, t := range g.tables {
 		if t.gen+1 < gen {
-			t.detach()
+			gone = append(gone, t)
 			delete(g.tables, id)
 		}
 	}
+	if len(gone) > 0 {
+		g.publishLocked()
+	}
+	g.mu.Unlock()
+	for _, t := range gone {
+		t.detach()
+	}
+}
+
+// publishLocked republishes the list of registered tables (g.mu held).
+func (g *Registry) publishLocked() {
+	l := make([]*Table, 0, len(g.tables))
+	for _, t := range g.tables {
+		l = append(l, t)
+	}
+	g.list.Store(&l)
 }
 
 // Stats returns the registry counters.
 func (g *Registry) Stats() Stats {
-	g.mu.Lock()
-	n := len(g.tables)
-	g.mu.Unlock()
 	return Stats{
-		Tables:    n,
+		Tables:    len(*g.list.Load()),
 		Keys:      g.total.Load(),
 		Evictions: g.evictions.Load(),
+		Expired:   g.expired.Load(),
 		Untracked: g.untracked.Load(),
 		Limited:   g.limited.Load(),
+	}
+}
+
+// share is a registered table's fair share of MaxTotalKeys.
+func (g *Registry) share() int64 {
+	n := max(1, len(*g.list.Load()))
+	return max(1, int64(g.opts.MaxTotalKeys/n))
+}
+
+// largest returns a registered table holding more than share keys (the
+// largest one, found by a scan when the cached hint no longer qualifies),
+// or nil if there is none.
+func (g *Registry) largest(share int64) *Table {
+	if h := g.victim.Load(); h != nil && !h.gone.Load() && h.n.Load() > share {
+		return h
+	}
+	var best *Table
+	for _, t := range *g.list.Load() {
+		if !t.gone.Load() && (best == nil || t.n.Load() > best.n.Load()) {
+			best = t
+		}
+	}
+	if best == nil || best.n.Load() <= share {
+		return nil
+	}
+	g.victim.Store(best)
+	return best
+}
+
+// reserve takes one slot of MaxTotalKeys; false when the registry is full.
+func (g *Registry) reserve() bool {
+	for {
+		cur := g.total.Load()
+		if cur >= int64(g.opts.MaxTotalKeys) {
+			return false
+		}
+		if g.total.CompareAndSwap(cur, cur+1) {
+			return true
+		}
 	}
 }
 
@@ -195,6 +282,8 @@ type Table struct {
 	cfg      Config
 	gen      uint64 // guarded by reg.mu
 	perShard int
+	n        atomic.Int64 // keys held
+	gone     atomic.Bool  // detached from the registry
 	shards   [nShards]shard
 }
 
@@ -240,6 +329,7 @@ func (t *Table) Len() int {
 // detach removes the table's keys from the registry total; later inserts
 // are not accounted there either.
 func (t *Table) detach() {
+	t.gone.Store(true)
 	for i := range t.shards {
 		s := &t.shards[i]
 		s.mu.Lock()
@@ -262,8 +352,8 @@ type Result struct {
 	// Count is the estimated number of requests in the sliding window,
 	// including this one when it was counted.
 	Count float64
-	// Tracked is false when the key could not be stored (table full); the
-	// request is then not limited (fail open).
+	// Tracked is false when the key could not be stored; the request is
+	// then not limited (fail open).
 	Tracked bool
 }
 
@@ -279,7 +369,7 @@ func (t *Table) Hit(k Key, now time.Time) Result {
 	defer s.mu.Unlock()
 	e := s.m[k]
 	if e == nil {
-		e = t.insert(s, k, idx)
+		e = t.insert(s, k, idx, nowN)
 		if e == nil {
 			t.reg.untracked.Add(1)
 			return Result{}
@@ -311,41 +401,105 @@ func (t *Table) Hit(k Key, now time.Time) Result {
 	return Result{Count: est + 1, Tracked: true}
 }
 
-// insert adds a new entry for k, evicting the least recently used entry of
-// the shard when the table or the registry is full. It returns nil when
-// nothing can be evicted.
-func (t *Table) insert(s *shard, k Key, idx int64) *entry {
+// insert adds a new entry for k to shard s (locked). See the package
+// documentation for how room is made. It returns nil when the key cannot be
+// tracked.
+func (t *Table) insert(s *shard, k Key, idx, nowN int64) *entry {
+	g := t.reg
+	t.expire(s, idx, nowN)
 	switch {
 	case len(s.m) >= t.perShard:
-		if !s.evict(t.reg) {
-			return nil
-		}
-	case !s.detached && t.reg.total.Load() >= int64(t.reg.opts.MaxTotalKeys):
-		if !s.evict(t.reg) {
-			return nil
-		}
+		s.evict(t) // the slot in the totals is reused
+	case s.detached || g.reserve():
+	case g.makeRoom(t, s):
+		// A registered key was evicted: its slot in the totals is reused.
+	case g.total.Load() < int64(g.opts.MaxTotalKeys)+overshootSlack(g.opts.MaxTotalKeys):
+		g.total.Add(1)
 	default:
-		if !s.detached {
-			t.reg.total.Add(1)
-		}
+		return nil
 	}
-	// After an eviction the evicted key's slot in the totals is reused.
 	e := &entry{key: k, idx: idx}
 	s.m[k] = e
 	s.pushFront(e)
+	t.n.Add(1)
 	return e
 }
 
-// evict drops the least recently used entry; false if the shard is empty.
-func (s *shard) evict(reg *Registry) bool {
-	e := s.tail
-	if e == nil {
-		return false
+// expire drops idle entries at the least recently used end of shard s
+// (locked): both windows slid out and not mitigated. A mitigated entry
+// found there is moved to the front so idle entries behind it are reached.
+func (t *Table) expire(s *shard, idx, nowN int64) {
+	dropped := 0
+	for range maxExpireScan {
+		e := s.tail
+		if e == nil || e.idx >= idx-1 {
+			return
+		}
+		if e.blockedUntil > nowN {
+			s.touch(e)
+			continue
+		}
+		s.remove(t, e)
+		t.reg.expired.Add(1)
+		if !s.detached {
+			t.reg.total.Add(-1)
+		}
+		if dropped++; dropped == maxExpirePerInsert {
+			return
+		}
 	}
+}
+
+// makeRoom frees one slot of the registry's total for table t, whose shard
+// held is locked, by evicting a least recently used key: of t itself when t
+// holds at least its share, else of the largest table. It reports whether a
+// registered (accounted) key was evicted.
+func (g *Registry) makeRoom(t *Table, held *shard) bool {
+	share := g.share()
+	victim := t
+	if t.n.Load() < share {
+		if l := g.largest(share); l != nil {
+			victim = l
+		}
+	}
+	if victim == t && held.tail != nil {
+		held.evict(t)
+		return true // held is not detached (checked by the caller)
+	}
+	start := int(g.cursor.Add(1))
+	for pass := 0; pass < 2; pass++ {
+		for i := range nShards {
+			vs := &victim.shards[(start+i)%nShards]
+			if vs == held {
+				continue
+			}
+			if !vs.mu.TryLock() {
+				continue
+			}
+			ok := vs.tail != nil && !vs.detached
+			if ok {
+				vs.evict(victim)
+			}
+			vs.mu.Unlock()
+			if ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// evict drops the least recently used entry of shard s (locked, non-empty)
+// of table t.
+func (s *shard) evict(t *Table) {
+	s.remove(t, s.tail)
+	t.reg.evictions.Add(1)
+}
+
+func (s *shard) remove(t *Table, e *entry) {
 	s.unlink(e)
 	delete(s.m, e.key)
-	reg.evictions.Add(1)
-	return true
+	t.n.Add(-1)
 }
 
 func (s *shard) pushFront(e *entry) {

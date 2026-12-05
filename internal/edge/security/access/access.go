@@ -17,6 +17,21 @@
 // A credential that fails verification never authenticates; failures are
 // reported as auth.valid = false, not as errors, so the access phase rules
 // decide what to do.
+//
+// The request is forwarded with the credentials it carries (except those
+// the edge strips), and an origin may read a different one than the edge
+// verified. So a request is authenticated only when its credentials are
+// unambiguous and every one it presents verifies: a JWT header or cookie
+// that appears more than once, configured locations carrying different
+// tokens, a repeated service-token header, or a presented JWT or service
+// token that fails verification makes the whole request unauthenticated,
+// even if another credential verifies. Cookies are parsed leniently, so a
+// duplicate a strict parser would drop still counts.
+//
+// Verification cost is bounded: one token per request, validators are
+// pre-filtered by issuer and key ID before any signature work, at most
+// MaxSignatureChecks signatures are verified per request, and RSA keys
+// over 4096 bits or with an exponent over 65537 are skipped.
 package access
 
 import (
@@ -59,6 +74,9 @@ const (
 	maxClientCAsPEM  = 1 << 20
 	maxClientCAs     = 128
 	maxDetails       = 8
+	// MaxSignatureChecks bounds the signature verifications one request
+	// can cause.
+	MaxSignatureChecks = 4
 )
 
 // Leeway is the clock skew tolerated for exp and nbf.
@@ -174,8 +192,8 @@ func parseClientCAs(pemData string) (map[[32]byte]bool, error) {
 	return out, nil
 }
 
-// MTLS reports whether the zone requests client certificates (the
-// tls.client.* signals are known).
+// MTLS reports whether the zone requests client certificates (without them
+// tls.client.verified is false for every request).
 func (v *Verifier) MTLS() bool { return v != nil && v.mtls }
 
 // Result is the outcome of verifying a request's credentials.
@@ -188,27 +206,45 @@ type Result struct {
 	Details []string
 }
 
-// Verify checks every credential r carries, in the order JWT validators,
-// service token, client certificate, and returns the first that verifies.
+// Verify checks the credentials r carries (see the package documentation
+// for when a request counts as authenticated). The identity is the JWT's
+// when the request presents one, else the service token's, else the
+// verified client certificate's.
 func (v *Verifier) Verify(r *http.Request) *Result {
 	res := &Result{}
 	if v == nil || r == nil {
 		return res
 	}
 	now := v.now()
-	for _, jv := range v.jwt {
-		claims, sub, ok, why := jv.verifyRequest(r, now)
-		if ok {
-			return &Result{Valid: true, Method: MethodJWT, Subject: sub, Claims: claims}
-		}
-		if why != "" {
-			res.detail("jwt " + jv.name + ": " + why)
-		}
+	tok, cands, ambiguous, notes := v.findJWT(r)
+	for _, n := range notes {
+		res.detail(n)
 	}
-	if id, ok, why := v.verifyServiceToken(r, now); ok {
-		return &Result{Valid: true, Method: MethodServiceToken, Subject: id}
-	} else if why != "" {
+	if ambiguous != "" {
+		res.detail(ambiguous)
+		return res
+	}
+	var jwtRes *Result
+	if tok != "" {
+		claims, sub, ok, why := v.verifyJWT(tok, cands, now)
+		if !ok {
+			for _, w := range why {
+				res.detail(w)
+			}
+			return res
+		}
+		jwtRes = &Result{Valid: true, Method: MethodJWT, Subject: sub, Claims: claims}
+	}
+	id, presented, ok, why := v.verifyServiceToken(r, now)
+	if presented && !ok {
 		res.detail("service token: " + why)
+		return res
+	}
+	switch {
+	case jwtRes != nil:
+		return jwtRes
+	case ok:
+		return &Result{Valid: true, Method: MethodServiceToken, Subject: id}
 	}
 	if cc := v.ClientCert(r); cc.Verified {
 		return &Result{Valid: true, Method: MethodMTLS, Subject: cc.Subject}
@@ -226,14 +262,26 @@ func (r *Result) detail(s string) {
 // miss costs the same as a wrong secret.
 var dummyHash = sha256.Sum256([]byte("access: no such service token"))
 
-func (v *Verifier) verifyServiceToken(r *http.Request, now time.Time) (id string, ok bool, why string) {
-	id = r.Header.Get(HeaderClientID)
-	secret := r.Header.Get(HeaderClientSecret)
+// verifyServiceToken verifies the service-token headers. presented is
+// false when the request carries neither; a repeated header is ambiguous
+// and fails.
+func (v *Verifier) verifyServiceToken(r *http.Request, now time.Time) (id string, presented, ok bool, why string) {
+	ids, secrets := r.Header[HeaderClientID], r.Header[HeaderClientSecret]
+	if len(ids) > 1 || len(secrets) > 1 {
+		return "", true, false, "more than one client ID or secret header"
+	}
+	var secret string
+	if len(ids) == 1 {
+		id = ids[0]
+	}
+	if len(secrets) == 1 {
+		secret = secrets[0]
+	}
 	if id == "" && secret == "" {
-		return "", false, ""
+		return "", false, false, ""
 	}
 	if id == "" || secret == "" || len(id) > maxClientIDLen || len(secret) > maxSecretLen {
-		return "", false, "incomplete or oversized credentials"
+		return "", true, false, "incomplete or oversized credentials"
 	}
 	got := sha256.Sum256([]byte(secret))
 	t := v.tokens[id]
@@ -244,17 +292,17 @@ func (v *Verifier) verifyServiceToken(r *http.Request, now time.Time) (id string
 	match := subtle.ConstantTimeCompare(got[:], want[:]) == 1
 	switch {
 	case t == nil || !match:
-		return "", false, "unknown client ID or wrong secret"
+		return "", true, false, "unknown client ID or wrong secret"
 	case !t.expires.IsZero() && !now.Before(t.expires):
-		return "", false, "token expired"
+		return "", true, false, "token expired"
 	}
-	return t.id, true, ""
+	return t.id, true, true, ""
 }
 
 // ClientCert describes the client certificate of a request.
 type ClientCert struct {
 	// Requested reports whether the zone requests client certificates;
-	// when false the tls.client.* signals are unknown.
+	// when false no certificate can verify (tls.client.verified is false).
 	Requested   bool
 	Verified    bool
 	Subject     string // leaf subject (RFC 2253 form) when verified

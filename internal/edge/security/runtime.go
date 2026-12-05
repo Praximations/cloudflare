@@ -31,10 +31,34 @@
 // budget exhausted, evaluation error, recovered panic) is handled by the
 // zone's FailMode: "open" skips the phase (counted, logged, traced),
 // "closed" answers 503 policy_unavailable. The access phase, and any phase
-// whose rules read access signals (auth.*, tls.client.*), always fail
-// closed (D6: access verification is fail-closed); a failed cache phase
-// makes the request bypass the cache. Rate-limit counters fail open
-// when a key cannot be tracked.
+// whose rules may read access signals (auth.*, tls.client.*), always fail
+// closed (D6: access verification is fail-closed). Whether a rule reads
+// them is decided from its source, so a rule that does not compile, the
+// managed rules a phase executes and a phase defined twice count too. A
+// failed cache phase makes the request bypass the cache.
+//
+// Access signals are never unknown for a usable zone: without an Access
+// section (or without client CAs) no credential can verify, so auth.valid
+// and tls.client.verified are false and the string signals, auth.claims
+// included, are "". A request presenting an ambiguous credential (see
+// package access) is not authenticated.
+//
+// # Credentials
+//
+// After the security phases the request handed on carries no edge-consumed
+// credential: the service-token headers (access.HeaderClientID,
+// access.HeaderClientSecret) and the clearance cookie (bot.CookieName) are
+// removed for every zone. Signals the cache phase reads from them are taken
+// before they are removed. JWTs are forwarded (origins may read the
+// identity); only an unambiguous, verified one authenticates.
+//
+// # Rate limits
+//
+// Rate-limit tables are bounded per rule and in total (package ratelimit);
+// a full registry evicts idle keys, then keys of the table holding more than
+// its share, so one tenant cannot make another's limits fail open. A
+// visitor cleared by a challenge mitigation gets one more limit's worth of
+// requests per period (counted separately), then is answered 429.
 package security
 
 import (
@@ -56,7 +80,8 @@ type Options struct {
 	// Rand supplies challenge salts and script nonces. Default crypto/rand.
 	Rand io.Reader
 	// MaxBodyInspect is the most request body bytes buffered for
-	// http.request.body. Default 64 KiB, at most 1 MiB.
+	// http.request.body. Default and maximum: the field's bound in the
+	// policy schema (16 KiB), the most a rule can inspect.
 	MaxBodyInspect int
 	// Country maps a visitor address to an ISO 3166-1 alpha-2 code
 	// (ip.src.country). nil, or an answer that is not two letters, makes
@@ -77,14 +102,10 @@ type Options struct {
 	RateLimit ratelimit.Options
 }
 
-// Defaults and limits.
-const (
-	DefaultMaxBodyInspect = 64 << 10
-	maxBodyInspectLimit   = 1 << 20
-	// MaxInspectContentLength: bodies declared larger than this are not
-	// buffered (http.request.body is unknown).
-	MaxInspectContentLength = 10 << 20
-)
+// DefaultMaxBodyInspect is the default (and largest) MaxBodyInspect: the
+// policy schema's bound on http.request.body (a test keeps them equal), so
+// the bytes buffered are exactly the bytes rules inspect.
+const DefaultMaxBodyInspect = 16 << 10
 
 // Runtime is the long-lived, snapshot-independent state of the security
 // stage. Rate-limit tables live here, keyed by zone, rule ID and a hash of
@@ -112,10 +133,9 @@ func NewRuntime(o Options) *Runtime {
 	if o.Rand == nil {
 		o.Rand = rand.Reader
 	}
-	if o.MaxBodyInspect <= 0 {
+	if o.MaxBodyInspect <= 0 || o.MaxBodyInspect > DefaultMaxBodyInspect {
 		o.MaxBodyInspect = DefaultMaxBodyInspect
 	}
-	o.MaxBodyInspect = min(o.MaxBodyInspect, maxBodyInspectLimit)
 	if o.PhaseBudget < 0 {
 		o.PhaseBudget = 0
 	}
@@ -145,7 +165,9 @@ type Stats struct {
 	PhaseFailures  uint64 // phases that could not be evaluated (any cause)
 	Panics         uint64 // panics recovered at a phase boundary
 	// RateLimitUntracked counts rate-limit hits whose key could not be
-	// tracked (tables full): those requests were not limited (fail open).
+	// tracked; those requests were not limited (fail open). With the
+	// registry's eviction policy this only happens under extreme lock
+	// contention once the total key bound's slack is used up.
 	RateLimitUntracked uint64
 	// ChallengesSolved counts clearance cookies issued.
 	ChallengesSolved uint64

@@ -86,12 +86,15 @@ func TestEnvFields(t *testing.T) {
 		{"header case-insensitive", withHeader("X-Api-Key", "k1"), Options{}, `http.request.headers["X-API-KEY"]`, str("k1")},
 		{"header absent", nil, Options{}, `http.request.headers["x-nope"]`, str("")},
 		{"host header", nil, Options{}, `http.request.headers["host"]`, str("example.com")},
-		{"cookie by name", withHeader("Cookie", "a=1; sess=xyz", "sess=second"), Options{}, `http.request.cookies["sess"]`, str("xyz")},
+		{"cookie by name, every value", withHeader("Cookie", "a=1; sess=xyz", "sess=second"), Options{}, `http.request.cookies["sess"]`, str("xyz, second")},
+		{"cookie kept by lenient parsing", withHeader("Cookie", `q=a"b\c`), Options{}, `http.request.cookies["q"]`, str(`a"b\c`)},
 		{"cookie absent", withHeader("Cookie", "a=1"), Options{}, `http.request.cookies["sess"]`, str("")},
 		{"arg decoded and joined", func() (*http.Request, *reqctx.Info) { return req("GET", "/?a=1&a=x%20y&b=%3Cs%3E", ""), nil }, Options{}, `http.request.args["a"]`, str("1, x y")},
 		{"arg decoded", func() (*http.Request, *reqctx.Info) { return req("GET", "/?a=1&b=%3Cs%3E", ""), nil }, Options{}, `http.request.args["b"]`, str("<s>")},
 		{"arg absent", nil, Options{}, `http.request.args["a"]`, str("")},
-		{"arg with malformed pairs", func() (*http.Request, *reqctx.Info) { return req("GET", "/?bad=%zz&a=ok", ""), nil }, Options{}, `http.request.args["a"]`, str("ok")},
+		{"arg next to a malformed pair", func() (*http.Request, *reqctx.Info) { return req("GET", "/?bad=%zz&a=ok", ""), nil }, Options{}, `http.request.args["a"]`, str("ok")},
+		{"arg with an invalid escape kept", func() (*http.Request, *reqctx.Info) { return req("GET", "/?bad=%zz&a=ok", ""), nil }, Options{}, `http.request.args["bad"]`, str("%zz")},
+		{"arg with ';' is one value", func() (*http.Request, *reqctx.Info) { return req("GET", "/?a=1;b=2", ""), nil }, Options{}, `http.request.args["a"]`, str("1;b=2")},
 		{"content type", withHeader("Content-Type", "application/json"), Options{}, "http.request.content_type", str("application/json")},
 		{"content length undeclared", nil, Options{}, "http.request.content_length", policy.IntValue(-1)},
 		{"content length declared", func() (*http.Request, *reqctx.Info) { return req("POST", "/", "abc"), nil }, Options{}, "http.request.content_length", policy.IntValue(3)},
@@ -133,10 +136,14 @@ func TestEnvFields(t *testing.T) {
 		{"bot score off", nil, Options{}, "bot.score", policy.UnknownValue(policy.TInt)},
 		{"bot verified", nil, Options{}, "bot.verified", policy.BoolValue(false)},
 		{"bot cleared without cookie", nil, Options{}, "bot.cleared", policy.BoolValue(false)},
-		{"auth without access", nil, Options{}, "auth.valid", policy.UnknownValue(policy.TBool)},
-		{"auth claims without access", nil, Options{}, `auth.claims["sub"]`, unknownS},
-		{"client cert without client CAs", nil, Options{}, "tls.client.verified", policy.UnknownValue(policy.TBool)},
-		{"client subject without client CAs", nil, Options{}, "tls.client.subject", unknownS},
+		// Without an Access section (or client CAs) nothing can verify: the
+		// access signals are known and negative, never unknown (fail closed).
+		{"auth without access", nil, Options{}, "auth.valid", policy.BoolValue(false)},
+		{"auth method without access", nil, Options{}, "auth.method", str("")},
+		{"auth claims without access", nil, Options{}, `auth.claims["sub"]`, str("")},
+		{"client cert without client CAs", nil, Options{}, "tls.client.verified", policy.BoolValue(false)},
+		{"client subject without client CAs", nil, Options{}, "tls.client.subject", str("")},
+		{"client fingerprint without client CAs", nil, Options{}, "tls.client.fingerprint", str("")},
 		{"body of a GET", nil, Options{}, "http.request.body", str("")},
 	}
 	for _, tc := range tests {
@@ -245,7 +252,10 @@ func TestBodyInspection(t *testing.T) {
 		{"image", "evil", "image/png", "", 0, 0, false, true, false},
 		{"compressed", "evil", "text/plain", "gzip", 0, 0, false, true, false},
 		{"identity encoding", "evil", "text/plain", "identity", 0, 0, true, false, false},
-		{"declared too large", "evil", "text/plain", "", MaxInspectContentLength + 1, 0, false, true, false},
+		// The prefix of a body declared larger than anything buffered is
+		// still inspected.
+		{"declared very large", "evil", "text/plain", "", 11 << 20, 0, true, false, false},
+		{"unrecognised encoding inspected raw", "evil", "text/plain", "x-custom", 0, 0, true, false, false},
 		{"read error", "evil", "text/plain", "", -1, 0, false, true, true},
 	}
 	for _, tc := range tests {

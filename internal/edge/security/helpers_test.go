@@ -70,10 +70,11 @@ type testEnv struct {
 }
 
 type origin struct {
-	mu     sync.Mutex
-	calls  int
-	bodies []string
-	caches []*reqctx.CacheDirective
+	mu      sync.Mutex
+	calls   int
+	bodies  []string
+	caches  []*reqctx.CacheDirective
+	headers []http.Header
 }
 
 func (o *origin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -86,6 +87,7 @@ func (o *origin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	o.calls++
 	o.bodies = append(o.bodies, string(b))
 	o.caches = append(o.caches, info.Cache)
+	o.headers = append(o.headers, r.Header.Clone())
 	o.mu.Unlock()
 	w.Header().Set("X-Origin", "1")
 	_, _ = io.WriteString(w, "origin")
@@ -104,6 +106,15 @@ func (o *origin) lastBody() string {
 		return ""
 	}
 	return o.bodies[len(o.bodies)-1]
+}
+
+func (o *origin) lastHeader() http.Header {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if len(o.headers) == 0 {
+		return nil
+	}
+	return o.headers[len(o.headers)-1]
 }
 
 func (o *origin) lastCache() *reqctx.CacheDirective {

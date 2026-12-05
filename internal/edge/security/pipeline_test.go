@@ -366,7 +366,9 @@ func TestRateLimitSimulated(t *testing.T) {
 	}
 }
 
-func TestRateLimitUntrackedFailsOpen(t *testing.T) {
+func TestRateLimitTablesStayBounded(t *testing.T) {
+	// Tiny bounds: the table churns its own keys (each address sends one
+	// request, within the limit) and never grows past the total bound.
 	o := Options{}
 	o.RateLimit.MaxKeys = 1
 	o.RateLimit.MaxTotalKeys = 1
@@ -757,7 +759,9 @@ func TestAccessPipeline(t *testing.T) {
 		{name: "wrong audience", r: bearer("/", token(map[string]any{"aud": "other"})), status: 401, ruleID: "deny"},
 		{name: "wrong issuer", r: bearer("/", token(map[string]any{"iss": "https://evil.example"})), status: 401, ruleID: "deny"},
 		{name: "service token", r: svc("/", "s3cret"), status: 200},
-		{name: "service token on admin", r: svc("/admin", "s3cret"), status: 403, ruleID: "svc"},
+		// A service token has no claims: auth.claims["role"] is "" (not
+		// unknown), so the claim rule denies it before the method rule.
+		{name: "service token on admin", r: svc("/admin", "s3cret"), status: 403, ruleID: "admin"},
 		{name: "wrong service secret", r: svc("/", "guess"), status: 401, ruleID: "deny"},
 	}
 	for _, tc := range tests {
@@ -786,12 +790,16 @@ func TestAccessPipeline(t *testing.T) {
 }
 
 func TestAccessWithoutVerifier(t *testing.T) {
-	// No Access section: auth.* is unknown, so neither the rule nor its
-	// negation matches.
+	// No Access section: no credential can verify, so auth.valid is false
+	// (not unknown) and `not auth.valid` blocks (fail closed, D6); the
+	// zone is warned about.
 	te := newTestEnv(t, Options{}, config(pol(
-		phase("access", rule("deny", `not auth.valid`, "block"), rule("allow", `auth.valid`, "block")))))
-	if rec, _ := te.do(req("GET", "/", "")); rec.Code != 200 {
-		t.Errorf("status %d", rec.Code)
+		phase("access", rule("allow", `auth.valid`, "allow"), rule("deny", `not auth.valid`, "block")))))
+	if rec, _ := te.do(req("GET", "/", "")); rec.Code != 403 || rec.Header().Get(HeaderRuleID) != "deny" {
+		t.Errorf("status %d, rule %q", rec.Code, rec.Header().Get(HeaderRuleID))
+	}
+	if !strings.Contains(strings.Join(te.view.Warnings(), "\n"), "no access configuration") {
+		t.Errorf("warnings = %q", te.view.Warnings())
 	}
 }
 
@@ -843,9 +851,10 @@ func TestClientCertSignals(t *testing.T) {
 	if rec, _ := te.do(req("GET", "/", "")); rec.Code != 403 {
 		t.Errorf("no client certificate: %d", rec.Code)
 	}
-	// Without client CAs the field is unknown and the rule does not match.
+	// Without client CAs no certificate can verify: the field is false and
+	// the rule blocks (fail closed).
 	te.build(config(pol(phase("access", rule("mtls", `not tls.client.verified`, "block")))))
-	if rec, _ := te.do(req("GET", "/", "")); rec.Code != 200 {
+	if rec, _ := te.do(req("GET", "/", "")); rec.Code != 403 {
 		t.Errorf("no client CAs: %d", rec.Code)
 	}
 }

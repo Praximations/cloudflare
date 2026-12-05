@@ -21,6 +21,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Praximations/cloudflare/internal/edge/security/internal/lenient"
 	"github.com/Praximations/cloudflare/internal/edgeconfig"
 )
 
@@ -34,8 +35,13 @@ const (
 
 const (
 	minRSABits = 2048
-	maxRSABits = 8192
-	maxKidLen  = 256
+	maxRSABits = 8192 // larger is malformed (the control plane's bound)
+	// Keys costlier to verify than this are skipped (with a warning): an
+	// attacker can make the edge verify garbage signatures against any key
+	// whose issuer and kid are public.
+	maxVerifyRSABits = 4096
+	maxRSAExponent   = 65537
+	maxKidLen        = 256
 )
 
 type keyType uint8
@@ -181,6 +187,12 @@ func parseKey(rk *rawJWK) (*jwk, string, error) {
 		if !e.IsInt64() || e.Int64() < 3 || e.Int64() > math.MaxInt32 || e.Bit(0) == 0 {
 			return nil, "", errors.New("unsupported RSA exponent")
 		}
+		if bits := n.BitLen(); bits > maxVerifyRSABits {
+			return nil, fmt.Sprintf("RSA modulus of %d bits is costlier to verify than the edge allows (at most %d bits)", bits, maxVerifyRSABits), nil
+		}
+		if e.Int64() > maxRSAExponent {
+			return nil, fmt.Sprintf("RSA exponent %d is costlier to verify than the edge allows (at most %d)", e.Int64(), maxRSAExponent), nil
+		}
 		k.kt, k.rsa = ktRSA, &rsa.PublicKey{N: n, E: int(e.Int64())}
 	case "EC":
 		if rk.Crv != "P-256" {
@@ -250,36 +262,91 @@ func b64(s string) ([]byte, error) {
 
 func quoteClip(s string) string { return fmt.Sprintf("%q", clip(s)) }
 
-// verifyRequest finds this validator's token in r (header, then cookie) and
-// verifies it. why is empty when r carries no token for this validator.
-func (jv *jwtValidator) verifyRequest(r *http.Request, now time.Time) (claims map[string]string, sub string, ok bool, why string) {
-	var tokens []string
-	if vals := r.Header[jv.header]; len(vals) > 0 {
-		t := strings.TrimSpace(vals[0])
-		if jv.bearer {
-			scheme, rest, found := strings.Cut(t, " ")
-			if found && strings.EqualFold(scheme, "Bearer") {
-				tokens = append(tokens, strings.TrimSpace(rest))
-			} else if t != "" {
-				why = "authorization header is not a Bearer token"
+// findJWT collects the JWT r presents to this zone's validators: the token
+// and the validators that read it from where it was found. ambiguous says
+// why the request's JWT credentials are ambiguous (a configured header or
+// cookie present more than once, or configured locations carrying different
+// tokens); notes explain values that are not tokens (an Authorization
+// header without the Bearer scheme, e.g. credentials for the origin).
+func (v *Verifier) findJWT(r *http.Request) (tok string, cands []*jwtValidator, ambiguous string, notes []string) {
+	var cookies []lenient.Pair
+	cookiesParsed := false
+	for _, jv := range v.jwt {
+		var found []string
+		switch vals := r.Header[jv.header]; {
+		case len(vals) > 1:
+			return "", nil, fmt.Sprintf("jwt: more than one %s header", jv.header), notes
+		case len(vals) == 1:
+			t, note := jv.headerToken(vals[0])
+			if note != "" && len(notes) == 0 {
+				notes = append(notes, "jwt "+jv.name+": "+note)
 			}
-		} else if scheme, rest, found := strings.Cut(t, " "); found && strings.EqualFold(scheme, "Bearer") {
-			tokens = append(tokens, strings.TrimSpace(rest))
-		} else if t != "" {
-			tokens = append(tokens, t)
+			if t != "" {
+				found = append(found, t)
+			}
+		}
+		if jv.cookie != "" {
+			if !cookiesParsed {
+				cookies, cookiesParsed = lenient.Cookies(r.Header["Cookie"], 0), true
+			}
+			var vals []string
+			for _, c := range cookies {
+				if c.Name == jv.cookie {
+					vals = append(vals, c.Value)
+				}
+			}
+			switch {
+			case len(vals) > 1:
+				return "", nil, fmt.Sprintf("jwt: more than one %s cookie", jv.cookie), notes
+			case len(vals) == 1 && vals[0] != "":
+				found = append(found, vals[0])
+			}
+		}
+		for _, t := range found {
+			if tok == "" {
+				tok = t
+			} else if t != tok {
+				return "", nil, "jwt: the request carries different tokens", notes
+			}
+		}
+		if len(found) > 0 {
+			cands = append(cands, jv)
 		}
 	}
-	if jv.cookie != "" {
-		if c, err := r.Cookie(jv.cookie); err == nil && c.Value != "" {
-			tokens = append(tokens, c.Value)
-		}
+	return tok, cands, "", notes
+}
+
+// headerToken extracts the token from a value of this validator's header:
+// the Authorization header needs the Bearer scheme; another header may
+// carry the token raw or after "Bearer ".
+func (jv *jwtValidator) headerToken(val string) (tok, note string) {
+	t := strings.TrimSpace(val)
+	if t == "" {
+		return "", ""
 	}
-	for _, t := range tokens {
-		c, s, err := jv.verify(t, now)
+	scheme, rest, found := strings.Cut(t, " ")
+	if found && strings.EqualFold(scheme, "Bearer") {
+		return strings.TrimSpace(rest), ""
+	}
+	if jv.bearer {
+		return "", "authorization header is not a Bearer token"
+	}
+	return t, ""
+}
+
+// verifyJWT verifies tok with the candidate validators, in order, until one
+// accepts it, spending at most MaxSignatureChecks signature verifications.
+func (v *Verifier) verifyJWT(tok string, cands []*jwtValidator, now time.Time) (claims map[string]string, sub string, ok bool, why []string) {
+	budget := MaxSignatureChecks
+	for _, jv := range cands {
+		c, s, err := jv.verify(tok, now, &budget)
 		if err == nil {
-			return c, s, true, ""
+			return c, s, true, nil
 		}
-		why = err.Error()
+		why = append(why, "jwt "+jv.name+": "+err.Error())
+		if errors.Is(err, errSignatureBudget) {
+			break
+		}
 	}
 	return nil, "", false, why
 }
@@ -295,6 +362,8 @@ var (
 	ErrIssuer       = errors.New("wrong issuer")
 	ErrAudience     = errors.New("wrong audience")
 	ErrMissingClaim = errors.New("missing exp claim")
+
+	errSignatureBudget = errors.New("too many candidate keys: signature check limit per request reached")
 )
 
 type jwsHeader struct {
@@ -304,8 +373,9 @@ type jwsHeader struct {
 }
 
 // verify checks one compact JWS: structure, algorithm, key, signature, then
-// the registered claims.
-func (jv *jwtValidator) verify(token string, now time.Time) (map[string]string, string, error) {
+// the registered claims. A signature check spends one unit of budget; none
+// left is errSignatureBudget.
+func (jv *jwtValidator) verify(token string, now time.Time, budget *int) (map[string]string, string, error) {
 	if len(token) > MaxTokenBytes || strings.Count(token, ".") != 2 {
 		return nil, "", ErrMalformed
 	}
@@ -347,7 +417,11 @@ func (jv *jwtValidator) verify(token string, now time.Time) (map[string]string, 
 	if key == nil {
 		return nil, "", ErrUnknownKey
 	}
-	if !verifySig(key, hdr.Alg, []byte(token[:len(h64)+1+len(p64)]), sig) {
+	if *budget <= 0 {
+		return nil, "", errSignatureBudget
+	}
+	*budget--
+	if !verifySignature(key, hdr.Alg, []byte(token[:len(h64)+1+len(p64)]), sig) {
 		return nil, "", ErrSignature
 	}
 	if err := jv.checkClaims(claims, now); err != nil {
@@ -383,6 +457,9 @@ func (jv *jwtValidator) key(kid *string, kt keyType) *jwk {
 	}
 	return found
 }
+
+// verifySignature is verifySig; tests wrap it to count signature checks.
+var verifySignature = verifySig
 
 func verifySig(k *jwk, alg string, input, sig []byte) bool {
 	switch alg {
