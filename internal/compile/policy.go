@@ -318,9 +318,10 @@ func ManagedRulesets() ([]edgeconfig.ManagedRuleset, error) { return managed.Rul
 func ManagedRuleset(id string) (edgeconfig.ManagedRuleset, bool, error) { return managed.Get(id) }
 
 // AnalyzePolicy runs policy.Analyze over a compiled policy (in pipeline
-// order) and returns the findings and the static cost of each phase.
-// lists maps list names to kinds, as for ValidateRules. A nil policy has
-// no findings.
+// order) and returns the findings and the static cost of each phase as the
+// edge computes it: the phase's rules plus the managed rules its execute
+// rules run. lists maps list names to kinds, as for ValidateRules. A nil
+// policy has no findings.
 func AnalyzePolicy(p *edgeconfig.Policy, lists map[string]string) ([]policy.Finding, map[string]int, error) {
 	costs := map[string]int{}
 	if p == nil {
@@ -329,6 +330,7 @@ func AnalyzePolicy(p *edgeconfig.Policy, lists map[string]string) ([]policy.Find
 	var rules []policy.AnalyzedRule
 	for _, ph := range p.Phases {
 		progs := make([]*policy.Program, 0, len(ph.Rules))
+		executed := 0
 		for _, r := range ph.Rules {
 			prog, err := policy.Compile(r.Expression, policy.Options{Lists: lists})
 			if err != nil {
@@ -336,11 +338,56 @@ func AnalyzePolicy(p *edgeconfig.Policy, lists map[string]string) ([]policy.Find
 			}
 			progs = append(progs, prog)
 			rules = append(rules, policy.AnalyzedRule{Phase: ph.Name, ID: r.ID, Action: r.Action, Simulate: r.Simulate, Program: prog})
+			c, err := executedCost(r.Params)
+			if err != nil {
+				return nil, nil, fmt.Errorf("compile: rule %s: %w", r.ID, err)
+			}
+			executed += c
 		}
 		cost, _ := policy.PhaseCost(progs...)
-		costs[ph.Name] = cost
+		costs[ph.Name] = cost + executed
 	}
 	return policy.Analyze(rules), costs, nil
+}
+
+// executedCost is the static cost of the managed rules an execute rule
+// with parameters p runs (0 for other rules).
+func executedCost(p *edgeconfig.ActionParams) (int, error) {
+	if p == nil || p.Execute == nil {
+		return 0, nil
+	}
+	e := p.Execute
+	cost, ok, err := managed.ExecutedCost(e.Ruleset, e.Paranoia, e.Disabled)
+	switch {
+	case err != nil:
+		return 0, err
+	case !ok:
+		return 0, fmt.Errorf("unknown managed ruleset %q", e.Ruleset)
+	}
+	return cost, nil
+}
+
+// SettingsPhaseCost returns the static cost zone settings s add to phase:
+// the implicit rules (platform-waf in firewall_managed, platform-bot in
+// firewall) and the managed rules the WAF rule runs at the configured
+// paranoia level, counted as the edge counts them. The cost of a phase's
+// enabled user rules (CheckedRules.Cost) plus this must not exceed
+// policy.MaxPhaseCost. s need not be normalised.
+func SettingsPhaseCost(phase string, s model.ZoneSettings) (int, error) {
+	s.Normalize()
+	r, err := implicitRule(phase, s)
+	if err != nil || r == nil {
+		return 0, err
+	}
+	prog, err := policy.Compile(r.Expression, policy.Options{})
+	if err != nil {
+		return 0, fmt.Errorf("compile: implicit rule %s: %w", r.ID, err)
+	}
+	executed, err := executedCost(r.Params)
+	if err != nil {
+		return 0, fmt.Errorf("compile: implicit rule %s: %w", r.ID, err)
+	}
+	return prog.Cost() + executed, nil
 }
 
 // compileFeatures adds the zone's policy, cache and access configuration
@@ -421,10 +468,11 @@ func (zc *zoneCompiler) compilePolicy(s model.ZoneSettings) (*edgeconfig.Policy,
 				})
 			}
 		}
-		implicit, err := zc.implicitRule(phase, s)
+		implicit, err := implicitRule(phase, s)
 		if err != nil {
-			return nil, err
+			return nil, zc.errorf("%w", err)
 		}
+		executed := 0
 		if implicit != nil {
 			prog, err := policy.Compile(implicit.Expression, policy.Options{})
 			if err != nil {
@@ -433,14 +481,26 @@ func (zc *zoneCompiler) compilePolicy(s model.ZoneSettings) (*edgeconfig.Policy,
 			if err := policy.ValidateAction(phase, implicit.Action); err != nil {
 				return nil, zc.errorf("implicit rule %s: %w", implicit.ID, err)
 			}
+			if executed, err = executedCost(implicit.Params); err != nil {
+				return nil, zc.errorf("implicit rule %s: %w", implicit.ID, err)
+			}
+			if implicit.Params != nil && implicit.Params.Execute != nil {
+				zc.usedManaged[implicit.Params.Execute.Ruleset] = true
+			}
 			progs = append(progs, prog)
 			rules = append(rules, *implicit)
 		}
 		if len(rules) == 0 {
 			continue
 		}
-		if _, err := policy.PhaseCost(progs...); err != nil {
-			return nil, zc.errorf("phase %s: %w", phase, err)
+		// The edge bounds the phase's cost with the managed rules the
+		// execute rule runs included (internal/edge/security buildPhase).
+		if cost, _ := policy.PhaseCost(progs...); cost+executed > policy.MaxPhaseCost {
+			if executed > 0 {
+				return nil, zc.errorf("phase %s: static cost %d (%d for the rules, %d for the managed rules %s runs at paranoia %d) exceeds the limit of %d",
+					phase, cost+executed, cost, executed, RuleIDWAF, s.Security.WAF.Paranoia, policy.MaxPhaseCost)
+			}
+			return nil, zc.errorf("phase %s: static cost %d exceeds the limit of %d", phase, cost, policy.MaxPhaseCost)
 		}
 		phases = append(phases, edgeconfig.Phase{Name: phase, Rules: rules})
 	}
@@ -455,17 +515,17 @@ func (zc *zoneCompiler) compilePolicy(s model.ZoneSettings) (*edgeconfig.Policy,
 	}, nil
 }
 
-// implicitRule returns the rule the settings add to phase, or nil. Rules
-// are appended after the phase's user rules.
-func (zc *zoneCompiler) implicitRule(phase string, s model.ZoneSettings) (*edgeconfig.Rule, error) {
+// implicitRule returns the rule normalised settings s add to phase, or
+// nil. Rules are appended after the phase's user rules.
+func implicitRule(phase string, s model.ZoneSettings) (*edgeconfig.Rule, error) {
 	switch {
 	case phase == policy.PhaseFirewallManaged && s.Security.WAF.Mode != model.WAFOff:
 		rs, ok, err := managed.Get(managed.CoreID)
 		if err != nil {
-			return nil, zc.errorf("managed ruleset %s is unavailable: %w", managed.CoreID, err)
+			return nil, fmt.Errorf("managed ruleset %s is unavailable: %w", managed.CoreID, err)
 		}
 		if !ok {
-			return nil, zc.errorf("managed ruleset %s is unavailable", managed.CoreID)
+			return nil, fmt.Errorf("managed ruleset %s is unavailable", managed.CoreID)
 		}
 		mode := policy.ActionBlock
 		if s.Security.WAF.Mode == model.WAFLog {
@@ -483,7 +543,6 @@ func (zc *zoneCompiler) implicitRule(phase string, s model.ZoneSettings) (*edgec
 				disabled = append(disabled, id)
 			}
 		}
-		zc.usedManaged[managed.CoreID] = true
 		return &edgeconfig.Rule{
 			ID:         RuleIDWAF,
 			Expression: "true",
@@ -506,7 +565,7 @@ func (zc *zoneCompiler) implicitRule(phase string, s model.ZoneSettings) (*edgec
 			r.Action = policy.ActionBlock
 			r.Params = &edgeconfig.ActionParams{Status: DefaultBlockStatus}
 		default:
-			return nil, zc.errorf("unknown bot mode %q", s.Security.Bot.Mode)
+			return nil, fmt.Errorf("unknown bot mode %q", s.Security.Bot.Mode)
 		}
 		return r, nil
 	}

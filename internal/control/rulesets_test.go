@@ -4,11 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/Praximations/cloudflare/internal/compile"
 	"github.com/Praximations/cloudflare/internal/model"
+	"github.com/Praximations/cloudflare/internal/policy"
 	"github.com/Praximations/cloudflare/internal/store"
 )
 
@@ -289,5 +292,75 @@ func TestRulesetsPublish(t *testing.T) {
 		if zc.Name == "example.com" && len(zc.Policy.Phases[0].Rules) != 2 {
 			t.Errorf("published firewall rules = %+v", zc.Policy.Phases[0].Rules)
 		}
+	}
+}
+
+// TestRulesetPhaseCostCountsManagedRules: the edge bounds the
+// firewall_managed phase with the managed WAF rules included, so writes
+// that only fit without them fail at write time (422), PUT ruleset with a
+// positioned error, and the reported phase_cost is the edge's.
+func TestRulesetPhaseCostCountsManagedRules(t *testing.T) {
+	ctx := context.Background()
+	e := newEnv(t)
+	z := e.zone(t, "example.com")
+	expr := `http.request.body matches "a.*b" or http.request.body matches "c.*d" or http.request.body matches "e.*f" or http.request.body matches "g.*h"`
+	prog, err := policy.Compile(expr, policy.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := prog.Cost()
+	rules := func(n int) []model.Rule {
+		out := make([]model.Rule, n)
+		for i := range out {
+			out[i] = fwRule(fmt.Sprintf("r%d", i), expr, "log")
+		}
+		return out
+	}
+	settings := func(paranoia int) model.ZoneSettings {
+		st := z.Settings
+		st.Security.WAF = model.WAFSettings{Mode: model.WAFBlock, Paranoia: paranoia}
+		return st
+	}
+	p1, err := compile.SettingsPhaseCost(policy.PhaseFirewallManaged, settings(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p4, err := compile.SettingsPhaseCost(policy.PhaseFirewallManaged, settings(4))
+	if err != nil || p4 <= p1 {
+		t.Fatalf("paranoia 4 cost %d, paranoia 1 cost %d, %v", p4, p1, err)
+	}
+	// n rules fit with the paranoia-1 WAF but not with the paranoia-4 one.
+	n := (policy.MaxPhaseCost - p1) / c
+	if n*c+p4 <= policy.MaxPhaseCost {
+		t.Fatalf("cannot build a near-limit ruleset: c=%d p1=%d p4=%d", c, p1, p4)
+	}
+	if _, _, err := e.svc.UpdateZoneSettings(ctx, z.ID, settings(4), 0); err != nil {
+		t.Fatal(err)
+	}
+	rev := e.store.Rev()
+	_, err = e.svc.PutRuleset(ctx, z.ID, policy.PhaseFirewallManaged, rules(n), 0, false)
+	wantValidation(t, err, "rules: ")
+	wantValidation(t, err, "managed")
+	if e.store.Rev() != rev {
+		t.Error("a rejected ruleset changed the revision")
+	}
+	// With paranoia 1 the same rules fit, and phase_cost counts the
+	// managed rules as the edge does.
+	if _, _, err := e.svc.UpdateZoneSettings(ctx, z.ID, settings(1), 0); err != nil {
+		t.Fatal(err)
+	}
+	res, err := e.svc.PutRuleset(ctx, z.ID, policy.PhaseFirewallManaged, rules(n), 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := n*c + p1; res.PhaseCost != want {
+		t.Errorf("phase_cost = %d, want %d (rules %d + WAF %d)", res.PhaseCost, want, n*c, p1)
+	}
+	// Raising the paranoia level would break the phase at the edge.
+	rev = e.store.Rev()
+	_, _, err = e.svc.UpdateZoneSettings(ctx, z.ID, settings(4), 0)
+	wantValidation(t, err, "exceeds the limit")
+	if e.store.Rev() != rev {
+		t.Error("rejected settings changed the revision")
 	}
 }

@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"regexp"
 	"slices"
+	"strings"
 	"sync"
 
 	"github.com/Praximations/cloudflare/internal/edgeconfig"
@@ -38,8 +39,15 @@ var coreJSON []byte
 
 var ruleIDRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]{0,63}$`)
 
+// loaded is the parsed embedded data: the rulesets and the static cost of
+// each of their rules (by ruleset ID, then rule ID).
+type loaded struct {
+	sets  []edgeconfig.ManagedRuleset
+	costs map[string]map[string]int
+}
+
 // load parses and validates the embedded rulesets once.
-var load = sync.OnceValues(func() ([]edgeconfig.ManagedRuleset, error) {
+var load = sync.OnceValues(func() (*loaded, error) {
 	core, err := parse(coreJSON)
 	if err != nil {
 		return nil, fmt.Errorf("managed: %s: %w", CoreID, err)
@@ -47,8 +55,52 @@ var load = sync.OnceValues(func() ([]edgeconfig.ManagedRuleset, error) {
 	if core.ID != CoreID || core.Version != CoreVersion {
 		return nil, fmt.Errorf("managed: embedded ruleset is %s %s, want %s %s", core.ID, core.Version, CoreID, CoreVersion)
 	}
-	return []edgeconfig.ManagedRuleset{core}, nil
+	l := &loaded{sets: []edgeconfig.ManagedRuleset{core}, costs: map[string]map[string]int{}}
+	for _, rs := range l.sets {
+		c := make(map[string]int, len(rs.Rules))
+		for _, r := range rs.Rules {
+			prog, err := policy.Compile(r.Expression, policy.Options{})
+			if err != nil { // unreachable: parse validated it
+				return nil, fmt.Errorf("managed: %s: rule %s: %w", rs.ID, r.ID, err)
+			}
+			c[r.ID] = prog.Cost()
+		}
+		l.costs[rs.ID] = c
+	}
+	return l, nil
 })
+
+// ExecutedCost returns the summed static cost of the rules of managed
+// ruleset id that an execute rule with the given paranoia level and
+// disabled rule IDs runs. Rules are selected as the edge selects them
+// (internal/edge/security, buildExecute): a rule's paranoia (at least 1) is
+// at most max(paranoia, 1) and its ID, or "<id>:<rule>", is not disabled.
+// The edge adds this cost to the phase cost it bounds by
+// policy.MaxPhaseCost, so the control plane must count it too. ok is false
+// for an unknown ruleset.
+func ExecutedCost(id string, paranoia int, disabled []string) (cost int, ok bool, err error) {
+	l, err := load()
+	if err != nil {
+		return 0, false, err
+	}
+	for _, rs := range l.sets {
+		if rs.ID != id {
+			continue
+		}
+		off := make(map[string]bool, len(disabled))
+		for _, d := range disabled {
+			off[strings.TrimPrefix(d, id+":")] = true
+		}
+		level := max(paranoia, 1)
+		for _, r := range rs.Rules {
+			if max(r.Paranoia, 1) <= level && !off[r.ID] {
+				cost += l.costs[id][r.ID]
+			}
+		}
+		return cost, true, nil
+	}
+	return 0, false, nil
+}
 
 // parse decodes and validates one ruleset document.
 func parse(doc []byte) (edgeconfig.ManagedRuleset, error) {
@@ -108,12 +160,12 @@ func Validate(rs edgeconfig.ManagedRuleset) error {
 
 // Rulesets returns a deep copy of every managed ruleset, sorted by ID.
 func Rulesets() ([]edgeconfig.ManagedRuleset, error) {
-	all, err := load()
+	l, err := load()
 	if err != nil {
 		return nil, err
 	}
-	out := make([]edgeconfig.ManagedRuleset, len(all))
-	for i, rs := range all {
+	out := make([]edgeconfig.ManagedRuleset, len(l.sets))
+	for i, rs := range l.sets {
 		out[i] = clone(rs)
 	}
 	slices.SortFunc(out, func(a, b edgeconfig.ManagedRuleset) int {
@@ -130,11 +182,11 @@ func Rulesets() ([]edgeconfig.ManagedRuleset, error) {
 
 // Get returns a deep copy of the managed ruleset id.
 func Get(id string) (edgeconfig.ManagedRuleset, bool, error) {
-	all, err := load()
+	l, err := load()
 	if err != nil {
 		return edgeconfig.ManagedRuleset{}, false, err
 	}
-	for _, rs := range all {
+	for _, rs := range l.sets {
 		if rs.ID == id {
 			return clone(rs), true, nil
 		}

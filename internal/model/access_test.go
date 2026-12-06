@@ -84,7 +84,6 @@ func with(k map[string]any, kv ...any) map[string]any {
 func TestValidateJWKS(t *testing.T) {
 	rsaKey := rsaJWK("r1")
 	p256 := ecJWK(t, "e1", elliptic.P256(), "P-256")
-	p384 := ecJWK(t, "e2", elliptic.P384(), "P-384")
 	ed := edJWK(t, "o1")
 	small, err := rsa.GenerateKey(rand.Reader, 1024)
 	if err != nil {
@@ -97,7 +96,7 @@ func TestValidateJWKS(t *testing.T) {
 	}{
 		{"rsa", jwks(t, rsaKey), ""},
 		{"single key without kid", jwks(t, with(rsaKey, "kid", nil)), ""},
-		{"mixed", jwks(t, rsaKey, p256, p384, ed), ""},
+		{"mixed", jwks(t, rsaKey, p256, ed), ""},
 		{"empty", "", "required"},
 		{"not json", "{", "not a JSON Web Key Set"},
 		{"no keys", `{"keys":[]}`, "between 1 and"},
@@ -119,11 +118,11 @@ func TestValidateJWKS(t *testing.T) {
 		{"bad n", jwks(t, with(rsaKey, "n", "!!")), `"n"`},
 		{"rsa with es alg", jwks(t, with(rsaKey, "alg", "ES256")), `"alg"`},
 		{"hs256 alg", jwks(t, with(rsaKey, "alg", "HS256")), `"alg"`},
-		{"ec alg mismatch", jwks(t, with(p256, "alg", "ES384")), "does not match"},
-		{"ec bad curve", jwks(t, with(p256, "crv", "P-521")), "not allowed"},
+		{"ec alg mismatch", jwks(t, with(p256, "alg", "ES384")), "not supported for EC keys"},
+		{"ec bad curve", jwks(t, with(p256, "crv", "P-521")), "not supported"},
 		{"ec off curve", jwks(t, with(p256, "y", b64(make([]byte, 32)))), "not on curve"},
 		{"ec short x", jwks(t, with(p256, "x", b64(make([]byte, 31)))), "32-byte"},
-		{"okp bad curve", jwks(t, with(ed, "crv", "X25519")), "not allowed"},
+		{"okp bad curve", jwks(t, with(ed, "crv", "X25519")), "not supported"},
 		{"okp short", jwks(t, with(ed, "x", b64(make([]byte, 31)))), "32-byte"},
 		{"missing kid in set", jwks(t, rsaKey, with(p256, "kid", nil)), `"kid" is required`},
 		{"duplicate kid", jwks(t, rsaKey, with(p256, "kid", "r1")), "duplicate kid"},
@@ -138,6 +137,76 @@ func TestValidateJWKS(t *testing.T) {
 				t.Fatalf("error = %v, want it to contain %q", err, tc.want)
 			}
 		})
+	}
+}
+
+// sloppy returns the unpadded base64url encoding of b with a padding bit of
+// its last character set: lenient decoders accept it, strict ones (the
+// edge's) reject it. len(b) must not be a multiple of 3.
+func sloppy(b []byte) string {
+	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+	s := []byte(b64(b))
+	last := strings.IndexByte(alphabet, s[len(s)-1])
+	s[len(s)-1] = alphabet[last|1]
+	return string(s)
+}
+
+// TestValidateJWKSEdgeKeys checks that the control plane rejects every key
+// the edge cannot use (internal/edge/security/access verifies RS256 with
+// 2048..4096-bit moduli and exponents up to 65537, ES256 on P-256 and
+// EdDSA on Ed25519, and decodes strict base64url). The edge treats such a
+// key as an error for the zone's whole Access section, or skips it.
+func TestValidateJWKSEdgeKeys(t *testing.T) {
+	rsaKey := rsaJWK("r1")
+	p256 := ecJWK(t, "e1", elliptic.P256(), "P-256")
+	p384 := ecJWK(t, "e2", elliptic.P384(), "P-384")
+	ed := edJWK(t, "o1")
+	big6000 := make([]byte, 750)
+	big6000[0], big6000[749] = 0x80, 1
+	big4097 := make([]byte, 513)
+	big4097[0], big4097[512] = 1, 1
+	x, _ := base64.RawURLEncoding.DecodeString(p256["x"].(string))
+	tests := []struct {
+		name string
+		doc  string
+		want string // error substring; "" = valid
+	}{
+		{"rs256", jwks(t, rsaKey), ""},
+		{"rsa without alg", jwks(t, with(rsaKey, "alg", nil)), ""},
+		{"rsa e=3", jwks(t, with(rsaKey, "e", b64([]byte{3}))), ""},
+		{"es256", jwks(t, with(p256, "alg", "ES256")), ""},
+		{"eddsa", jwks(t, with(ed, "alg", "EdDSA")), ""},
+		{"rs384", jwks(t, with(rsaKey, "alg", "RS384")), `keys[0]: "alg" "RS384" is not supported for RSA keys`},
+		{"rs512", jwks(t, with(rsaKey, "alg", "RS512")), `keys[0]: "alg" "RS512"`},
+		{"ps256", jwks(t, with(rsaKey, "alg", "PS256")), `keys[0]: "alg" "PS256"`},
+		{"p-384", jwks(t, p384), `keys[0]: EC curve "P-384" is not supported`},
+		{"p-384 in a set", jwks(t, rsaKey, p384), `keys[1]: EC curve "P-384"`},
+		{"es384 on p-256", jwks(t, with(p256, "alg", "ES384")), `keys[0]: "alg" "ES384" is not supported for EC keys`},
+		{"6000-bit rsa", jwks(t, with(rsaKey, "n", b64(big6000))), "keys[0]: RSA modulus has 6000 bits; at least 2048 and at most 4096"},
+		{"4097-bit rsa", jwks(t, with(rsaKey, "n", b64(big4097))), "at most 4096"},
+		{"e=65539", jwks(t, with(rsaKey, "e", b64(big.NewInt(65539).Bytes()))), "keys[0]: RSA public exponent"},
+		{"e=2^31+1", jwks(t, with(rsaKey, "e", b64(big.NewInt(1<<31+1).Bytes()))), "keys[0]: RSA public exponent"},
+		{"sloppy x", jwks(t, with(p256, "x", sloppy(x))), `keys[0]: "x"`},
+		{"sloppy n", jwks(t, with(rsaKey, "n", sloppy(testRSAKey().N.Bytes()))), `keys[0]: "n"`},
+		{"sloppy okp x", jwks(t, with(ed, "x", sloppy(make([]byte, 32)))), `keys[0]: "x"`},
+		{"padded e", jwks(t, with(rsaKey, "e", "AQAB==")), `keys[0]: "e"`},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateJWKS(tc.doc)
+			switch {
+			case tc.want == "" && err != nil:
+				t.Fatalf("unexpected error: %v", err)
+			case tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)):
+				t.Fatalf("error = %v, want it to contain %q", err, tc.want)
+			}
+		})
+	}
+	// Through the access configuration, the error names the validator.
+	ac := &AccessConfig{ZoneID: "zn_1", JWT: []JWTValidator{{Name: "sso", Issuer: "https://idp.example.com", JWKS: jwks(t, rsaKey, p384)}}}
+	err := ac.Validate()
+	if err == nil || !strings.Contains(err.Error(), "jwt[0].jwks") || !strings.Contains(err.Error(), "keys[1]") {
+		t.Errorf("Validate = %v, want a jwt[0].jwks error naming keys[1]", err)
 	}
 }
 

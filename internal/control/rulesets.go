@@ -130,8 +130,19 @@ func (s *Service) PutRuleset(ctx context.Context, zoneID, phase string, rules []
 		if err != nil {
 			return err
 		}
-		if _, err := compile.ValidateRules(phase, rs.Rules, kinds); err != nil {
+		checked, err := compile.ValidateRules(phase, rs.Rules, kinds)
+		if err != nil {
 			return err
+		}
+		// The edge counts the rules the zone settings add (the managed WAF
+		// rules at the zone's paranoia level, the bot rule) in the phase.
+		extra, err := compile.SettingsPhaseCost(phase, z.Settings)
+		if err != nil {
+			return err
+		}
+		if total := checked.Cost + extra; extra > 0 && total > policy.MaxPhaseCost {
+			return model.Invalid("rules", "the enabled rules cost %d and the zone settings add %d (%s), %d in total; the phase cost limit is %d",
+				checked.Cost, extra, settingsRuleNames(phase), total, policy.MaxPhaseCost)
 		}
 		res = &RulesetResult{Created: cur == nil}
 		changed := true
@@ -201,6 +212,14 @@ func (s *Service) DeleteRuleset(ctx context.Context, zoneID, phase string, versi
 		}
 		return touchZone(tx, z)
 	})
+}
+
+// settingsRuleNames names the rules zone settings add to phase.
+func settingsRuleNames(phase string) string {
+	if phase == policy.PhaseFirewallManaged {
+		return "the managed WAF rules security.waf runs"
+	}
+	return "the bot rule security.bot adds"
 }
 
 // knownPhase returns store.ErrNotFound unless phase is a policy phase.

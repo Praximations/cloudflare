@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"math/big"
 	"regexp"
-	"slices"
 	"strings"
 	"time"
 )
@@ -38,7 +37,6 @@ const (
 	MaxClientCAsBytes      = 256 << 10
 	MaxServiceTokens       = 100 // per zone
 	MaxServiceTokenTTL     = 5 * 365 * 24 * time.Hour
-	MinRSAKeyBits          = 2048
 	maxAccessIssuerLen     = 1024
 	maxAccessAudienceLen   = 256
 	maxServiceTokenNameLen = 128
@@ -68,8 +66,9 @@ type JWTValidator struct {
 	Name      string   `json:"name"`   // unique within the config; ^[a-z][a-z0-9_-]{0,63}$
 	Issuer    string   `json:"issuer"` // required "iss" value
 	Audiences []string `json:"audiences,omitempty"`
-	// JWKS is the JSON Web Key Set document: 1..20 public keys of type RSA
-	// (>= 2048 bits), EC (P-256, P-384) or OKP (Ed25519), unique "kid".
+	// JWKS is the JSON Web Key Set document: 1..20 public signature keys,
+	// each RSA (2048..4096 bits, exponent at most 65537, alg RS256), EC
+	// P-256 (ES256) or OKP Ed25519 (EdDSA), with unique "kid" values.
 	JWKS   string `json:"jwks"`
 	Header string `json:"header,omitempty"` // default "Authorization" (Bearer scheme)
 	Cookie string `json:"cookie,omitempty"` // optional cookie carrying the token
@@ -197,9 +196,10 @@ type jwk struct {
 }
 
 // ValidateJWKS checks a JSON Web Key Set document: it parses, holds 1..20
-// public signature keys of an allowed type and size, and every "kid" is
-// unique (and present when there is more than one key). Symmetric ("oct")
-// and private keys are rejected: the document is published to every edge.
+// public signature keys the edge can verify (see MaxRSAKeyBits), and every
+// "kid" is unique (and present when there is more than one key). Symmetric
+// ("oct") and private keys are rejected: the document is published to
+// every edge. Errors name the key ("keys[2]: ...").
 func ValidateJWKS(doc string) error {
 	if strings.TrimSpace(doc) == "" {
 		return fmt.Errorf("required")
@@ -236,11 +236,24 @@ func ValidateJWKS(doc string) error {
 	return nil
 }
 
-var allowedJWKAlgs = map[string][]string{
-	"RSA": {"RS256", "RS384", "RS512", "PS256", "PS384", "PS512"},
-	"EC":  {"ES256", "ES384"},
-	"OKP": {"EdDSA"},
-}
+// Key limits. The edge (internal/edge/security/access) verifies RS256,
+// ES256 (P-256) and EdDSA (Ed25519) signatures only; it skips RSA keys
+// over 4096 bits or with an exponent over 65537 (they are costlier to
+// verify than it allows) and decodes key members as strict unpadded
+// base64url. The control plane accepts exactly the keys the edge uses, so
+// a published key never breaks or silently drops out of a zone's Access.
+const (
+	MinRSAKeyBits  = 2048
+	MaxRSAKeyBits  = 4096
+	MaxRSAExponent = 65537
+)
+
+// jwkAlg is the one JWS algorithm allowed for each key type ("alg" may
+// also be absent).
+var jwkAlg = map[string]string{"RSA": "RS256", "EC": "ES256", "OKP": "EdDSA"}
+
+// b64url is the edge's decoder: unpadded base64url with zero padding bits.
+var b64url = base64.RawURLEncoding.Strict()
 
 func checkJWK(k jwk) error {
 	if k.Kty == "oct" {
@@ -255,9 +268,12 @@ func checkJWK(k jwk) error {
 	if k.Use != "" && k.Use != "sig" {
 		return fmt.Errorf("\"use\" must be \"sig\"")
 	}
-	algs, ok := allowedJWKAlgs[k.Kty]
+	alg, ok := jwkAlg[k.Kty]
 	if !ok {
 		return fmt.Errorf("key type %q is not allowed (RSA, EC or OKP)", clip(k.Kty, 32))
+	}
+	if k.Alg != "" && k.Alg != alg {
+		return fmt.Errorf("\"alg\" %q is not supported for %s keys (only %s; the edge verifies RS256, ES256 and EdDSA)", clip(k.Alg, 32), k.Kty, alg)
 	}
 	switch k.Kty {
 	case "RSA":
@@ -265,55 +281,38 @@ func checkJWK(k jwk) error {
 		if err != nil {
 			return fmt.Errorf("\"n\": %v", err)
 		}
-		if n.BitLen() < MinRSAKeyBits {
-			return fmt.Errorf("RSA modulus has %d bits; at least %d are required", n.BitLen(), MinRSAKeyBits)
-		}
-		if n.BitLen() > 8192 {
-			return fmt.Errorf("RSA modulus larger than 8192 bits")
+		if bits := n.BitLen(); bits < MinRSAKeyBits || bits > MaxRSAKeyBits {
+			return fmt.Errorf("RSA modulus has %d bits; at least %d and at most %d are supported", bits, MinRSAKeyBits, MaxRSAKeyBits)
 		}
 		e, err := b64uint(k.E)
 		if err != nil {
 			return fmt.Errorf("\"e\": %v", err)
 		}
-		if e.BitLen() > 32 || e.Int64() < 3 || e.Bit(0) == 0 {
-			return fmt.Errorf("RSA public exponent must be odd, at least 3 and fit in 32 bits")
+		if !e.IsInt64() || e.Int64() < 3 || e.Int64() > MaxRSAExponent || e.Bit(0) == 0 {
+			return fmt.Errorf("RSA public exponent must be odd and between 3 and %d", MaxRSAExponent)
 		}
 	case "EC":
-		var curve ecdh.Curve
-		var size int
-		switch k.Crv {
-		case "P-256":
-			curve, size = ecdh.P256(), 32
-			if k.Alg != "" && k.Alg != "ES256" {
-				return fmt.Errorf("\"alg\" %q does not match curve P-256", clip(k.Alg, 32))
-			}
-		case "P-384":
-			curve, size = ecdh.P384(), 48
-			if k.Alg != "" && k.Alg != "ES384" {
-				return fmt.Errorf("\"alg\" %q does not match curve P-384", clip(k.Alg, 32))
-			}
-		default:
-			return fmt.Errorf("EC curve %q is not allowed (P-256 or P-384)", clip(k.Crv, 32))
+		if k.Crv != "P-256" {
+			return fmt.Errorf("EC curve %q is not supported (only P-256)", clip(k.Crv, 32))
 		}
-		x, errX := base64.RawURLEncoding.DecodeString(k.X)
-		y, errY := base64.RawURLEncoding.DecodeString(k.Y)
-		if errX != nil || errY != nil || len(x) != size || len(y) != size {
-			return fmt.Errorf("\"x\" and \"y\" must be %d-byte base64url values", size)
+		x, err := b64fixed(k.X, 32)
+		if err != nil {
+			return fmt.Errorf("\"x\": %v", err)
 		}
-		if _, err := curve.NewPublicKey(append(append([]byte{4}, x...), y...)); err != nil {
-			return fmt.Errorf("the point is not on curve %s", k.Crv)
+		y, err := b64fixed(k.Y, 32)
+		if err != nil {
+			return fmt.Errorf("\"y\": %v", err)
+		}
+		if _, err := ecdh.P256().NewPublicKey(append(append([]byte{4}, x...), y...)); err != nil {
+			return fmt.Errorf("the point is not on curve P-256")
 		}
 	case "OKP":
 		if k.Crv != "Ed25519" {
-			return fmt.Errorf("OKP curve %q is not allowed (Ed25519)", clip(k.Crv, 32))
+			return fmt.Errorf("OKP curve %q is not supported (only Ed25519)", clip(k.Crv, 32))
 		}
-		x, err := base64.RawURLEncoding.DecodeString(k.X)
-		if err != nil || len(x) != 32 {
-			return fmt.Errorf("\"x\" must be a 32-byte base64url value")
+		if _, err := b64fixed(k.X, 32); err != nil {
+			return fmt.Errorf("\"x\": %v", err)
 		}
-	}
-	if k.Alg != "" && !slices.Contains(algs, k.Alg) {
-		return fmt.Errorf("\"alg\" %q is not allowed for %s keys (%s)", clip(k.Alg, 32), k.Kty, strings.Join(algs, ", "))
 	}
 	return nil
 }
@@ -323,11 +322,23 @@ func b64uint(s string) (*big.Int, error) {
 	if s == "" {
 		return nil, fmt.Errorf("required")
 	}
-	b, err := base64.RawURLEncoding.DecodeString(s)
+	b, err := b64url.DecodeString(s)
 	if err != nil {
-		return nil, fmt.Errorf("not unpadded base64url")
+		return nil, fmt.Errorf("not strict unpadded base64url")
 	}
 	return new(big.Int).SetBytes(b), nil
+}
+
+// b64fixed decodes an unpadded base64url value of exactly n bytes.
+func b64fixed(s string, n int) ([]byte, error) {
+	b, err := b64url.DecodeString(s)
+	if err != nil {
+		return nil, fmt.Errorf("not strict unpadded base64url")
+	}
+	if len(b) != n {
+		return nil, fmt.Errorf("must be a %d-byte base64url value, has %d bytes", n, len(b))
+	}
+	return b, nil
 }
 
 // ParseClientCAs parses a PEM bundle of 1..MaxClientCAs CA certificates.

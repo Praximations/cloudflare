@@ -246,3 +246,97 @@ func TestAnalyzePolicy(t *testing.T) {
 		t.Error("an unknown list must fail")
 	}
 }
+
+// costlyRule is a firewall_managed log rule of a known static cost.
+func costlyRule(t *testing.T) (string, int) {
+	t.Helper()
+	expr := `http.request.body matches "a.*b" or http.request.body matches "c.*d" or http.request.body matches "e.*f" or http.request.body matches "g.*h"`
+	prog, err := policy.Compile(expr, policy.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return expr, prog.Cost()
+}
+
+// TestManagedRulesCountInPhaseCost: the edge bounds a phase's cost with the
+// managed rules its execute rule runs included (security/view.go
+// buildPhase), so the compiler must count them too. A firewall_managed
+// ruleset that fits the limit alone but not together with the WAF's
+// managed rules must not compile, and AnalyzePolicy reports the cost the
+// edge computes.
+func TestManagedRulesCountInPhaseCost(t *testing.T) {
+	expr, c := costlyRule(t)
+	settings := func(paranoia int) model.ZoneSettings {
+		s := model.DefaultZoneSettings()
+		s.Security.WAF = model.WAFSettings{Mode: model.WAFBlock, Paranoia: paranoia}
+		return s
+	}
+	for paranoia := 1; paranoia <= managed.MaxParanoia; paranoia++ {
+		managedCost, ok, err := managed.ExecutedCost(managed.CoreID, paranoia, nil)
+		if err != nil || !ok || managedCost <= c {
+			t.Fatalf("paranoia %d: managed cost %d, %v, %v (must exceed one rule's cost %d)", paranoia, managedCost, ok, err, c)
+		}
+		// The most rules of cost c that fit alone; with the managed rules
+		// (and the execute rule, cost 1) they do not.
+		n := policy.MaxPhaseCost / c
+		if n*c+managedCost+1 <= policy.MaxPhaseCost {
+			t.Fatalf("paranoia %d: %d rules plus the managed rules fit", paranoia, n)
+		}
+		rules := make([]model.Rule, n)
+		for i := range rules {
+			rules[i] = rule(fmt.Sprintf("r%d", i), expr, "log")
+		}
+		if _, err := ValidateRules(policy.PhaseFirewallManaged, rules, nil); err != nil {
+			t.Fatalf("the rules alone fit: %v", err)
+		}
+		z := newZone("zn_a", "example.com", 1)
+		z.Settings = settings(paranoia)
+		f := ZoneFeatures{Rulesets: []*model.Ruleset{ruleset("rs_1", z.ID, policy.PhaseFirewallManaged, rules...)}}
+		_, _, err = CompileZoneWith(Platform{}, z, nil, nil, nil, nil, time.Unix(0, 0), f)
+		if err == nil || !strings.Contains(err.Error(), "exceeds the limit") || !strings.Contains(err.Error(), "managed") {
+			t.Fatalf("paranoia %d: CompileZoneWith = %v, want a phase cost error counting the managed rules", paranoia, err)
+		}
+		extra, err := SettingsPhaseCost(policy.PhaseFirewallManaged, z.Settings)
+		if err != nil || extra != managedCost+1 {
+			t.Errorf("paranoia %d: SettingsPhaseCost = %d, %v; want %d", paranoia, extra, err, managedCost+1)
+		}
+
+		// One rule fewer fits, and the reported cost is the edge's.
+		f.Rulesets[0] = ruleset("rs_1", z.ID, policy.PhaseFirewallManaged, rules[:n-(managedCost/c+1)]...)
+		cz, _, err := CompileZoneWith(Platform{}, z, nil, nil, nil, nil, time.Unix(0, 0), f)
+		if err != nil {
+			t.Fatalf("paranoia %d: %v", paranoia, err)
+		}
+		_, costs, err := AnalyzePolicy(cz.Policy, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := len(f.Rulesets[0].Rules)*c + 1 + managedCost; costs[policy.PhaseFirewallManaged] != want {
+			t.Errorf("paranoia %d: AnalyzePolicy cost = %d, want %d (rules + execute + managed)", paranoia, costs[policy.PhaseFirewallManaged], want)
+		}
+	}
+	// Disabled managed rules do not count; an unknown ruleset is reported.
+	rs, _, _ := managed.Get(managed.CoreID)
+	all, _, _ := managed.ExecutedCost(managed.CoreID, managed.MaxParanoia, nil)
+	var ids []string
+	for _, r := range rs.Rules {
+		ids = append(ids, managed.CoreID+":"+r.ID)
+	}
+	if none, ok, err := managed.ExecutedCost(managed.CoreID, managed.MaxParanoia, ids); none != 0 || !ok || err != nil || all == 0 {
+		t.Errorf("every rule disabled: %d, %v, %v (all %d)", none, ok, err, all)
+	}
+	if _, ok, err := managed.ExecutedCost("nope", 1, nil); ok || err != nil {
+		t.Errorf("unknown ruleset: %v, %v", ok, err)
+	}
+	// The bot rule counts in the firewall phase; phases without implicit
+	// rules cost nothing.
+	s := settings(1)
+	s.Security.Bot.Mode = model.BotBlock
+	bot, err := SettingsPhaseCost(policy.PhaseFirewall, s)
+	if prog, _ := policy.Compile(BotExpression(s.Security.Bot.Threshold), policy.Options{}); err != nil || bot != prog.Cost() {
+		t.Errorf("bot cost = %d, %v", bot, err)
+	}
+	if n, err := SettingsPhaseCost(policy.PhaseCache, s); n != 0 || err != nil {
+		t.Errorf("cache phase: %d, %v", n, err)
+	}
+}

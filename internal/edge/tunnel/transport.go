@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/textproto"
 	"slices"
 	"strconv"
 	"strings"
@@ -58,6 +59,7 @@ func (t *tunnelTransport) RoundTrip(req *http.Request) (res *http.Response, err 
 		closeBody(req)
 		return upgradeNotSupported(req), nil
 	}
+	req = withoutConnClose(req)
 	bodyless := req.Body == nil || req.Body == http.NoBody
 	var tried []*conn
 	for attempt := 0; attempt < maxAttempts; attempt++ {
@@ -78,6 +80,30 @@ func (t *tunnelTransport) RoundTrip(req *http.Request) (res *http.Response, err 
 	}
 	// Nothing reached the connector: report it like a failed dial.
 	return nil, &net.OpError{Op: "dial", Net: "tunnel", Err: err}
+}
+
+// withoutConnClose drops a request's wish to close its connection
+// (req.Close, "Connection: close"). Over a tunnel the connection is shared
+// by every request of the tunnel, and x/net/http2 would mark it not
+// reusable, retiring it for everyone. HTTP/2 carries no Connection header
+// anyway; like any hop-by-hop proxy, the headers it names are dropped with
+// it (RFC 9110 §7.6.1). The caller's request is not modified.
+func withoutConnClose(req *http.Request) *http.Request {
+	if !req.Close && len(req.Header["Connection"]) == 0 {
+		return req
+	}
+	r := *req
+	r.Close = false
+	r.Header = req.Header.Clone()
+	for _, v := range r.Header["Connection"] {
+		for _, tok := range strings.Split(v, ",") {
+			if tok = textproto.TrimString(tok); tok != "" {
+				r.Header.Del(tok)
+			}
+		}
+	}
+	r.Header.Del("Connection")
+	return &r
 }
 
 // pick chooses a connection of the tunnel by round robin, skipping exclude

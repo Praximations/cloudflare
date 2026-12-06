@@ -65,8 +65,11 @@ func leakedStacks() string {
 	stacks := strings.Split(string(buf), "\n\n")
 	var leaks []string
 	for _, s := range stacks[1:] { // stacks[0] is the caller
+		if strings.Contains(s, "testing.(*M).Run") || strings.Contains(s, "testing.tRunner") {
+			continue // the test runner itself
+		}
 		for _, m := range leakMarkers {
-			if strings.Contains(s, m) && !strings.Contains(s, "leakedStacks") {
+			if strings.Contains(s, m) {
 				leaks = append(leaks, s)
 				break
 			}
