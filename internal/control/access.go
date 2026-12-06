@@ -2,11 +2,13 @@ package control
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/Praximations/cloudflare/internal/compile"
 	"github.com/Praximations/cloudflare/internal/model"
 	"github.com/Praximations/cloudflare/internal/store"
 )
@@ -31,22 +33,32 @@ func (s *Service) GetAccessConfig(ctx context.Context, zoneID string) (*model.Ac
 	return out, err
 }
 
+// AccessConfigResult is the outcome of PutAccessConfig.
+type AccessConfigResult struct {
+	Config  *model.AccessConfig
+	Created bool // no configuration existed
+	// Warnings name the zone's rules that read access signals the zone
+	// can no longer produce (see accessWarnings).
+	Warnings []RuleWarning
+	Rev      model.Rev
+}
+
 // PutAccessConfig replaces the access configuration of zone zoneID with ac
 // (its Meta and ZoneID are ignored), creating it if needed. version is the
 // expected version (0 = unconditional; non-zero when none exists is a
-// conflict). It reports whether the configuration was created.
-func (s *Service) PutAccessConfig(ctx context.Context, zoneID string, ac *model.AccessConfig, version uint64) (*model.AccessConfig, bool, model.Rev, error) {
+// conflict).
+func (s *Service) PutAccessConfig(ctx context.Context, zoneID string, ac *model.AccessConfig, version uint64) (*AccessConfigResult, error) {
 	if ac == nil {
-		return nil, false, 0, model.Invalid("", "access configuration is required")
+		return nil, model.Invalid("", "access configuration is required")
 	}
 	cfg := cloneAccessConfig(ac)
 	cfg.ZoneID = zoneID
 	cfg.Normalize()
 	if err := cfg.Validate(); err != nil {
-		return nil, false, 0, err
+		return nil, err
 	}
 	newID := model.NewID(model.PrefixAccessConfig)
-	created := false
+	res := &AccessConfigResult{Config: cfg}
 	rev, err := s.store.Update(ctx, func(tx store.Tx) error {
 		z, err := getZone(tx, zoneID)
 		if err != nil {
@@ -61,7 +73,7 @@ func (s *Service) PutAccessConfig(ctx context.Context, zoneID string, ac *model.
 				return fmt.Errorf("%w: zone %s has no access configuration", store.ErrConflict, z.ID)
 			}
 			cfg.Meta = model.Meta{ID: newID}
-			created = true
+			res.Created = true
 			err = store.Create(tx, model.KindAccessConfig, cfg)
 		} else {
 			if err := checkVersion(version, cur.Version); err != nil {
@@ -73,21 +85,27 @@ func (s *Service) PutAccessConfig(ctx context.Context, zoneID string, ac *model.
 		if err != nil {
 			return err
 		}
-		if err := s.dryRunZone(tx, z); err != nil {
+		cz, zf, err := s.compileZoneWith(tx, z, nil) // the dry run
+		if err != nil {
 			return err
 		}
+		res.Warnings = ruleWarnings(compile.AccessFindings(&cz, zf.ListKinds))
 		return touchZone(tx, z)
 	})
 	if err != nil {
-		return nil, false, 0, err
+		return nil, err
 	}
-	return cfg, created, rev, nil
+	res.Rev = rev
+	return res, nil
 }
 
 // DeleteAccessConfig deletes the access configuration of zone zoneID.
-// version is the expected version (0 = unconditional).
-func (s *Service) DeleteAccessConfig(ctx context.Context, zoneID string, version uint64) (model.Rev, error) {
-	return s.store.Update(ctx, func(tx store.Tx) error {
+// version is the expected version (0 = unconditional). The warnings name
+// the zone's rules that read access signals the zone can no longer
+// produce.
+func (s *Service) DeleteAccessConfig(ctx context.Context, zoneID string, version uint64) ([]RuleWarning, model.Rev, error) {
+	var ws []RuleWarning
+	rev, err := s.store.Update(ctx, func(tx store.Tx) error {
 		z, err := getZone(tx, zoneID)
 		if err != nil {
 			return err
@@ -105,8 +123,35 @@ func (s *Service) DeleteAccessConfig(ctx context.Context, zoneID string, version
 		if err := store.Delete(tx, model.KindAccessConfig, cur.ID, cur.Version); err != nil {
 			return err
 		}
+		if ws, err = s.accessWarnings(tx, z); err != nil {
+			return err
+		}
 		return touchZone(tx, z)
 	})
+	if err != nil {
+		return nil, 0, err
+	}
+	return ws, rev, nil
+}
+
+// accessWarnings compiles zone z as tx sees it and returns its enabled
+// rules that read access signals the compiled zone cannot produce
+// (compile.AccessFindings): auth.* without an access configuration or an
+// unexpired service token, tls.client.* without client CAs. The edge then
+// reads them as false, so those rules fail closed; the API shows these
+// warnings on the writes that can cause it (PUT and DELETE of the access
+// configuration, DELETE of a token, PUT of a ruleset) and when listing
+// tokens (the last one may have expired). A zone that does not compile
+// yields no warnings: the write's dry run or the publisher reports it.
+func (s *Service) accessWarnings(tx store.Tx, z *model.Zone) ([]RuleWarning, error) {
+	cz, zf, err := s.compileZoneWith(tx, z, nil)
+	if err != nil {
+		if ve := (*model.ValidationError)(nil); errors.As(err, &ve) || errors.Is(err, store.ErrNotFound) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return ruleWarnings(compile.AccessFindings(&cz, zf.ListKinds)), nil
 }
 
 // findAccessConfig returns the access configuration of zone zoneID, or nil.
@@ -198,29 +243,38 @@ func (s *Service) CreateServiceToken(ctx context.Context, zoneID string, req Ser
 		return nil, "", 0, err
 	}
 	s.log.Info("service token created", "zone_id", zoneID, "token_id", t.ID, "name", t.Name)
-	return t.Redacted(), secret, rev, nil
+	return t.View(now), secret, rev, nil
 }
 
 // ListServiceTokens returns the service tokens of zone zoneID (without
-// secret hashes), ordered by ID. Expired tokens are listed too; they are
-// not published.
-func (s *Service) ListServiceTokens(ctx context.Context, zoneID string) ([]*model.ServiceToken, error) {
+// secret hashes, with their status), ordered by ID. Expired tokens are
+// listed too; they are not published. The warnings name the zone's rules
+// that read access signals the zone cannot produce, which is how a zone
+// whose last token expired shows that its auth-gated rules now block.
+func (s *Service) ListServiceTokens(ctx context.Context, zoneID string) ([]*model.ServiceToken, []RuleWarning, error) {
 	var out []*model.ServiceToken
+	var ws []RuleWarning
 	err := s.store.View(ctx, func(tx store.Tx) error {
-		if _, err := getZone(tx, zoneID); err != nil {
+		z, err := getZone(tx, zoneID)
+		if err != nil {
 			return err
 		}
 		all, err := store.List[*model.ServiceToken](tx, model.KindServiceToken, zoneID)
 		if err != nil {
 			return err
 		}
+		now := s.now()
 		out = make([]*model.ServiceToken, len(all))
 		for i, t := range all {
-			out[i] = t.Redacted()
+			out[i] = t.View(now)
 		}
-		return nil
+		ws, err = s.accessWarnings(tx, z)
+		return err
 	})
-	return out, err
+	if err != nil {
+		return nil, nil, err
+	}
+	return out, ws, nil
 }
 
 // GetServiceToken returns service token id of zone zoneID without its
@@ -230,7 +284,7 @@ func (s *Service) GetServiceToken(ctx context.Context, zoneID, id string) (*mode
 	err := s.store.View(ctx, func(tx store.Tx) error {
 		t, err := getServiceToken(tx, zoneID, id)
 		if err == nil {
-			out = t.Redacted()
+			out = t.View(s.now())
 		}
 		return err
 	})
@@ -266,7 +320,7 @@ func (s *Service) RotateServiceToken(ctx context.Context, zoneID, id string, ver
 		if err := store.Update(tx, model.KindServiceToken, t); err != nil {
 			return err
 		}
-		out = t.Redacted()
+		out = t.View(s.now())
 		return touchZone(tx, z)
 	})
 	if err != nil {
@@ -277,9 +331,11 @@ func (s *Service) RotateServiceToken(ctx context.Context, zoneID, id string, ver
 }
 
 // DeleteServiceToken deletes service token id of zone zoneID. version is
-// the expected version (0 = unconditional).
-func (s *Service) DeleteServiceToken(ctx context.Context, zoneID, id string, version uint64) (model.Rev, error) {
-	return s.store.Update(ctx, func(tx store.Tx) error {
+// the expected version (0 = unconditional). The warnings name the zone's
+// rules that read access signals the zone can no longer produce.
+func (s *Service) DeleteServiceToken(ctx context.Context, zoneID, id string, version uint64) ([]RuleWarning, model.Rev, error) {
+	var ws []RuleWarning
+	rev, err := s.store.Update(ctx, func(tx store.Tx) error {
 		t, err := getServiceToken(tx, zoneID, id)
 		if err != nil {
 			return err
@@ -294,8 +350,15 @@ func (s *Service) DeleteServiceToken(ctx context.Context, zoneID, id string, ver
 		if err := store.Delete(tx, model.KindServiceToken, id, t.Version); err != nil {
 			return err
 		}
+		if ws, err = s.accessWarnings(tx, z); err != nil {
+			return err
+		}
 		return touchZone(tx, z)
 	})
+	if err != nil {
+		return nil, 0, err
+	}
+	return ws, rev, nil
 }
 
 // getServiceToken loads service token id and checks that it belongs to

@@ -19,11 +19,16 @@ import (
 // been validated and compiled, so nothing commits.
 var errDryRun = errors.New("control: dry run")
 
-// RuleWarning is a static-analysis finding about a zone's compiled rules
-// (policy.Analyze): a rule duplicating an earlier one, or a rule no request
-// can reach. Warnings never block a write.
+// RuleWarning is a static-analysis finding about a zone's compiled rules:
+// a rule duplicating an earlier one or a rule no request can reach
+// (policy.Analyze), or a rule reading access signals the zone cannot
+// produce, which therefore fails closed (compile.AccessFindings). Warnings
+// never block a write.
 type RuleWarning struct {
-	Kind    string `json:"kind"` // "duplicate" | "shadowed"
+	// Kind is "duplicate", "shadowed", "no_access" (reads auth.* without
+	// an access configuration or unexpired service token) or
+	// "no_client_cas" (reads tls.client.* without client CAs).
+	Kind    string `json:"kind"`
 	Phase   string `json:"phase"`
 	RuleID  string `json:"rule_id"`
 	Related string `json:"related_rule_id,omitempty"` // the earlier rule responsible
@@ -271,17 +276,25 @@ func checkRuleIDsInZone(tx store.Tx, zoneID string, rs *model.Ruleset) error {
 }
 
 // analyzeZone runs the static analyzer over a compiled zone's policy and
-// returns its findings and the static cost of phase.
+// returns its findings (with the access findings) and the static cost of
+// phase.
 func analyzeZone(cz edgeconfig.Zone, zf compile.ZoneFeatures, phase string) ([]RuleWarning, int, error) {
 	findings, costs, err := compile.AnalyzePolicy(cz.Policy, zf.ListKinds)
 	if err != nil {
 		return nil, 0, compileError(err)
 	}
+	findings = append(findings, compile.AccessFindings(&cz, zf.ListKinds)...)
+	return ruleWarnings(findings), costs[phase], nil
+}
+
+// ruleWarnings converts analyzer findings (never nil, so the API shows
+// an empty list).
+func ruleWarnings(findings []policy.Finding) []RuleWarning {
 	out := make([]RuleWarning, 0, len(findings))
 	for _, f := range findings {
 		out = append(out, RuleWarning{Kind: f.Kind, Phase: f.Phase, RuleID: f.RuleID, Related: f.Related, Message: f.Message})
 	}
-	return out, costs[phase], nil
+	return out
 }
 
 // sameRules reports whether two rule lists encode identically.

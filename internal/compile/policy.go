@@ -595,7 +595,7 @@ func newFeatures(in *Input, known map[string]bool) (*features, error) {
 		rulesets:    groupByZone(in.Rulesets, known, func(r *model.Ruleset) string { return r.ZoneID }),
 		access:      groupByZone(in.AccessConfigs, known, func(a *model.AccessConfig) string { return a.ZoneID }),
 		tokens:      groupByZone(in.ServiceTokens, known, func(t *model.ServiceToken) string { return t.ZoneID }),
-		purges:      groupByZone(in.PurgeStates, known, func(p *model.PurgeState) string { return p.ZoneID }),
+		purges:      groupByZone(prunePurges(in, known), known, func(p *model.PurgeState) string { return p.ZoneID }),
 		lists:       make(map[string]*model.List),
 		kinds:       make(map[string]string),
 		tunnelID:    make(map[string]bool),
@@ -634,6 +634,24 @@ func newFeatures(in *Input, known map[string]bool) (*features, error) {
 		names[t.Name] = t.ID
 	}
 	return f, nil
+}
+
+// prunePurges applies retention and the platform-wide purge budget to the
+// purge states of the compiled zones (model.PrunePurgeStates), so the
+// snapshot's purge data stays bounded even if stored states exceed it.
+func prunePurges(in *Input, known map[string]bool) []*model.PurgeState {
+	var states []*model.PurgeState
+	for _, ps := range in.PurgeStates {
+		if ps != nil && known[ps.ZoneID] {
+			states = append(states, ps)
+		}
+	}
+	b := in.PurgeBudget
+	if b == (model.PurgeBudget{}) {
+		b = model.DefaultPurgeBudget()
+	}
+	out, _ := model.PrunePurgeStates(states, in.Now, b)
+	return out
 }
 
 // forZone returns the feature input of zone id.

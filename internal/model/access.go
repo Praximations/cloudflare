@@ -391,7 +391,17 @@ type ServiceToken struct {
 	// by clients. Never returned by the API (see Redacted).
 	SecretSHA256 string     `json:"secret_sha256,omitempty"`
 	ExpiresAt    *time.Time `json:"expires_at,omitempty"`
+	// Status is TokenActive or TokenExpired at the time of an API
+	// response (see View); it is never stored. Only active tokens are
+	// published to the edges.
+	Status string `json:"status,omitempty"`
 }
+
+// Service token statuses (ServiceToken.Status).
+const (
+	TokenActive  = "active"
+	TokenExpired = "expired"
+)
 
 func (t *ServiceToken) ScopeID() string { return t.ZoneID }
 
@@ -406,14 +416,26 @@ func (t *ServiceToken) Redacted() *ServiceToken {
 	return &cp
 }
 
+// View returns the token as API responses show it at now: redacted, with
+// its Status.
+func (t *ServiceToken) View(now time.Time) *ServiceToken {
+	cp := t.Redacted()
+	cp.Status = TokenActive
+	if t.Expired(now) {
+		cp.Status = TokenExpired
+	}
+	return cp
+}
+
 // Expired reports whether the token has expired at now.
 func (t *ServiceToken) Expired(now time.Time) bool {
 	return t.ExpiresAt != nil && !now.Before(*t.ExpiresAt)
 }
 
-// Normalize trims the name and drops a zero expiry.
+// Normalize trims the name, drops a zero expiry and clears Status.
 func (t *ServiceToken) Normalize() {
 	t.Name = strings.TrimSpace(t.Name)
+	t.Status = "" // computed for responses, never stored
 	if t.ExpiresAt != nil {
 		if t.ExpiresAt.IsZero() {
 			t.ExpiresAt = nil

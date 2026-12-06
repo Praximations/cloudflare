@@ -74,6 +74,16 @@ type Options struct {
 	FeedInterval time.Duration
 	// Planner enables scaling plan dry runs (FleetPlan). nil disables them.
 	Planner *fleet.PlannerConfig
+
+	// MaxClockSkew bounds how far an edge's clock may run ahead of the
+	// control plane's: cache purges are stamped this far in the future
+	// (purge.go). Default 2s.
+	MaxClockSkew time.Duration
+	// MaxConfigBytes is the largest encoded config the publisher hands to
+	// the Hub; a larger one is not published (ConfigStatus.LastError) and
+	// edges keep their config. Default half of edgeconfig.MaxEncodedSize
+	// (the most an edge decodes), which it may not exceed.
+	MaxConfigBytes int64
 }
 
 // Defaults and limits.
@@ -111,6 +121,8 @@ type Service struct {
 	fleet *fleetState // node registry, auth index and health feed (fleet.go)
 
 	secret platformSecret // challenge-key derivation secret (secret.go)
+
+	limits featureLimits // purge clock skew and budget, publish size limit (purge.go)
 }
 
 // New validates o and returns a Service.
@@ -146,6 +158,10 @@ func New(o Options) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
+	limits, err := newFeatureLimits(o)
+	if err != nil {
+		return nil, err
+	}
 	return &Service{
 		store:           o.Store,
 		hub:             o.Hub,
@@ -162,6 +178,7 @@ func New(o Options) (*Service, error) {
 		inFlight:        make(map[string]bool),
 		lastChecked:     make(map[string]time.Time),
 		fleet:           fl,
+		limits:          limits,
 	}, nil
 }
 

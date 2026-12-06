@@ -18,6 +18,7 @@ import (
 
 	"github.com/Praximations/cloudflare/internal/compile"
 	"github.com/Praximations/cloudflare/internal/model"
+	"github.com/Praximations/cloudflare/internal/policy"
 	"github.com/Praximations/cloudflare/internal/store"
 )
 
@@ -52,16 +53,17 @@ func TestAccessConfig(t *testing.T) {
 	if _, err := e.svc.GetAccessConfig(ctx, z.ID); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("GetAccessConfig before create: %v", err)
 	}
-	if _, _, _, err := e.svc.PutAccessConfig(ctx, z.ID, &model.AccessConfig{JWT: []model.JWTValidator{{Name: "sso", Issuer: "i", JWKS: testJWKS("k")}}}, 4); !errors.Is(err, store.ErrConflict) {
+	if _, err := e.svc.PutAccessConfig(ctx, z.ID, &model.AccessConfig{JWT: []model.JWTValidator{{Name: "sso", Issuer: "i", JWKS: testJWKS("k")}}}, 4); !errors.Is(err, store.ErrConflict) {
 		t.Fatalf("If-Match without a config: %v", err)
 	}
 	ac := &model.AccessConfig{ZoneID: "ignored", JWT: []model.JWTValidator{
 		{Name: "sso", Issuer: " https://idp.example.com ", Audiences: []string{"app"}, JWKS: testJWKS("k1")},
 	}}
-	out, created, rev, err := e.svc.PutAccessConfig(ctx, z.ID, ac, 0)
+	res, err := e.svc.PutAccessConfig(ctx, z.ID, ac, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
+	out, created, rev := res.Config, res.Created, res.Rev
 	if !created || out.ZoneID != z.ID || out.ID == "" || out.JWT[0].Issuer != "https://idp.example.com" {
 		t.Fatalf("created %v config %+v", created, out)
 	}
@@ -73,12 +75,16 @@ func TestAccessConfig(t *testing.T) {
 	}
 	// Replace with a CA bundle, If-Match.
 	ac2 := &model.AccessConfig{ClientCAs: accessTestCA(t)}
-	if _, _, _, err := e.svc.PutAccessConfig(ctx, z.ID, ac2, out.Version+1); !errors.Is(err, store.ErrConflict) {
+	if _, err := e.svc.PutAccessConfig(ctx, z.ID, ac2, out.Version+1); !errors.Is(err, store.ErrConflict) {
 		t.Errorf("stale If-Match: %v", err)
 	}
-	out2, created, _, err := e.svc.PutAccessConfig(ctx, z.ID, ac2, out.Version)
-	if err != nil || created || out2.ID != out.ID || len(out2.JWT) != 0 || out2.ClientCAs == "" {
-		t.Fatalf("replace: %+v %v %v", out2, created, err)
+	res, err = e.svc.PutAccessConfig(ctx, z.ID, ac2, out.Version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out2 := res.Config
+	if res.Created || out2.ID != out.ID || len(out2.JWT) != 0 || out2.ClientCAs == "" {
+		t.Fatalf("replace: %+v %v", out2, res.Created)
 	}
 	got, err := e.svc.GetAccessConfig(ctx, z.ID)
 	if err != nil || got.Version != out2.Version {
@@ -86,25 +92,25 @@ func TestAccessConfig(t *testing.T) {
 	}
 
 	// Validation.
-	_, _, _, err = e.svc.PutAccessConfig(ctx, z.ID, &model.AccessConfig{JWT: []model.JWTValidator{{Name: "a", Issuer: "i", JWKS: `{"keys":[{"kty":"oct","k":"c2VjcmV0"}]}`}}}, 0)
+	_, err = e.svc.PutAccessConfig(ctx, z.ID, &model.AccessConfig{JWT: []model.JWTValidator{{Name: "a", Issuer: "i", JWKS: `{"keys":[{"kty":"oct","k":"c2VjcmV0"}]}`}}}, 0)
 	wantValidation(t, err, "jwt[0].jwks")
-	_, _, _, err = e.svc.PutAccessConfig(ctx, z.ID, &model.AccessConfig{}, 0)
+	_, err = e.svc.PutAccessConfig(ctx, z.ID, &model.AccessConfig{}, 0)
 	wantValidation(t, err, "at least one JWT validator or client_cas")
-	_, _, _, err = e.svc.PutAccessConfig(ctx, z.ID, &model.AccessConfig{ClientCAs: "not pem"}, 0)
+	_, err = e.svc.PutAccessConfig(ctx, z.ID, &model.AccessConfig{ClientCAs: "not pem"}, 0)
 	wantValidation(t, err, "client_cas")
-	if _, _, _, err := e.svc.PutAccessConfig(ctx, "zn_missing", ac, 0); !errors.Is(err, store.ErrNotFound) {
+	if _, err := e.svc.PutAccessConfig(ctx, "zn_missing", ac, 0); !errors.Is(err, store.ErrNotFound) {
 		t.Errorf("unknown zone: %v", err)
 	}
 
 	// Delete.
-	if _, err := e.svc.DeleteAccessConfig(ctx, z.ID, out2.Version+1); !errors.Is(err, store.ErrConflict) {
+	if _, _, err := e.svc.DeleteAccessConfig(ctx, z.ID, out2.Version+1); !errors.Is(err, store.ErrConflict) {
 		t.Errorf("stale delete: %v", err)
 	}
-	rev, err = e.svc.DeleteAccessConfig(ctx, z.ID, out2.Version)
+	_, rev, err = e.svc.DeleteAccessConfig(ctx, z.ID, out2.Version)
 	if err != nil || e.zoneContentRev(t, z.ID) != rev {
 		t.Fatalf("delete: %v", err)
 	}
-	if _, err := e.svc.DeleteAccessConfig(ctx, z.ID, 0); !errors.Is(err, store.ErrNotFound) {
+	if _, _, err := e.svc.DeleteAccessConfig(ctx, z.ID, 0); !errors.Is(err, store.ErrNotFound) {
 		t.Errorf("second delete: %v", err)
 	}
 }
@@ -140,7 +146,7 @@ func TestServiceTokens(t *testing.T) {
 		t.Fatalf("stored = %+v", stored)
 	}
 	// Lists and gets never carry the hash.
-	all, err := e.svc.ListServiceTokens(ctx, z.ID)
+	all, _, err := e.svc.ListServiceTokens(ctx, z.ID)
 	if err != nil || len(all) != 1 || all[0].SecretSHA256 != "" {
 		t.Fatalf("ListServiceTokens = %+v, %v", all, err)
 	}
@@ -212,13 +218,13 @@ func TestServiceTokens(t *testing.T) {
 	}
 
 	// Delete.
-	if _, err := e.svc.DeleteServiceToken(ctx, z.ID, keep.ID, keep.Version+1); !errors.Is(err, store.ErrConflict) {
+	if _, _, err := e.svc.DeleteServiceToken(ctx, z.ID, keep.ID, keep.Version+1); !errors.Is(err, store.ErrConflict) {
 		t.Errorf("stale delete: %v", err)
 	}
-	if _, err := e.svc.DeleteServiceToken(ctx, z.ID, keep.ID, 0); err != nil {
+	if _, _, err := e.svc.DeleteServiceToken(ctx, z.ID, keep.ID, 0); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.svc.DeleteServiceToken(ctx, z.ID, keep.ID, 0); !errors.Is(err, store.ErrNotFound) {
+	if _, _, err := e.svc.DeleteServiceToken(ctx, z.ID, keep.ID, 0); !errors.Is(err, store.ErrNotFound) {
 		t.Errorf("second delete: %v", err)
 	}
 }
@@ -234,4 +240,138 @@ func TestServiceTokenLimit(t *testing.T) {
 	}
 	_, _, _, err := e.svc.CreateServiceToken(ctx, z.ID, ServiceTokenRequest{Name: "one-too-many"})
 	wantValidation(t, err, "limit")
+}
+
+// accessWarningKinds returns "kind:rule" for each warning of the access
+// kinds.
+func accessWarningKinds(ws []RuleWarning) []string {
+	var out []string
+	for _, w := range ws {
+		if w.Kind == compile.FindingNoAccess || w.Kind == compile.FindingNoClientCAs {
+			out = append(out, w.Kind+":"+w.RuleID)
+		}
+	}
+	return out
+}
+
+func wantAccessWarnings(t *testing.T, what string, ws []RuleWarning, want ...string) {
+	t.Helper()
+	got := accessWarningKinds(ws)
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Errorf("%s: access warnings = %q, want %q (all: %+v)", what, got, want, ws)
+	}
+	for _, w := range ws {
+		if w.Phase == "" || w.Message == "" {
+			t.Errorf("%s: warning %+v lacks a phase or message", what, w)
+		}
+	}
+}
+
+// Writes that leave rules reading auth.* or tls.client.* without a way to
+// authenticate (they then fail closed at the edge) say so, and service
+// tokens show whether they are active.
+func TestAccessWarnings(t *testing.T) {
+	ctx := context.Background()
+	clock := newFakeClock()
+	e := newEnv(t, func(o *Options) { o.Now = clock.Now })
+	z := e.zone(t, "example.com")
+
+	rules := []model.Rule{
+		fwRule("need-auth", `http.path starts_with "/api" and not auth.valid`, "block"),
+		fwRule("need-cert", `http.path starts_with "/admin" and not tls.client.verified`, "block"),
+		fwRule("plain", `http.path == "/health"`, "allow"),
+	}
+	res, err := e.svc.PutRuleset(ctx, z.ID, policy.PhaseAccess, rules, 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantAccessWarnings(t, "PUT ruleset without access", res.Warnings,
+		compile.FindingNoAccess+":need-auth", compile.FindingNoClientCAs+":need-cert")
+
+	exp := clock.Now().Add(time.Hour)
+	tok, _, _, err := e.svc.CreateServiceToken(ctx, z.ID, ServiceTokenRequest{Name: "ci", ExpiresAt: &exp})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tok.Status != model.TokenActive {
+		t.Errorf("created token status = %q, want %q", tok.Status, model.TokenActive)
+	}
+	ar, err := e.svc.PutAccessConfig(ctx, z.ID, &model.AccessConfig{
+		JWT:       []model.JWTValidator{{Name: "sso", Issuer: "i", JWKS: testJWKS("k")}},
+		ClientCAs: accessTestCA(t),
+	}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantAccessWarnings(t, "PUT access with JWT and CAs", ar.Warnings)
+	res, err = e.svc.PutRuleset(ctx, z.ID, policy.PhaseAccess, rules, 0, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantAccessWarnings(t, "PUT ruleset with access", res.Warnings)
+
+	// Dropping the client CAs leaves need-cert unable to pass.
+	ar, err = e.svc.PutAccessConfig(ctx, z.ID, &model.AccessConfig{
+		JWT: []model.JWTValidator{{Name: "sso", Issuer: "i", JWKS: testJWKS("k")}},
+	}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantAccessWarnings(t, "PUT access without CAs", ar.Warnings, compile.FindingNoClientCAs+":need-cert")
+
+	// Deleting the configuration: the token still authenticates.
+	ws, _, err := e.svc.DeleteAccessConfig(ctx, z.ID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantAccessWarnings(t, "DELETE access", ws, compile.FindingNoClientCAs+":need-cert")
+	toks, ws, err := e.svc.ListServiceTokens(ctx, z.ID)
+	if err != nil || len(toks) != 1 || toks[0].Status != model.TokenActive {
+		t.Fatalf("ListServiceTokens = %+v, %v", toks, err)
+	}
+	wantAccessWarnings(t, "GET tokens (active)", ws, compile.FindingNoClientCAs+":need-cert")
+
+	// The last token expiring leaves nothing that authenticates.
+	clock.Advance(2 * time.Hour)
+	toks, ws, err = e.svc.ListServiceTokens(ctx, z.ID)
+	if err != nil || len(toks) != 1 || toks[0].Status != model.TokenExpired {
+		t.Fatalf("ListServiceTokens after expiry = %+v, %v", toks, err)
+	}
+	wantAccessWarnings(t, "GET tokens (expired)", ws,
+		compile.FindingNoAccess+":need-auth", compile.FindingNoClientCAs+":need-cert")
+	if one, err := e.svc.GetServiceToken(ctx, z.ID, tok.ID); err != nil || one.Status != model.TokenExpired {
+		t.Errorf("GetServiceToken = %+v, %v", one, err)
+	}
+
+	// Deleting the last unexpired token.
+	keep, _, _, err := e.svc.CreateServiceToken(ctx, z.ID, ServiceTokenRequest{Name: "keep"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, ws, _ = e.svc.ListServiceTokens(ctx, z.ID)
+	wantAccessWarnings(t, "GET tokens (one active)", ws, compile.FindingNoClientCAs+":need-cert")
+	ws, _, err = e.svc.DeleteServiceToken(ctx, z.ID, keep.ID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantAccessWarnings(t, "DELETE last token", ws,
+		compile.FindingNoAccess+":need-auth", compile.FindingNoClientCAs+":need-cert")
+
+	// Disabled rules and other phases are covered too: a disabled rule
+	// never runs, so it does not warn.
+	off := false
+	res, err = e.svc.PutRuleset(ctx, z.ID, policy.PhaseAccess, []model.Rule{
+		{ID: "need-auth", Expression: `not auth.valid`, Action: "block", Enabled: &off},
+	}, 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantAccessWarnings(t, "PUT disabled rule", res.Warnings)
+	res, err = e.svc.PutRuleset(ctx, z.ID, policy.PhaseFirewall, []model.Rule{
+		fwRule("fw-auth", `auth.subject == "x"`, "allow"),
+	}, 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantAccessWarnings(t, "PUT firewall rule", res.Warnings, compile.FindingNoAccess+":fw-auth")
 }

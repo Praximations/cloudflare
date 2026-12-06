@@ -10,6 +10,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/Praximations/cloudflare/internal/edgeconfig"
 	"github.com/Praximations/cloudflare/internal/model"
 	"github.com/Praximations/cloudflare/internal/store"
 )
@@ -18,6 +19,52 @@ import (
 // stored in the zone's PurgeState and takes effect on an edge when that
 // edge applies a config compiled after it (rollout latency). A dedicated
 // fast purge channel is future work.
+//
+// Clock skew: an edge invalidates an entry when the entry's store time, by
+// the edge's clock, is before the purge time, by the control plane's
+// clock. Purges are therefore stamped At = request time + MaxClockSkew
+// (default 2s). An edge whose clock runs at most MaxClockSkew ahead of the
+// control plane's invalidates every matching entry stored before the purge
+// was requested; one running d > MaxClockSkew ahead may keep entries it
+// stored up to d - MaxClockSkew before the request. Entries stored up to
+// MaxClockSkew after the request may be invalidated too (over-purging: an
+// extra origin fetch, never a stale answer).
+//
+// Size: retention bounds each zone's purges (model.PurgeState.Pruned) and
+// the platform-wide budget bounds all zones' purges together
+// (model.PrunePurgeStates): a purge that exceeds it folds the oldest
+// purges platform-wide into their zones' watermarks. The publisher also
+// refuses any config larger than MaxConfigBytes (publisher.go).
+
+// Defaults of the feature limits.
+const (
+	defaultMaxClockSkew = 2 * time.Second
+	maxMaxClockSkew     = time.Hour
+)
+
+// featureLimits are the Service's purge and publish limits.
+type featureLimits struct {
+	maxClockSkew   time.Duration
+	maxConfigBytes int64
+	purgeBudget    model.PurgeBudget // replaceable in tests
+}
+
+func newFeatureLimits(o Options) (featureLimits, error) {
+	l := featureLimits{maxClockSkew: o.MaxClockSkew, maxConfigBytes: o.MaxConfigBytes, purgeBudget: model.DefaultPurgeBudget()}
+	switch {
+	case l.maxClockSkew == 0:
+		l.maxClockSkew = defaultMaxClockSkew
+	case l.maxClockSkew < 0 || l.maxClockSkew > maxMaxClockSkew:
+		return l, fmt.Errorf("control: MaxClockSkew must be between 0 and %s, not %s", maxMaxClockSkew, o.MaxClockSkew)
+	}
+	switch {
+	case l.maxConfigBytes == 0:
+		l.maxConfigBytes = edgeconfig.MaxEncodedSize / 2
+	case l.maxConfigBytes < 0 || l.maxConfigBytes > edgeconfig.MaxEncodedSize:
+		return l, fmt.Errorf("control: MaxConfigBytes must be between 1 and %d (edgeconfig.MaxEncodedSize), not %d", edgeconfig.MaxEncodedSize, o.MaxConfigBytes)
+	}
+	return l, nil
+}
 
 // PurgeRequest selects what POST /zones/{id}/purge_cache invalidates.
 // Exactly one selector must be given: PurgeEverything, or one non-nil
@@ -40,8 +87,9 @@ type PurgeResult struct {
 	Kind string `json:"kind"`
 	// Values are the normalised values ("host/path[?query]" for urls and
 	// prefixes, lowercase tags and hosts), sorted and de-duplicated.
-	Values []string  `json:"values,omitempty"`
-	At     time.Time `json:"at"`
+	Values []string `json:"values,omitempty"`
+	// At is the purge time: the request time plus MaxClockSkew.
+	At time.Time `json:"at"`
 	// PurgedBefore is the zone's purge-everything watermark after this
 	// purge (and after retention folded older purges into it).
 	PurgedBefore time.Time `json:"purged_before"`
@@ -49,11 +97,14 @@ type PurgeResult struct {
 	Retained int `json:"retained_purges"`
 }
 
-// PurgeCache records a cache purge for zone zoneID at the current time and
-// applies retention (model.PurgeState.Pruned). URL and prefix hosts, and
-// purged hosts, must lie in the zone.
+// PurgeCache records a cache purge for zone zoneID at the current time
+// plus MaxClockSkew and applies retention (model.PurgeState.Pruned) and the
+// platform-wide purge budget (model.PrunePurgeStates; other zones whose
+// oldest purges fold are written too). URL and prefix hosts, and purged
+// hosts, must lie in the zone.
 func (s *Service) PurgeCache(ctx context.Context, zoneID string, req PurgeRequest) (*PurgeResult, model.Rev, error) {
 	now := s.now()
+	at := now.Add(s.limits.maxClockSkew)
 	var res *PurgeResult
 	rev, err := s.store.Update(ctx, func(tx store.Tx) error {
 		z, err := getZone(tx, zoneID)
@@ -73,15 +124,15 @@ func (s *Service) PurgeCache(ctx context.Context, zoneID string, req PurgeReques
 			return err
 		}
 		if kind == PurgeKindEverything {
-			if now.After(ps.PurgedBefore) {
-				ps.PurgedBefore = now
+			if at.After(ps.PurgedBefore) {
+				ps.PurgedBefore = at
 			}
 		} else {
-			ps.Purges = append(ps.Purges, model.Purge{Kind: kind, Values: values, At: now})
+			ps.Purges = append(ps.Purges, model.Purge{Kind: kind, Values: values, At: at})
 		}
-		next := ps.Pruned(now)
-		if next.Purges == nil {
-			next.Purges = []model.Purge{}
+		next, others, err := s.prunePurges(tx, ps, now)
+		if err != nil {
+			return err
 		}
 		if err := next.Validate(); err != nil {
 			return err
@@ -94,7 +145,23 @@ func (s *Service) PurgeCache(ctx context.Context, zoneID string, req PurgeReques
 		if err != nil {
 			return err
 		}
-		res = &PurgeResult{ZoneID: z.ID, Kind: kind, Values: values, At: now, PurgedBefore: next.PurgedBefore, Retained: len(next.Purges)}
+		// Zones whose oldest purges the budget folded.
+		for _, o := range others {
+			if err := store.Update(tx, model.KindPurgeState, o); err != nil {
+				return err
+			}
+			oz, err := getZone(tx, o.ZoneID)
+			if errors.Is(err, store.ErrNotFound) {
+				continue // orphaned state: not compiled
+			}
+			if err != nil {
+				return err
+			}
+			if err := touchZone(tx, oz); err != nil {
+				return err
+			}
+		}
+		res = &PurgeResult{ZoneID: z.ID, Kind: kind, Values: values, At: at, PurgedBefore: next.PurgedBefore, Retained: len(next.Purges)}
 		return touchZone(tx, z)
 	})
 	if err != nil {
@@ -102,6 +169,38 @@ func (s *Service) PurgeCache(ctx context.Context, zoneID string, req PurgeReques
 	}
 	s.log.Info("cache purge recorded", "zone_id", zoneID, "kind", res.Kind, "values", len(res.Values))
 	return res, rev, nil
+}
+
+// prunePurges applies retention to ps (the zone's updated state) and the
+// platform-wide budget to it and every other zone's stored state. It
+// returns ps pruned and the other states the budget changed.
+func (s *Service) prunePurges(tx store.Tx, ps *model.PurgeState, now time.Time) (*model.PurgeState, []*model.PurgeState, error) {
+	all, err := store.List[*model.PurgeState](tx, model.KindPurgeState, "")
+	if err != nil {
+		return nil, nil, err
+	}
+	states := []*model.PurgeState{ps}
+	for _, o := range all {
+		if o.ID != ps.ID {
+			states = append(states, o)
+		}
+	}
+	pruned, changed := model.PrunePurgeStates(states, now, s.limits.purgeBudget)
+	var others []*model.PurgeState
+	for i := 1; i < len(pruned); i++ {
+		if changed[i] {
+			others = append(others, withPurges(pruned[i]))
+		}
+	}
+	return withPurges(pruned[0]), others, nil
+}
+
+// withPurges stores an empty purge list as [] rather than null.
+func withPurges(ps *model.PurgeState) *model.PurgeState {
+	if ps.Purges == nil {
+		ps.Purges = []model.Purge{}
+	}
+	return ps
 }
 
 // purgeSelector checks that req has exactly one selector and returns its
@@ -291,4 +390,27 @@ func clipText(s string, n int) string {
 		return s
 	}
 	return truncate(s, n) + "..."
+}
+
+// checkConfigSize refuses a config whose JSON encoding (what edges decode,
+// at most edgeconfig.MaxEncodedSize bytes) exceeds MaxConfigBytes: an
+// edge that cannot decode a snapshot cannot apply any later change either.
+func (s *Service) checkConfigSize(cfg *edgeconfig.Config) error {
+	var n countingWriter
+	if err := edgeconfig.Encode(&n, cfg); err != nil {
+		return fmt.Errorf("control: config revision %d cannot be encoded: %w", cfg.Rev, err)
+	}
+	if n > countingWriter(s.limits.maxConfigBytes) {
+		return fmt.Errorf("control: config revision %d is %d bytes encoded, over the publish limit of %d (edges decode at most %d); not published, edges keep their current config",
+			cfg.Rev, n, s.limits.maxConfigBytes, edgeconfig.MaxEncodedSize)
+	}
+	return nil
+}
+
+// countingWriter counts the bytes written to it.
+type countingWriter int64
+
+func (w *countingWriter) Write(p []byte) (int, error) {
+	*w += countingWriter(len(p))
+	return len(p), nil
 }

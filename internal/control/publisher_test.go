@@ -3,6 +3,7 @@ package control
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -173,5 +174,45 @@ func TestWaitApplied(t *testing.T) {
 	}
 	if err := <-done; err != nil {
 		t.Fatalf("WaitApplied after the edge applied: %v", err)
+	}
+}
+
+// TestPublisherRefusesOversizedConfig: a compiled config whose encoding
+// exceeds MaxConfigBytes is not published (an edge could not decode one
+// over edgeconfig.MaxEncodedSize, which would stop every config change);
+// the error shows in ConfigStatus.LastError and the Hub keeps serving the
+// last config.
+func TestPublisherRefusesOversizedConfig(t *testing.T) {
+	ctx := context.Background()
+	e := newEnv(t, func(o *Options) { o.MaxConfigBytes = 16 << 10 })
+	e.run(t)
+	z, rev, err := e.svc.CreateZone(ctx, "example.com", noAutoCert())
+	if err != nil {
+		t.Fatal(err)
+	}
+	good := e.waitPublished(t, rev)
+	var tags []string
+	for i := range model.MaxPurgeValues {
+		tags = append(tags, fmt.Sprintf("%s-%03d", strings.Repeat("t", 200), i))
+	}
+	if _, _, err := e.svc.PurgeCache(ctx, z.ID, PurgeRequest{Tags: tags}); err != nil {
+		t.Fatal(err)
+	}
+	var st ConfigStatus
+	waitFor(t, 5*time.Second, "publish error", func() bool {
+		st, err = e.svc.ConfigStatus(ctx)
+		return err == nil && st.LastError != ""
+	})
+	if !strings.Contains(st.LastError, "not published") || !strings.Contains(st.LastError, "16384") {
+		t.Errorf("last error = %q", st.LastError)
+	}
+	if cur := e.hub.Current(); cur.Rev != good.Rev || st.PublishedRev != good.Rev {
+		t.Errorf("published rev %d (status %d), want the last good %d", cur.Rev, st.PublishedRev, good.Rev)
+	}
+	// Bad limits are rejected.
+	for _, n := range []int64{-1, edgeconfig.MaxEncodedSize + 1} {
+		if _, err := New(Options{Store: e.store, Hub: e.hub, MaxConfigBytes: n}); err == nil {
+			t.Errorf("MaxConfigBytes %d accepted", n)
+		}
 	}
 }

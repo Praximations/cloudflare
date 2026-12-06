@@ -58,6 +58,7 @@
 package cache
 
 import (
+	"context"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -333,6 +334,24 @@ func (rt *Runtime) endBackground(key string) {
 	delete(rt.bgKeys, key)
 	rt.bgMu.Unlock()
 	rt.bg.Done()
+}
+
+// Wait blocks until the background revalidations running now have finished
+// (each is bounded by Options.BackgroundTimeout), or ctx ends, in which case
+// it returns ctx's error and the revalidations keep running. Composition
+// roots call it at shutdown, after the servers stopped accepting requests.
+func (rt *Runtime) Wait(ctx context.Context) error {
+	done := make(chan struct{})
+	go func() {
+		rt.bg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // ---- buffering budget ----------------------------------------------------------

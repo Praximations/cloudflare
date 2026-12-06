@@ -679,3 +679,29 @@ func TestBackgroundConcurrencyCap(t *testing.T) {
 	}
 	rt.bg.Wait()
 }
+
+// Runtime.Wait (used at edge shutdown) returns once the background
+// revalidations have finished, or when its context ends first.
+func TestRuntimeWaitForBackground(t *testing.T) {
+	h := newHarness(t, &edgeconfig.Cache{StaleWhileRevalidate: dur(time.Hour)})
+	h.origin.set(respond(200, "v1", "Cache-Control", "max-age=10"))
+	h.do("GET", "http://example.com/w")
+	h.clock.Advance(20 * time.Second)
+	release := make(chan struct{})
+	h.origin.set(func(w http.ResponseWriter, r *http.Request) {
+		<-release
+		respond(200, "v2", "Cache-Control", "max-age=10")(w, r)
+	})
+	expect(t, h.do("GET", "http://example.com/w"), 200, StatusStale, "v1")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if err := h.rt.Wait(ctx); err == nil {
+		t.Fatal("Wait returned before the background revalidation finished")
+	}
+	close(release)
+	if err := h.rt.Wait(context.Background()); err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+	expect(t, h.do("GET", "http://example.com/w"), 200, StatusHit, "v2")
+}

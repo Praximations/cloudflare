@@ -28,7 +28,7 @@ import (
 // The core ruleset.
 const (
 	CoreID      = "platform-core"
-	CoreVersion = "2026.12.1"
+	CoreVersion = "2026.12.2"
 )
 
 // MaxParanoia is the highest paranoia level.

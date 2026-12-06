@@ -116,3 +116,88 @@ func TestServiceTokensAPI(t *testing.T) {
 	e.do(t, "DELETE", tp+"/"+created.ClientID, nil).write(t, 204)
 	e.do(t, "GET", tp+"/"+created.ClientID, nil).want(t, 404)
 }
+
+// accessWarningsOf decodes the "warnings" of a response body as
+// "kind:rule_id".
+func accessWarningsOf(t *testing.T, r *response) []string {
+	t.Helper()
+	var body struct {
+		Warnings *[]struct {
+			Kind   string `json:"kind"`
+			Phase  string `json:"phase"`
+			RuleID string `json:"rule_id"`
+		} `json:"warnings"`
+	}
+	r.decode(t, &body)
+	if body.Warnings == nil {
+		t.Fatalf("no warnings field: %s", r.body)
+	}
+	var out []string
+	for _, w := range *body.Warnings {
+		out = append(out, w.Kind+":"+w.RuleID)
+	}
+	return out
+}
+
+// The API shows when rules read access signals the zone cannot produce
+// (they fail closed), and whether each service token is active.
+func TestAccessWarningsAPI(t *testing.T) {
+	e := newAPI(t)
+	z := e.createZone(t, "example.com")
+	ap := "/api/v1/zones/" + z.ID + "/access"
+	tp := "/api/v1/zones/" + z.ID + "/service_tokens"
+
+	var created tokenSecretResp
+	e.do(t, "POST", tp, map[string]any{"name": "ci"}).write(t, http.StatusCreated).decode(t, &created)
+	if created.ServiceToken.Status != model.TokenActive {
+		t.Errorf("created token status = %q", created.ServiceToken.Status)
+	}
+	rules := map[string]any{"rules": []map[string]any{
+		{"id": "need-auth", "expression": `not auth.valid`, "action": "block"},
+		{"id": "need-cert", "expression": `not tls.client.verified`, "action": "block"},
+	}}
+	r := e.do(t, "PUT", "/api/v1/zones/"+z.ID+"/rulesets/access", rules).write(t, http.StatusCreated)
+	if got := strings.Join(accessWarningsOf(t, r), ","); got != "no_client_cas:need-cert" {
+		t.Errorf("PUT ruleset warnings = %q", got)
+	}
+	r = e.do(t, "GET", tp, nil).want(t, 200)
+	if got := strings.Join(accessWarningsOf(t, r), ","); got != "no_client_cas:need-cert" {
+		t.Errorf("GET tokens warnings = %q", got)
+	}
+	if toks := decodeList[model.ServiceToken](t, r); len(toks) != 1 || toks[0].Status != model.TokenActive {
+		t.Errorf("tokens = %+v", toks)
+	}
+	if one := e.do(t, "GET", tp+"/"+created.ClientID, nil).want(t, 200); !strings.Contains(string(one.body), `"status":"active"`) {
+		t.Errorf("GET token = %s", one.body)
+	}
+
+	// PUT access reports what remains unsatisfied.
+	cfg := map[string]any{"jwt": []map[string]any{{"name": "sso", "issuer": "https://idp.example.com", "jwks": okpJWKS("k1")}}}
+	r = e.do(t, "PUT", ap, cfg).write(t, http.StatusCreated)
+	var ac model.AccessConfig
+	r.decode(t, &ac)
+	if ac.ID == "" || len(ac.JWT) != 1 {
+		t.Errorf("PUT access body = %s", r.body)
+	}
+	if got := strings.Join(accessWarningsOf(t, r), ","); got != "no_client_cas:need-cert" {
+		t.Errorf("PUT access warnings = %q", got)
+	}
+
+	// Deleting the last token while the access config remains: auth still
+	// works, no new warning; deleting the config then leaves nothing.
+	r = e.do(t, "DELETE", tp+"/"+created.ClientID, nil).write(t, 200)
+	if got := strings.Join(accessWarningsOf(t, r), ","); got != "no_client_cas:need-cert" {
+		t.Errorf("DELETE token warnings = %q", got)
+	}
+	r = e.do(t, "DELETE", ap, nil).write(t, 200)
+	if got := strings.Join(accessWarningsOf(t, r), ","); got != "no_access:need-auth,no_client_cas:need-cert" {
+		t.Errorf("DELETE access warnings = %q", got)
+	}
+
+	// Without rules reading access signals, deletes stay 204 No Content.
+	e.do(t, "DELETE", "/api/v1/zones/"+z.ID+"/rulesets/access", nil).write(t, 204)
+	e.do(t, "POST", tp, map[string]any{"name": "ci2"}).write(t, http.StatusCreated).decode(t, &created)
+	e.do(t, "DELETE", tp+"/"+created.ClientID, nil).write(t, 204)
+	e.do(t, "PUT", ap, cfg).write(t, http.StatusCreated)
+	e.do(t, "DELETE", ap, nil).write(t, 204)
+}

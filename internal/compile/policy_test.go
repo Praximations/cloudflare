@@ -340,3 +340,54 @@ func TestManagedRulesCountInPhaseCost(t *testing.T) {
 		t.Errorf("cache phase: %d, %v", n, err)
 	}
 }
+
+// TestCompileAppliesPurgeBudget: Compile bounds the purges of all zones
+// together (model.PrunePurgeStates), oldest folded first, so stored purge
+// data can never grow the snapshot without bound.
+func TestCompileAppliesPurgeBudget(t *testing.T) {
+	now := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	var zones []*model.Zone
+	var states []*model.PurgeState
+	for i := range 4 {
+		z := newZone(fmt.Sprintf("zn_%d", i), fmt.Sprintf("example%d.com", i), 1)
+		zones = append(zones, z)
+		ps := &model.PurgeState{Meta: model.Meta{ID: z.ID}, ZoneID: z.ID}
+		for j := range 5 {
+			ps.Purges = append(ps.Purges, model.Purge{Kind: model.PurgeTag, Values: []string{fmt.Sprintf("tag-%d-%d", i, j)},
+				At: now.Add(-time.Hour + time.Duration(4*j+i)*time.Second)})
+		}
+		states = append(states, ps)
+	}
+	in := newInput(zones...)
+	in.Now = now
+	in.PurgeStates = states
+	in.PurgeBudget = model.PurgeBudget{MaxBytes: 1 << 30, MaxValues: 10}
+	cfg, err := Compile(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	values := 0
+	var oldestKept, newestFolded time.Time
+	for _, z := range cfg.Zones {
+		if z.Cache == nil {
+			continue
+		}
+		if z.Cache.PurgedBefore.After(newestFolded) {
+			newestFolded = z.Cache.PurgedBefore
+		}
+		for _, p := range z.Cache.Purges {
+			values += len(p.Values)
+			if oldestKept.IsZero() || p.At.Before(oldestKept) {
+				oldestKept = p.At
+			}
+		}
+	}
+	if values != 10 || !oldestKept.After(newestFolded) || newestFolded.IsZero() {
+		t.Errorf("kept %d values (budget 10); oldest kept %v, newest folded %v", values, oldestKept, newestFolded)
+	}
+	for _, ps := range states {
+		if len(ps.Purges) != 5 || !ps.PurgedBefore.IsZero() {
+			t.Fatal("Compile modified its input")
+		}
+	}
+}

@@ -572,6 +572,17 @@ GET                  /managed_rulesets                          managed WAF rule
   (`GET /managed_rulesets`). A mode other than `off` adds the implicit
   `platform-waf` rule (`true`, `execute` `platform-core`) to
   `firewall_managed`. Detail fields index the normalised (sorted) ID list.
+  The managed ruleset is `platform-core` 2026.12.2 (52 rules, embedded in
+  `internal/compile/managed`); its rules match `http.path` (decoded, dot
+  segments removed, as the edge computes it), the decoded query and
+  arguments, selected headers and text-like bodies. A request corpus
+  (`managed/testdata/corpus.json`: attacks per rule and benign requests,
+  including known false positives) runs against it in the compiler tests
+  and through the edge in `internal/conformance`. The rules executed at
+  paranoia 1..4 cost about 82k, 110k, 120k and 123k (8-12% of the phase
+  limit); that cost counts towards `firewall_managed`'s limit, so a PATCH
+  that enables the WAF or raises the paranoia level is 422 when the
+  zone's `firewall_managed` rules would no longer fit.
 - `cache` `{enabled, max_object_size: 1..1 GiB (32 MiB), query_string:
   include|sort|ignore, stale_while_revalidate: 0..24h, stale_if_error:
   0..7d}`. New zones get `enabled: true`; zones stored before caching existed
@@ -594,10 +605,16 @@ GET                  /managed_rulesets                          managed WAF rule
   phases}`; `rate_limit` `{characteristics: 1..5 field references, period:
   1s..1h, requests: 1..1,000,000, mitigation: block|challenge, timeout:
   0..24h}`; `cache` `{bypass | edge_ttl, browser_ttl: 0..1y, ignore_query}`.
-  The enabled rules must fit the phase cost limit (1,000,000).
-- The zone is dry-run compiled. The response adds `warnings` (duplicate and
-  shadowed rules over the zone's whole compiled policy; never blocking) and
-  `phase_cost`. `?dry_run=true` validates and compiles but commits nothing:
+  The enabled rules plus the implicit rules the zone settings add
+  (`platform-bot`, and `platform-waf` with the managed rules it runs at the
+  configured paranoia level, counted as the edge counts them) must fit the
+  phase cost limit (1,000,000); otherwise the PUT is 422.
+- The zone is dry-run compiled. The response adds `warnings` (never
+  blocking: `duplicate` and `shadowed` rules over the zone's whole compiled
+  policy, `no_access` for an enabled rule reading `auth.*` while the zone
+  has no Access configuration and `no_client_cas` for one reading
+  `tls.client.*` without client CAs; such rules fail closed, as those
+  fields are known false at the edge) and `phase_cost` (the same total). `?dry_run=true` validates and compiles but commits nothing:
   the response has `dry_run: true` and `X-Config-Revision` is the current,
   unchanged revision.
 - `POST .../rulesets/test` takes `{method, url, headers{}, client_ip, body?,
@@ -618,15 +635,27 @@ report `used_by`. `POST .../items` changes at most 10,000 items; an item may
 not be both added and removed. Only referenced lists are published.
 
 **Access**: one configuration per zone with 1..10 JWT validators (`name`,
-`issuer`, `audiences`, `jwks` with 1..20 public RSA (>= 2048 bits),
-EC P-256/P-384 or Ed25519 keys; symmetric and private keys are rejected;
+`issuer`, `audiences`, `jwks` with 1..20 public signature keys, exactly
+the keys the edge verifies with: RSA (RS256; 2048..4096-bit modulus, odd
+exponent 3..65537), EC P-256 (ES256, point on the curve) or OKP Ed25519
+(EdDSA); `alg`, when present, must be that key type's algorithm and `use`,
+when present, `sig`; key material is strict unpadded base64url (no
+non-canonical trailing bits); symmetric and private keys are rejected;
 `header` default `Authorization`, optional `cookie`) and/or `client_cas`
-(PEM bundle of 1..20 CA certificates). **Service tokens** (at most 100 per
+(PEM bundle of 1..20 CA certificates). `internal/conformance` checks that
+every accepted key verifies at the edge and every rejected one would be
+refused or skipped there. **Service tokens** (at most 100 per
 zone, names unique per zone, optional `expires_at` in the future and at
 most 5 years ahead): the client secret (32 random bytes, base64url) is
 returned only by create and rotate; only its SHA-256 is stored and
 published. Expired tokens are not published (the edge also enforces
-`expires_at`) and cannot be rotated.
+`expires_at`) and cannot be rotated; token responses carry a computed
+`status` (`active` or `expired`). Access warnings (`no_access`,
+`no_client_cas`, as for rulesets) for rules that would fail closed are
+returned by `PUT`/`DELETE /zones/{zone_id}/access`, `DELETE` of a service
+token and `GET .../service_tokens` (`warnings`, always present); deletes
+answer 204, or 200 with `{"warnings": [...]}` when they leave such rules.
+`GET /zones/{zone_id}/access` is 404 while only service tokens exist.
 
 **Tunnels** (global): names DNS-label-like and unique; the connector secret
 (32 random bytes, base64url) is shown only on create and `rotate_secret`;
@@ -637,13 +666,28 @@ referenced tunnel is 409 `in_use`. All tunnels are published.
 **Cache purge**: the body has exactly one of `{"purge_everything": true}`,
 `urls`, `prefixes`, `tags` or `hosts` (1..100 values). URLs and prefixes
 are normalised to `host/path[?query]` (http/https scheme and fragment
-dropped, host lowercased without port) and their hosts, like `hosts`, must
-lie in the zone; tags are trimmed, lowercased, at most 1024 bytes. A zone
+dropped, host lowercased without port, path in its escaped form as in the
+edge's cache keys) and their hosts, like `hosts`, must lie in the zone; a
+leading `scheme://` is a scheme only when it comes before the first `/` or
+`?`, so a URL carrying another URL in its path or query keeps it (the edge
+parses purge values the same way). Tags are trimmed, lowercased, at most
+1024 bytes. The response's `values` are the normalised values. A zone
 keeps targeted purges for 7 days and at most 1000 purges (10,000 values,
-4 MiB); older or excess purges fold into the zone's `purged_before`
-watermark (over-purging, never under-purging). Purges travel to the edges
-in the config snapshot like any other change, so they take effect with
-rollout latency; a fast purge channel is future work.
+4 MiB); all zones together keep at most 64 MiB of purges and one million
+values. Older or excess purges (platform-wide, the oldest first) fold into
+their zone's `purged_before` watermark (over-purging, never
+under-purging). Purges travel to the edges in the config snapshot like
+any other change, so they take effect with rollout latency; a fast purge
+channel is future work. Purges are stamped with the request time plus
+`MaxClockSkew` (control option, default 2s, at most 1h): an edge whose
+clock runs at most that far ahead of the control plane's still
+invalidates every entry stored before the request (one running `d`
+further ahead may keep entries stored up to `d - MaxClockSkew` before
+it); entries stored up to `MaxClockSkew` after the request may be
+invalidated too. The publisher refuses to publish a config larger than
+`MaxConfigBytes` (control option, default half the edge's 512 MiB
+decoding limit): the edges keep the previous config and
+`GET /config/status` reports the error in `last_error`.
 
 **Secrets**: the platform secret (32 random bytes, a system item created on
 first start) derives each zone's challenge key
@@ -688,6 +732,14 @@ create/rotate responses — never in GET or list responses, and never in logs.
   failover.
 - **Architecture:** `archtest` enforces the import rules. Fuzz targets cover
   the resolver, config decoding and host normalisation.
+- **Conformance:** `internal/conformance` (tests only; the one package
+  `archtest` lets import anything) drives a control plane and the edge
+  runtimes together where each side validates or interprets the same data:
+  JWKS keys the control plane accepts verify at the edge (`access.New`),
+  normalised purge values invalidate exactly the edge cache entries they
+  name, and representative zones (every security, access and cache
+  feature; a phase at the cost limit) build in the edge security and cache
+  runtimes without warnings, with the managed WAF corpus run through them.
 
 ---
 

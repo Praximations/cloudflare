@@ -57,6 +57,9 @@ func (s *Service) publish(ctx context.Context) {
 		return // already published
 	}
 	cfg, err := compile.Compile(in)
+	if err == nil {
+		err = s.checkConfigSize(cfg) // purge.go
+	}
 	if err != nil {
 		s.setPublishErr(err)
 		return
@@ -67,7 +70,7 @@ func (s *Service) publish(ctx context.Context) {
 
 // loadInput reads the complete desired state in one snapshot.
 func (s *Service) loadInput(ctx context.Context) (*compile.Input, error) {
-	in := &compile.Input{Epoch: s.store.Epoch(), Platform: s.platform}
+	in := &compile.Input{Epoch: s.store.Epoch(), Platform: s.platform, PurgeBudget: s.limits.purgeBudget}
 	var nodes []*model.Node
 	err := s.store.View(ctx, func(tx store.Tx) error {
 		var err error

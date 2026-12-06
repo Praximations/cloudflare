@@ -11,6 +11,40 @@ import (
 // documents of 64 KiB plus a CA bundle.
 const maxAccessBody = 2 << 20
 
+// accessConfigResponse is the PUT /zones/{zone_id}/access response: the
+// stored configuration plus the zone's rules that read access signals the
+// zone cannot produce (they fail closed at the edge).
+type accessConfigResponse struct {
+	*model.AccessConfig
+	Warnings []control.RuleWarning `json:"warnings"`
+}
+
+// serviceTokenList is the GET /zones/{zone_id}/service_tokens response:
+// the list envelope plus the zone's rules that read access signals the
+// zone cannot produce (for instance after the last token expired).
+type serviceTokenList struct {
+	Items      []*model.ServiceToken `json:"items"`
+	NextCursor string                `json:"next_cursor"`
+	Warnings   []control.RuleWarning `json:"warnings"`
+}
+
+// warningsResponse is the body of a delete that leaves rules reading
+// access signals the zone can no longer produce.
+type warningsResponse struct {
+	Warnings []control.RuleWarning `json:"warnings"`
+}
+
+// deletedWarn writes a delete committed at rev: 204 No Content, or 200
+// with the warnings when there are any.
+func deletedWarn(w http.ResponseWriter, rev model.Rev, ws []control.RuleWarning) {
+	if len(ws) == 0 {
+		deleted(w, rev)
+		return
+	}
+	setRevision(w, rev)
+	writeJSON(w, http.StatusOK, warningsResponse{Warnings: ws})
+}
+
 // serviceTokenSecretResponse carries a service token's client secret,
 // shown only in the create and rotate responses.
 type serviceTokenSecretResponse struct {
@@ -41,17 +75,21 @@ func (s *server) putAccess(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
-	out, isNew, rev, err := s.svc.PutAccessConfig(r.Context(), r.PathValue("zone_id"), &ac, want)
+	res, err := s.svc.PutAccessConfig(r.Context(), r.PathValue("zone_id"), &ac, want)
 	if err != nil {
 		s.fail(w, r, err)
 		return
 	}
 	status := http.StatusOK
-	if isNew {
+	if res.Created {
 		status = http.StatusCreated
 	}
-	setRevision(w, rev)
-	writeObject(w, status, out.Version, out)
+	ws := res.Warnings
+	if ws == nil {
+		ws = []control.RuleWarning{}
+	}
+	setRevision(w, res.Rev)
+	writeObject(w, status, res.Config.Version, accessConfigResponse{AccessConfig: res.Config, Warnings: ws})
 }
 
 func (s *server) deleteAccess(w http.ResponseWriter, r *http.Request) {
@@ -60,21 +98,28 @@ func (s *server) deleteAccess(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
-	rev, err := s.svc.DeleteAccessConfig(r.Context(), r.PathValue("zone_id"), want)
+	ws, rev, err := s.svc.DeleteAccessConfig(r.Context(), r.PathValue("zone_id"), want)
 	if err != nil {
 		s.fail(w, r, err)
 		return
 	}
-	deleted(w, rev)
+	deletedWarn(w, rev, ws)
 }
 
 func (s *server) listServiceTokens(w http.ResponseWriter, r *http.Request) {
-	out, err := s.svc.ListServiceTokens(r.Context(), r.PathValue("zone_id"))
+	out, ws, err := s.svc.ListServiceTokens(r.Context(), r.PathValue("zone_id"))
 	if err != nil {
 		s.fail(w, r, err)
 		return
 	}
-	writeList(w, out)
+	body := serviceTokenList{Items: out, Warnings: ws}
+	if body.Items == nil {
+		body.Items = []*model.ServiceToken{}
+	}
+	if body.Warnings == nil {
+		body.Warnings = []control.RuleWarning{}
+	}
+	writeJSON(w, http.StatusOK, body)
 }
 
 // createServiceToken creates a token; the response is the only place its
@@ -125,10 +170,10 @@ func (s *server) deleteServiceToken(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
-	rev, err := s.svc.DeleteServiceToken(r.Context(), r.PathValue("zone_id"), r.PathValue("token_id"), want)
+	ws, rev, err := s.svc.DeleteServiceToken(r.Context(), r.PathValue("zone_id"), r.PathValue("token_id"), want)
 	if err != nil {
 		s.fail(w, r, err)
 		return
 	}
-	deleted(w, rev)
+	deletedWarn(w, rev, ws)
 }

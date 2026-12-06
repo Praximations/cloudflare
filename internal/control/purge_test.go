@@ -9,6 +9,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Praximations/cloudflare/internal/compile"
+	"github.com/Praximations/cloudflare/internal/configsync"
+	"github.com/Praximations/cloudflare/internal/edgeconfig"
 	"github.com/Praximations/cloudflare/internal/model"
 	"github.com/Praximations/cloudflare/internal/store"
 )
@@ -143,7 +146,7 @@ func TestPurgeRetention(t *testing.T) {
 		return ps
 	}
 
-	first := clock.Now()
+	first := clock.Now().Add(defaultMaxClockSkew) // purges are stamped MaxClockSkew ahead
 	if _, _, err := e.svc.PurgeCache(ctx, z.ID, PurgeRequest{Tags: []string{"old"}}); err != nil {
 		t.Fatal(err)
 	}
@@ -168,7 +171,7 @@ func TestPurgeRetention(t *testing.T) {
 	// Purge everything raises the watermark and drops covered purges.
 	clock.Advance(time.Minute)
 	res, _, err = e.svc.PurgeCache(ctx, z.ID, PurgeRequest{PurgeEverything: true})
-	if err != nil || res.Retained != 0 || !res.PurgedBefore.Equal(clock.Now()) {
+	if err != nil || res.Retained != 0 || !res.PurgedBefore.Equal(clock.Now().Add(defaultMaxClockSkew)) {
 		t.Fatalf("purge everything: %+v, %v", res, err)
 	}
 	// The record count is bounded.
@@ -187,8 +190,24 @@ func TestPurgeRetention(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(in.PurgeStates) != 1 {
-		t.Fatalf("purge states = %d", len(in.PurgeStates))
+	cfg, err := compile.Compile(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ps = state()
+	var cache *edgeconfig.Cache
+	for _, cz := range cfg.Zones {
+		if cz.ID == z.ID {
+			cache = cz.Cache
+		}
+	}
+	if cache == nil || !cache.PurgedBefore.Equal(ps.PurgedBefore) || len(cache.Purges) != len(ps.Purges) {
+		t.Fatalf("compiled cache = %+v; stored watermark %v, %d purges", cache, ps.PurgedBefore, len(ps.Purges))
+	}
+	for i, p := range cache.Purges {
+		if p.Kind != ps.Purges[i].Kind || !p.At.Equal(ps.Purges[i].At) || !slices.Equal(p.Values, ps.Purges[i].Values) {
+			t.Fatalf("compiled purge %d = %+v, stored %+v", i, p, ps.Purges[i])
+		}
 	}
 	// Deleting the zone deletes its purge state.
 	if _, err := e.svc.DeleteZone(ctx, z.ID, 0); err != nil {
@@ -204,4 +223,101 @@ func TestPurgeRetention(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+}
+
+// TestPurgeClockSkew: purges are stamped MaxClockSkew (default 2s) after
+// the request time, because each edge compares them with entry times from
+// its own clock: an edge running up to MaxClockSkew ahead still
+// invalidates every entry it stored before the purge.
+func TestPurgeClockSkew(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		skew, want time.Duration
+	}{{0, 2 * time.Second}, {10 * time.Second, 10 * time.Second}} {
+		clock := newFakeClock()
+		e := newEnv(t, func(o *Options) { o.Now = clock.Now; o.MaxClockSkew = tc.skew })
+		z := e.zone(t, "example.com")
+		res, _, err := e.svc.PurgeCache(ctx, z.ID, PurgeRequest{Tags: []string{"a"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := clock.Now().Add(tc.want); !res.At.Equal(want) {
+			t.Errorf("skew %v: purge at %v, want %v", tc.skew, res.At, want)
+		}
+		res, _, err = e.svc.PurgeCache(ctx, z.ID, PurgeRequest{PurgeEverything: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := clock.Now().Add(tc.want); !res.At.Equal(want) || !res.PurgedBefore.Equal(want) {
+			t.Errorf("skew %v: purge everything at %v, watermark %v, want %v", tc.skew, res.At, res.PurgedBefore, want)
+		}
+	}
+	st := store.NewMemory()
+	defer st.Close()
+	if _, err := New(Options{Store: st, Hub: configsync.NewHub(configsync.HubOptions{Logger: quietLogger()}), MaxClockSkew: -time.Second}); err == nil {
+		t.Error("a negative MaxClockSkew must be rejected")
+	}
+}
+
+// TestPurgeGlobalBudget: the purges of all zones together are bounded;
+// when a purge exceeds the budget the oldest purges platform-wide fold
+// into their zones' watermarks (and those zones' content revisions move).
+func TestPurgeGlobalBudget(t *testing.T) {
+	ctx := context.Background()
+	clock := newFakeClock()
+	e := newEnv(t, func(o *Options) { o.Now = clock.Now })
+	e.svc.limits.purgeBudget = model.PurgeBudget{MaxBytes: 1 << 30, MaxValues: 6}
+	a := e.zone(t, "example.com")
+	b := e.zone(t, "example.net")
+	purge := func(z *model.Zone, tags ...string) *PurgeResult {
+		t.Helper()
+		clock.Advance(time.Second)
+		res, _, err := e.svc.PurgeCache(ctx, z.ID, PurgeRequest{Tags: tags})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+	first := purge(a, "a1", "a2")
+	purge(b, "b1", "b2")
+	purge(a, "a3")
+	aRev := e.zoneContentRev(t, a.ID)
+	// 5 values retained; 3 more exceed the budget of 6: zone a's oldest
+	// purge (2 values) folds into its watermark.
+	res := purge(b, "b3", "b4", "b5")
+	if res.Retained != 2 || !res.PurgedBefore.IsZero() {
+		t.Errorf("zone b: %+v", res)
+	}
+	got := e.purgeState(t, a.ID)
+	if !got.PurgedBefore.Equal(first.At) || len(got.Purges) != 1 || got.Purges[0].Values[0] != "a3" {
+		t.Errorf("zone a after the fold: %+v", got)
+	}
+	if e.zoneContentRev(t, a.ID) == aRev {
+		t.Error("folding zone a's purges must bump its content revision")
+	}
+	// The stored states fit the budget.
+	total := 0
+	for _, z := range []*model.Zone{a, b} {
+		for _, p := range e.purgeState(t, z.ID).Purges {
+			total += len(p.Values)
+		}
+	}
+	if total > 6 {
+		t.Errorf("%d values retained; the budget is 6", total)
+	}
+}
+
+// purgeState reads the stored purge state of zone zoneID.
+func (e *testEnv) purgeState(t *testing.T, zoneID string) *model.PurgeState {
+	t.Helper()
+	var ps *model.PurgeState
+	err := e.store.View(context.Background(), func(tx store.Tx) error {
+		var err error
+		ps, err = store.Get[*model.PurgeState](tx, model.KindPurgeState, zoneID)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ps
 }

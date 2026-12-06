@@ -67,6 +67,7 @@ var rules = []rule{
 	// Composition roots.
 	{pkg: "internal/testenv", any: true},
 	{pkg: "internal/archtest", any: true},
+	{pkg: "internal/conformance", any: true}, // cross-component tests (test-only)
 	{pkg: "cmd", any: true},
 }
 

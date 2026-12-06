@@ -111,6 +111,9 @@ type Input struct {
 	ServiceTokens []*model.ServiceToken
 	Tunnels       []*model.Tunnel
 	PurgeStates   []*model.PurgeState
+	// PurgeBudget bounds the purges of all zones together
+	// (model.PrunePurgeStates); zero means model.DefaultPurgeBudget().
+	PurgeBudget model.PurgeBudget
 }
 
 // Compile builds the edge configuration for in.
