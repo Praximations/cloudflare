@@ -224,11 +224,15 @@ func normalizeHost(h string) string {
 }
 
 // splitPurgeURL parses a purge value "host/path[?query]" (a scheme is
-// tolerated) into the components entry URLs are built from.
+// tolerated) into the components entry URLs are built from. A prefix is a
+// scheme only when "://" comes before the first '/' or '?': a path or query
+// may itself carry a URL ("host/redirect?to=https://other/x").
 func splitPurgeURL(val string) (host, path, query string, hasQuery, ok bool) {
 	val = strings.TrimSpace(val)
 	if i := strings.Index(val, "://"); i >= 0 {
-		val = val[i+3:]
+		if j := strings.IndexAny(val, "/?"); j < 0 || i < j {
+			val = val[i+3:]
+		}
 	}
 	if val == "" || len(val) > MaxKeyLen {
 		return "", "", "", false, false

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -73,6 +74,53 @@ func TestPurgeSelectors(t *testing.T) {
 	}
 	if _, _, err := e.svc.PurgeCache(ctx, "zn_missing", PurgeRequest{PurgeEverything: true}); !errors.Is(err, store.ErrNotFound) {
 		t.Errorf("unknown zone: %v", err)
+	}
+}
+
+// TestPurgeURLNormalization: a prefix is a scheme only when "://" comes
+// before the first '/' or '?' (as the edge's splitPurgeURL reads it), so
+// URLs carrying another URL in their path or query are stored as given, and
+// the path takes the escaped form the edge's cache keys use.
+func TestPurgeURLNormalization(t *testing.T) {
+	ctx := context.Background()
+	e := newEnv(t)
+	z := e.zone(t, "example.com")
+	tests := []struct {
+		kind, in, want string // want "" = rejected; errWant then
+		errWant        string
+	}{
+		{model.PurgeURL, "https://www.example.com/redirect?to=https://other.test/x", "www.example.com/redirect?to=https://other.test/x", ""},
+		{model.PurgeURL, "www.example.com/redirect?to=https://other.test/x", "www.example.com/redirect?to=https://other.test/x", ""},
+		{model.PurgeURL, "example.com?u=http://other.test/", "example.com/?u=http://other.test/", ""},
+		{model.PurgePrefix, "example.com/proxy/http://other.test/", "example.com/proxy/http://other.test/", ""},
+		{model.PurgePrefix, "http://example.com/proxy/http://other.test/", "example.com/proxy/http://other.test/", ""},
+		{model.PurgeURL, "www.example.com/caf\u00e9?q=\u00e9", "www.example.com/caf%C3%A9?q=\u00e9", ""},
+		{model.PurgeURL, "www.example.com/a%41b", "www.example.com/a%41b", ""},
+		{model.PurgeURL, "www.example.com/a?", "www.example.com/a?", ""},
+		{model.PurgeURL, "other.test/x?to=https://www.example.com/", "", "not in zone"},
+		{model.PurgeURL, "ftp://www.example.com/a", "", "scheme"},
+		{model.PurgeURL, "www.example.com/%zz", "", "not a valid URL"},
+		{model.PurgeURL, "www.example.com/" + strings.Repeat("\u00e9", model.MaxPurgeURLLen/4), "", "longer than"},
+	}
+	for _, tc := range tests {
+		req := PurgeRequest{URLs: []string{tc.in}}
+		if tc.kind == model.PurgePrefix {
+			req = PurgeRequest{Prefixes: []string{tc.in}}
+		}
+		res, _, err := e.svc.PurgeCache(ctx, z.ID, req)
+		if tc.want == "" {
+			if err == nil || !strings.Contains(err.Error(), tc.errWant) {
+				t.Errorf("%s %q: err = %v, want it to contain %q", tc.kind, tc.in, err, tc.errWant)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("%s %q: %v", tc.kind, tc.in, err)
+			continue
+		}
+		if len(res.Values) != 1 || res.Values[0] != tc.want {
+			t.Errorf("%s %q: values %q, want %q", tc.kind, tc.in, res.Values, tc.want)
+		}
 	}
 }
 

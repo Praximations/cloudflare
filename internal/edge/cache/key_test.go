@@ -251,6 +251,11 @@ func TestSplitPurgeURL(t *testing.T) {
 		{in: "https://example.com/x?b=1&a=2", host: "example.com", path: "/x", query: "b=1&a=2", hasQuery: true, ok: true},
 		{in: "example.com:8443/a b", host: "example.com", path: "/a%20b", ok: true},
 		{in: "example.com/a?", host: "example.com", path: "/a", hasQuery: true, ok: true},
+		// "://" is a scheme separator only before the first '/' or '?'.
+		{in: "example.com/redirect?to=https://other.test/x", host: "example.com", path: "/redirect", query: "to=https://other.test/x", hasQuery: true, ok: true},
+		{in: "https://example.com/redirect?to=https://other.test/x", host: "example.com", path: "/redirect", query: "to=https://other.test/x", hasQuery: true, ok: true},
+		{in: "example.com/proxy/http://other.test/", host: "example.com", path: "/proxy/http://other.test/", ok: true},
+		{in: "example.com?u=http://other.test/", host: "example.com", path: "/", query: "u=http://other.test/", hasQuery: true, ok: true},
 		{in: "", ok: false},
 		{in: "/path-only", ok: false},
 		{in: "example.com/%zz", ok: false},

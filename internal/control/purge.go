@@ -172,8 +172,16 @@ func purgeSelector(z *model.Zone, req PurgeRequest) (string, []string, error) {
 // normalizePurgeURL turns a URL or prefix into the form the edge matches,
 // "host/path[?query]": the http(s) scheme is stripped, the host is
 // lowercased without port or trailing dot and must lie in zone z, the
-// fragment is dropped and path and query are kept as given (an empty path
-// is "/").
+// fragment is dropped, the path takes its escaped form (url.URL.EscapedPath,
+// the form of the edge's cache keys; an empty path is "/") and the query is
+// kept as given.
+//
+// A leading "scheme://" is a scheme only when "://" comes before the first
+// '/' or '?', so a URL carrying another URL in its path or query
+// ("host/redirect?to=https://other/x") keeps it. The edge's purge parser
+// (internal/edge/cache splitPurgeURL) reads values the same way; a
+// conformance test (internal/conformance) checks that every normalised
+// value parses back to the same host, path and query there.
 func normalizePurgeURL(z *model.Zone, raw string) (string, error) {
 	v := strings.TrimSpace(raw)
 	if v == "" {
@@ -185,11 +193,14 @@ func normalizePurgeURL(z *model.Zone, raw string) (string, error) {
 	if strings.IndexFunc(v, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
 		return "", errors.New("must not contain spaces or control characters")
 	}
-	if scheme, rest, ok := strings.Cut(v, "://"); ok {
-		if !strings.EqualFold(scheme, "http") && !strings.EqualFold(scheme, "https") {
-			return "", fmt.Errorf("scheme %q is not http or https", clipText(scheme, 16))
+	if i := strings.Index(v, "://"); i >= 0 {
+		if j := strings.IndexAny(v, "/?"); j < 0 || i < j {
+			scheme := v[:i]
+			if !strings.EqualFold(scheme, "http") && !strings.EqualFold(scheme, "https") {
+				return "", fmt.Errorf("scheme %q is not http or https", clipText(scheme, 16))
+			}
+			v = v[i+len("://"):]
 		}
-		v = rest
 	}
 	v, _, _ = strings.Cut(v, "#")
 	cut := strings.IndexAny(v, "/?")
@@ -204,9 +215,16 @@ func normalizePurgeURL(z *model.Zone, raw string) (string, error) {
 	if rest == "" || rest[0] == '?' {
 		rest = "/" + rest
 	}
-	out := host + rest
-	if _, err := url.Parse("http://" + out); err != nil {
+	u, err := url.Parse("http://" + host + rest)
+	if err != nil || u.Host != host || u.User != nil || u.Fragment != "" {
 		return "", errors.New("not a valid URL")
+	}
+	out := host + u.EscapedPath()
+	if u.RawQuery != "" || u.ForceQuery {
+		out += "?" + u.RawQuery
+	}
+	if len(out) > model.MaxPurgeURLLen {
+		return "", fmt.Errorf("longer than %d bytes once escaped", model.MaxPurgeURLLen)
 	}
 	return out, nil
 }
