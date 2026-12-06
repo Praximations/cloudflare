@@ -13,13 +13,28 @@ import (
 // responses are truncated with TC set.
 //
 // A nil View answers REFUSED to every well-formed query.
+//
+// Proxied names answer with every platform edge address; ResolveSteered
+// applies the health feed and the answer caps.
 func (v *View) Resolve(req *dns.Msg, tcp bool) *dns.Msg {
+	resp, _ := v.ResolveSteered(req, tcp, nil)
+	return resp
+}
+
+// ResolveSteered is Resolve with steering: the A and AAAA answers of
+// proxied names (also reached through a CNAME, a wildcard or ANY) carry the
+// edge addresses st selects (see SteeringOptions); a nil st selects all of
+// them, as Resolve does. The rendezvous name is the name owning the address
+// RRset in the answer. It is as pure as Resolve: st is only read. The
+// Report says which zone answered and what steering did.
+func (v *View) ResolveSteered(req *dns.Msg, tcp bool, st *Steer) (*dns.Msg, Report) {
+	var rep Report
 	resp := new(dns.Msg)
 	resp.Compress = true
 	if req == nil {
 		resp.Response = true
 		resp.Rcode = dns.RcodeFormatError
-		return resp
+		return resp, rep
 	}
 	resp.SetReply(req)
 	resp.RecursionAvailable = false
@@ -58,7 +73,7 @@ func (v *View) Resolve(req *dns.Msg, tcp bool) *dns.Msg {
 		case req.Question[0].Qtype == dns.TypeAXFR || req.Question[0].Qtype == dns.TypeIXFR:
 			resp.Rcode = dns.RcodeRefused
 		default:
-			v.answer(resp, req.Question[0])
+			v.answer(resp, req.Question[0], st, &rep)
 		}
 	}
 
@@ -67,7 +82,7 @@ func (v *View) Resolve(req *dns.Msg, tcp bool) *dns.Msg {
 	}
 	resp.Truncate(limit)
 	resp.Compress = true // Truncate clears it when the message fits uncompressed
-	return resp
+	return resp, rep
 }
 
 // requestOPT returns the request's OPT RR (if any) and how many it carries.
@@ -88,7 +103,7 @@ func clampUDP(size uint16) int {
 }
 
 // answer fills resp for a validated IN-class question.
-func (v *View) answer(resp *dns.Msg, q dns.Question) {
+func (v *View) answer(resp *dns.Msg, q dns.Question, st *Steer, rep *Report) {
 	if v == nil {
 		resp.Rcode = dns.RcodeRefused
 		return
@@ -111,6 +126,8 @@ func (v *View) answer(resp *dns.Msg, q dns.Question) {
 		}
 	}
 
+	rep.Zone = z.name
+
 	cut, ref := z.cutFor(qname)
 	if ref != nil {
 		if cut == qname && q.Qtype == dns.TypeDS {
@@ -120,7 +137,7 @@ func (v *View) answer(resp *dns.Msg, q dns.Question) {
 		addReferral(resp, ref, "")
 		return
 	}
-	z.answer(v, resp, qname, q.Qtype)
+	z.answer(v, resp, qname, q.Qtype, st, rep)
 }
 
 // zoneFor returns the zone with the longest apex that is a suffix of name.
@@ -203,7 +220,8 @@ func (z *zone) lookup(name string) (*node, lookupKind) {
 // wildcards and RFC 6604 rcodes for CNAME chains. v is the view z belongs to;
 // a CNAME target is chased only if v selects z for it, so a chain never walks
 // into a nested zone through the parent's (possibly missing) delegation.
-func (z *zone) answer(v *View, resp *dns.Msg, qname string, qtype uint16) {
+// Address RRsets of proxied names go through st (nil: all addresses).
+func (z *zone) answer(v *View, resp *dns.Msg, qname string, qtype uint16, st *Steer, rep *Report) {
 	resp.Authoritative = true
 	var seen [maxChase + 1]string
 	name := qname
@@ -238,11 +256,11 @@ func (z *zone) answer(v *View, resp *dns.Msg, qname string, qtype uint16) {
 
 		if qtype == dns.TypeANY {
 			// RFC 8482: one RRset is enough.
-			appendSet(resp, n.sets[n.anyType], owner)
+			v.appendNodeSet(resp, n, n.anyType, name, owner, st, rep)
 			return
 		}
 		if set, ok := n.sets[qtype]; ok && len(set) > 0 {
-			appendSet(resp, set, owner)
+			v.appendNodeSet(resp, n, qtype, name, owner, st, rep)
 			return
 		}
 		cname := n.sets[dns.TypeCNAME]
@@ -304,6 +322,38 @@ func addReferral(resp *dns.Msg, ref *referral, owner string) {
 		}
 	}
 	resp.Extra = append(resp.Extra, ref.glue...)
+}
+
+// appendNodeSet appends n's RRset of type t, found at name, to the answer
+// section (renamed to owner if non-empty, see appendSet). The address
+// RRsets of a proxied node go through st.
+func (v *View) appendNodeSet(resp *dns.Msg, n *node, t uint16, name, owner string, st *Steer, rep *Report) {
+	set := n.sets[t]
+	if st == nil || !n.proxied || (t != dns.TypeA && t != dns.TypeAAAA) {
+		appendSet(resp, set, owner)
+		return
+	}
+	addrs := v.edge4
+	if t == dns.TypeAAAA {
+		addrs = v.edge6
+	}
+	if len(addrs) != len(set) { // cannot happen: Build pairs them
+		appendSet(resp, set, owner)
+		return
+	}
+	rep.Steered = true
+	keep := st.pick(addrs, name, rep)
+	if keep == nil {
+		appendSet(resp, set, owner)
+		return
+	}
+	for _, i := range keep {
+		rr := set[i]
+		if owner != "" {
+			rr = withOwner(rr, owner)
+		}
+		resp.Answer = append(resp.Answer, rr)
+	}
 }
 
 // appendSet appends set to the answer section. With a non-empty owner each RR

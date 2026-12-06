@@ -55,7 +55,11 @@ type Options struct {
 	OriginRootCAs         *x509.CertPool // verifies origins in ssl_mode strict; nil = system pool
 
 	// Tunnels returns the round tripper of a connected tunnel. nil (or a
-	// false result) makes tunnel origins fail with 502 origin_unreachable.
+	// false result) makes tunnel origins fail with 502 tunnel_unavailable,
+	// as does a round tripper error of Op "dial" (*net.OpError: no
+	// connector could take the request, e.g. tunnel.ErrNotConnected).
+	// Like a failed dial, both are retried on another origin for requests
+	// without a body, and count as a failure of the origin (passive health).
 	Tunnels func(tunnelID string) (http.RoundTripper, bool)
 
 	Now       func() time.Time // default time.Now
@@ -65,9 +69,10 @@ type Options struct {
 	// entered Ingress: answered by an origin or by the edge (edge errors),
 	// after a recovered panic, and for hijacked (upgraded) connections, for
 	// which status is 101 and bytes counts what was relayed to the client.
-	// status is the status sent (499 if the client went away before
-	// anything was sent), bytes the response body bytes written, dur the
-	// time since Ingress accepted the request.
+	// status is the status sent (499, with EdgeError client_closed, if the
+	// client went away or its request body broke before anything was sent;
+	// the response is then aborted), bytes the response body bytes written,
+	// dur the time since Ingress accepted the request.
 	//
 	// It runs on the request goroutine after the handler chain has
 	// returned (after the relay ended for upgrades), never while the

@@ -9,6 +9,12 @@
 // RRs with the responses it builds and copies any RR whose owner or TTL has to
 // change (wildcard synthesis), so concurrent queries against one View are
 // safe without locks.
+//
+// Proxied names answer with the platform edge addresses. The Server steers
+// those answers (ResolveSteered): it withholds the addresses of nodes that
+// the health feed (configsync.Feed, contract C4; Server.SetFeed) marks down,
+// within floors that bound how much a wrong feed can withdraw, ignores a
+// stale feed, and caps each answer with a stable per-name subset (D7).
 package dnsserver
 
 import (
@@ -44,11 +50,24 @@ const (
 type View struct {
 	zones    map[string]*zone // apex (lowercase FQDN) -> zone
 	warnings []string
+
+	// edge4 and edge6 are the usable platform edge addresses by family, in
+	// config order. The A and AAAA RRsets of every proxied name hold one RR
+	// per entry, in the same order, so steering selects RRs by index.
+	edge4, edge6 []edgeAddr
+}
+
+// edgeAddr is one platform edge address and the node serving it ("" for a
+// static address, which steering never removes).
+type edgeAddr struct {
+	addr   netip.Addr
+	nodeID string
 }
 
 // zone is one indexed authoritative zone.
 type zone struct {
 	apex   string
+	name   string // apex without the trailing dot, as reported to OnQuery
 	negSOA dns.RR // apex SOA with TTL min(SOA TTL, MINIMUM), for negative answers
 
 	nodes map[string]*node     // owner -> RRsets (never empty)
@@ -68,6 +87,9 @@ type node struct {
 	target string
 	// ref is non-nil when the node is a delegation point.
 	ref *referral
+	// proxied marks a proxied name: its A and AAAA RRsets are the platform
+	// edge addresses (View.edge4, View.edge6), subject to steering.
+	proxied bool
 }
 
 // referral is the precomputed answer for a delegation point.
@@ -94,7 +116,7 @@ func Build(cfg *edgeconfig.Config) (*View, error) {
 	}
 	b := &builder{}
 	v4, v6 := b.edgeAddrs(cfg.Platform.EdgeAddrs)
-	v := &View{zones: make(map[string]*zone, len(cfg.Zones))}
+	v := &View{zones: make(map[string]*zone, len(cfg.Zones)), edge4: v4, edge6: v6}
 	anyProxied := false
 	for i := range cfg.Zones {
 		zc := &cfg.Zones[i]
@@ -153,8 +175,9 @@ func (b *builder) result() []string {
 }
 
 // edgeAddrs splits the platform edge addresses into IPv4 and IPv6, skipping
-// (and warning about) unusable entries and duplicates.
-func (b *builder) edgeAddrs(addrs []edgeconfig.EdgeAddr) (v4, v6 []netip.Addr) {
+// (and warning about) unusable entries and duplicates. Of duplicate IPs the
+// first entry (and its NodeID) wins.
+func (b *builder) edgeAddrs(addrs []edgeconfig.EdgeAddr) (v4, v6 []edgeAddr) {
 	seen := make(map[netip.Addr]struct{}, len(addrs))
 	for i, ea := range addrs {
 		a, err := netip.ParseAddr(strings.TrimSpace(ea.IP))
@@ -167,10 +190,11 @@ func (b *builder) edgeAddrs(addrs []edgeconfig.EdgeAddr) (v4, v6 []netip.Addr) {
 			continue
 		}
 		seen[a] = struct{}{}
+		e := edgeAddr{addr: a, nodeID: strings.TrimSpace(ea.NodeID)}
 		if a.Is4() {
-			v4 = append(v4, a)
+			v4 = append(v4, e)
 		} else {
-			v6 = append(v6, a)
+			v6 = append(v6, e)
 		}
 	}
 	return v4, v6
@@ -221,9 +245,10 @@ func unservableType(t uint16) bool {
 	return false
 }
 
-func (b *builder) buildZone(apex string, zc *edgeconfig.Zone, v4, v6 []netip.Addr, proxiedTTL uint32) (*zone, error) {
+func (b *builder) buildZone(apex string, zc *edgeconfig.Zone, v4, v6 []edgeAddr, proxiedTTL uint32) (*zone, error) {
 	z := &zone{
 		apex:  apex,
+		name:  strings.TrimSuffix(apex, "."),
 		nodes: make(map[string]*node),
 		names: make(map[string]struct{}),
 		cuts:  make(map[string]*referral),
@@ -359,8 +384,8 @@ func (z *zone) addName(name string) {
 }
 
 // applyProxied replaces A/AAAA/CNAME data at proxied names with the platform
-// edge addresses.
-func (b *builder) applyProxied(z *zone, zc *edgeconfig.Zone, v4, v6 []netip.Addr, ttl uint32) {
+// edge addresses (one RR per address, in the order of v4 and v6).
+func (b *builder) applyProxied(z *zone, zc *edgeconfig.Zone, v4, v6 []edgeAddr, ttl uint32) {
 	done := make(map[string]struct{}, len(zc.Proxied))
 	for _, p := range zc.Proxied {
 		raw := strings.TrimSpace(p.Name)
@@ -393,18 +418,19 @@ func (b *builder) applyProxied(z *zone, zc *edgeconfig.Zone, v4, v6 []netip.Addr
 				delete(n.sets, t)
 			}
 		}
-		for _, a := range v4 {
+		for _, e := range v4 {
 			n.sets[dns.TypeA] = append(n.sets[dns.TypeA], &dns.A{
 				Hdr: dns.RR_Header{Name: owner, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: ttl},
-				A:   net.IP(a.AsSlice()),
+				A:   net.IP(e.addr.AsSlice()),
 			})
 		}
-		for _, a := range v6 {
+		for _, e := range v6 {
 			n.sets[dns.TypeAAAA] = append(n.sets[dns.TypeAAAA], &dns.AAAA{
 				Hdr:  dns.RR_Header{Name: owner, Rrtype: dns.TypeAAAA, Class: dns.ClassINET, Ttl: ttl},
-				AAAA: net.IP(a.AsSlice()),
+				AAAA: net.IP(e.addr.AsSlice()),
 			})
 		}
+		n.proxied = true
 		z.addName(owner)
 	}
 }

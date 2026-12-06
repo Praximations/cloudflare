@@ -5,11 +5,13 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"io"
 	"log/slog"
 	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"sync/atomic"
 
 	"github.com/Praximations/cloudflare/internal/edge/reqctx"
 )
@@ -53,6 +55,11 @@ type attempt struct {
 	allowRetry bool
 	retry      bool  // set by errorHandler: retry on another origin
 	err        error // transport error that triggered the retry
+	abort      bool  // set by errorHandler: the visitor failed; abort the response
+
+	// bodyFailed is set when reading the visitor's request body failed
+	// (see visitorBody). The body may be read by a transport goroutine.
+	bodyFailed atomic.Bool
 }
 
 // selection is a chosen origin and where it came from.
@@ -110,10 +117,18 @@ func (f *forwarder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		st.retry, st.err = false, nil
 		info.PoolID, info.OriginKey = sel.pool.id, sel.origin.key
 
-		sel.origin.inflight.Add(1)
-		f.proxy.ServeHTTP(w, r)
-		sel.origin.inflight.Add(-1)
+		f.serveAttempt(w, r, sel.origin)
 
+		if st.abort {
+			// The visitor is gone or its request body broke: there is no
+			// one (or no complete request) to answer. Abort the response,
+			// as ReverseProxy does when copying a response fails (outside
+			// a server, e.g. in tests, just return).
+			if r.Context().Value(http.ServerContextKey) != nil {
+				panic(http.ErrAbortHandler) // archtest:allow-panic — net/http's documented way to abort a response
+			}
+			return
+		}
 		if !st.retry {
 			return
 		}
@@ -127,6 +142,16 @@ func (f *forwarder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"request_id", info.ID, "failed", failed, "next", next.origin.key, "error", st.err.Error())
 		sel = next
 	}
+}
+
+// serveAttempt proxies r to o, keeping o's in-flight count. The count is
+// released even when ReverseProxy aborts the response with
+// http.ErrAbortHandler (the origin or the client failed mid-body), so
+// least_requests balancing never sees a leaked request.
+func (f *forwarder) serveAttempt(w http.ResponseWriter, r *http.Request, o *originView) {
+	o.inflight.Add(1)
+	defer o.inflight.Add(-1)
+	f.proxy.ServeHTTP(w, r)
 }
 
 // selectOrigin applies the failover policy: the first pool (in route order)
@@ -229,6 +254,9 @@ func (f *forwarder) rewrite(pr *httputil.ProxyRequest) {
 	}
 	out.URL.User = nil
 	out.Host = st.hostHeader
+	if out.Body != nil && out.Body != http.NoBody {
+		out.Body = &visitorBody{ReadCloser: out.Body, st: st}
+	}
 
 	deleteEdgeHeaders(out.Header)
 	if prior := pr.In.Header["X-Forwarded-For"]; len(prior) > 0 {
@@ -244,6 +272,31 @@ func (f *forwarder) rewrite(pr *httputil.ProxyRequest) {
 	if tok := f.v.loopToken; tok != "" {
 		out.Header.Add("CDN-Loop", tok)
 	}
+}
+
+// visitorBody wraps the visitor's request body on its way to the origin and
+// records a failed read: a visitor that disconnects mid-body or sends a
+// malformed chunked body makes the origin round trip fail, and that must
+// neither be blamed on the origin (passive health) nor be answered as an
+// origin failure. Reads after Close (the transport giving up on the body
+// after an origin-side failure) are not visitor failures.
+type visitorBody struct {
+	io.ReadCloser
+	st     *attempt
+	closed atomic.Bool
+}
+
+func (b *visitorBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err != nil && err != io.EOF && !b.closed.Load() && !errors.Is(err, http.ErrBodyReadAfterClose) {
+		b.st.bodyFailed.Store(true)
+	}
+	return n, err
+}
+
+func (b *visitorBody) Close() error {
+	b.closed.Store(true)
+	return b.ReadCloser.Close()
 }
 
 // tunnelError means a tunnel origin had no connected tunnel; nothing was
@@ -274,8 +327,12 @@ func (f *forwarder) roundTrip(req *http.Request) (*http.Response, error) {
 
 func (f *forwarder) modifyResponse(res *http.Response) error {
 	st := res.Request.Context().Value(attemptKey{}).(*attempt)
-	switch res.StatusCode {
-	case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+	switch {
+	case st.bodyFailed.Load():
+		// The origin answered a request whose body never fully arrived:
+		// whatever it said says nothing about its health.
+	case res.StatusCode == http.StatusBadGateway, res.StatusCode == http.StatusServiceUnavailable,
+		res.StatusCode == http.StatusGatewayTimeout:
 		f.record(st, false)
 	default:
 		f.record(st, true)
@@ -289,10 +346,16 @@ func (f *forwarder) modifyResponse(res *http.Response) error {
 
 func (f *forwarder) errorHandler(w http.ResponseWriter, r *http.Request, err error) {
 	st := r.Context().Value(attemptKey{}).(*attempt)
-	if r.Context().Err() != nil {
-		// The client went away (or the server is shutting down): there is no
-		// one to answer and the origin is not to blame.
+	if r.Context().Err() != nil || st.bodyFailed.Load() {
+		// The client went away (or the server is shutting down), or its
+		// request body broke (disconnect mid-body, malformed chunked
+		// encoding): a visitor-side failure that is never the origin's. The
+		// response is aborted rather than left empty, which net/http would
+		// send as an implicit 200 to a client that is still reading.
+		f.v.rt.log.Debug("visitor failed mid-request; aborting", "request_id", st.info.ID,
+			"origin", st.sel.origin.key, "error", errString(err))
 		st.info.EdgeError = reqctx.ErrClientClosed
+		st.abort = true
 		return
 	}
 	f.record(st, false)
@@ -305,7 +368,7 @@ func (f *forwarder) errorHandler(w http.ResponseWriter, r *http.Request, err err
 
 // fail answers with the edge error matching err.
 func (f *forwarder) fail(w http.ResponseWriter, r *http.Request, st *attempt, err error) {
-	status, code := classifyError(err)
+	status, code := classifyError(err, st.sel.origin.tunnelID != "")
 	f.v.rt.log.Warn("origin request failed",
 		"request_id", st.info.ID, "pool", st.sel.pool.id, "origin", st.sel.origin.key,
 		"edge_error", code, "error", errString(err))
@@ -325,9 +388,15 @@ func errString(err error) string {
 	return err.Error()
 }
 
-// classifyError maps a transport error to an edge status and code.
-func classifyError(err error) (int, string) {
+// classifyError maps a transport error to an edge status and code. For a
+// tunnel origin, a dial-type error means nothing reached a connector (none
+// connected, or none could take the request): 502 tunnel_unavailable. It
+// stays a 502, as for any origin that cannot be reached (and as before the
+// code existed); the code tells the two apart.
+func classifyError(err error, tunnel bool) (int, string) {
 	switch {
+	case tunnel && isDialError(err):
+		return http.StatusBadGateway, reqctx.ErrTunnelUnavailable
 	case isTLSVerifyError(err):
 		return http.StatusBadGateway, reqctx.ErrOriginTLSInvalid
 	case isTimeout(err):
@@ -356,8 +425,10 @@ func isTimeout(err error) bool {
 }
 
 // isDialError reports whether err happened before anything was sent: a
-// failed TCP connect (refused, unreachable, DNS, dial timeout) or a missing
-// tunnel.
+// failed TCP connect (refused, unreachable, DNS, dial timeout), a missing
+// tunnel, or a tunnel without a connector that can take the request (the
+// tunnel transport reports that as a *net.OpError with Op "dial", wrapping
+// tunnel.ErrNotConnected).
 func isDialError(err error) bool {
 	var te *tunnelError
 	if errors.As(err, &te) {

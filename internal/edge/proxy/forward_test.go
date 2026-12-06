@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -534,7 +535,7 @@ func TestTunnelOrigins(t *testing.T) {
 		t.Fatalf("origin saw host %q uri %q", e.Host, e.URI)
 	}
 	r = get(t, edge.URL, "down.example.com", "/")
-	if r.status != 502 || r.header.Get("X-Edge-Error") != "origin_unreachable" {
+	if r.status != 502 || r.header.Get("X-Edge-Error") != "tunnel_unavailable" {
 		t.Fatalf("disconnected tunnel: %d %q", r.status, r.header.Get("X-Edge-Error"))
 	}
 	if !slices.Equal(asked, []string{"t1", "t2"}) {
@@ -544,8 +545,60 @@ func TestTunnelOrigins(t *testing.T) {
 	// No tunnel provider at all.
 	edge = newEdge(t, mustBuild(t, newRT(Options{}), cfg))
 	r = get(t, edge.URL, "www.example.com", "/")
-	if r.status != 502 || r.header.Get("X-Edge-Error") != "origin_unreachable" {
+	if r.status != 502 || r.header.Get("X-Edge-Error") != "tunnel_unavailable" {
 		t.Fatalf("no provider: %d %q", r.status, r.header.Get("X-Edge-Error"))
+	}
+}
+
+// errNotConnected mirrors tunnel.ErrNotConnected: the tunnel transport
+// reports a tunnel whose connectors cannot take a request as a failed dial.
+var errNotConnected = errors.New("tunnel: no connector connection available")
+
+func TestTunnelNotConnectedAfterLookup(t *testing.T) {
+	origin := newEchoOrigin(t, "behind-t2")
+	dialer := &net.Dialer{}
+	up := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return dialer.DialContext(ctx, "tcp", origin.Listener.Addr().String())
+	}}
+	t.Cleanup(up.CloseIdleConnections)
+	// t1's connector went away between the lookup and the round trip.
+	gone := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return nil, &net.OpError{Op: "dial", Net: "tunnel", Err: errNotConnected}
+	})
+	tunnels := func(id string) (http.RoundTripper, bool) {
+		if id == "t2" {
+			return up, true
+		}
+		return gone, true
+	}
+	cfg := baseConfig([]edgeconfig.Zone{zoneCfg("z1", "example.com", "full",
+		hostCfg("www.example.com", routeCfg("r1", "/", "p1")),
+		hostCfg("one.example.com", routeCfg("r2", "/", "p2")))},
+		poolCfg("p1", "round_robin", edgeconfig.Origin{Name: "a", Address: "tunnel:t1"}, edgeconfig.Origin{Name: "b", Address: "tunnel:t2"}),
+		poolCfg("p2", "", edgeconfig.Origin{Name: "a", Address: "tunnel:t1"}))
+	pv := newFakePassive()
+	var c completions
+	edge := newEdge(t, mustBuild(t, newRT(Options{Tunnels: tunnels, Passive: pv, OnComplete: c.hook}), cfg))
+
+	// A bodyless request is retried on the other tunnel origin, whichever
+	// round-robin picks first.
+	for i := 0; i < 2; i++ {
+		if r := get(t, edge.URL, "www.example.com", "/"); r.status != 200 || r.header.Get("X-Origin") != "behind-t2" {
+			t.Fatalf("request %d: %d %q", i, r.status, r.header.Get("X-Edge-Error"))
+		}
+	}
+	// No alternative: 502 tunnel_unavailable, a failure of that origin.
+	r := get(t, edge.URL, "one.example.com", "/")
+	if r.status != 502 || r.header.Get("X-Edge-Error") != "tunnel_unavailable" {
+		t.Fatalf("not connected: %d %q", r.status, r.header.Get("X-Edge-Error"))
+	}
+	calls := c.waitFor(t, 3)
+	if last := calls[2]; last.status != 502 || last.info.EdgeError != reqctx.ErrTunnelUnavailable || last.info.OriginKey != "p2/a" {
+		t.Fatalf("completion %d %q %q", last.status, last.info.EdgeError, last.info.OriginKey)
+	}
+	recs := pv.records()
+	if n := len(recs); n < 3 || recs[n-1] != (recordCall{1, "p2/a", false}) {
+		t.Fatalf("passive records %v", recs)
 	}
 }
 
@@ -693,8 +746,26 @@ func TestClassifyError(t *testing.T) {
 		{io.ErrUnexpectedEOF, 502, "origin_unreachable"},
 	}
 	for _, tt := range tests {
-		if s, c := classifyError(tt.err); s != tt.status || c != tt.code {
+		if s, c := classifyError(tt.err, false); s != tt.status || c != tt.code {
 			t.Errorf("%v: %d %s, want %d %s", tt.err, s, c, tt.status, tt.code)
+		}
+	}
+	// Tunnel origins: whatever did not reach a connector is
+	// tunnel_unavailable; other failures keep their codes.
+	tunnelTests := []struct {
+		err    error
+		status int
+		code   string
+	}{
+		{&tunnelError{id: "x"}, 502, "tunnel_unavailable"},
+		{&net.OpError{Op: "dial", Net: "tunnel", Err: errNotConnected}, 502, "tunnel_unavailable"},
+		{fmt.Errorf("wrapped: %w", &net.OpError{Op: "dial", Net: "tunnel", Err: errNotConnected}), 502, "tunnel_unavailable"},
+		{timeoutErr{}, 504, "origin_timeout"},
+		{io.ErrUnexpectedEOF, 502, "origin_unreachable"},
+	}
+	for _, tt := range tunnelTests {
+		if s, c := classifyError(tt.err, true); s != tt.status || c != tt.code {
+			t.Errorf("tunnel %v: %d %s, want %d %s", tt.err, s, c, tt.status, tt.code)
 		}
 	}
 	if !isDialError(&net.OpError{Op: "dial", Err: fmt.Errorf("x")}) || isDialError(&net.OpError{Op: "read", Err: fmt.Errorf("x")}) ||
