@@ -270,24 +270,28 @@ func (rt *Runtime) Stats() Stats {
 		Errors:      rt.stats.errors.Load(),
 	}
 	if ec, ok := rt.store.(evictionCounter); ok {
-		rt.safe("storage evictions", func() { s.Evictions = ec.Evictions() })
+		rt.safe(nil, "storage evictions", func() { s.Evictions = ec.Evictions() })
 	}
 	return s
 }
 
 // ---- fault containment ------------------------------------------------------
 
-// internalError counts and logs a fault in the cache's own code.
-func (rt *Runtime) internalError(op string, cause any) {
+// internalError counts and logs a fault in the cache's own code. v, if not
+// nil, is the view whose request (or background revalidation) hit it.
+func (rt *Runtime) internalError(v *View, op string, cause any) {
 	rt.stats.errors.Add(1)
+	if v != nil {
+		v.errors.Add(1)
+	}
 	rt.log.Error("cache internal error; continuing without the cache", "op", op, "error", fmt.Sprint(cause))
 }
 
 // safe runs fn, converting a panic into a counted internal error.
-func (rt *Runtime) safe(op string, fn func()) (ok bool) {
+func (rt *Runtime) safe(v *View, op string, fn func()) (ok bool) {
 	defer func() {
 		if p := recover(); p != nil {
-			rt.internalError(op, p)
+			rt.internalError(v, op, p)
 			ok = false
 		}
 	}()
@@ -306,12 +310,12 @@ func (rt *Runtime) get(key string) (e *Entry, ok bool, err error) {
 	return e, ok, nil
 }
 
-func (rt *Runtime) set(key string, e *Entry) bool {
-	return rt.safe("storage set", func() { rt.store.Set(key, e) })
+func (rt *Runtime) set(v *View, key string, e *Entry) bool {
+	return rt.safe(v, "storage set", func() { rt.store.Set(key, e) })
 }
 
-func (rt *Runtime) del(key string) {
-	rt.safe("storage delete", func() { rt.store.Delete(key) })
+func (rt *Runtime) del(v *View, key string) {
+	rt.safe(v, "storage delete", func() { rt.store.Delete(key) })
 }
 
 // ---- background revalidation bookkeeping -------------------------------------

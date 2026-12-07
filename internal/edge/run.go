@@ -23,19 +23,25 @@ const (
 	adminMaxHeaderBytes = 64 << 10
 )
 
-// Run serves until ctx ends: it loads the last-known-good config (if any),
-// opens the configured listeners, then runs the sync, feed, report and
-// watchdog loops. When ctx ends it shuts down gracefully, within about 10s:
+// Run serves until ctx ends: it restores the revisions the watchdog
+// reverted and loads the last-known-good config (if any), opens the
+// configured listeners, then runs the sync, feed, report and watchdog
+// loops. When ctx ends it shuts down gracefully, within about 10s:
 // listeners stop accepting, HTTP servers drain, DNS stops, tunnels, health
 // probes and telemetry are released, and one final best-effort report is
-// sent. It returns nil after a shutdown caused by ctx, or the error that
-// stopped it (a listener that cannot be opened or that failed). Run takes
-// ownership of Options.Listeners and may be called once.
+// handed to the source (with a source that piggybacks reports on polls,
+// such as configsync.HTTPSource, no poll follows to carry it: the control
+// plane keeps the last report sent while the edge ran). It returns nil
+// after a shutdown caused by ctx, or the error that stopped it (a listener
+// that cannot be opened or that failed). Run takes ownership of
+// Options.Listeners (it closes them whatever it returns) and may be called
+// once.
 func (e *Edge) Run(ctx context.Context) error {
 	if !e.ran.CompareAndSwap(false, true) {
 		return errors.New("edge: Run called more than once")
 	}
 	if e.closing.Load() {
+		closeListeners(e.o.Listeners)
 		return errors.New("edge: Run after Close")
 	}
 	e.mu.Lock()
@@ -47,6 +53,7 @@ func (e *Edge) Run(ctx context.Context) error {
 			e.log.Error("cannot create the state directory; last-known-good persistence will fail", "dir", e.o.StateDir, "err", err)
 		}
 	}
+	e.loadRevertedState()
 	have, _ := e.loadLKG()
 	e.mu.Lock()
 	e.fetched = have
@@ -123,7 +130,6 @@ func (e *Edge) Run(ctx context.Context) error {
 	}
 	loop(e.reportLoop)
 	loop(e.watchdogLoop)
-	poke(e.reportCh)
 
 	<-runCtx.Done()
 	var result error
@@ -156,7 +162,7 @@ func (e *Edge) Run(ctx context.Context) error {
 		e.log.Warn("dns server did not stop in time", "err", err)
 	}
 	e.releaseRuntimes(sctx)
-	e.reportOnce(context.Background(), finalReportTimeout)
+	e.reportOnce(context.Background(), e.finalReportTimeout)
 	serveWG.Wait()
 	e.log.Info("edge stopped")
 	return result
@@ -173,17 +179,22 @@ func (e *Edge) newServer(h http.Handler, maxHeaderBytes int) *http.Server {
 	}
 }
 
+// closeListeners closes every listener of l.
+func closeListeners(l Listeners) {
+	for _, c := range []io.Closer{l.HTTP, l.HTTPS, l.DNSUDP, l.DNSTCP, l.Tunnel, l.Admin} {
+		if c != nil {
+			_ = c.Close()
+		}
+	}
+}
+
 // openListeners opens the configured listeners. Pre-opened ones take
 // precedence over addresses. On error every listener (opened here or handed
 // over) is closed.
 func (e *Edge) openListeners() (Listeners, error) {
 	l := e.o.Listeners
 	fail := func(err error) (Listeners, error) {
-		for _, c := range []io.Closer{l.HTTP, l.HTTPS, l.DNSUDP, l.DNSTCP, l.Tunnel, l.Admin} {
-			if c != nil {
-				_ = c.Close()
-			}
-		}
+		closeListeners(l)
 		return Listeners{}, err
 	}
 	for _, x := range []struct {
@@ -206,18 +217,52 @@ func (e *Edge) openListeners() (Listeners, error) {
 		*x.dst = ln
 	}
 	if l.DNSUDP == nil && l.DNSTCP == nil && e.o.DNSAddr != "" {
-		udp, err := net.ListenPacket("udp", e.o.DNSAddr)
+		udp, tcp, err := listenDNS(e.o.DNSAddr)
 		if err != nil {
-			return fail(fmt.Errorf("edge: dns udp listener: %w", err))
+			return fail(err)
 		}
-		l.DNSUDP = udp
-		tcp, err := net.Listen("tcp", e.o.DNSAddr)
-		if err != nil {
-			return fail(fmt.Errorf("edge: dns tcp listener: %w", err))
-		}
-		l.DNSTCP = tcp
+		l.DNSUDP, l.DNSTCP = udp, tcp
 	}
 	return l, nil
+}
+
+// dnsBindAttempts bounds the retries of listenDNS for an ephemeral port
+// that is free on UDP but taken on TCP.
+const dnsBindAttempts = 16
+
+// listenDNS opens the UDP and TCP DNS listeners of addr on the same port.
+// With port 0, TCP binds the port UDP was given (a truncated UDP answer is
+// retried over TCP on the same port), retrying with a new port if TCP has
+// that one taken.
+func listenDNS(addr string) (net.PacketConn, net.Listener, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, nil, fmt.Errorf("edge: dns listener: %w", err)
+	}
+	ephemeral := port == "0" || port == ""
+	for attempt := 1; ; attempt++ {
+		udp, err := net.ListenPacket("udp", addr)
+		if err != nil {
+			return nil, nil, fmt.Errorf("edge: dns udp listener: %w", err)
+		}
+		tcpAddr := addr
+		if ephemeral {
+			_, p, err := net.SplitHostPort(udp.LocalAddr().String())
+			if err != nil {
+				_ = udp.Close()
+				return nil, nil, fmt.Errorf("edge: dns udp listener: %w", err)
+			}
+			tcpAddr = net.JoinHostPort(host, p)
+		}
+		tcp, err := net.Listen("tcp", tcpAddr)
+		if err == nil {
+			return udp, tcp, nil
+		}
+		_ = udp.Close()
+		if !ephemeral || attempt == dnsBindAttempts {
+			return nil, nil, fmt.Errorf("edge: dns tcp listener: %w", err)
+		}
+	}
 }
 
 func addrOf(l net.Listener) string {
@@ -240,12 +285,32 @@ func packetAddrOf(c net.PacketConn) string {
 // have (the LKG version, or zero). have is the last FETCHED version, so a
 // rejected config is not fetched again in a hot loop. Errors back off with
 // jitter (1s..30s); the loop only ends with ctx.
+//
+// The loop reports the status itself before its first poll and after every
+// load (applied or rejected), and the watchdog cuts a poll in flight short
+// after a revert (kickPoll), so that a source that piggybacks reports on
+// polls (configsync.HTTPSource) carries a change with the very next poll
+// instead of a long poll later.
 func (e *Edge) syncLoop(ctx context.Context, have configsync.Version) {
+	e.reportState(ctx)
 	fails := 0
 	for {
-		cfg, err := e.o.Source.Next(ctx, have)
+		if e.takeKick() {
+			e.reportState(ctx)
+		}
+		pctx, cancel := context.WithCancel(ctx)
+		if !e.armPoll(cancel) {
+			cancel()
+			continue // a kick came in: report first
+		}
+		cfg, err := e.o.Source.Next(pctx, have)
+		kicked := e.disarmPoll()
+		cancel()
 		if ctx.Err() != nil {
 			return
+		}
+		if err != nil && kicked {
+			continue // cut short by a kick: report, then poll again at once
 		}
 		if err == nil && cfg == nil {
 			err = errors.New("source returned no config")
@@ -259,7 +324,10 @@ func (e *Edge) syncLoop(ctx context.Context, have configsync.Version) {
 			}
 			continue
 		}
-		if configsync.Of(cfg) == have { // nothing new: do not spin
+		// An over-long epoch is never carried around: it is recorded (and
+		// sent back as have) under a bounded stand-in, and Load rejects it.
+		ver := boundVersion(configsync.Of(cfg))
+		if ver == have { // nothing new: do not spin
 			e.log.Debug("config source returned the version already fetched", "epoch", have.Epoch, "rev", have.Rev)
 			if !sleepCtx(ctx, e.backoffMin) {
 				return
@@ -267,12 +335,43 @@ func (e *Edge) syncLoop(ctx context.Context, have configsync.Version) {
 			continue
 		}
 		fails = 0
-		have = configsync.Of(cfg)
+		have = ver
 		e.mu.Lock()
 		e.fetched = have
 		e.mu.Unlock()
 		_ = e.Load(cfg) // outcome logged and recorded by Load
+		e.reportState(ctx)
 	}
+}
+
+// takeKick reports and clears a pending kick.
+func (e *Edge) takeKick() bool {
+	e.pollMu.Lock()
+	defer e.pollMu.Unlock()
+	k := e.pollKicked
+	e.pollKicked = false
+	return k
+}
+
+// armPoll registers cancel as the cancel of the poll about to start, unless
+// a kick is pending (then the caller reports first).
+func (e *Edge) armPoll(cancel context.CancelFunc) bool {
+	e.pollMu.Lock()
+	defer e.pollMu.Unlock()
+	if e.pollKicked {
+		return false
+	}
+	e.pollCancel = cancel
+	return true
+}
+
+// disarmPoll unregisters the poll's cancel; it reports whether a kick came
+// in during the poll.
+func (e *Edge) disarmPoll() bool {
+	e.pollMu.Lock()
+	defer e.pollMu.Unlock()
+	e.pollCancel = nil
+	return e.pollKicked
 }
 
 // feedLoop hands each new observed-state feed (C4) to the DNS steering,

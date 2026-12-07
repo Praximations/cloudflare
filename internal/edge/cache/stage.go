@@ -49,6 +49,7 @@ func (v *View) handle(z *zoneCache, info *reqctx.Info, w http.ResponseWriter, r 
 			return
 		}
 		v.rt.stats.errors.Add(1)
+		v.errors.Add(1)
 		v.rt.log.Error("cache stage panic; bypassing to origin",
 			"request_id", info.ID, "panic", fmt.Sprint(p), "stack", string(debug.Stack()))
 		if rw.wrote || (st.calledNext && r.Method != http.MethodGet && r.Method != http.MethodHead) {
@@ -112,7 +113,7 @@ func (v *View) passMethod(st *stageState, z *zoneCache, info *reqctx.Info, rw *r
 	}
 	if keys != nil && status >= 200 && status < 400 {
 		for _, k := range keys {
-			v.rt.del(k)
+			v.rt.del(v, k)
 		}
 		info.Trace("cache", "invalidated by "+r.Method)
 	}
@@ -125,7 +126,7 @@ func (v *View) serve(st *stageState, rw *respWriter, r *http.Request, next http.
 	rt := v.rt
 	e, key, err := v.lookup(rq)
 	if err != nil {
-		rt.internalError("lookup", err)
+		rt.internalError(v, "lookup", err)
 		v.bypass(st, rw, r, next, rq.info, "storage error")
 		return
 	}
@@ -195,7 +196,7 @@ func (v *View) lookup(rq *request) (*Entry, string, error) {
 		}
 		if rq.z.invalid(e) {
 			rq.info.Trace("cache", "purged entry dropped")
-			v.rt.del(k)
+			v.rt.del(v, k)
 			continue
 		}
 		return e, k, nil
@@ -210,11 +211,11 @@ func (v *View) store(rq *request, e *Entry, vary bool) bool {
 	if vary {
 		key, others = rq.varKey, []string{rq.plainKey}
 	}
-	if !v.rt.set(key, e) {
+	if !v.rt.set(v, key, e) {
 		return false
 	}
 	for _, k := range others {
-		v.rt.del(k)
+		v.rt.del(v, k)
 	}
 	v.rt.stats.stores.Add(1)
 	return true
@@ -368,7 +369,7 @@ func (f *fetch) WriteHeader(code int) {
 	f.mode = modeStream
 	if !f.allowStore {
 		f.reason = reasonNotForwarded
-	} else if !f.v.rt.safe("store decision", f.decide) {
+	} else if !f.v.rt.safe(f.v, "store decision", f.decide) {
 		f.storing, f.reason = false, reasonInternal
 	}
 	if !f.storing {
@@ -388,7 +389,7 @@ func (f *fetch) WriteHeader(code int) {
 	}
 	dst.Del(headerCacheTag)
 	dst.Set(HeaderCacheStatus, status)
-	f.v.rt.safe("browser ttl", func() { applyBrowserTTL(dst, code, f.rq.dir.BrowserTTL) })
+	f.v.rt.safe(f.v, "browser ttl", func() { applyBrowserTTL(dst, code, f.rq.dir.BrowserTTL) })
 	if t := dst.Values("Trailer"); len(t) > 0 {
 		f.trailers = trailerNames(t)
 	}
@@ -636,7 +637,7 @@ func (v *View) refresh(rq *request, prior *Entry, h304 http.Header) (*Entry, boo
 	if reason != "" {
 		rq.info.Trace("cache", "revalidated response not stored: "+reason)
 		for _, k := range rq.allKeys() {
-			v.rt.del(k)
+			v.rt.del(v, k)
 		}
 		e.Header = cleanHeader(merged, true) // served once, cookies included
 		if a := int64(parseAge(merged) / time.Second); a > 0 {
@@ -681,7 +682,7 @@ func (v *View) revalidateInBackground(rq *request, r *http.Request, key string, 
 		defer func() {
 			// Nothing above this goroutine would recover: contain every panic.
 			if p := recover(); p != nil && p != http.ErrAbortHandler {
-				rt.internalError("background revalidation", p)
+				rt.internalError(v, "background revalidation", p)
 			}
 		}()
 		next.ServeHTTP(f, out)
@@ -707,7 +708,7 @@ func (f *fetch) finishBackground(ctx context.Context) {
 			v.store(rq, f.entry(), f.plan.vary)
 		case notStoredOutcome(f.status, f.reason) == outcomeUncacheable:
 			for _, k := range rq.allKeys() {
-				v.rt.del(k)
+				v.rt.del(v, k)
 			}
 		}
 	}

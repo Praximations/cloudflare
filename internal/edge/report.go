@@ -6,6 +6,7 @@ import (
 	"maps"
 	"slices"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Praximations/cloudflare/internal/configsync"
 	"github.com/Praximations/cloudflare/internal/edge/telemetry"
@@ -18,6 +19,15 @@ const (
 	maxAlarmIDLen = 128
 	// maxTunnels bounds Status.Tunnels.
 	maxTunnels = 4096
+	// maxStatusEntryLen bounds each entry of Status.Unhealthy and
+	// Status.Tunnels; longer ones are clipped.
+	maxStatusEntryLen = 256
+	// maxUnhealthyBytes and maxTunnelsBytes bound the lists' encodings, so
+	// a whole status (with the 64 KiB summary, the bounded identity, error
+	// and alarms) stays well within configsync.MaxRequestBody (1 MiB), the
+	// hub's limit on a poll that carries it.
+	maxUnhealthyBytes = 256 << 10
+	maxTunnelsBytes   = 128 << 10
 	// reportTimeout bounds one Source.Report call.
 	reportTimeout = 5 * time.Second
 	// finalReportTimeout bounds the report sent at shutdown.
@@ -30,8 +40,19 @@ const (
 	AlarmLoadWarnings       = "load_warnings"
 	AlarmWatchdogNoFallback = "watchdog_no_fallback"
 	AlarmLKGWriteFailed     = "lkg_write_failed"
+	// AlarmRevertedWriteFailed: the reverted revisions could not be
+	// persisted, so a restart could re-apply one.
+	AlarmRevertedWriteFailed = "reverted_write_failed"
+	// AlarmCertExpiringPrefix: a name stops being covered by a valid
+	// certificate within CertExpiryWarning (the one a handshake serves now
+	// expires, and so does every certificate that would take over without
+	// a gap); the alarm names the certificate whose expiry ends the
+	// coverage.
 	AlarmCertExpiringPrefix = "cert_expiring:"
-	AlarmCertExpiredPrefix  = "cert_expired:"
+	// AlarmCertExpiredPrefix: no certificate of a name is valid now, and a
+	// handshake serves this one, outside its validity window (expired, or
+	// not valid yet), as a last resort.
+	AlarmCertExpiredPrefix = "cert_expired:"
 )
 
 // Status returns what the edge would report now: identity, the applied and
@@ -49,13 +70,28 @@ func (e *Edge) Status() configsync.Status {
 
 // baseStatus is Status without the telemetry summary.
 func (e *Edge) baseStatus(now time.Time) configsync.Status {
+	st, _ := e.buildStatus(now)
+	return st
+}
+
+// buildStatus is baseStatus; truncated reports that Unhealthy or Tunnels
+// were cut to their bounds.
+func (e *Edge) buildStatus(now time.Time) (configsync.Status, bool) {
+	e.mu.Lock()
+	st := e.baseStatusLocked(now)
+	e.mu.Unlock()
+	return st, e.addRuntimeLists(&st)
+}
+
+// baseStatusLocked is the part of the status the edge's own state makes:
+// one consistent snapshot. e.mu held.
+func (e *Edge) baseStatusLocked(now time.Time) configsync.Status {
 	st := configsync.Status{
 		EdgeID:   e.o.EdgeID,
 		Reported: now,
 		Cohort:   e.o.Cohort,
 		Labels:   maps.Clone(e.o.Labels),
 	}
-	e.mu.Lock()
 	if e.cur != nil {
 		st.Applied = e.cur.gen.ver
 		st.Gate = e.gateLocked()
@@ -70,15 +106,69 @@ func (e *Edge) baseStatus(now time.Time) configsync.Status {
 		st.Reverted = &r
 	}
 	st.Alarms = e.alarmsLocked(now)
-	e.mu.Unlock()
-
-	if u := e.checker.Unhealthy(); len(u) > 0 {
-		st.Unhealthy = u[:min(len(u), maxUnhealthy)]
-	}
-	if t := e.tunnels.Connected(); len(t) > 0 {
-		st.Tunnels = t[:min(len(t), maxTunnels)]
-	}
 	return st
+}
+
+// addRuntimeLists adds what the long-lived runtimes know (unhealthy origins,
+// connected tunnels), bounded; it reports whether a list was truncated.
+func (e *Edge) addRuntimeLists(st *configsync.Status) (truncated bool) {
+	var t1, t2 bool
+	st.Unhealthy, t1 = boundList(e.checker.Unhealthy(), maxUnhealthy, maxUnhealthyBytes)
+	st.Tunnels, t2 = boundList(e.tunnels.Connected(), maxTunnels, maxTunnelsBytes)
+	return t1 || t2
+}
+
+// boundList returns the longest prefix of l with at most n entries whose
+// JSON encoding fits budget bytes, each entry clipped to maxStatusEntryLen,
+// and whether anything was cut. nil for an empty list.
+func boundList(l []string, n, budget int) ([]string, bool) {
+	if len(l) == 0 {
+		return nil, false
+	}
+	out := make([]string, 0, min(len(l), n))
+	truncated := false
+	budget -= 2 // brackets
+	for _, x := range l {
+		if len(x) > maxStatusEntryLen {
+			x, truncated = clip(x, maxStatusEntryLen), true
+		}
+		budget -= jsonStringLen(x) + 1 // and a comma
+		if len(out) == n || budget < 0 {
+			return out, true
+		}
+		out = append(out, x)
+	}
+	return out, truncated
+}
+
+// jsonStringLen returns the length of s encoded as a JSON string by
+// encoding/json (quotes and escapes included).
+func jsonStringLen(s string) int {
+	n := 2
+	for i := 0; i < len(s); {
+		c := s[i]
+		if c < utf8.RuneSelf {
+			switch {
+			case c == '"' || c == '\\' || c == '\n' || c == '\r' || c == '\t':
+				n += 2
+			case c < 0x20 || c == '<' || c == '>' || c == '&':
+				n += 6 // \u00XX
+			default:
+				n++
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		switch {
+		case r == utf8.RuneError && size == 1, r == '\u2028', r == '\u2029':
+			n += 6 // \ufffd, \u2028, \u2029
+		default:
+			n += size
+		}
+		i += size
+	}
+	return n
 }
 
 // encodeSummary JSON-encodes a telemetry summary; ok is false if it cannot
@@ -113,19 +203,11 @@ func (e *Edge) alarmsLocked(now time.Time) []string {
 	if e.lkgFailed {
 		out = append(out, AlarmLKGWriteFailed)
 	}
+	if e.revertFailed {
+		out = append(out, AlarmRevertedWriteFailed)
+	}
 	if g != nil {
-		var certs []string
-		for _, c := range g.certs {
-			id := clip(c.id, maxAlarmIDLen)
-			switch {
-			case !now.Before(c.notAfter):
-				certs = append(certs, AlarmCertExpiredPrefix+id)
-			case c.notAfter.Sub(now) < e.o.CertExpiryWarning:
-				certs = append(certs, AlarmCertExpiringPrefix+id)
-			}
-		}
-		slices.Sort(certs)
-		certs = slices.Compact(certs)
+		certs := certAlarms(g.certs, now, e.o.CertExpiryWarning)
 		out = append(out, certs[:min(len(certs), maxAlarms-len(out))]...)
 	}
 	slices.Sort(out)
@@ -166,8 +248,8 @@ func (e *Edge) contactAgeLocked(now time.Time) (time.Duration, bool) {
 
 // ---- reporter -----------------------------------------------------------------------
 
-// reportLoop reports every ReportInterval and whenever poked (after swaps,
-// reverts and rejections).
+// reportLoop reports every ReportInterval (ending a telemetry interval) and
+// whenever poked (after swaps, reverts and rejections: a state report).
 func (e *Edge) reportLoop(ctx context.Context) {
 	t := time.NewTicker(e.o.ReportInterval)
 	defer t.Stop()
@@ -176,24 +258,53 @@ func (e *Edge) reportLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
+			e.reportOnce(ctx, reportTimeout)
 		case <-e.reportCh:
+			e.reportState(ctx)
 		}
-		e.reportOnce(ctx, reportTimeout)
 	}
 }
 
-// reportOnce sends one status report with the summary of the telemetry
-// interval it ends. A summary whose encoding exceeds the bound is dropped
-// (and counted); the status is sent without it. Errors are logged at debug:
-// the next interval reports again.
+// reportOnce sends a periodic status report with the summary of the
+// telemetry interval it ends. A summary whose encoding exceeds the bound is
+// dropped (and counted); the status is sent without it. Errors are logged
+// at debug: the next interval reports again.
 func (e *Edge) reportOnce(ctx context.Context, timeout time.Duration) {
-	st := e.baseStatus(e.now())
-	if b, ok := e.encodeSummary(e.collector.Rotate()); ok {
-		st.Summary = b
-	} else {
-		e.summaryDrops.Inc()
-		e.log.Warn("telemetry summary too large for the status report; dropped", "limit_bytes", e.maxSummary)
+	e.report(ctx, timeout, true)
+}
+
+// reportState sends the current state at once (after a swap, revert or
+// rejection) without ending the telemetry interval: it carries the summary
+// of the last ended interval again. A source that keeps only the latest
+// report until its next poll (HTTPSource) then loses no summary to a state
+// report; a summary may thus reach the control plane more than once, as it
+// does on every poll of such a source, and is identified by its interval
+// (Start, End).
+func (e *Edge) reportState(ctx context.Context) {
+	e.report(ctx, reportTimeout, false)
+}
+
+func (e *Edge) report(ctx context.Context, timeout time.Duration, rotate bool) {
+	e.reportMu.Lock()
+	defer e.reportMu.Unlock()
+	// This report carries every change poked so far.
+	select {
+	case <-e.reportCh:
+	default:
 	}
+	st, truncated := e.buildStatus(e.now())
+	if truncated {
+		e.statusTruncations.Inc()
+	}
+	if rotate {
+		b, ok := e.encodeSummary(e.collector.Rotate())
+		if !ok {
+			e.summaryDrops.Inc()
+			e.log.Warn("telemetry summary too large for the status report; dropped", "limit_bytes", e.maxSummary)
+		}
+		e.lastSummary = b
+	}
+	st.Summary = e.lastSummary
 	rctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	if err := e.o.Source.Report(rctx, st); err != nil {

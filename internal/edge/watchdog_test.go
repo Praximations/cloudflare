@@ -10,15 +10,20 @@ import (
 
 func TestWatchdogDefaults(t *testing.T) {
 	w := NewWatchdog(WatchdogOptions{MaxEdgeErrorRatio: -1}, nil)
-	want := WatchdogOptions{Window: 60 * time.Second, MaxPanics: 1, MinRequests: 50, MaxEdgeErrorRatio: 0.05}
+	want := WatchdogOptions{Window: 60 * time.Second, MaxPanics: 1, MinRequests: 50, MaxEdgeErrorRatio: 0.05, MaxWindow: 10 * time.Minute}
 	if got := w.Options(); got != want {
 		t.Fatalf("defaults = %+v, want %+v", got, want)
+	}
+	// A MaxWindow shorter than the Window means the Window.
+	w = NewWatchdog(WatchdogOptions{Window: time.Minute, MaxWindow: time.Second}, nil)
+	if got := w.Options().MaxWindow; got != time.Minute {
+		t.Fatalf("MaxWindow = %v, want the Window", got)
 	}
 }
 
 func TestWatchdogVerdicts(t *testing.T) {
 	v := configsync.Version{Epoch: "e", Rev: 7}
-	opts := WatchdogOptions{Window: time.Minute, MaxPanics: 2, MinRequests: 50, MaxEdgeErrorRatio: 0.05}
+	opts := WatchdogOptions{Window: time.Minute, MaxPanics: 2, MinRequests: 50, MaxEdgeErrorRatio: 0.05, MaxWindow: 5 * time.Minute}
 	tests := []struct {
 		name    string
 		elapsed time.Duration
@@ -36,7 +41,15 @@ func TestWatchdogVerdicts(t *testing.T) {
 		{name: "error ratio at MinRequests", elapsed: 10 * time.Second, g: configsync.GateMetrics{Requests: 50, EdgeErrors: 3}, want: VerdictRevert, reason: "ratio 0.060"},
 		{name: "origin 5xx are not edge errors", elapsed: 10 * time.Second, g: configsync.GateMetrics{Requests: 100, Errors5xx: 100}, want: VerdictWatching},
 		{name: "clean window", elapsed: time.Minute, g: configsync.GateMetrics{Requests: 1000, EdgeErrors: 10}, want: VerdictGood},
-		{name: "few errors in a short window", elapsed: time.Minute, g: configsync.GateMetrics{Requests: 10, EdgeErrors: 10}, want: VerdictGood},
+		{name: "quiet window without faults", elapsed: time.Minute, g: configsync.GateMetrics{Requests: 3}, want: VerdictGood},
+		{name: "idle window", elapsed: time.Minute, want: VerdictGood},
+		// Edge errors (or panics below the limit) on fewer than MinRequests
+		// requests: not clean, not enough to judge. The window goes on.
+		{name: "errors on too few requests extend the window", elapsed: time.Minute, g: configsync.GateMetrics{Requests: 49, Errors5xx: 49, EdgeErrors: 49}, want: VerdictWatching},
+		{name: "a panic below the limit on too few requests extends the window", elapsed: time.Minute, g: configsync.GateMetrics{Requests: 10, Panics: 1}, want: VerdictWatching},
+		{name: "extended window judged at MinRequests: revert", elapsed: 3 * time.Minute, g: configsync.GateMetrics{Requests: 50, EdgeErrors: 50}, want: VerdictRevert, reason: "50 edge errors in 50 requests"},
+		{name: "extended window judged at MinRequests: good", elapsed: 3 * time.Minute, g: configsync.GateMetrics{Requests: 50, EdgeErrors: 2}, want: VerdictGood},
+		{name: "extended window ends inconclusive", elapsed: 5 * time.Minute, g: configsync.GateMetrics{Requests: 10, EdgeErrors: 10}, want: VerdictInconclusive, reason: "10 edge errors and 0 panics in only 10 requests"},
 		{name: "fault at the end of the window still reverts", elapsed: 2 * time.Minute, g: configsync.GateMetrics{Panics: 2}, want: VerdictRevert},
 	}
 	for _, tc := range tests {
@@ -56,8 +69,10 @@ func TestWatchdogVerdicts(t *testing.T) {
 			if watching != (got == VerdictWatching) {
 				t.Errorf("Watching = %v after verdict %v", watching, got)
 			}
-			if w.Reverted(v) != (got == VerdictRevert) {
-				t.Errorf("Reverted = %v after verdict %v", w.Reverted(v), got)
+			// A verdict alone never marks the revision reverted: the Edge
+			// does, once it has reverted away from it.
+			if w.Reverted(v) {
+				t.Errorf("Reverted = true after verdict %v", got)
 			}
 			// A decided window stays decided.
 			if got != VerdictWatching {
@@ -93,10 +108,8 @@ func TestWatchdogIdleAndStop(t *testing.T) {
 func TestWatchdogRememberedRevertsAreBounded(t *testing.T) {
 	w := NewWatchdog(WatchdogOptions{}, newClock().Now)
 	for i := range maxRevertedVersions + 10 {
-		w.Watch(configsync.Version{Epoch: "e", Rev: uint64(i + 1)})
-		if got, _ := w.Check(configsync.GateMetrics{Panics: 1}); got != VerdictRevert {
-			t.Fatalf("rev %d: verdict %v", i+1, got)
-		}
+		w.MarkReverted(configsync.Version{Epoch: "e", Rev: uint64(i + 1)})
+		w.MarkReverted(configsync.Version{Epoch: "e", Rev: uint64(i + 1)}) // once only
 	}
 	if len(w.reverted) != maxRevertedVersions {
 		t.Fatalf("remembered %d reverts, want %d", len(w.reverted), maxRevertedVersions)
@@ -111,10 +124,14 @@ func TestWatchdogRememberedRevertsAreBounded(t *testing.T) {
 	if w.Reverted(configsync.Version{Epoch: "other", Rev: maxRevertedVersions + 10}) {
 		t.Error("another epoch's revision is not reverted")
 	}
+	vs := w.RevertedVersions()
+	if len(vs) != maxRevertedVersions || vs[0].Rev != 11 || vs[len(vs)-1].Rev != maxRevertedVersions+10 {
+		t.Errorf("RevertedVersions = %v", vs)
+	}
 }
 
 func TestVerdictString(t *testing.T) {
-	for v, want := range map[Verdict]string{VerdictIdle: "idle", VerdictWatching: "watching", VerdictGood: "good", VerdictRevert: "revert", Verdict(9): "verdict(9)"} {
+	for v, want := range map[Verdict]string{VerdictIdle: "idle", VerdictWatching: "watching", VerdictGood: "good", VerdictRevert: "revert", VerdictInconclusive: "inconclusive", Verdict(9): "verdict(9)"} {
 		if got := v.String(); got != want {
 			t.Errorf("%d.String() = %q, want %q", int(v), got, want)
 		}

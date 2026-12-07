@@ -5,6 +5,8 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -33,7 +35,9 @@ import (
 // Options configures an Edge.
 type Options struct {
 	// EdgeID, Cohort and Labels identify the edge in Status. EdgeID is
-	// required (at most configsync.MaxEdgeIDLen bytes).
+	// required (at most configsync.MaxEdgeIDLen bytes); Cohort is at most
+	// 64 bytes; Labels at most 64 entries of keys up to 64 bytes and values
+	// up to 256 bytes (they travel in every status report).
 	EdgeID string
 	Cohort string
 	Labels map[string]string
@@ -46,15 +50,18 @@ type Options struct {
 	// steers the DNS answers of proxied names.
 	Feed configsync.FeedSource
 
-	// StateDir holds the last-known-good config (lkg.json, mode 0600,
-	// written atomically). "" disables persistence.
+	// StateDir holds the last-known-good config (lkg.json) and the
+	// revisions the watchdog reverted (reverted.json, so a restart does not
+	// re-apply them), both mode 0600 and written atomically. "" disables
+	// persistence.
 	StateDir string
 	// TrustedKeys verify config signatures. Empty disables signature checks
 	// (development); otherwise unsigned or wrongly signed configs are
 	// rejected, from the source and from StateDir alike.
 	TrustedKeys edgeconfig.Keys
 
-	// Listen addresses; "" disables a listener. DNSAddr serves UDP and TCP.
+	// Listen addresses; "" disables a listener. DNSAddr serves UDP and TCP
+	// on the same port (with port 0, TCP binds the port UDP was given).
 	HTTPAddr, HTTPSAddr, DNSAddr, TunnelAddr, AdminAddr string
 	// Listeners are pre-opened listeners (tests, socket activation); each
 	// one set overrides the matching *Addr. Run takes ownership of them.
@@ -70,7 +77,9 @@ type Options struct {
 	// AdminToken, if set, protects /status and /debug/* on the admin
 	// server (Authorization: Bearer). Surrounding white space is ignored
 	// (a token read from a file); only its SHA-256 is kept, and it is
-	// compared in constant time. Pass it from a file, never a flag.
+	// compared in constant time. Pass it from a file, never a flag. The
+	// admin server refuses every request forwarded by an edge proxy (a
+	// tenant origin pointing at the admin address), token or not.
 	AdminToken string
 
 	// Watchdog configures the local auto-revert (defaults: Window 60s,
@@ -101,8 +110,9 @@ type Options struct {
 }
 
 // Listeners are optional pre-opened listeners that override Options' *Addr
-// fields. Run takes ownership of them (and closes them when it returns);
-// until Run is called they remain the caller's.
+// fields. Run takes ownership of them and closes them when it returns,
+// whatever it returns (an error included); until Run is called they remain
+// the caller's.
 type Listeners struct {
 	HTTP   net.Listener
 	HTTPS  net.Listener
@@ -126,18 +136,30 @@ const (
 	maxUnhealthy = 4096
 	// maxStatusError bounds Status.Error.
 	maxStatusError = 4 << 10
+	// maxEpochLen bounds the epoch of a config the edge accepts. Epochs
+	// come from unverified input (any mirror may serve configs) and travel
+	// back in every poll (have, Status.Rejected): an unbounded one could
+	// push the poll past the hub's request limit for good.
+	maxEpochLen = 128
+	// Bounds of the identity reported in every status.
+	maxCohortLen     = 64
+	maxLabels        = 64
+	maxLabelKeyLen   = 64
+	maxLabelValueLen = 256
 )
 
 // install is one installation of a generation as the live one: a swap, a
 // revert or a load from LKG. Gate counters are taken relative to the
-// counters at that moment.
+// counters at that moment: the generation's own view counters (views are
+// reinstalled by reverts, with counts from their earlier life), and the
+// DNS server's process-wide ones.
 type install struct {
 	gen       *generation
 	at        time.Time
-	proxyBase proxy.Stats     // the view's own counters (views are reinstalled by reverts)
-	secBase   security.Stats  // process-wide: deltas since the install
-	cacheBase cache.Stats     // process-wide: deltas since the install
-	dnsBase   dnsserver.Stats // process-wide: deltas since the install
+	proxyBase proxy.Stats        // the view's own counters
+	secBase   security.ViewStats // the view's own fault counters
+	cacheBase cache.ViewStats    // the view's own fault counters
+	dnsBase   dnsserver.Stats    // process-wide: deltas since the install
 }
 
 // Edge is one edge process: module runtimes, the live generation, and the
@@ -161,18 +183,29 @@ type Edge struct {
 
 	loadMu sync.Mutex // serialises loads, reverts and LKG writes
 
-	mu         sync.Mutex // guards the fields below
-	cur        *install
-	good       *generation // preferred revert target: passed a clean window, or came from LKG
-	prev       *generation // the generation live before the current one: revert target without a good one
-	wd         *Watchdog
-	noFallback bool // the live generation failed its window with nothing to revert to
-	fetched    configsync.Version
-	rejected   *configsync.Version
-	errMsg     string
-	reverted   *configsync.Revert
-	lkgFailed  bool
-	started    time.Time // when Run started (stale-alarm base before any contact)
+	mu           sync.Mutex // guards the fields below
+	cur          *install
+	good         *generation // preferred revert target: passed a clean window, or came from LKG
+	prev         *generation // the generation live before the current one: revert target without a good one
+	wd           *Watchdog
+	noFallback   bool // the live generation failed its window with nothing to revert to
+	inconclusive bool // the live generation's window ended without a verdict (too few requests)
+	fetched      configsync.Version
+	rejected     *configsync.Version
+	errMsg       string
+	reverted     *configsync.Revert
+	lkgFailed    bool
+	revertFailed bool      // persisting the reverted revisions failed
+	started      time.Time // when Run started (stale-alarm base before any contact)
+
+	// The sync loop's poll in flight, cut short when a status change must
+	// reach a source that piggybacks reports on polls (see kickPoll).
+	pollMu     sync.Mutex
+	pollCancel context.CancelFunc // nil between polls
+	pollKicked bool               // report before the next poll
+
+	reportMu    sync.Mutex      // serialises reports: the source gets them in snapshot order
+	lastSummary json.RawMessage // summary of the last ended interval (re-sent by state reports)
 
 	ran      atomic.Bool // Run was called
 	serving  atomic.Bool // listeners open and serving
@@ -183,11 +216,13 @@ type Edge struct {
 
 	// Counters and test knobs.
 	rejects, reverts, summaryDrops, reportErrors *telemetry.Counter
+	statusTruncations                            *telemetry.Counter
 	maxSummary                                   int           // summary bound (tests lower it)
 	wdInterval                                   time.Duration // watchdog check period
 	backoffMin, backoffMax                       time.Duration
 	jitter                                       func(n int64) int64
 	shutdownTimeout                              time.Duration
+	finalReportTimeout                           time.Duration
 }
 
 // New validates o, applies defaults and creates the module runtimes. It
@@ -203,6 +238,9 @@ func New(o Options) (*Edge, error) {
 		return nil, errors.New("edge: Options.EdgeID is required")
 	case len(o.EdgeID) > configsync.MaxEdgeIDLen:
 		return nil, fmt.Errorf("edge: EdgeID longer than %d bytes", configsync.MaxEdgeIDLen)
+	}
+	if err := checkIdentity(o); err != nil {
+		return nil, err
 	}
 	if o.AdminToken != "" && strings.TrimSpace(o.AdminToken) == "" {
 		return nil, errors.New("edge: Options.AdminToken is blank")
@@ -242,6 +280,8 @@ func New(o Options) (*Edge, error) {
 		backoffMax:      30 * time.Second,
 		jitter:          rand.Int64N,
 		shutdownTimeout: 10 * time.Second,
+
+		finalReportTimeout: finalReportTimeout,
 	}
 	e.wd = NewWatchdog(o.Watchdog, o.Now)
 	if o.AdminToken != "" {
@@ -280,6 +320,22 @@ func New(o Options) (*Edge, error) {
 	})
 	e.registerMetrics()
 	return e, nil
+}
+
+// checkIdentity bounds the identity every status report carries.
+func checkIdentity(o Options) error {
+	if len(o.Cohort) > maxCohortLen {
+		return fmt.Errorf("edge: Cohort longer than %d bytes", maxCohortLen)
+	}
+	if len(o.Labels) > maxLabels {
+		return fmt.Errorf("edge: more than %d Labels", maxLabels)
+	}
+	for k, v := range o.Labels {
+		if k == "" || len(k) > maxLabelKeyLen || len(v) > maxLabelValueLen {
+			return fmt.Errorf("edge: label %q: keys must be 1 to %d bytes, values at most %d", clip(k, maxLabelKeyLen), maxLabelKeyLen, maxLabelValueLen)
+		}
+	}
+	return nil
 }
 
 // dnsView returns the live generation's DNS view (nil before the first
@@ -352,9 +408,10 @@ func (e *Edge) getConfigForClient(hello *tls.ClientHelloInfo) (*tls.Config, erro
 // Status.Error are set and the error is returned. A config with the live
 // (Epoch, Rev) is a no-op. Any other revision is applied, an older one of
 // the same epoch included (aborted rollout, D3), except one the watchdog
-// reverted, which is refused. The new generation is then watched by the
-// watchdog (unless it is the last good generation coming back, which is
-// reinstated without a rebuild).
+// reverted, which is refused. A config whose epoch exceeds 128 bytes is
+// rejected (and recorded under a bounded stand-in version). The new
+// generation is then watched by the watchdog (unless it is the last good
+// generation coming back, which is reinstated without a rebuild).
 func (e *Edge) Load(cfg *edgeconfig.Config) error {
 	return e.load(cfg, false)
 }
@@ -367,6 +424,12 @@ var errReverted = errors.New("edge: revision was reverted by the watchdog; not r
 func (e *Edge) load(cfg *edgeconfig.Config, fromLKG bool) error {
 	if cfg == nil {
 		return errors.New("edge: nil config")
+	}
+	if err := checkEpoch(cfg); err != nil {
+		if !fromLKG {
+			e.reject(boundVersion(configsync.Of(cfg)), err)
+		}
+		return err
 	}
 	e.loadMu.Lock()
 	defer e.loadMu.Unlock()
@@ -438,12 +501,12 @@ func (e *Edge) installLocked(g *generation, watch bool) {
 		gen:       g,
 		at:        e.now(),
 		proxyBase: g.proxy.Stats(),
-		secBase:   e.rts.sec.Stats(),
-		cacheBase: e.rts.cache.Stats(),
+		secBase:   g.sec.Stats(),
+		cacheBase: g.cache.Stats(),
 		dnsBase:   e.dns.Stats(),
 	}
 	e.live.Store(g)
-	e.noFallback = false
+	e.noFallback, e.inconclusive = false, false
 	if watch {
 		e.wd.Watch(g.ver)
 	} else {
@@ -477,7 +540,11 @@ func (e *Edge) reject(ver configsync.Version, err error) {
 // ---- watchdog ---------------------------------------------------------------------
 
 // checkWatchdog runs one watchdog check of the live generation and acts on
-// the verdict: mark the generation good and persist it as LKG, or revert.
+// the verdict: mark the generation good and persist it as LKG; revert to
+// the last good (or previous) generation, remember the reverted revision
+// (persisted in StateDir) and report at once; without a revert target keep
+// the generation, raise watchdog_no_fallback and report the verdict as
+// Status.Rejected/Error; or, inconclusive, leave the generation unproven.
 func (e *Edge) checkWatchdog() {
 	e.loadMu.Lock()
 	defer e.loadMu.Unlock()
@@ -495,33 +562,60 @@ func (e *Edge) checkWatchdog() {
 		e.log.Info("config passed the watchdog window; now last-known-good", "epoch", cur.gen.ver.Epoch, "rev", cur.gen.ver.Rev)
 		e.writeLKG(cur.gen)
 		return
+	case VerdictInconclusive:
+		e.inconclusive = true
+		e.mu.Unlock()
+		e.log.Warn("watchdog window ended without a verdict; the config keeps serving but is not last-known-good",
+			"epoch", cur.gen.ver.Epoch, "rev", cur.gen.ver.Rev, "reason", reason)
+		return
 	case VerdictRevert:
 		from := cur.gen.ver
+		f := from
+		e.rejected, e.errMsg = &f, clip(reason, maxStatusError)
 		to, proven := e.revertTargetLocked(cur.gen)
 		if to == nil {
+			// Nothing to revert to: the revision keeps serving and is not
+			// remembered as reverted (it was not), so the control plane can
+			// still send it back, e.g. as an aborted rollout's target.
 			e.noFallback = true
 			e.mu.Unlock()
 			e.log.Error("watchdog: config is faulty but there is no config to revert to; keeping it",
 				"epoch", from.Epoch, "rev", from.Rev, "reason", reason)
 			poke(e.reportCh)
+			e.kickPoll()
 			return
 		}
 		// An unproven previous generation gets a window of its own; with
 		// nothing behind it, a fault there raises watchdog_no_fallback.
 		e.installLocked(to, !proven)
 		e.prev = nil
-		f := from
-		e.rejected, e.errMsg = &f, clip(reason, maxStatusError)
+		e.wd.MarkReverted(from)
 		e.reverted = &configsync.Revert{From: from, To: to.ver, Reason: reason, At: e.now()}
 		e.mu.Unlock()
 		e.reverts.Inc()
 		e.log.Error("watchdog reverted the config",
 			"from_epoch", from.Epoch, "from_rev", from.Rev, "to_epoch", to.ver.Epoch, "to_rev", to.ver.Rev,
 			"last_known_good", proven, "reason", reason)
+		e.writeRevertedState()
 		e.afterSwap(to, "reverted config reinstated")
+		e.kickPoll()
 		return
 	}
 	e.mu.Unlock()
+}
+
+// kickPoll makes the status reach the source without waiting for the poll
+// in flight to end: the sync loop cuts that poll short, reports, and polls
+// again at once. A source that piggybacks reports on polls (HTTPSource)
+// would otherwise send a revert only when the long poll in flight ends (up
+// to its wait, 30s by default), while rollout gates wait for it.
+func (e *Edge) kickPoll() {
+	e.pollMu.Lock()
+	e.pollKicked = true
+	if e.pollCancel != nil {
+		e.pollCancel()
+	}
+	e.pollMu.Unlock()
 }
 
 // revertTargetLocked returns the generation to revert faulty to: the last
@@ -545,14 +639,18 @@ func (e *Edge) gateLocked() configsync.GateMetrics {
 		return configsync.GateMetrics{}
 	}
 	p := in.gen.proxy.Stats()
-	s := e.rts.sec.Stats()
-	c := e.rts.cache.Stats()
+	s := in.gen.sec.Stats()
+	c := in.gen.cache.Stats()
 	d := e.dns.Stats()
 	pb, sb, cb, db := in.proxyBase, in.secBase, in.cacheBase, in.dnsBase
 	// Module faults that did not already produce an edge-error response:
 	// fail-open (and cache-bypass) phase failures and cache internal
 	// errors. Fail-closed failures are answered 503 policy_unavailable and
-	// already counted by the proxy.
+	// already counted by the proxy. Proxy, security and cache faults are
+	// the generation's own (its views count the requests they served, so
+	// requests still in flight on a replaced generation are not charged to
+	// this one); DNS panics are process-wide deltas (queries are answered
+	// at once, so a swap mid-query is a negligible window).
 	secFaults := sub(s.PhaseFailures, sb.PhaseFailures) - min(sub(s.FailClosed, sb.FailClosed), sub(s.PhaseFailures, sb.PhaseFailures))
 	return configsync.GateMetrics{
 		Since:      in.at,
@@ -613,4 +711,24 @@ func (e *Edge) releaseRuntimes(ctx context.Context) {
 		e.collector.Close()
 		e.rts.proxy.CloseIdleConnections()
 	})
+}
+
+// checkEpoch rejects a config whose epoch exceeds maxEpochLen.
+func checkEpoch(cfg *edgeconfig.Config) error {
+	if len(cfg.Epoch) > maxEpochLen {
+		return fmt.Errorf("edge: config epoch of %d bytes exceeds the limit of %d", len(cfg.Epoch), maxEpochLen)
+	}
+	return nil
+}
+
+// boundVersion returns v, or for an epoch longer than maxEpochLen a bounded
+// stand-in ("oversized:" and a SHA-256 prefix of the epoch) that is stable
+// for the same epoch, so such a config is recorded, reported and compared
+// without carrying its epoch around.
+func boundVersion(v configsync.Version) configsync.Version {
+	if len(v.Epoch) <= maxEpochLen {
+		return v
+	}
+	sum := sha256.Sum256([]byte(v.Epoch))
+	return configsync.Version{Epoch: "oversized:" + hex.EncodeToString(sum[:16]), Rev: v.Rev}
 }

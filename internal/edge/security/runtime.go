@@ -202,6 +202,52 @@ func (rt *Runtime) Stats() Stats {
 	}
 }
 
+// ViewStats are the fault counters of the requests one View served (the
+// requests whose chain was built from that View), unlike the process-wide
+// Stats: a composition root that keeps several views alive (a new snapshot
+// and the one it replaced, whose requests are still in flight) can tell
+// which snapshot a fault belongs to. Each fault is counted in Stats too.
+type ViewStats struct {
+	PhaseFailures uint64 // phases that could not be evaluated (any cause)
+	FailClosed    uint64 // phase failures answered 503 policy_unavailable (part of PhaseFailures)
+	Panics        uint64 // panics recovered at a phase boundary
+}
+
+type viewFaults struct {
+	phaseFailures, failClosed, panics atomic.Uint64
+}
+
+// Stats returns the fault counters of the requests v served.
+func (v *View) Stats() ViewStats {
+	if v == nil {
+		return ViewStats{}
+	}
+	return ViewStats{
+		PhaseFailures: v.faults.phaseFailures.Load(),
+		FailClosed:    v.faults.failClosed.Load(),
+		Panics:        v.faults.panics.Load(),
+	}
+}
+
+// countPanic counts a recovered panic (process-wide and for v) and returns
+// the process-wide count.
+func (v *View) countPanic() uint64 {
+	v.faults.panics.Add(1)
+	return v.rt.stats.panics.Add(1)
+}
+
+// countPhaseFailure counts a phase that could not be evaluated.
+func (v *View) countPhaseFailure() {
+	v.faults.phaseFailures.Add(1)
+	v.rt.stats.phaseFailures.Add(1)
+}
+
+// countFailClosed counts a phase failure answered 503.
+func (v *View) countFailClosed() {
+	v.faults.failClosed.Add(1)
+	v.rt.stats.failClosed.Add(1)
+}
+
 // RateLimitStats returns the rate-limit table counters.
 func (rt *Runtime) RateLimitStats() ratelimit.Stats { return rt.limits.Stats() }
 

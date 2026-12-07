@@ -112,7 +112,7 @@ func (v *View) HandleChallenge(w http.ResponseWriter, r *http.Request) bool {
 	st := &reqState{view: v, zone: z, info: info, env: newEnv(v, z, info, r)}
 	defer func() {
 		if p := recover(); p != nil {
-			n := v.rt.stats.panics.Add(1)
+			n := v.countPanic()
 			if logEvery(n) {
 				v.rt.log.Error("panic verifying a challenge; recovered", "zone", z.name, "request_id", info.ID,
 					"panic", fmt.Sprint(p), "stack", string(debug.Stack()))

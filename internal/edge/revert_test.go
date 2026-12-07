@@ -137,7 +137,8 @@ func TestWatchdogRevertsOnEdgeErrorRatio(t *testing.T) {
 func TestWatchdogWithoutFallbackRaisesAlarm(t *testing.T) {
 	origin := newOrigin(t, "a")
 	clock := newClock()
-	e := newTestEdge(t, Options{Now: clock.Now, Chaos: panicOn(1)})
+	dir := t.TempDir()
+	e := newTestEdge(t, Options{Now: clock.Now, Chaos: panicOn(1), StateDir: dir})
 	v1 := testConfig(t, 1, origin.URL)
 	mustLoad(t, e, v1)
 	do(e.Handler(), "GET", "http://"+testHost+"/")
@@ -161,6 +162,9 @@ func TestWatchdogWithoutFallbackRaisesAlarm(t *testing.T) {
 	e.mu.Unlock()
 	if good != nil {
 		t.Fatal("a faulty generation became good")
+	}
+	if n := lkgRev(t, dir); n != 0 {
+		t.Fatalf("LKG rev %d written for a faulty revision", n)
 	}
 	// The next revision clears the alarm and is watched.
 	mustLoad(t, e, testConfig(t, 2, origin.URL))
@@ -192,7 +196,8 @@ func TestOnCompletePokesWatchdogOnEdgeFaults(t *testing.T) {
 func TestWatchdogRevertsToUnprovenPreviousWithoutGood(t *testing.T) {
 	a, b := newOrigin(t, "a"), newOrigin(t, "b")
 	clock := newClock()
-	e := newTestEdge(t, Options{Now: clock.Now, Chaos: panicOn(2)})
+	dir := t.TempDir()
+	e := newTestEdge(t, Options{Now: clock.Now, Chaos: panicOn(2), StateDir: dir})
 	// First boot without LKG: rev 1 is replaced before its window ends.
 	v1 := testConfig(t, 1, a.URL)
 	mustLoad(t, e, v1)
@@ -208,11 +213,18 @@ func TestWatchdogRevertsToUnprovenPreviousWithoutGood(t *testing.T) {
 	if rec := do(e.Handler(), "GET", "http://"+testHost+"/"); rec.Body.String() != "origin:a" {
 		t.Fatalf("after revert: %q", rec.Body.String())
 	}
-	// Rev 1 is unproven: it gets a window of its own and becomes good.
+	// Rev 1 is unproven: it is not LKG; it gets a window of its own and
+	// becomes good (and LKG).
+	if n := lkgRev(t, dir); n != 0 {
+		t.Fatalf("LKG rev %d right after the revert", n)
+	}
 	if v, _, ok := e.wd.Watching(); !ok || v != configsync.Of(v1) {
 		t.Fatalf("watching %+v %v, want rev 1", v, ok)
 	}
 	markGood(t, e, clock)
+	if n := lkgRev(t, dir); n != 1 {
+		t.Fatalf("LKG rev %d after rev 1's window, want 1", n)
+	}
 }
 
 func TestWatchdogPrefersLastGoodOverUnprovenPrevious(t *testing.T) {

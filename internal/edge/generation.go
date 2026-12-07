@@ -1,12 +1,11 @@
 package edge
 
 import (
-	"crypto/x509"
-	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -32,8 +31,9 @@ const (
 	// maxGenWarnings bounds the flattened warnings a generation keeps for
 	// /status and /debug/config (each module bounds its own list too).
 	maxGenWarnings = 200
-	// maxCertsExamined bounds the certificates examined for expiry alarms.
-	maxCertsExamined = 100_000
+	// maxCertGroups bounds the distinct per-name certificate groups kept for
+	// the expiry alarms (names sharing the same candidates share a group).
+	maxCertGroups = 100_000
 )
 
 // runtimes are the long-lived module runtimes views are built from.
@@ -60,13 +60,15 @@ type generation struct {
 	warnings    []string
 	nWarnings   int
 
-	certs []certExpiry // certificates that are the newest for one of their names
+	// certs are the proxy's certificate candidates per server name
+	// (deduplicated): what the expiry alarms judge.
+	certs []certGroup
 }
 
-// certExpiry is what the certificate alarms need of a served certificate.
-type certExpiry struct {
-	id       string
-	notAfter time.Time
+// certGroup is the certificate candidates of one or more server names.
+type certGroup struct {
+	order   []proxy.CertCandidate // handshake order
+	byStart []proxy.CertCandidate // the same, by NotBefore ascending
 }
 
 // buildGeneration verifies nothing (see Edge.Load): it builds every module
@@ -130,71 +132,89 @@ func buildGeneration(rts runtimes, cfg *edgeconfig.Config, chaos func(*edgeconfi
 	if g.nWarnings > len(g.warnings) {
 		g.warnings = append(g.warnings, fmt.Sprintf("%d further warnings not listed", g.nWarnings-len(g.warnings)))
 	}
-	g.certs = servedCerts(cfg.Certs)
+	g.certs = certGroups(g.proxy.CertCandidates())
 	return g, nil
 }
 
-// servedCerts returns the expiry of every certificate that is the newest
-// (latest NotAfter, from the parsed leaf) for at least one of its names.
-// Older certificates of a name are superseded (renewal overlap) and raise no
-// alarm. Certificates whose leaf does not parse are not served by the proxy
-// either and are skipped.
-func servedCerts(certs []edgeconfig.Cert) []certExpiry {
-	if len(certs) > maxCertsExamined {
-		certs = certs[:maxCertsExamined]
-	}
-	type parsed struct {
-		id       string
-		names    []string
-		notAfter time.Time
-	}
-	all := make([]parsed, 0, len(certs))
-	newest := map[string]time.Time{}
-	for i := range certs {
-		leaf := parseLeaf(certs[i].ChainPEM)
-		if leaf == nil {
+// certGroups returns the distinct candidate lists of cands (names whose
+// candidates are the same certificates in the same order share one),
+// bounded by maxCertGroups.
+func certGroups(cands map[string][]proxy.CertCandidate) []certGroup {
+	names := slices.Sorted(maps.Keys(cands)) // deterministic under the bound
+	seen := make(map[string]bool, len(names))
+	var out []certGroup
+	var key strings.Builder
+	for _, n := range names {
+		list := cands[n]
+		if len(list) == 0 {
 			continue
 		}
-		p := parsed{id: certs[i].ID, notAfter: leaf.NotAfter}
-		for _, n := range leaf.DNSNames {
-			n = strings.ToLower(strings.TrimSuffix(n, "."))
-			p.names = append(p.names, n)
-			if cur, ok := newest[n]; !ok || leaf.NotAfter.After(cur) {
-				newest[n] = leaf.NotAfter
-			}
+		key.Reset()
+		for _, c := range list {
+			key.WriteString(c.ID)
+			key.WriteByte(0)
 		}
-		all = append(all, p)
-	}
-	var out []certExpiry
-	for _, p := range all {
-		for _, n := range p.names {
-			if !p.notAfter.Before(newest[n]) {
-				out = append(out, certExpiry{id: p.id, notAfter: p.notAfter})
-				break
-			}
+		if seen[key.String()] {
+			continue
 		}
+		if len(out) == maxCertGroups {
+			break
+		}
+		seen[key.String()] = true
+		byStart := slices.Clone(list)
+		slices.SortStableFunc(byStart, func(a, b proxy.CertCandidate) int { return a.NotBefore.Compare(b.NotBefore) })
+		out = append(out, certGroup{order: list, byStart: byStart})
 	}
 	return out
 }
 
-// parseLeaf returns the first certificate of a PEM chain, or nil.
-func parseLeaf(chain string) *x509.Certificate {
-	rest := []byte(chain)
-	for {
-		var b *pem.Block
-		b, rest = pem.Decode(rest)
-		if b == nil {
-			return nil
+// certAlarms judges each name's certificates as handshakes from now on
+// would (proxy.View.CertCandidates): a handshake serves the first candidate
+// valid at that moment, so the name stays covered from now for as long as
+// the validity windows of its candidates overlap without a gap.
+// "cert_expiring:<id>" when that coverage ends within warn, naming the
+// certificate whose expiry ends it (renewing it, or adding one that takes
+// over, clears the alarm). Without a candidate valid now, the first one is
+// served as a last resort, outside its validity window:
+// "cert_expired:<id>" (expired, or not valid yet). Certificates no
+// handshake would serve (superseded renewals, ones the proxy skipped)
+// raise nothing; the skipped ones are load warnings.
+func certAlarms(groups []certGroup, now time.Time, warn time.Duration) []string {
+	var out []string
+	for _, g := range groups {
+		served := -1
+		for i := range g.order {
+			if !now.Before(g.order[i].NotBefore) && !now.After(g.order[i].NotAfter) {
+				served = i
+				break
+			}
 		}
-		if b.Type != "CERTIFICATE" {
+		if served < 0 {
+			out = append(out, AlarmCertExpiredPrefix+clip(g.order[0].ID, maxAlarmIDLen))
 			continue
 		}
-		c, err := x509.ParseCertificate(b.Bytes)
-		if err != nil {
-			return nil
+		if last := coverageEnd(g.byStart, g.order[served]); last.NotAfter.Sub(now) < warn {
+			out = append(out, AlarmCertExpiringPrefix+clip(last.ID, maxAlarmIDLen))
 		}
-		return c
 	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+// coverageEnd returns the candidate whose expiry ends the coverage that
+// starts with from (valid now): candidates valid from before the coverage
+// ends to after it extend it. byStart is sorted by NotBefore.
+func coverageEnd(byStart []proxy.CertCandidate, from proxy.CertCandidate) proxy.CertCandidate {
+	last := from
+	for _, c := range byStart {
+		if c.NotBefore.After(last.NotAfter) {
+			break // a gap: later candidates start even later
+		}
+		if c.NotAfter.After(last.NotAfter) {
+			last = c
+		}
+	}
+	return last
 }
 
 // checkSchema rejects configs of a schema this build does not support. The
@@ -238,11 +258,14 @@ func CheckConfig(cfg *edgeconfig.Config, keys edgeconfig.Keys) (Report, error) {
 		return Report{}, errors.New("edge: nil config")
 	}
 	rep := Report{
-		Epoch: cfg.Epoch, Rev: cfg.Rev, Digest: cfg.Digest, Schema: cfg.Schema,
+		Epoch: boundVersion(configsync.Of(cfg)).Epoch, Rev: cfg.Rev, Digest: cfg.Digest, Schema: cfg.Schema,
 		SignatureKeyIDs: signatureKeyIDs(cfg),
 		Sections:        sectionCounts(cfg),
 	}
 	if err := checkSchema(cfg); err != nil {
+		return rep, err
+	}
+	if err := checkEpoch(cfg); err != nil {
 		return rep, err
 	}
 	if err := edgeconfig.Verify(cfg, keys); err != nil {

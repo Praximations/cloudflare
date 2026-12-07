@@ -29,9 +29,10 @@ const (
 
 // Watchdog states (edge_watchdog_state, /status).
 const (
-	watchdogIdle       = 0 // nothing watched: the live config is good (or no config)
-	watchdogWatching   = 1 // the live config is in its window
-	watchdogNoFallback = 2 // the live config failed its window; nothing to revert to
+	watchdogIdle         = 0 // nothing watched: the live config is good (or no config)
+	watchdogWatching     = 1 // the live config is in its window
+	watchdogNoFallback   = 2 // the live config failed its window; nothing to revert to
+	watchdogInconclusive = 3 // the live config's window ended without a verdict (too few requests)
 )
 
 // AdminHandler serves the admin endpoints:
@@ -44,6 +45,14 @@ const (
 //
 // With Options.AdminToken, /status and /debug/* need "Authorization: Bearer
 // <token>"; /livez, /readyz and /metrics stay open. Bind it to loopback.
+//
+// Every request forwarded by an edge proxy is refused (403), token or not:
+// the HTTP servers of this process proxy to whatever origin a config names,
+// a loopback address included, so a route to the admin address would
+// otherwise publish it to the internet. Such requests are recognised by the
+// headers every edge hop adds (CDN-Loop, X-Edge-Request-ID,
+// X-Edge-Client-IP; visitors cannot remove them, and the proxy strips
+// visitor-sent X-Edge-* headers).
 func (e *Edge) AdminHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /livez", func(w http.ResponseWriter, _ *http.Request) {
@@ -71,7 +80,28 @@ func (e *Edge) AdminHandler() http.Handler {
 	mux.HandleFunc("/debug/", e.authorized(func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
 	}))
-	return mux
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if viaEdgeProxy(r.Header) {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "the admin API is not served through the edge proxy"})
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
+}
+
+// Headers an edge proxy hop adds to every request it forwards (see
+// internal/edge/proxy: forward.go and ingress.go).
+var edgeHopHeaders = []string{"CDN-Loop", "X-Edge-Request-ID", "X-Edge-Client-IP"}
+
+// viaEdgeProxy reports whether a request carries the headers of an edge
+// proxy hop.
+func viaEdgeProxy(h http.Header) bool {
+	for _, k := range edgeHopHeaders {
+		if len(h.Values(k)) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // authorized wraps h with the admin token check (no-op without a token).
@@ -128,7 +158,7 @@ type AdminStatus struct {
 
 // WatchdogStatus describes the watchdog in /status.
 type WatchdogStatus struct {
-	State    string              `json:"state"` // idle | watching | no_fallback
+	State    string              `json:"state"` // idle | watching | no_fallback | inconclusive
 	Watching *configsync.Version `json:"watching,omitempty"`
 	Since    *time.Time          `json:"since,omitempty"`
 	Window   string              `json:"window"`
@@ -136,17 +166,22 @@ type WatchdogStatus struct {
 	Fallback *configsync.Version `json:"fallback,omitempty"`
 }
 
+// adminStatus builds the /status document. Everything the edge's own state
+// decides (applied revision, gate, alarms, warnings, fetched version,
+// watchdog, readiness) is read in one critical section, so a swap or revert
+// cannot tear it; the runtime lists and module counters are read after.
 func (e *Edge) adminStatus() AdminStatus {
 	now := e.now()
-	st := AdminStatus{Status: e.baseStatus(now)}
-	st.Ready, st.ReadyReason = e.readiness()
-	if g := e.live.Load(); g != nil {
-		st.Warnings = g.warnings
-	}
 	e.mu.Lock()
+	st := AdminStatus{Status: e.baseStatusLocked(now)}
+	if e.cur != nil {
+		st.Warnings = e.cur.gen.warnings
+	}
 	st.Fetched = e.fetched
 	st.Watchdog = e.watchdogStatusLocked()
+	st.Ready, st.ReadyReason = e.readiness()
 	e.mu.Unlock()
+	e.addRuntimeLists(&st.Status)
 	st.Proxy = e.rts.proxy.Stats()
 	st.Security = e.rts.sec.Stats()
 	st.Cache = e.rts.cache.Stats()
@@ -161,6 +196,8 @@ func (e *Edge) watchdogStatusLocked() WatchdogStatus {
 		ws.State, ws.Watching, ws.Since = "watching", &v, &since
 	} else if e.noFallback {
 		ws.State = "no_fallback"
+	} else if e.inconclusive {
+		ws.State = "inconclusive"
 	}
 	if e.good != nil {
 		v := e.good.ver
@@ -177,6 +214,9 @@ func (e *Edge) watchdogState() float64 {
 	}
 	if e.noFallback {
 		return watchdogNoFallback
+	}
+	if e.inconclusive {
+		return watchdogInconclusive
 	}
 	return watchdogIdle
 }

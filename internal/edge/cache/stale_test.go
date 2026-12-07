@@ -577,6 +577,10 @@ func TestStoragePanicBypassesToOrigin(t *testing.T) {
 	if s := h.rt.Stats(); s.Errors < 3 {
 		t.Errorf("after delete panic: %+v", s)
 	}
+	// The view that served the requests counts the same errors.
+	if vs, s := h.view.Stats(), h.rt.Stats(); vs.Errors != s.Errors {
+		t.Errorf("view errors %d, runtime errors %d", vs.Errors, s.Errors)
+	}
 }
 
 func TestInternalPanicBypasses(t *testing.T) {
@@ -596,6 +600,9 @@ func TestInternalPanicBypasses(t *testing.T) {
 	expect(t, h.do("GET", "http://example.com/c"), 200, StatusBypass, "origin")
 	if s := h.rt.Stats(); s.Errors != 1 || s.Bypass != 1 {
 		t.Errorf("stats = %+v", s)
+	}
+	if vs := h.view.Stats(); vs.Errors != 1 {
+		t.Errorf("view stats = %+v", vs)
 	}
 	// A POST that has not been forwarded yet is forwarded once.
 	h.origin.set(respond(201, "created"))
@@ -650,9 +657,22 @@ func TestBackgroundPanicContained(t *testing.T) {
 	h.clock.Advance(20 * time.Second)
 	h.origin.set(func(http.ResponseWriter, *http.Request) { panic("bg boom") })
 	expect(t, h.do("GET", "http://example.com/bp"), 200, StatusStale, "v1")
+	// A swap while the revalidation runs: its fault is the old view's.
+	old := h.view
+	h.rebuild(&edgeconfig.Cache{StaleWhileRevalidate: dur(time.Hour)})
 	h.rt.bg.Wait()
 	if s := h.rt.Stats(); s.Errors != 1 {
 		t.Errorf("stats %+v", s)
+	}
+	if vs := old.Stats(); vs.Errors != 1 {
+		t.Errorf("old view stats %+v, want 1 error", vs)
+	}
+	if vs := h.view.Stats(); vs.Errors != 0 {
+		t.Errorf("new view stats %+v, want none", vs)
+	}
+	var nilView *View
+	if nilView.Stats() != (ViewStats{}) {
+		t.Error("nil view stats")
 	}
 	// The slot was released: another refresh can start.
 	h.origin.set(respond(200, "v2", "Cache-Control", "max-age=10"))

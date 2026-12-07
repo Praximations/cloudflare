@@ -3,6 +3,7 @@ package security
 import (
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"slices"
 	"strings"
@@ -147,6 +148,10 @@ func TestFailModes(t *testing.T) {
 			}
 			if st.Panics != tc.panics || st.BudgetExceeded != tc.budget {
 				t.Errorf("stats = %+v", st)
+			}
+			// The view that served the request counts the same faults.
+			if vs := te.view.Stats(); vs != (ViewStats{PhaseFailures: st.PhaseFailures, FailClosed: st.FailClosed, Panics: st.Panics}) {
+				t.Errorf("view stats = %+v, runtime stats = %+v", vs, st)
 			}
 			if tc.status == 503 {
 				if rec.Header().Get("X-Edge-Error") != "policy_unavailable" || info.EdgeError != reqctx.ErrPolicyUnavailable {
@@ -303,4 +308,44 @@ func (w *panicWriter) WriteHeader(code int) {
 	w.headers++
 	w.ResponseWriter.WriteHeader(code)
 	panic("connection exploded")
+}
+
+func TestViewStatsCountOnlyTheirOwnRequests(t *testing.T) {
+	// Two snapshots of one runtime: faults of requests served by the old
+	// one (still in flight at a swap) must not be charged to the new one.
+	panicky := Options{Country: func(netip.Addr) string { panic("geo database corrupt") }}
+	broken := pol(phase("ratelimit", withParams(rule("rl", `true`, "rate_limit"), edgeconfig.ActionParams{RateLimit: &edgeconfig.RateLimit{
+		Characteristics: []string{"ip.src.country"}, Period: edgeconfig.Duration(time.Minute), Requests: 100, Mitigation: "block"}})))
+	broken.FailMode = "closed"
+	te := newTestEnv(t, panicky, config(broken))
+	old := te.view
+	oldHandler := te.handler()
+	te.build(config(pol(phase("firewall", rule("ok", `true`, "log")))))
+	if te.view == old {
+		t.Fatal("no new view")
+	}
+	for range 3 {
+		r := req("GET", "/", "")
+		rec := httptest.NewRecorder()
+		oldHandler.ServeHTTP(rec, r.WithContext(reqctx.With(r.Context(), testInfo(r))))
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("old view: status %d", rec.Code)
+		}
+	}
+	if rec, _ := te.do(req("GET", "/", "")); rec.Code != http.StatusOK {
+		t.Fatalf("new view: status %d", rec.Code)
+	}
+	if got, want := old.Stats(), (ViewStats{PhaseFailures: 3, FailClosed: 3, Panics: 3}); got != want {
+		t.Errorf("old view stats = %+v, want %+v", got, want)
+	}
+	if got := te.view.Stats(); got != (ViewStats{}) {
+		t.Errorf("new view stats = %+v, want zero", got)
+	}
+	if st := te.rt.Stats(); st.PhaseFailures != 3 || st.FailClosed != 3 || st.Panics != 3 {
+		t.Errorf("runtime stats = %+v", st)
+	}
+	var nilView *View
+	if nilView.Stats() != (ViewStats{}) {
+		t.Error("nil view stats")
+	}
 }

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/Praximations/cloudflare/internal/edgeconfig"
@@ -16,6 +17,26 @@ type View struct {
 	rt       *Runtime
 	zones    map[string]*zoneCache // by zone ID; only zones with caching on
 	warnings []string
+
+	errors atomic.Uint64 // internal errors of requests served by this view
+}
+
+// ViewStats are the fault counters of one View: the internal errors (and
+// recovered panics) of the requests it served and of the background
+// revalidations they started, unlike the process-wide Stats. A composition
+// root that keeps several views alive (a new snapshot and the one it
+// replaced, whose requests are still in flight) can tell which snapshot a
+// fault belongs to. Each error is counted in Stats.Errors too.
+type ViewStats struct {
+	Errors uint64
+}
+
+// Stats returns the fault counters of v.
+func (v *View) Stats() ViewStats {
+	if v == nil {
+		return ViewStats{}
+	}
+	return ViewStats{Errors: v.errors.Load()}
 }
 
 // zoneCache is one zone's compiled cache configuration.

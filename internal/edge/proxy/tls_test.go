@@ -172,7 +172,78 @@ func TestCertSelection(t *testing.T) {
 			if (exp != "") != tt.expired {
 				t.Fatalf("expired fallback = %q, want %v", exp, tt.expired)
 			}
+			// CertCandidates predicts the selection for a client that
+			// supports every certificate.
+			if tt.schemes == nil {
+				if got := servedCandidate(v.CertCandidates(), normalizeHost(tt.sni), time.Now()); got != tt.want {
+					t.Fatalf("CertCandidates predicts %q, want %q", got, tt.want)
+				}
+			}
 		})
+	}
+}
+
+// servedCandidate is the selection rule over CertCandidates: the name's own
+// group (or its parent's wildcard group), first candidate valid at now, else
+// the first one.
+func servedCandidate(c map[string][]CertCandidate, name string, now time.Time) string {
+	list, ok := c[name]
+	if !ok {
+		if p := parentName(name); p != "" {
+			list = c["*."+p]
+		}
+	}
+	for _, e := range list {
+		if !now.Before(e.NotBefore) && !now.After(e.NotAfter) {
+			return e.ID
+		}
+	}
+	if len(list) > 0 {
+		return list[0].ID
+	}
+	return ""
+}
+
+func TestCertCandidates(t *testing.T) {
+	ca := newTestCA(t, "edge ca")
+	now := time.Now()
+	day := 24 * time.Hour
+	lo := func(nb, na time.Duration, dns ...string) leafOpts {
+		return leafOpts{dns: dns, notBefore: now.Add(nb), notAfter: now.Add(na)}
+	}
+	broken := ca.edgeCert(t, "broken-key", 9, lo(-day, 90*day, "www.example.com"))
+	broken.KeyPEM = newTestCA(t, "other").edgeCertKey(t)
+	cfg := baseConfig([]edgeconfig.Zone{zoneCfg("z1", "example.com", "full")})
+	cfg.Certs = []edgeconfig.Cert{
+		ca.edgeCert(t, "old", 1, lo(-90*day, 2*day, "www.example.com")),
+		broken,
+		ca.edgeCert(t, "wild", 1, lo(-day, 60*day, "*.example.com")),
+		ca.edgeCert(t, "prio", 5, lo(-day, 10*day, "www.example.com")),
+	}
+	v := mustBuild(t, newRT(Options{}), cfg)
+	got := v.CertCandidates()
+	ids := func(l []CertCandidate) []string {
+		var out []string
+		for _, c := range l {
+			out = append(out, c.ID)
+		}
+		return out
+	}
+	if w := ids(got["www.example.com"]); strings.Join(w, ",") != "prio,old,wild" {
+		t.Errorf("www candidates = %v, want prio,old,wild (skipped certificate omitted, wildcard last)", w)
+	}
+	if w := ids(got["*.example.com"]); strings.Join(w, ",") != "wild" {
+		t.Errorf("wildcard candidates = %v", w)
+	}
+	if len(got) != 2 {
+		t.Errorf("candidates for %d names, want 2: %v", len(got), got)
+	}
+	if c := got["www.example.com"][1]; c.NotAfter.Sub(now.Add(2*day)).Abs() > time.Second {
+		t.Errorf("NotAfter of old = %v", c.NotAfter)
+	}
+	var nilView *View
+	if nilView.CertCandidates() != nil {
+		t.Error("nil view")
 	}
 }
 

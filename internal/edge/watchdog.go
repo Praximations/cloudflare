@@ -2,6 +2,7 @@ package edge
 
 import (
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/Praximations/cloudflare/internal/configsync"
@@ -21,6 +22,14 @@ type WatchdogOptions struct {
 	// MaxEdgeErrorRatio reverts when edge_errors/requests exceeds it (with
 	// at least MinRequests requests). Default 0.05.
 	MaxEdgeErrorRatio float64
+	// MaxWindow bounds how long a window is extended past Window when it
+	// saw edge errors or panics but fewer than MinRequests requests: too
+	// little evidence to judge the ratio, and too much to call the window
+	// clean. The window goes on until MinRequests is reached (then the
+	// ratio decides) or MaxWindow has passed (then the verdict is
+	// inconclusive: the revision is neither reverted nor marked good).
+	// Default 10*Window; values below Window mean Window.
+	MaxWindow time.Duration
 }
 
 // Watchdog defaults.
@@ -29,6 +38,9 @@ const (
 	DefaultWatchdogMaxPanics   = 1
 	DefaultWatchdogMinRequests = 50
 	DefaultMaxEdgeErrorRatio   = 0.05
+	// DefaultWatchdogMaxWindowFactor: MaxWindow defaults to this many
+	// Windows.
+	DefaultWatchdogMaxWindowFactor = 10
 
 	// maxRevertedVersions bounds the revisions the watchdog remembers as
 	// reverted (never re-applied automatically).
@@ -48,6 +60,10 @@ func (o WatchdogOptions) withDefaults() WatchdogOptions {
 	if !(o.MaxEdgeErrorRatio > 0) { // also NaN
 		o.MaxEdgeErrorRatio = DefaultMaxEdgeErrorRatio
 	}
+	if o.MaxWindow <= 0 {
+		o.MaxWindow = DefaultWatchdogMaxWindowFactor * o.Window
+	}
+	o.MaxWindow = max(o.MaxWindow, o.Window)
 	return o
 }
 
@@ -59,12 +75,19 @@ const (
 	VerdictIdle Verdict = iota
 	// VerdictWatching: the window is open and no limit was crossed.
 	VerdictWatching
-	// VerdictGood: the window ended clean; the revision is good. The
-	// watchdog stops watching it.
+	// VerdictGood: the window ended clean (no edge error and no panic, or
+	// at least MinRequests requests within the limits); the revision is
+	// good. The watchdog stops watching it.
 	VerdictGood
-	// VerdictRevert: a limit was crossed; the revision must be reverted. The
-	// watchdog stops watching it and remembers it as reverted.
+	// VerdictRevert: a limit was crossed; the revision must be reverted if
+	// there is something to revert to. The watchdog stops watching it. It
+	// does not remember the revision as reverted: the Edge does, with
+	// MarkReverted, once it has actually reverted away from it.
 	VerdictRevert
+	// VerdictInconclusive: MaxWindow passed with edge errors or panics on
+	// fewer than MinRequests requests. The revision is neither reverted nor
+	// good; the watchdog stops watching it.
+	VerdictInconclusive
 )
 
 func (v Verdict) String() string {
@@ -77,6 +100,8 @@ func (v Verdict) String() string {
 		return "good"
 	case VerdictRevert:
 		return "revert"
+	case VerdictInconclusive:
+		return "inconclusive"
 	}
 	return fmt.Sprintf("verdict(%d)", int(v))
 }
@@ -122,47 +147,52 @@ func (w *Watchdog) Watching() (v configsync.Version, since time.Time, ok bool) {
 }
 
 // Check judges the watched revision from g, its counters since it was
-// applied. Limits are checked before the window's end, so a fault seen at
-// the last moment still reverts. VerdictGood and VerdictRevert end the
-// window; VerdictRevert also remembers the revision (see Reverted). The
-// reason is set for VerdictRevert.
+// applied. Limits are checked first, so a fault seen at the last moment
+// still reverts. At the end of Window the revision is good if the window
+// was clean: no edge error and no panic, or at least MinRequests requests
+// (whose ratio was within the limit). Edge errors or panics on fewer
+// requests are too little evidence either way: the window is extended
+// until MinRequests is reached or MaxWindow has passed (inconclusive).
+// VerdictGood, VerdictRevert and VerdictInconclusive end the window. The
+// reason is set for VerdictRevert and VerdictInconclusive.
 func (w *Watchdog) Check(g configsync.GateMetrics) (Verdict, string) {
 	if !w.active {
 		return VerdictIdle, ""
 	}
-	reason := ""
+	elapsed := w.now().Sub(w.start)
 	switch {
 	case g.Panics >= w.o.MaxPanics:
-		reason = fmt.Sprintf("watchdog: %d recovered panic(s) within %s of applying revision %d (limit %d)",
-			g.Panics, w.o.Window, w.ver.Rev, w.o.MaxPanics)
-	case g.Requests >= w.o.MinRequests && float64(g.EdgeErrors) > w.o.MaxEdgeErrorRatio*float64(g.Requests):
-		reason = fmt.Sprintf("watchdog: %d edge errors in %d requests (ratio %.3f > %.3f) within %s of applying revision %d",
-			g.EdgeErrors, g.Requests, float64(g.EdgeErrors)/float64(g.Requests), w.o.MaxEdgeErrorRatio, w.o.Window, w.ver.Rev)
-	}
-	if reason != "" {
 		w.active = false
-		w.remember(w.ver)
-		return VerdictRevert, reason
-	}
-	if w.now().Sub(w.start) >= w.o.Window {
+		return VerdictRevert, fmt.Sprintf("watchdog: %d recovered panic(s) within %s of applying revision %d (limit %d)",
+			g.Panics, elapsed.Round(time.Millisecond), w.ver.Rev, w.o.MaxPanics)
+	case g.Requests >= w.o.MinRequests && float64(g.EdgeErrors) > w.o.MaxEdgeErrorRatio*float64(g.Requests):
+		w.active = false
+		return VerdictRevert, fmt.Sprintf("watchdog: %d edge errors in %d requests (ratio %.3f > %.3f) within %s of applying revision %d",
+			g.EdgeErrors, g.Requests, float64(g.EdgeErrors)/float64(g.Requests), w.o.MaxEdgeErrorRatio, elapsed.Round(time.Millisecond), w.ver.Rev)
+	case elapsed < w.o.Window:
+		return VerdictWatching, ""
+	case (g.EdgeErrors == 0 && g.Panics == 0) || g.Requests >= w.o.MinRequests:
 		w.active = false
 		return VerdictGood, ""
+	case elapsed < w.o.MaxWindow:
+		return VerdictWatching, ""
 	}
-	return VerdictWatching, ""
+	w.active = false
+	return VerdictInconclusive, fmt.Sprintf("watchdog: %d edge errors and %d panics in only %d requests (fewer than %d) within %s of applying revision %d: not judged, not marked good",
+		g.EdgeErrors, g.Panics, g.Requests, w.o.MinRequests, elapsed.Round(time.Millisecond), w.ver.Rev)
 }
 
-// Reverted reports whether v was reverted by this watchdog; such a revision
-// is never re-applied automatically (another revision or epoch is).
+// Reverted reports whether v was marked reverted; such a revision is never
+// re-applied automatically (another revision or epoch is).
 func (w *Watchdog) Reverted(v configsync.Version) bool {
-	for _, r := range w.reverted {
-		if r == v {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(w.reverted, v)
 }
 
-func (w *Watchdog) remember(v configsync.Version) {
+// MarkReverted remembers v as reverted: the Edge calls it once it has
+// reverted away from v (not for a verdict it could not act on), and to
+// restore the revisions reverted before a restart. At most the last
+// maxRevertedVersions revisions are remembered.
+func (w *Watchdog) MarkReverted(v configsync.Version) {
 	if w.Reverted(v) {
 		return
 	}
@@ -170,4 +200,9 @@ func (w *Watchdog) remember(v configsync.Version) {
 		w.reverted = append(w.reverted[:0], w.reverted[1:]...)
 	}
 	w.reverted = append(w.reverted, v)
+}
+
+// RevertedVersions returns the remembered reverted revisions, oldest first.
+func (w *Watchdog) RevertedVersions() []configsync.Version {
+	return slices.Clone(w.reverted)
 }

@@ -118,7 +118,7 @@ func (v *View) Security(next http.Handler) http.Handler {
 func (v *View) precomputeCredentialSignals(st *reqState) {
 	defer func() {
 		if p := recover(); p != nil {
-			v.rt.stats.panics.Add(1)
+			v.countPanic()
 		}
 	}()
 	st.env.cleared()
@@ -168,7 +168,7 @@ func (v *View) CachePhase(next http.Handler) http.Handler {
 			return
 		}
 		if res, f := v.runPhase(st, pv, w, r); res == resFailed {
-			v.rt.stats.phaseFailures.Add(1)
+			v.countPhaseFailure()
 			v.logFailure(st, pv, f, "cache bypassed")
 			st.trace("phase cache failed (%s): bypassing the cache", f.reason)
 			info.Cache = &reqctx.CacheDirective{RuleID: f.rule, Bypass: true}
@@ -203,7 +203,7 @@ func (v *View) runPhase(st *reqState, pv *phaseView, w http.ResponseWriter, r *h
 	ev := &evaluator{v: v, st: st, pv: pv, left: pv.budget}
 	defer func() {
 		if p := recover(); p != nil {
-			n := v.rt.stats.panics.Add(1)
+			n := v.countPanic()
 			if logEvery(n) {
 				v.rt.log.Error("panic evaluating a policy phase; recovered",
 					"zone", st.zone.name, "phase", pv.name, "request_id", st.info.ID,
@@ -404,14 +404,14 @@ func (ev *evaluator) execute(rv *ruleView, w http.ResponseWriter, r *http.Reques
 // phaseFailed applies the failure mode to a phase that could not be
 // evaluated. It reports whether the request was answered (fail closed).
 func (v *View) phaseFailed(st *reqState, pv *phaseView, w http.ResponseWriter, r *http.Request, f phaseFailure) bool {
-	v.rt.stats.phaseFailures.Add(1)
+	v.countPhaseFailure()
 	mode := failModeName(st.zone, pv)
 	v.logFailure(st, pv, f, mode)
 	st.trace("phase %s failed (fail %s): %s", pv.name, mode, f.reason)
 	if mode != "closed" {
 		return false
 	}
-	v.rt.stats.failClosed.Add(1)
+	v.countFailClosed()
 	st.record(pv.name, f.rule, ActionFailClosed, false)
 	v.writeEdgeError(st, w, r, http.StatusServiceUnavailable, reqctx.ErrPolicyUnavailable, f.rule)
 	return true

@@ -39,7 +39,7 @@ func (e *Edge) registerMetrics() {
 		defer e.mu.Unlock()
 		return float64(len(e.alarmsLocked(e.now())))
 	})
-	r.GaugeFunc("edge_watchdog_state", "Watchdog state: 0 idle, 1 watching a new revision, 2 faulty revision without fallback.", e.watchdogState)
+	r.GaugeFunc("edge_watchdog_state", "Watchdog state: 0 idle, 1 watching a new revision, 2 faulty revision without fallback, 3 window ended without a verdict (too few requests).", e.watchdogState)
 	r.GaugeFunc("edge_ready", "1 when a config is live and the listeners are open.", func() float64 {
 		if e.Ready() {
 			return 1
@@ -64,6 +64,7 @@ func (e *Edge) registerMetrics() {
 	e.reverts = r.Counter("edge_reverts_total", "Watchdog reverts to the last good config.").With()
 	e.summaryDrops = r.Counter("edge_summary_dropped_total", "Telemetry summaries dropped from status reports for exceeding the size bound.").With()
 	e.reportErrors = r.Counter("edge_report_errors_total", "Status reports that failed (retried at the next interval).").With()
+	e.statusTruncations = r.Counter("edge_status_truncated_total", "Status reports whose unhealthy-origin or tunnel list was cut to its size bound.").With()
 
 	// Module statistics (process-wide).
 	px := func(f func(proxy.Stats) uint64) func() float64 {

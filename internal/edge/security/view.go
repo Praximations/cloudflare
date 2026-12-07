@@ -52,6 +52,8 @@ type View struct {
 	sets     policy.Sets
 	zones    map[string]*zoneView // by zone ID
 	warnings []string
+
+	faults viewFaults // the faults of requests served by this view
 }
 
 type zoneView struct {
