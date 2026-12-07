@@ -30,12 +30,29 @@ import (
 //  2. The lane: Options.RolloutLane; a change of cache purges only (and the
 //     SOA serials they bump) takes the emergency lane (shorter bakes, the
 //     same stages); content identical to the stable revision's (a write
-//     that changes nothing compiled) completes in one immediate stage.
-//  3. A revision whose content equals the in-flight candidate's does not
-//     restart the rollout (or re-roll a halted candidate): it is deferred
-//     and follows once the candidate completes.
-//  4. The rollout loop feeds the live edges' statuses to Observe every
-//     RolloutTick and wakes the Hub's long-polls when targets change.
+//     that changes nothing compiled, or one that reverts the change in
+//     flight) completes in one immediate stage.
+//  3. Release train: while a candidate rolls, newer revisions wait (the
+//     latest is kept as Deferred) and are proposed once it completes or
+//     halts; configs are full state, so the deferred revision carries every
+//     change made meanwhile. Only a held candidate (no edge runs it) is
+//     superseded at once, and a rolling one only by content identical to
+//     the stable revision's (a revert). Otherwise a steady stream of writes
+//     (purges, records, ACME challenges) would restart the rollout at the
+//     canary forever, and an approved change would be held again by the
+//     next unrelated write.
+//  4. Halts are sticky: after a candidate halted (a gate failure or an
+//     abort), every later revision is held for approval with a notice of
+//     the halt, unless its content is the stable revision's (the change was
+//     reverted); later revisions with the halted content itself stay
+//     halted. Configs are full state, so the next unrelated write still
+//     carries the halted change and must not roll it out again by itself.
+//     The notice goes once a later revision completes.
+//  5. The rollout loop feeds edge statuses to Observe every RolloutTick and
+//     wakes the Hub's long-polls when targets change: the live edges, plus
+//     every edge that stopped reporting while the rolling candidate targets
+//     it, counted as not running it (observedLocked), so a candidate that
+//     kills the edges it reaches halts at the first one.
 //
 // The Hub serves each edge RolloutTarget, which the composition root must
 // wire as HubOptions.Target, next to Authorize and Cohort (the wiring note
@@ -49,16 +66,34 @@ import (
 // revision whose config is unknown after a restart) gets nothing new and
 // keeps what it runs. In-process edges must poll Hub.SourceFor(edgeID).
 //
-// Restarts (the controller is in-memory): with Options.RolloutStateFile the
-// stable revision and its config are saved (rollout_state.go) and, at
-// start, published and re-proposed as stable before any new revision, which
-// then rolls out in stages. Without a usable file the publisher waits
-// RolloutSeedWait (one poll round), and then until the first edge has
-// reported, and seeds the stable revision from what most live edges
-// report; if its config is not available, the next candidate is held for
-// approval because it cannot be compared with it.
+// Restarts (the controller is in-memory) never bypass staging or an
+// approval. At start (lanes other than immediate) every edge is held for
+// one report round (RolloutSeedWait; if no edge has reported by then, until
+// the first report and one more round), and then the stable revision is
+// decided from what the live edges report (decideSeedLocked):
+//   - The saved stable revision of a usable Options.RolloutStateFile
+//     (signature-checked when SigningKeys are set) is trusted unless most
+//     live edges of this epoch run newer revisions, which means the file is
+//     stale (a failed write, or a crash before it).
+//   - Otherwise, if every live edge reporting a revision of this epoch runs
+//     the same one, that one; if they run different ones the stable
+//     revision is unknown (a rollout was in flight, or stragglers: nothing
+//     tells which), as it is when its config is not available. With an
+//     unknown stable revision the next candidate is held for approval, and
+//     edges keep what they run until a stage of the approved candidate
+//     targets them.
+//   - If every live edge runs a revision of another store epoch, the store
+//     was reset: the latest revision completes at once.
+//   - If no live edge runs a revision of this epoch (new edges, edges whose
+//     last-known-good config did not load) or some run revisions beyond the
+//     store's latest (a store restored from a backup), nothing tells what
+//     the fleet runs: every edge stays held (RolloutState.SeedHold) until
+//     edges that do tell report, or an operator approves the latest
+//     revision, which then reaches every edge at once as a first revision
+//     does. A first deployment without a state file needs that approval.
+//
 // Approvals are not saved: a candidate approved before a restart is held
-// again. A candidate halted before a restart stays halted.
+// again. A halt is saved and stays sticky.
 
 // ErrRolloutConflict means the rollout is not in the state a request needs,
 // e.g. approving a revision that is not the held candidate (HTTP 409).
@@ -71,10 +106,12 @@ const (
 	maxRolloutSeedWait     = 10 * time.Minute
 )
 
-// Rollout state values of RolloutState.Restored.
+// Values of RolloutState.Restored: how the stable revision was decided at
+// start.
 const (
-	RestoredFromFile  = "file"
-	RestoredFromEdges = "edges"
+	RestoredFromFile  = "file"     // the state file
+	RestoredFromEdges = "edges"    // the revision the live edges run
+	RestoredApproved  = "approved" // an operator approved the latest revision during a seed hold
 )
 
 // rolloutManager couples the rollout controller with the Hub, the publisher
@@ -85,27 +122,39 @@ type rolloutManager struct {
 	limits   rollout.Limits
 	tick     time.Duration
 	seedWait time.Duration
-	file     string // "" disables persistence
+	file     string                           // "" disables persistence
+	write    func(string, *rolloutFile) error // writeRolloutFile; replaceable in tests
 
 	// view lists the revisions RolloutTarget may name: the stable one (when
 	// its config is published) and the rolling candidate. Read without
 	// locks by the Hub's Target hook.
 	view atomic.Pointer[[]uint64]
 
-	mu          sync.Mutex
-	started     bool               // rolloutStart ran
-	seeding     bool               // waiting a poll round to learn the stable revision from the edges
-	seedDue     bool               // the seed round ended with no live edge: retried at every tick
-	restored    string             // RestoredFromFile, RestoredFromEdges or ""
-	latest      *edgeconfig.Config // latest config handed to the Hub
-	stable      *edgeconfig.Config // config of the controller's Stable; nil if none or unknown
-	candidate   *edgeconfig.Config // config of the controller's Candidate
-	deferred    *edgeconfig.Config // latest config, same content as the in-flight candidate, not proposed yet
-	pendingHalt *rolloutHalt       // halted candidate restored from the file, applied at the first proposal
-	haltReason  string             // reason of a halt restored from the file (the controller says "aborted")
-	last        rollout.State      // state at the last sync, for transition logs
-	lastTargets map[string]uint64  // live edges' targets at the last tick
-	written     rolloutPersisted   // what the state file holds
+	mu      sync.Mutex
+	started bool // rolloutStart ran
+	// Seeding: the stable revision is not decided yet after a start; every
+	// edge is held (see the restart notes above).
+	seeding    bool
+	roundEnded bool               // the first report round (RolloutSeedWait) is over
+	seedDue    bool               // that round ended with no live edge
+	seedFrom   time.Time          // start of the extra round after the first report (seedDue)
+	seedHold   string             // why the stable revision cannot be decided: approval needed
+	fileStable *edgeconfig.Config // the state file's stable config (checked, published), until the decision
+	fileHalt   *rolloutHalt       // the state file's halt, until the decision
+	unknownWhy string             // why the stable revision's config is unknown, for the hold notice
+	restored   string             // RestoredFromFile, RestoredFromEdges, RestoredApproved or ""
+
+	latest    *edgeconfig.Config // latest config handed to the Hub
+	stable    *edgeconfig.Config // config of the controller's Stable; nil if none or unknown
+	candidate *edgeconfig.Config // config of the controller's Candidate
+	deferred  *edgeconfig.Config // latest config, waiting for the candidate in flight
+	halt      *rolloutHalt       // sticky halt: the last halted candidate, until a later revision completes
+	keysSince configsync.Version // first revision this process compiled and signed with every current key
+
+	last        rollout.State     // state at the last sync, for transition logs
+	lastTargets map[string]uint64 // live edges' targets at the last tick
+	lastSilent  []string          // edges observed as silent members at the last tick, for logs
+	written     rolloutPersisted  // what the state file holds
 	persistErr  string
 
 	persistMutex sync.Mutex       // serialises state file writes; guards the two fields below
@@ -153,6 +202,7 @@ func newRolloutManager(o Options, clock func() time.Time) (*rolloutManager, erro
 		tick:     o.RolloutTick,
 		seedWait: o.RolloutSeedWait,
 		file:     o.RolloutStateFile,
+		write:    writeRolloutFile,
 	}
 	if r.tick == 0 {
 		r.tick = defaultRolloutTick
@@ -169,9 +219,10 @@ func newRolloutManager(o Options, clock func() time.Time) (*rolloutManager, erro
 // RolloutTarget returns the revision edge edgeID should run, for
 // configsync.HubOptions.Target. It always answers ok: 0 holds the edge (it
 // is served nothing new and keeps what it runs), which is the answer while
-// no revision is approved, while the stable revision's config is unknown
-// after a restart, and on a nil Service. It never names a revision the Hub
-// might not hold, so the Hub never falls back to the latest config.
+// no revision is approved, while the stable revision is being decided or
+// its config is unknown after a restart, and on a nil Service. It never
+// names a revision the Hub might not hold, so the Hub never falls back to
+// the latest config.
 func (s *Service) RolloutTarget(edgeID, cohort string) (rev uint64, ok bool) {
 	if s == nil || s.rollout == nil {
 		return 0, true
@@ -184,12 +235,12 @@ func (s *Service) RolloutTarget(edgeID, cohort string) (rev uint64, ok bool) {
 	return rev, true
 }
 
-// ---- publisher side -------------------------------------------------------------
+// ---- start and restart --------------------------------------------------------
 
-// rolloutStart restores the stable revision when the publisher starts: from
-// the state file, else (lanes other than immediate) by learning it from
-// the edges after a poll round, for which it returns a timer. It runs
-// once per Service.
+// rolloutStart prepares the stable revision when the publisher starts: it
+// loads the state file and, except in the immediate lane, starts the report
+// round after which the stable revision is decided (rolloutSeed), for which
+// it returns a timer. It runs once per Service.
 func (s *Service) rolloutStart() *time.Timer {
 	r := s.rollout
 	r.mu.Lock()
@@ -202,30 +253,36 @@ func (s *Service) rolloutStart() *time.Timer {
 		return nil
 	}
 	if r.file != "" {
-		err := s.restoreRolloutLocked()
-		if err == nil {
-			s.syncRolloutLocked(nil)
-			return nil
-		}
-		if errors.Is(err, fs.ErrNotExist) {
+		err := s.loadRolloutFileLocked()
+		switch {
+		case err == nil:
+		case errors.Is(err, fs.ErrNotExist):
 			s.log.Info("rollout: no saved stable revision", "file", r.file)
-		} else {
+		default:
 			s.log.Error("rollout: saved state unusable; learning the stable revision from the edges", "err", err)
 			r.persistErr = truncate(err.Error(), maxLastErrorLen)
 		}
 	}
 	if r.lane == rollout.LaneImmediate {
-		return nil // every revision reaches every edge at once anyway
+		// Every revision reaches every edge at once anyway.
+		if f := r.fileStable; f != nil {
+			s.trustFileLocked(f)
+		}
+		return nil
 	}
 	r.seeding = true
-	s.log.Warn("rollout: waiting one poll round to learn the stable revision from the edges; edges keep their config meanwhile",
-		"wait", r.seedWait)
+	s.log.Warn("rollout: waiting one report round to decide the stable revision; edges keep their config meanwhile",
+		"wait", r.seedWait, "saved", r.fileStable != nil)
+	s.syncRolloutLocked(nil)
 	return time.NewTimer(r.seedWait)
 }
 
-// restoreRolloutLocked publishes the saved stable config (re-signed with
-// the current keys) and makes it the controller's stable revision.
-func (s *Service) restoreRolloutLocked() error {
+// loadRolloutFileLocked reads the state file and checks it against the
+// store and the signing keys. The saved stable config, re-signed with the
+// current keys, is published (the Hub retains it; it is pinned while the
+// stable revision is decided) but not proposed: the edges' reports decide
+// whether it is trusted.
+func (s *Service) loadRolloutFileLocked() error {
 	r := s.rollout
 	f, cfg, err := readRolloutFile(r.file)
 	if err != nil {
@@ -238,6 +295,12 @@ func (s *Service) restoreRolloutLocked() error {
 	if latest := uint64(s.store.Rev()); f.Stable > latest {
 		return fmt.Errorf("control: rollout state %s names revision %d, beyond the store's %d", r.file, f.Stable, latest)
 	}
+	// Anyone who can edit the file can recompute its digest; only a
+	// signature by one of our keys shows that this control plane wrote it.
+	// (Rotation: the keys of step 1 include the old one.)
+	if err := s.signer.verify(cfg); err != nil {
+		return fmt.Errorf("control: rollout state %s: %w", r.file, err)
+	}
 	if err := s.signer.sign(cfg); err != nil {
 		return err
 	}
@@ -245,24 +308,21 @@ func (s *Service) restoreRolloutLocked() error {
 	if s.hub.Retained(configsync.Of(cfg)) != cfg {
 		return fmt.Errorf("control: the config hub did not accept the saved stable revision %d", cfg.Rev)
 	}
-	r.latest, r.candidate = cfg, cfg
-	r.addViewLocked(cfg.Rev)
-	r.ctrl.Propose(epoch, cfg.Rev, r.lane, nil) // no stable yet: completes at once
-	r.restored = RestoredFromFile
-	r.written = rolloutPersisted{epoch: epoch, stable: cfg.Rev}
-	if h := f.Halted; h != nil {
-		r.pendingHalt = h
-		r.written.halted, r.written.haltDigest = h.Rev, h.Digest
-	}
-	s.log.Info("rollout: restored the stable revision", "rev", cfg.Rev, "digest", cfg.Digest, "halted", f.Halted != nil)
+	r.latest = cfg
+	r.fileStable, r.fileHalt = cfg, f.Halted
+	// The file is rewritten once the stable revision is decided (this
+	// process has written nothing yet): with the current keys' signatures
+	// (key rotation) and the decided state.
+	s.log.Info("rollout: loaded the saved stable revision", "rev", cfg.Rev, "digest", cfg.Digest, "halted", f.Halted != nil)
 	return nil
 }
 
-// rolloutSeed ends the seeding round: the stable revision is the one most
-// live edges of this epoch report (ties: the lowest), and the latest config
-// is proposed after it. With no live edge at all the round goes on, and
-// rolloutTick calls it again until an edge has reported.
-func (s *Service) rolloutSeed() {
+// rolloutSeed ends the first report round (the publisher's timer).
+func (s *Service) rolloutSeed() { s.seedRound(true) }
+
+// seedRound decides the stable revision once the report round is over (see
+// the restart notes above); rolloutTick calls it while that is pending.
+func (s *Service) seedRound(timer bool) {
 	edges := s.hub.Edges()
 	r := s.rollout
 	r.mu.Lock()
@@ -270,53 +330,217 @@ func (s *Service) rolloutSeed() {
 	if !r.seeding {
 		return
 	}
-	epoch, top := s.store.Epoch(), uint64(s.store.Rev())
-	counts := make(map[uint64]int)
-	live := 0
-	for _, e := range edges {
-		if e.Live {
-			live++
-			if e.Applied.Epoch == epoch && e.Applied.Rev != 0 && e.Applied.Rev <= top {
-				counts[e.Applied.Rev]++
-			}
-		}
+	if timer {
+		r.roundEnded = true
 	}
-	if live == 0 {
+	if !r.roundEnded {
+		return
+	}
+	ev := seedEvidenceOf(edges, s.store.Epoch(), uint64(s.store.Rev()))
+	if ev.live == 0 {
 		// No edge has reported yet (edges still reconnecting, or none
 		// exists): keep holding and look again at every rollout tick.
-		// Treating this as "no stable revision" would send the latest
-		// revision to every edge that reconnects later, unstaged.
 		if !r.seedDue {
 			r.seedDue = true
 			s.log.Warn("rollout: no live edge has reported yet; edges keep their config and the rollout waits for the first report")
 		}
+		r.seedFrom = time.Time{}
 		return
 	}
-	r.seeding, r.seedDue = false, false
-	var seed uint64
-	for rev, n := range counts {
-		if seed == 0 || n > counts[seed] || n == counts[seed] && rev < seed {
-			seed = rev
+	if r.seedDue {
+		// The first edges are back: give the others (in their reconnect
+		// backoff) one more round, so that the first reporter alone does
+		// not decide.
+		now := s.now()
+		if r.seedFrom.IsZero() {
+			r.seedFrom = now
+			s.log.Info("rollout: the first edge reported; waiting one more round for the others", "wait", r.seedWait)
+			return
+		}
+		if now.Sub(r.seedFrom) < r.seedWait {
+			return
 		}
 	}
-	if seed != 0 {
-		cfg := s.hub.Retained(configsync.Version{Epoch: epoch, Rev: seed})
-		r.candidate = cfg
-		if cfg != nil {
-			r.addViewLocked(seed)
+	s.decideSeedLocked(ev)
+}
+
+// seedEvidence is what the live edges report about the store epoch.
+type seedEvidence struct {
+	live   int
+	revs   map[uint64]int // live edges per revision of this epoch the store has
+	beyond int            // live edges on revisions of this epoch beyond the store's latest
+	none   int            // live edges that run nothing
+	other  int            // live edges on a revision of another epoch
+}
+
+func seedEvidenceOf(edges []configsync.EdgeState, epoch string, top uint64) seedEvidence {
+	ev := seedEvidence{revs: make(map[uint64]int)}
+	for _, e := range edges {
+		if !e.Live {
+			continue
 		}
-		r.ctrl.Propose(epoch, seed, r.lane, nil) // no stable yet: completes at once
-		r.restored = RestoredFromEdges
-		s.log.Warn("rollout: seeded the stable revision from the edges", "rev", seed,
-			"edges", counts[seed], "live", live, "config_known", cfg != nil)
-	} else {
-		s.log.Warn("rollout: no live edge runs a revision of this epoch; the next revision completes at once", "live", live)
+		ev.live++
+		switch a := e.Applied; {
+		case a.Rev == 0:
+			ev.none++
+		case a.Epoch != epoch:
+			ev.other++
+		case a.Rev > top:
+			ev.beyond++
+		default:
+			ev.revs[a.Rev]++
+		}
 	}
-	if l := r.latest; l != nil && l.Epoch == epoch && l.Rev > seed {
-		s.proposeLocked(l)
+	return ev
+}
+
+func (ev seedEvidence) total() int {
+	n := 0
+	for _, c := range ev.revs {
+		n += c
 	}
+	return n
+}
+
+// decideSeedLocked decides the stable revision from the live edges'
+// reports and the state file (see the restart notes above), or holds.
+func (s *Service) decideSeedLocked(ev seedEvidence) {
+	r := s.rollout
+	epoch, top := s.store.Epoch(), uint64(s.store.Rev())
+	if ev.beyond > 0 {
+		s.seedHoldLocked(fmt.Sprintf("%d live edge(s) run revisions of this store epoch beyond its latest revision %d (was the store restored from a backup?)", ev.beyond, top))
+		return
+	}
+	total := ev.total()
+	if f := r.fileStable; f != nil {
+		newer := 0
+		for rev, n := range ev.revs {
+			if rev > f.Rev {
+				newer += n
+			}
+		}
+		if 2*newer <= total {
+			s.trustFileLocked(f)
+			return
+		}
+		s.log.Warn("rollout: most live edges run revisions newer than the saved stable revision; the saved state is stale and not used",
+			"saved", f.Rev, "newer", newer, "edges", total)
+	}
+	if total == 0 {
+		if ev.none == 0 {
+			s.endSeedLocked("")
+			r.fileHalt = nil
+			s.log.Warn("rollout: every live edge runs a revision of another store epoch (store reset); the latest revision completes at once", "live", ev.live)
+			s.proposeLatestLocked(0)
+			s.syncRolloutLocked(nil)
+			return
+		}
+		s.seedHoldLocked(fmt.Sprintf("no live edge runs a revision of this store epoch (%d run none, %d another epoch)", ev.none, ev.other))
+		return
+	}
+	newest := slices.Max(slices.Collect(maps.Keys(ev.revs)))
+	seed, cfg := newest, s.hub.Retained(configsync.Version{Epoch: epoch, Rev: newest})
+	r.unknownWhy = "no usable rollout state file, and the stable revision's config is no longer compiled"
+	if len(ev.revs) > 1 {
+		// A rollout of the newest was in flight, or the older ones are
+		// stragglers; the reports cannot tell. Seed an older revision
+		// whose config is unknown: no edge is moved to or from anything
+		// until the latest revision is approved and its stages reach them.
+		seed, cfg = 0, nil
+		for rev, n := range ev.revs {
+			if rev != newest && (seed == 0 || n > ev.revs[seed] || n == ev.revs[seed] && rev < seed) {
+				seed = rev
+			}
+		}
+		r.unknownWhy = fmt.Sprintf("the live edges run different revisions (%s), so whether %d completed its rollout is unknown", revCounts(ev.revs), newest)
+	}
+	s.endSeedLocked(RestoredFromEdges)
+	r.candidate = cfg
+	if cfg != nil {
+		r.addViewLocked(seed)
+	}
+	r.ctrl.Propose(epoch, seed, r.lane, nil) // no stable yet: completes at once
+	s.log.Warn("rollout: seeded the stable revision from the edges", "rev", seed, "edges", ev.revs[seed],
+		"live", ev.live, "config_known", cfg != nil, "reported", revCounts(ev.revs))
+	s.afterStableLocked(seed)
+}
+
+// afterStableLocked follows the stable revision just decided at start: the
+// stable config is taken over (before anything is compared with it), the
+// state file's halt becomes sticky if it is newer, and the latest revision
+// is proposed.
+func (s *Service) afterStableLocked(stable uint64) {
+	s.syncRolloutLocked(nil)
+	s.applyFileHaltLocked(stable)
+	s.proposeLatestLocked(stable)
 	s.syncRolloutLocked(nil)
 }
+
+// trustFileLocked makes the state file's stable revision the stable one
+// and proposes the latest revision after it.
+func (s *Service) trustFileLocked(f *edgeconfig.Config) {
+	r := s.rollout
+	s.endSeedLocked(RestoredFromFile)
+	r.candidate = f
+	r.addViewLocked(f.Rev)
+	r.ctrl.Propose(f.Epoch, f.Rev, r.lane, nil) // no stable yet: completes at once
+	s.log.Info("rollout: restored the stable revision", "rev", f.Rev, "digest", f.Digest)
+	s.afterStableLocked(f.Rev)
+}
+
+// applyFileHaltLocked makes the state file's halt sticky if it is newer than
+// the decided stable revision.
+func (s *Service) applyFileHaltLocked(stable uint64) {
+	r := s.rollout
+	if h := r.fileHalt; h != nil && h.Rev > stable {
+		r.halt = h
+	}
+	r.fileHalt = nil
+}
+
+// proposeLatestLocked proposes the latest config if it is newer than after.
+func (s *Service) proposeLatestLocked(after uint64) {
+	r := s.rollout
+	if l := r.latest; l != nil && l.Epoch == s.store.Epoch() && l.Rev > after {
+		s.proposeLocked(l)
+	}
+}
+
+// endSeedLocked ends seeding; restored says how the stable revision was
+// decided. The caller decides about the state file's halt.
+func (s *Service) endSeedLocked(restored string) {
+	r := s.rollout
+	r.seeding, r.seedDue, r.seedHold, r.seedFrom = false, false, "", time.Time{}
+	r.fileStable = nil
+	r.restored = restored
+}
+
+// seedHoldLocked keeps holding every edge until edges whose reports decide
+// the stable revision report, or an operator approves the latest revision.
+func (s *Service) seedHoldLocked(why string) {
+	r := s.rollout
+	if r.seedHold != why {
+		var latest uint64
+		if r.latest != nil {
+			latest = r.latest.Rev
+		}
+		s.log.Warn("rollout: the stable revision cannot be decided; every edge keeps what it runs until edges that run this epoch report or an operator approves the latest revision, which then reaches every edge at once",
+			"why", why, "latest", latest)
+	}
+	r.seedHold = why
+}
+
+// revCounts formats per-revision edge counts, lowest revision first.
+func revCounts(revs map[uint64]int) string {
+	keys := slices.Sorted(maps.Keys(revs))
+	parts := make([]string, len(keys))
+	for i, rev := range keys {
+		parts[i] = fmt.Sprintf("%d on %d", revs[rev], rev)
+	}
+	return strings.Join(parts, ", ")
+}
+
+// ---- publisher side -------------------------------------------------------------
 
 // rolloutPublish hands cfg (compiled, signed and size-checked) to the Hub,
 // which retains it, and proposes it to the controller. The Hub serves it to
@@ -327,12 +551,16 @@ func (s *Service) rolloutPublish(cfg *edgeconfig.Config) error {
 	defer s.rolloutEffects(r.unlockAfter)
 	if r.latest == nil || r.latest.Epoch != cfg.Epoch {
 		r.view.Store(&[]uint64{}) // a new epoch: hold every edge until its first proposal
+		r.halt, r.deferred = nil, nil
 	}
 	s.hub.Publish(cfg)
 	if s.hub.Retained(configsync.Of(cfg)) != cfg {
 		return fmt.Errorf("control: the config hub did not accept revision %d", cfg.Rev)
 	}
 	r.latest = cfg
+	if r.keysSince.Epoch != cfg.Epoch || r.keysSince.Rev == 0 {
+		r.keysSince = configsync.Of(cfg)
+	}
 	if !r.seeding {
 		s.proposeLocked(cfg)
 	}
@@ -340,47 +568,62 @@ func (s *Service) rolloutPublish(cfg *edgeconfig.Config) error {
 	return nil
 }
 
-// proposeLocked proposes next, or defers it when its content equals the
-// in-flight candidate's.
+// proposeLocked proposes next, or defers it while the candidate in flight
+// must finish first (release train, same content).
 func (s *Service) proposeLocked(next *edgeconfig.Config) {
 	r := s.rollout
 	st := r.ctrl.State()
-	if c := r.candidate; c != nil && c.Epoch == next.Epoch && st.Epoch == next.Epoch && c.Rev == st.Candidate &&
-		next.Rev > c.Rev && c.Digest == next.Digest && inFlight(st.Phase) {
+	if why := r.waitLocked(next, st); why != "" {
 		r.deferred = next
-		s.log.Info("rollout: revision has the in-flight candidate's content; it follows the candidate",
-			"rev", next.Rev, "candidate", c.Rev, "phase", st.Phase)
+		s.log.Info("rollout: revision waits for the candidate in flight", "rev", next.Rev, "candidate", st.Candidate,
+			"phase", st.Phase, "why", why)
 		return
 	}
-	if h := r.pendingHalt; h != nil {
-		r.pendingHalt = nil
-		if next.Epoch == st.Epoch && next.Rev >= h.Rev && next.Digest == h.Digest {
-			s.restoreHaltLocked(next, h)
-			return
-		}
+	if h := r.halt; h != nil && next.Epoch == st.Epoch && next.Rev >= h.Rev && next.Digest == h.Digest {
+		s.restoreHaltLocked(next, h)
+		return
 	}
 	a := s.assessLocked(next)
-	r.candidate, r.deferred, r.haltReason = next, nil, ""
+	r.candidate, r.deferred = next, nil
 	r.addViewLocked(next.Rev) // servable before the controller can target it
 	r.ctrl.Propose(next.Epoch, next.Rev, a.Lane, a.Violations)
 }
 
-// restoreHaltLocked keeps next, whose content is that of a candidate halted
-// before the restart, halted: it is proposed held (no edge is targeted)
-// and aborted at once.
-func (s *Service) restoreHaltLocked(next *edgeconfig.Config, h *rolloutHalt) {
-	r := s.rollout
-	r.candidate, r.deferred, r.haltReason = next, nil, h.Reason
-	r.ctrl.Propose(next.Epoch, next.Rev, r.lane, []rollout.Violation{{
-		Section: "total", Rule: rollout.RuleInternal,
-		Message: truncate("halted before a control-plane restart: "+h.Reason, maxLastErrorLen),
-	}})
-	r.ctrl.Abort()
-	s.log.Warn("rollout: candidate halted before the restart stays halted", "rev", next.Rev, "reason", h.Reason)
+// waitLocked says why next must wait for the candidate in flight instead of
+// superseding it, or "".
+func (r *rolloutManager) waitLocked(next *edgeconfig.Config, st rollout.State) string {
+	if st.Epoch != next.Epoch || next.Rev <= st.Candidate {
+		return ""
+	}
+	c := r.candidate
+	same := c != nil && c.Epoch == next.Epoch && c.Rev == st.Candidate && c.Digest == next.Digest
+	switch st.Phase {
+	case rollout.PhaseRolling:
+		if r.stable != nil && next.Digest == r.stable.Digest {
+			return "" // back to the stable content: a revert supersedes at once
+		}
+		return "a candidate is rolling out"
+	case rollout.PhaseHeld, rollout.PhaseHalted:
+		if same {
+			return "same content as the candidate"
+		}
+	}
+	return ""
 }
 
-func inFlight(p rollout.Phase) bool {
-	return p == rollout.PhaseHeld || p == rollout.PhaseRolling || p == rollout.PhaseHalted
+// restoreHaltLocked keeps next, whose content is that of a halted candidate
+// (before a restart, or superseded since), halted: it is proposed held (no
+// edge is targeted) and aborted at once.
+func (s *Service) restoreHaltLocked(next *edgeconfig.Config, h *rolloutHalt) {
+	r := s.rollout
+	r.candidate, r.deferred = next, nil
+	r.halt = &rolloutHalt{Rev: next.Rev, Digest: next.Digest, Reason: h.Reason}
+	r.ctrl.Propose(next.Epoch, next.Rev, r.lane, []rollout.Violation{{
+		Section: "total", Rule: rollout.RuleInternal,
+		Message: truncate(fmt.Sprintf("the content of candidate %d, which was halted: %s", h.Rev, h.Reason), maxLastErrorLen),
+	}})
+	r.ctrl.Abort()
+	s.log.Warn("rollout: halted content stays halted", "rev", next.Rev, "halted", h.Rev, "reason", h.Reason)
 }
 
 // rolloutAssessment is how a config would be proposed.
@@ -391,18 +634,24 @@ type rolloutAssessment struct {
 	Identical  bool               // same content as the stable revision
 }
 
-// assessLocked computes the lane and the guard's violations of next
-// against the stable revision's config.
+// assessLocked computes the lane and the violations that hold next: the
+// guard's, against the stable revision's config, and a notice while that
+// config is unknown or a halt is sticky.
 func (s *Service) assessLocked(next *edgeconfig.Config) rolloutAssessment {
 	r := s.rollout
 	st := r.ctrl.State()
 	a := rolloutAssessment{Lane: r.lane}
 	switch {
+	case r.seeding:
+		a.Violations = []rollout.Violation{{Section: "total", Rule: rollout.RuleInternal,
+			Message: "the stable revision is being decided after a control-plane restart; edges keep what they run meanwhile"}}
+		return a
 	case st.Epoch != next.Epoch || st.Stable == 0:
 		return a // the first revision of the epoch: the controller completes it at once
 	case r.stable == nil:
-		a.Violations = []rollout.Violation{{Section: "total", Rule: rollout.RuleInternal, Message: fmt.Sprintf(
-			"the config of stable revision %d is unknown after a control-plane restart (no rollout state file), so this change cannot be compared with it; approve to roll it out in stages", st.Stable)}}
+		a.Violations = []rollout.Violation{{Section: "total", Rule: rollout.RuleInternal, Message: truncate(fmt.Sprintf(
+			"the config of stable revision %d is unknown after a control-plane restart (%s), so this change cannot be compared with it; approve to roll it out in stages (edges keep what they run until a stage targets them)",
+			st.Stable, r.unknownWhy), maxLastErrorLen)}}
 		return a
 	}
 	a.Base = r.stable
@@ -410,7 +659,12 @@ func (s *Service) assessLocked(next *edgeconfig.Config) rolloutAssessment {
 		a.Lane, a.Identical = rollout.LaneImmediate, true
 		return a
 	}
-	a.Violations = rollout.Check(r.stable, next, r.limits)
+	if h := r.halt; h != nil {
+		a.Violations = append(a.Violations, rollout.Violation{Section: "total", Rule: rollout.RuleInternal, Message: truncate(fmt.Sprintf(
+			"candidate %d was halted (%s); this revision still carries its changes unless they were reverted: approve to roll it out in stages, or revert the change",
+			h.Rev, h.Reason), maxLastErrorLen)})
+	}
+	a.Violations = append(a.Violations, rollout.Check(r.stable, next, r.limits)...)
 	if r.lane != rollout.LaneImmediate && purgeOnly(r.stable, next) {
 		a.Lane = rollout.LaneEmergency
 	}
@@ -453,8 +707,8 @@ func withoutPurges(c *edgeconfig.Config) *edgeconfig.Config {
 
 // ---- rollout loop ---------------------------------------------------------------
 
-// runRollout feeds the live edges' statuses to the controller every
-// RolloutTick until ctx ends.
+// runRollout feeds the edges' statuses to the controller every RolloutTick
+// until ctx ends.
 func (s *Service) runRollout(ctx context.Context) {
 	if !s.hub.Targeted() && s.rollout.lane != rollout.LaneImmediate {
 		s.log.Warn("rollout: the config hub has no Target hook; every edge receives the latest config and staged rollout is NOT enforced (wire HubOptions.Target to Service.RolloutTarget)")
@@ -471,45 +725,101 @@ func (s *Service) runRollout(ctx context.Context) {
 	}
 }
 
-// rolloutTick observes the live edges once, proposes a deferred revision
-// once its candidate completed, and wakes the Hub's waiters if any target
-// changed.
+// rolloutTick decides a pending stable revision, observes the edges once,
+// proposes a deferred revision once its candidate completed or halted, and
+// wakes the Hub's waiters if any target changed.
 func (s *Service) rolloutTick() {
 	r := s.rollout
 	r.mu.Lock()
-	due := r.seeding && r.seedDue
+	pending := r.seeding && r.roundEnded
 	r.mu.Unlock()
-	if due {
-		s.rolloutSeed() // the seed round found no live edge: look again
+	if pending {
+		s.seedRound(false)
 	}
 	edges := s.hub.Edges()
-	live := make([]configsync.Status, 0, len(edges))
-	for _, e := range edges {
-		if e.Live {
-			live = append(live, e.Status)
-		}
-	}
 	r.mu.Lock()
 	defer s.rolloutEffects(r.unlockAfter)
-	r.ctrl.Observe(live, s.now())
-	if d := r.deferred; d != nil {
-		if st := r.ctrl.State(); st.Phase == rollout.PhaseComplete && st.Epoch == d.Epoch && d.Rev > st.Stable {
-			s.syncRolloutLocked(nil) // the completed candidate's config becomes the stable one first
-			s.proposeLocked(d)
+	obs := s.observedLocked(edges)
+	r.ctrl.Observe(obs, s.now())
+	s.advanceDeferredLocked()
+	targets := make(map[string]uint64, len(edges))
+	for _, e := range edges {
+		if e.Live {
+			targets[e.EdgeID] = r.ctrl.Target(e.EdgeID, e.Cohort)
 		}
-	}
-	targets := make(map[string]uint64, len(live))
-	for _, st := range live {
-		targets[st.EdgeID] = r.ctrl.Target(st.EdgeID, st.Cohort)
 	}
 	s.syncRolloutLocked(targets)
 }
 
+// observedLocked returns the statuses to feed to Observe: every live edge,
+// plus every edge that stopped reporting while the rolling candidate
+// targets it. The latter counts as running nothing (its last report says
+// nothing about what it runs now, and a candidate that crashes an edge may
+// do so after it reported applying it): it keeps its stage from passing,
+// and once the gate's ApplyTimeout has passed since the edge was first
+// targeted the rollout halts. Leaving it out instead would make the next
+// edge by rollout order a member of the stage (an edge leaves the live set
+// LiveWindow after its last report, possibly before its apply timeout), so
+// a candidate that kills the edges it reaches would walk through the fleet
+// one edge at a time and never halt. An edge silent before the candidate
+// targeted it is left out, as the controller expects.
+func (s *Service) observedLocked(edges []configsync.EdgeState) []configsync.Status {
+	r := s.rollout
+	st := r.ctrl.State()
+	rolling := st.Phase == rollout.PhaseRolling && st.Candidate != st.Stable
+	obs := make([]configsync.Status, 0, len(edges))
+	var silent []string
+	for _, e := range edges {
+		switch {
+		case e.Live:
+			obs = append(obs, e.Status)
+		case rolling && r.ctrl.Target(e.EdgeID, e.Cohort) == st.Candidate:
+			ms := e.Status
+			ms.Applied, ms.Gate = configsync.Version{}, configsync.GateMetrics{}
+			obs = append(obs, ms)
+			silent = append(silent, e.EdgeID)
+		}
+	}
+	if !slices.Equal(silent, r.lastSilent) {
+		if len(silent) > 0 {
+			s.log.Warn("rollout: edges stopped reporting while the candidate targets them; they count as not running it until they report again or the apply timeout halts the rollout",
+				"candidate", st.Candidate, "edges", strings.Join(silent, ","))
+		}
+		r.lastSilent = silent
+	}
+	return obs
+}
+
+// advanceDeferredLocked proposes the deferred revision once the candidate it
+// waits for completed or halted (then it is held: halts are sticky), unless
+// it has the halted content.
+func (s *Service) advanceDeferredLocked() {
+	r := s.rollout
+	d := r.deferred
+	if d == nil {
+		return
+	}
+	st := r.ctrl.State()
+	switch {
+	case st.Epoch != d.Epoch || d.Rev <= st.Candidate:
+		r.deferred = nil
+	case st.Phase == rollout.PhaseComplete:
+		s.syncRolloutLocked(nil) // the completed candidate's config becomes the stable one first
+		s.proposeLocked(d)
+	case st.Phase == rollout.PhaseHalted:
+		if c := r.candidate; c != nil && c.Digest == d.Digest {
+			return // the halted content stays halted
+		}
+		s.syncRolloutLocked(nil) // the halt becomes sticky first
+		s.proposeLocked(d)
+	}
+}
+
 // syncRolloutLocked brings everything that follows the controller up to
-// date after it may have changed: the stable config, the revisions
-// RolloutTarget may name, the Hub's pins, the transition log and, if the
-// state changed or any of targets (the live edges' targets, nil to skip
-// the comparison) did, the Hub's waiters.
+// date after it may have changed: the stable config, the sticky halt, the
+// revisions RolloutTarget may name, the Hub's pins, the transition log and,
+// if the state changed or any of targets (the live edges' targets, nil to
+// skip the comparison) did, the Hub's waiters.
 func (s *Service) syncRolloutLocked(targets map[string]uint64) {
 	r := s.rollout
 	st := r.ctrl.State()
@@ -522,6 +832,16 @@ func (s *Service) syncRolloutLocked(targets map[string]uint64) {
 			r.stable = c
 		}
 	}
+	switch h := r.halt; {
+	case st.Phase == rollout.PhaseHalted && st.Candidate > st.Stable && (h == nil || h.Rev != st.Candidate):
+		d := ""
+		if c := r.candidate; c != nil && c.Epoch == st.Epoch && c.Rev == st.Candidate {
+			d = c.Digest
+		}
+		r.halt = &rolloutHalt{Rev: st.Candidate, Digest: d, Reason: st.Halt}
+	case h != nil && st.Stable > h.Rev:
+		r.halt = nil // a later revision completed
+	}
 	var view []uint64
 	if r.stable != nil {
 		view = append(view, r.stable.Rev)
@@ -530,7 +850,11 @@ func (s *Service) syncRolloutLocked(targets map[string]uint64) {
 		view = append(view, c.Rev)
 	}
 	r.view.Store(&view)
-	s.hub.Pin(st.Stable, st.Candidate)
+	pins := []uint64{st.Stable, st.Candidate}
+	if f := r.fileStable; f != nil {
+		pins = append(pins, f.Rev) // until the stable revision is decided
+	}
+	s.hub.Pin(pins...)
 
 	changed := s.noteTransitionLocked(st)
 	if targets != nil {
@@ -585,7 +909,7 @@ func (s *Service) noteTransitionLocked(st rollout.State) bool {
 // and reports whether the state file must be written.
 func (r *rolloutManager) unlockAfter() bool {
 	want := r.persistedLocked()
-	need := r.file != "" && want.stable != 0 && want != r.written
+	need := r.file != "" && want.stable != 0 && r.stable != nil && want != r.written
 	r.mu.Unlock()
 	return need
 }
@@ -605,23 +929,28 @@ func (r *rolloutManager) persistedLocked() rolloutPersisted {
 	if r.stable != nil {
 		p.stable = r.stable.Rev
 	}
-	if c := r.candidate; st.Phase == rollout.PhaseHalted && c != nil && c.Rev == st.Candidate && c.Epoch == st.Epoch && st.Candidate > st.Stable {
-		p.halted, p.haltDigest = c.Rev, c.Digest
+	if h := r.halt; h != nil && h.Rev > p.stable {
+		p.halted, p.haltDigest = h.Rev, h.Digest
 	}
 	return p
 }
 
 // persistRollout writes the state file if it is behind. Writes are
-// serialised; each writes the latest state.
+// serialised; each writes the latest state. A failed write leaves the file
+// behind the real state, so it is removed (best effort): a restart then
+// decides the stable revision from the edges alone. (A file that could not
+// be removed, or one left behind by a crash before its write, is checked
+// against the edges at the restart anyway.) The write is retried at the
+// next change of state or rollout tick.
 func (s *Service) persistRollout() {
 	r := s.rollout
 	r.persistMutex.Lock()
 	defer r.persistMutex.Unlock()
 	r.mu.Lock()
 	want, stable := r.persistedLocked(), r.stable
-	reason := r.last.Halt
-	if r.haltReason != "" {
-		reason = r.haltReason
+	reason := ""
+	if r.halt != nil {
+		reason = r.halt.Reason
 	}
 	current := want == r.written
 	r.mu.Unlock()
@@ -629,15 +958,37 @@ func (s *Service) persistRollout() {
 		return
 	}
 	err := s.writeRolloutState(want, stable, reason)
+	removed := false
+	if err != nil {
+		rmErr := r.removeFile()
+		removed = rmErr == nil
+		if rmErr != nil {
+			err = fmt.Errorf("%w; the stale state file could not be removed either: %v", err, rmErr)
+		}
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if err != nil {
-		r.persistErr = truncate(err.Error(), maxLastErrorLen)
-		s.log.Error("rollout: saving the rollout state failed; a restart would learn the stable revision from the edges", "err", err)
+		msg := truncate(err.Error(), maxLastErrorLen)
+		if msg != r.persistErr {
+			s.log.Error("rollout: saving the rollout state failed; a restart decides the stable revision from the edges", "err", err, "stale_file_removed", removed)
+		}
+		r.persistErr = msg
+		if removed {
+			r.written = rolloutPersisted{}
+		}
 		return
 	}
 	r.persistErr = ""
 	r.written = want
+}
+
+// removeFile removes the state file; a missing file is not an error.
+func (r *rolloutManager) removeFile() error {
+	if err := removeRolloutFile(r.file); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return nil
 }
 
 // writeRolloutState writes the file for want. Called with persistMutex
@@ -656,7 +1007,7 @@ func (s *Service) writeRolloutState(want rolloutPersisted, stable *edgeconfig.Co
 	if want.halted != 0 {
 		f.Halted = &rolloutHalt{Rev: want.halted, Digest: want.haltDigest, Reason: truncate(reason, maxLastErrorLen)}
 	}
-	return writeRolloutFile(r.file, f)
+	return r.write(r.file, f)
 }
 
 // ---- operations ---------------------------------------------------------------
@@ -671,22 +1022,37 @@ type RolloutState struct {
 	// (HubOptions.Target is wired); otherwise every edge gets the latest
 	// config whatever the state says.
 	Enforced bool `json:"enforced"`
+	// Latest is the latest revision handed to the Hub (0: none).
+	Latest uint64 `json:"latest"`
 	// StableKnown reports that the stable revision's config is known; it is
-	// not after a restart that seeded the stable revision from the edges.
+	// not after a restart that could not tell what completed.
 	StableKnown bool `json:"stable_known"`
-	// Deferred is the latest revision when it has the in-flight candidate's
-	// content: it follows once the candidate completes.
+	// Deferred is the latest revision while it waits for the candidate in
+	// flight: it is proposed once the candidate completes or halts.
 	Deferred uint64 `json:"deferred,omitempty"`
-	// Seeding: the control plane is waiting one poll round to learn the
-	// stable revision from the edges; edges keep their config meanwhile.
+	// Seeding: the stable revision is being decided after a start; edges
+	// keep what they run meanwhile.
 	Seeding bool `json:"seeding,omitempty"`
-	// Restored says how the stable revision was learned at start:
-	// "file" (RolloutStateFile), "edges", or "" (not restored).
+	// SeedHold says why the stable revision cannot be decided from the
+	// edges' reports. Every edge keeps what it runs until edges that run a
+	// revision of this epoch report, or an operator approves Latest
+	// (POST /config/rollout/approve), which then reaches every edge at once.
+	SeedHold string `json:"seed_hold,omitempty"`
+	// Restored says how the stable revision was decided at start:
+	// "file" (RolloutStateFile), "edges", "approved" (SeedHold approved),
+	// or "" (a first revision, or a store reset).
 	Restored string `json:"restored,omitempty"`
 	// PersistError is the last failure to read or write the state file.
 	PersistError string `json:"persist_error,omitempty"`
 	// SigningKeys are the KeyIDs every published config is signed with.
 	SigningKeys []string `json:"signing_keys"`
+	// KeysSince is the first revision this control plane compiled and
+	// signed with every key of SigningKeys (0: none yet). An edge that runs
+	// an older revision may run a copy signed by other keys (a stable
+	// revision restored at a restart is re-signed, but edges that already
+	// run it keep their copy): see the rotation steps of
+	// Options.SigningKeys.
+	KeysSince uint64 `json:"keys_since"`
 }
 
 // RolloutEdge is one edge's view of the rollout.
@@ -715,6 +1081,7 @@ func (s *Service) rolloutStateLocked() RolloutState {
 		Enforced:     s.hub.Targeted(),
 		StableKnown:  r.stable != nil,
 		Seeding:      r.seeding,
+		SeedHold:     r.seedHold,
 		Restored:     r.restored,
 		PersistError: r.persistErr,
 		SigningKeys:  s.signer.keyIDs(),
@@ -722,8 +1089,17 @@ func (s *Service) rolloutStateLocked() RolloutState {
 	if out.Stable == 0 {
 		out.StableKnown = false
 	}
+	if l := r.latest; l != nil {
+		out.Latest = l.Rev
+	}
 	if d := r.deferred; d != nil {
 		out.Deferred = d.Rev
+	}
+	if h := r.halt; h != nil && out.Phase == rollout.PhaseHalted && h.Rev == out.Candidate && h.Reason != "" {
+		out.Halt = h.Reason // the original reason of a halt kept across a restart
+	}
+	if k := r.keysSince; k.Epoch == out.Epoch {
+		out.KeysSince = k.Rev
 	}
 	if out.SigningKeys == nil {
 		out.SigningKeys = []string{}
@@ -756,8 +1132,10 @@ func (s *Service) RolloutStatus(ctx context.Context) (RolloutStatus, error) {
 }
 
 // ApproveRollout releases the held candidate rev: it starts rolling at the
-// canary (or completes at once if there is no stable revision). It is an
-// ErrRolloutConflict if no candidate is held or rev is not the held one.
+// canary (or completes at once if there is no stable revision). During a
+// seed hold (RolloutState.SeedHold) rev must be the latest revision, which
+// then completes at once: every edge is sent it. It is an
+// ErrRolloutConflict if nothing is held or rev is not the held one.
 func (s *Service) ApproveRollout(ctx context.Context, rev uint64) (RolloutState, error) {
 	if err := ctx.Err(); err != nil {
 		return RolloutState{}, err
@@ -765,6 +1143,9 @@ func (s *Service) ApproveRollout(ctx context.Context, rev uint64) (RolloutState,
 	r := s.rollout
 	r.mu.Lock()
 	defer s.rolloutEffects(r.unlockAfter)
+	if r.seeding {
+		return s.approveSeedHoldLocked(rev)
+	}
 	st := r.ctrl.State()
 	switch {
 	case st.Phase != rollout.PhaseHeld:
@@ -783,9 +1164,35 @@ func (s *Service) ApproveRollout(ctx context.Context, rev uint64) (RolloutState,
 	return s.rolloutStateLocked(), nil
 }
 
+// approveSeedHoldLocked approves the latest revision while the stable
+// revision cannot be decided: it completes at once.
+func (s *Service) approveSeedHoldLocked(rev uint64) (RolloutState, error) {
+	r := s.rollout
+	l := r.latest
+	switch {
+	case r.seedHold == "":
+		return RolloutState{}, fmt.Errorf("%w: the stable revision is being decided from the edges' reports; nothing is held for approval yet", ErrRolloutConflict)
+	case l == nil || l.Epoch != s.store.Epoch():
+		return RolloutState{}, fmt.Errorf("%w: no revision of this store epoch is published yet", ErrRolloutConflict)
+	case rev != l.Rev:
+		return RolloutState{}, fmt.Errorf("%w: revision %d is not the latest revision (%d), the one a seed hold approves", ErrRolloutConflict, rev, l.Rev)
+	}
+	why := r.seedHold
+	s.endSeedLocked(RestoredApproved)
+	r.fileHalt = nil // the operator approved what the latest revision carries
+	r.candidate = l
+	r.addViewLocked(l.Rev)
+	r.ctrl.Propose(l.Epoch, l.Rev, r.lane, nil) // no stable revision: completes at once
+	s.log.Warn("rollout: the latest revision was approved while the stable revision was unknown; every edge is sent it at once",
+		"rev", l.Rev, "hold", why)
+	s.syncRolloutLocked(nil)
+	return s.rolloutStateLocked(), nil
+}
+
 // AbortRollout halts the held or rolling candidate: every edge targets the
-// stable revision again (fast revert). rev, if not 0, must be the
-// candidate. It is an ErrRolloutConflict when nothing is in flight.
+// stable revision again (fast revert), and later revisions are held until
+// approved (halts are sticky). rev, if not 0, must be the candidate. It is
+// an ErrRolloutConflict when nothing is in flight.
 func (s *Service) AbortRollout(ctx context.Context, rev uint64) (RolloutState, error) {
 	if err := ctx.Err(); err != nil {
 		return RolloutState{}, err
@@ -801,7 +1208,6 @@ func (s *Service) AbortRollout(ctx context.Context, rev uint64) (RolloutState, e
 		return RolloutState{}, fmt.Errorf("%w: revision %d is not the candidate (%d)", ErrRolloutConflict, rev, st.Candidate)
 	}
 	r.ctrl.Abort()
-	r.haltReason = ""
 	s.syncRolloutLocked(nil)
 	return s.rolloutStateLocked(), nil
 }

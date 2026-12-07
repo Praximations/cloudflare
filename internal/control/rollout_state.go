@@ -98,6 +98,9 @@ func writeRolloutFile(path string, f *rolloutFile) (err error) {
 	return nil
 }
 
+// removeRolloutFile removes the file at path.
+func removeRolloutFile(path string) error { return os.Remove(path) }
+
 // readRolloutFile reads and checks the file at path: its format, that the
 // config decodes (schema and digest) and that it is the stable revision of
 // the recorded epoch. A missing file yields an error matching

@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -29,20 +30,42 @@ import (
 type rolloutEnv struct {
 	*testEnv
 	clk *fakeClock
+	// spy, if set, sees every answer of the Hub's Target hook.
+	spy *atomic.Pointer[func(edgeID string, rev uint64)]
 }
 
 func newRolloutEnv(t *testing.T, st *store.Memory, mod ...func(*Options)) *rolloutEnv {
+	t.Helper()
+	return newRolloutEnvHub(t, st, nil, mod...)
+}
+
+// newRolloutEnvHub is newRolloutEnv with hubMod applied to the Hub's
+// options (e.g. the production LiveWindow instead of the tests' 24h).
+func newRolloutEnvHub(t *testing.T, st *store.Memory, hubMod func(*configsync.HubOptions), mod ...func(*Options)) *rolloutEnv {
 	t.Helper()
 	if st == nil {
 		st = store.NewMemory()
 		t.Cleanup(func() { st.Close() })
 	}
 	clk := newFakeClock()
-	var svc *Service
-	hub := configsync.NewHub(configsync.HubOptions{
+	var (
+		svc *Service
+		spy atomic.Pointer[func(string, uint64)]
+	)
+	ho := configsync.HubOptions{
 		Logger: quietLogger(), Now: clk.Now, LiveWindow: 24 * time.Hour,
-		Target: func(edgeID, cohort string) (uint64, bool) { return svc.RolloutTarget(edgeID, cohort) },
-	})
+		Target: func(edgeID, cohort string) (uint64, bool) {
+			rev, ok := svc.RolloutTarget(edgeID, cohort)
+			if f := spy.Load(); f != nil {
+				(*f)(edgeID, rev)
+			}
+			return rev, ok
+		},
+	}
+	if hubMod != nil {
+		hubMod(&ho)
+	}
+	hub := configsync.NewHub(ho)
 	o := Options{
 		Store: st, Hub: hub, Platform: testPlatform(), Logger: quietLogger(), Now: clk.Now,
 		RolloutTick:     time.Hour, // tests tick by hand
@@ -62,8 +85,23 @@ func newRolloutEnv(t *testing.T, st *store.Memory, mod ...func(*Options)) *rollo
 	if _, err := svc.platformSecret(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	return &rolloutEnv{testEnv: &testEnv{svc: svc, store: st, hub: hub}, clk: clk}
+	return &rolloutEnv{testEnv: &testEnv{svc: svc, store: st, hub: hub}, clk: clk, spy: &spy}
 }
+
+// start does by hand what Run does first: the publisher's start (whose
+// report round rolloutSeed ends, standing in for its timer) and its first
+// publish.
+func (e *rolloutEnv) start(t *testing.T) {
+	t.Helper()
+	if tm := e.svc.rolloutStart(); tm != nil {
+		tm.Stop()
+	}
+	e.svc.publish(context.Background())
+}
+
+// endRound ends the first report round after a start, as the publisher's
+// timer does.
+func (e *rolloutEnv) endRound() { e.svc.rolloutSeed() }
 
 func (e *rolloutEnv) publish(t *testing.T) *edgeconfig.Config {
 	t.Helper()
@@ -306,7 +344,20 @@ func TestRolloutAbortRevertsToStable(t *testing.T) {
 			onCand = es.EdgeID
 		}
 	}
+	// Wait until its long-poll has evaluated its target (the candidate, which
+	// it has) and so waits on the wake-up it captured before: the abort must
+	// wake it (Hub.Retarget).
+	waiting := make(chan struct{})
+	var once sync.Once
+	spy := func(id string, rev uint64) {
+		if id == onCand && rev == next.Rev {
+			once.Do(func() { close(waiting) })
+		}
+	}
+	e.spy.Store(&spy)
 	ch := waitNext(t, e.hub.SourceFor(onCand), configsync.Of(next))
+	<-waiting
+	e.spy.Store(nil)
 	if _, err := e.svc.AbortRollout(ctx, next.Rev+7); !errors.Is(err, ErrRolloutConflict) {
 		t.Fatalf("abort of another revision = %v", err)
 	}
@@ -330,8 +381,14 @@ func TestRolloutAbortRevertsToStable(t *testing.T) {
 	}
 	for _, phase := range []string{"halted", "complete"} {
 		if phase == "complete" {
+			// The halt is sticky: the next write still carries the
+			// aborted change, so it is held until approved.
 			e.zone(t, "example.org")
 			c := e.publish(t)
+			e.wantPhase(t, rollout.PhaseHeld, c.Rev)
+			if _, err := e.svc.ApproveRollout(ctx, c.Rev); err != nil {
+				t.Fatal(err)
+			}
 			e.applyTargets(t)
 			for range 6 {
 				e.applyTargets(t)
@@ -407,11 +464,21 @@ func TestRolloutLanes(t *testing.T) {
 	if st := e.wantPhase(t, rollout.PhaseRolling, purged.Rev); st.Lane != rollout.LaneEmergency || st.StageName != "canary" {
 		t.Fatalf("purge-only change: lane %s stage %q, want emergency canary", st.Lane, st.StageName)
 	}
-	// A record is not a purge: the normal lane (the purge rides along).
+	// A record is not a purge: the normal lane. It waits for the purge in
+	// flight (release train) and then rolls out on its own.
 	e.record(t, z.ID, "www", model.TypeA, "192.0.2.7", false)
 	rec := e.publish(t)
-	if st := e.wantPhase(t, rollout.PhaseRolling, rec.Rev); st.Lane != rollout.LaneNormal {
-		t.Fatalf("record change: lane %s, want normal", st.Lane)
+	if st := e.wantPhase(t, rollout.PhaseRolling, purged.Rev); st.Deferred != rec.Rev {
+		t.Fatalf("record change while the purge rolls: deferred %d, want %d", st.Deferred, rec.Rev)
+	}
+	for range 4 {
+		e.applyTargets(t)
+		e.tick()
+		e.clk.Advance(time.Hour)
+		e.tick()
+	}
+	if st := e.wantPhase(t, rollout.PhaseRolling, rec.Rev); st.Lane != rollout.LaneNormal || st.Stable != purged.Rev {
+		t.Fatalf("record change after the purge: lane %s stable %d, want normal after %d", st.Lane, st.Stable, purged.Rev)
 	}
 	e2 := newRolloutEnv(t, nil)
 	e2.zone(t, "example.com")
@@ -676,7 +743,6 @@ func TestRolloutRestartFromStateFile(t *testing.T) {
 
 	// Restart: a new Hub and Service over the same store and state file.
 	b := newRolloutEnv(t, st, withFile)
-	b.run(t)
 	for _, id := range []string{"edge-canary", "edge-1", "edge-2"} {
 		cohort := ""
 		if id == "edge-canary" {
@@ -684,6 +750,7 @@ func TestRolloutRestartFromStateFile(t *testing.T) {
 		}
 		b.report(t, id, cohort, stable.Rev)
 	}
+	b.run(t)
 	waitFor(t, 5*time.Second, "proposal", func() bool { return b.state().Candidate == uint64(rev) })
 	b.tick()
 	b.wantPhase(t, rollout.PhaseRolling, uint64(rev))
@@ -701,9 +768,10 @@ func TestRolloutRestartFromStateFile(t *testing.T) {
 	}
 }
 
-// Restart without a state file: the stable revision is seeded from what
-// the edges report after a poll round; the next revision starts at the
-// canary.
+// Restart without a state file: when every live edge runs the same
+// revision at the end of the report round, it is the stable revision; a
+// revision committed during the round starts at the canary (it is compared
+// with the seeded stable config, not held as if that were unknown).
 func TestRolloutRestartSeedsFromEdges(t *testing.T) {
 	ctx := context.Background()
 	st := store.NewMemory()
@@ -712,37 +780,37 @@ func TestRolloutRestartSeedsFromEdges(t *testing.T) {
 	a.zone(t, "example.com")
 	stable := a.publish(t)
 
-	b := newRolloutEnv(t, st, func(o *Options) { o.RolloutSeedWait = 200 * time.Millisecond })
+	b := newRolloutEnv(t, st)
 	b.report(t, "edge-canary", rollout.CohortCanary, stable.Rev)
 	b.report(t, "edge-1", "", stable.Rev)
-	b.report(t, "edge-2", "", stable.Rev-1) // a straggler
-	b.run(t)
-	waitFor(t, 5*time.Second, "publish", func() bool { return b.hub.Current() != nil })
-	if s := b.state(); !s.Seeding || s.Phase != rollout.PhaseIdle {
-		t.Fatalf("before the seed round ends: %+v", s)
+	b.report(t, "edge-2", "", stable.Rev)
+	b.start(t)
+	if s := b.state(); !s.Seeding || s.Phase != rollout.PhaseIdle || s.Latest != stable.Rev {
+		t.Fatalf("before the round ends: %+v", s)
 	}
 	if rev, ok := b.svc.RolloutTarget("edge-1", ""); rev != 0 || !ok {
 		t.Fatal("an edge was given a target while seeding")
 	}
-	waitFor(t, 5*time.Second, "seed", func() bool { return b.state().Restored == RestoredFromEdges })
-	if s := b.state(); s.Stable != stable.Rev || !s.StableKnown {
-		t.Fatalf("seeded state %+v", s)
-	}
-	b.tick()
 	_, rev, err := b.svc.CreateZone(ctx, "example.net", noAutoCert())
 	if err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, 5*time.Second, "proposal", func() bool { return b.state().Candidate == uint64(rev) })
-	b.wantPhase(t, rollout.PhaseRolling, uint64(rev))
-	if tg := b.targets(); tg[uint64(rev)] != 1 {
+	b.publish(t)
+	b.endRound()
+	s := b.wantPhase(t, rollout.PhaseRolling, uint64(rev))
+	if s.Stable != stable.Rev || !s.StableKnown || s.Restored != RestoredFromEdges || s.Seeding {
+		t.Fatalf("seeded state %+v", s)
+	}
+	b.tick()
+	if tg := b.targets(); tg[uint64(rev)] != 1 || tg[stable.Rev] != 2 {
 		t.Fatalf("targets %v, want only the canary on %d", tg, rev)
 	}
 }
 
 // Restart without a state file while no edge has reported yet: the
-// control plane keeps holding past the seed wait instead of treating the
-// latest revision as a first one, and seeds from the first reports.
+// control plane keeps holding past the report round instead of treating
+// the latest revision as a first one, and once the first edge reports it
+// waits one more round for the others before it decides.
 func TestRolloutRestartWaitsForFirstReport(t *testing.T) {
 	st := store.NewMemory()
 	t.Cleanup(func() { st.Close() })
@@ -754,10 +822,10 @@ func TestRolloutRestartWaitsForFirstReport(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	b := newRolloutEnv(t, st, func(o *Options) { o.RolloutSeedWait = time.Millisecond })
-	b.run(t)
-	waitFor(t, 5*time.Second, "publish", func() bool { return b.hub.Current() != nil })
-	time.Sleep(20 * time.Millisecond) // well past the seed wait
+	const round = time.Minute
+	b := newRolloutEnv(t, st, func(o *Options) { o.RolloutSeedWait = round })
+	b.start(t)
+	b.endRound()
 	b.tick()
 	if s := b.state(); !s.Seeding || s.Phase != rollout.PhaseIdle {
 		t.Fatalf("with no edge reporting: %+v", s)
@@ -765,10 +833,17 @@ func TestRolloutRestartWaitsForFirstReport(t *testing.T) {
 	if rev, ok := b.svc.RolloutTarget("edge-1", ""); rev != 0 || !ok {
 		t.Fatalf("target %d while seeding; want hold", rev)
 	}
-	// The edges reconnect and report what they run.
+	// The edges reconnect and report what they run, the first one alone.
 	b.report(t, "edge-canary", rollout.CohortCanary, stable.Rev)
+	b.tick() // starts one more round
 	b.report(t, "edge-1", "", stable.Rev)
 	b.report(t, "edge-2", "", stable.Rev)
+	b.clk.Advance(round - time.Second)
+	b.tick()
+	if s := b.state(); !s.Seeding {
+		t.Fatalf("decided before the extra round ended: %+v", s)
+	}
+	b.clk.Advance(time.Second)
 	b.tick() // seeds
 	// next was committed before the restart, so this control plane never
 	// had the stable revision's config: next is held, nothing is served.
@@ -855,6 +930,19 @@ func TestRolloutRestartKeepsHalt(t *testing.T) {
 	b.tick()
 	if tg, _ := b.svc.RolloutTarget("edge-1", ""); tg != stable.Rev {
 		t.Fatalf("target %d, want the stable %d", tg, stable.Rev)
+	}
+	// Other content still carries the halted change: held, not rolled out.
+	_, rev, err := b.svc.CreateZone(ctx, "example.org", noAutoCert())
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 5*time.Second, "proposal", func() bool { return b.state().Candidate == uint64(rev) })
+	s = b.wantPhase(t, rollout.PhaseHeld, uint64(rev))
+	if len(s.Held) == 0 || !strings.Contains(s.Held[0].Message, fmt.Sprintf("candidate %d was halted", bad.Rev)) {
+		t.Fatalf("held for %+v, want the halt notice", s.Held)
+	}
+	if tg, _ := b.svc.RolloutTarget("edge-1", ""); tg != stable.Rev {
+		t.Fatalf("target %d after a write, want the stable %d", tg, stable.Rev)
 	}
 }
 

@@ -109,19 +109,35 @@ type Options struct {
 	// RolloutTick is how often the rollout loop feeds the live edges'
 	// statuses to the controller. Default 2s.
 	RolloutTick time.Duration
-	// RolloutStateFile, if set, is where the stable revision and its config
-	// are saved (mode 0600; keep it next to the store file), so that a
-	// restarted control plane resumes from the stable revision instead of
-	// sending its next revision to every edge at once. Its directory must
-	// exist. Without it (or when it is unusable) the stable revision is
-	// learned from the edges after RolloutSeedWait.
+	// RolloutStateFile, if set, is where the stable revision, its config
+	// and a sticky halt are saved (mode 0600; keep it next to the store
+	// file), so that a restarted control plane resumes from the stable
+	// revision instead of sending its next revision to every edge at once.
+	// Its directory must exist. A file is used only if its config verifies
+	// with SigningKeys (an unsigned file is refused once keys are set) and
+	// is of the store's epoch. Edges keep their config while the restarted
+	// control plane waits one report round (RolloutSeedWait): the file is
+	// then trusted unless most reporting edges run a newer revision (a
+	// stale file, e.g. restored from a backup or left behind by a failed
+	// write; a write that fails removes the file and is retried). Without a
+	// usable file the stable revision is decided from the edges' reports:
+	// a revision every reporting edge runs is stable; with mixed revisions
+	// the newest is not trusted (it may be a canary) and the stable one is
+	// the one most of the others run, while the stable content is unknown,
+	// so the next change is held for approval. When the reports cannot
+	// tell (every edge runs nothing or another store's revision, e.g. a
+	// first deployment, or an edge runs a revision the store does not
+	// have) the latest revision is held as a seed hold until an operator
+	// approves it (RolloutState.SeedHold, ApproveRollout with the latest
+	// revision); it then completes at once. After a store reset (every
+	// reporting edge runs another epoch) the first revision completes at
+	// once.
 	RolloutStateFile string
-	// RolloutSeedWait is how long, after a start without a usable state
-	// file, the publisher waits for the edges to report (one poll round)
-	// before it seeds the stable revision from them; if no edge has
-	// reported by then, it keeps waiting for the first report. Edges keep
-	// their config meanwhile. Default 30s, at most 10m. Not used with
-	// LaneImmediate.
+	// RolloutSeedWait is the length of that report round after a start.
+	// If no edge has reported by its end, the rollout waits for the first
+	// report and then one more RolloutSeedWait, so that the first edges to
+	// reconnect alone do not decide. Default 30s, at most 10m. Not used
+	// with LaneImmediate.
 	RolloutSeedWait time.Duration
 
 	// SigningKeys sign every published config (edgeconfig.Sign over the
@@ -135,12 +151,22 @@ type Options struct {
 	// not know:
 	//  1. Restart the control plane with SigningKeys [old, new]. Every
 	//     config published from then on carries both signatures, and the
-	//     saved stable config is re-signed with both at the restart.
+	//     saved stable config (RolloutStateFile) is re-signed with both and
+	//     rewritten at the restart. Edges that already run the stable
+	//     revision keep their copy, signed by the old key only.
 	//  2. Add the new public key to every edge's trusted keys.
-	//  3. Once every edge runs a config signed by both, remove the old
-	//     public key from the edges (an edge's on-disk last-known-good
-	//     config signed only by the old key would then be refused).
-	//  4. Restart the control plane with SigningKeys [new].
+	//  3. Wait until RolloutState.KeysSince (the first revision compiled
+	//     with both keys) is not 0, the stable revision is at least
+	//     KeysSince and every edge has applied a revision of at least
+	//     KeysSince (GET /config/rollout); make a change to the
+	//     configuration if no new revision was published since step 1.
+	//     Only then remove the old public key from the edges: an edge's
+	//     config or on-disk last-known-good config signed only by the old
+	//     key would be refused.
+	//  4. Restart the control plane with SigningKeys [new]. Do not skip
+	//     step 1: a state file signed only by a key the control plane no
+	//     longer has is refused at the start (the restart then decides the
+	//     stable revision from the edges' reports).
 	SigningKeys []ed25519.PrivateKey
 }
 

@@ -56,6 +56,21 @@ func (g signer) sign(c *edgeconfig.Config) error {
 	return nil
 }
 
+// verify checks that c's digest matches its content and that it carries a
+// valid signature by at least one of the signing keys (edgeconfig.Verify:
+// an invalid signature by one of them is an error too). Without keys there
+// is nothing to check against and every config passes.
+func (g signer) verify(c *edgeconfig.Config) error {
+	if len(g.keys) == 0 {
+		return nil
+	}
+	pubs := make([]ed25519.PublicKey, len(g.keys))
+	for i, k := range g.keys {
+		pubs[i] = k.Public().(ed25519.PublicKey)
+	}
+	return edgeconfig.Verify(c, edgeconfig.NewKeys(pubs...))
+}
+
 // keyIDs returns the KeyIDs of the signing keys, in configuration order.
 func (g signer) keyIDs() []string {
 	return append([]string(nil), g.ids...)

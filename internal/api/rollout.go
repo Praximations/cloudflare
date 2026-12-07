@@ -14,6 +14,11 @@ import (
 //	POST /api/v1/config/rollout/abort    optional {"rev":N}: halt the candidate, every edge back to stable
 //	POST /api/v1/config/preview          compile the desired state without publishing; guard stats and lane
 //
+// While the state says seeding with a seed_hold (after a restart the edges'
+// reports could not tell which revision is stable, e.g. a first deployment
+// whose edges run nothing), approve {"rev":N} with N the latest revision
+// sends it to every edge at once.
+//
 // Approve and abort answer 409 rollout_conflict when the rollout is not in
 // the state they need (nothing held, another revision, nothing in flight).
 
