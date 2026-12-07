@@ -11,9 +11,12 @@ package control
 
 import (
 	"context"
+	"crypto/ed25519"
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -24,6 +27,7 @@ import (
 	"github.com/Praximations/cloudflare/internal/configsync"
 	"github.com/Praximations/cloudflare/internal/fleet"
 	"github.com/Praximations/cloudflare/internal/model"
+	"github.com/Praximations/cloudflare/internal/rollout"
 	"github.com/Praximations/cloudflare/internal/store"
 )
 
@@ -84,6 +88,60 @@ type Options struct {
 	// edges keep their config. Default half of edgeconfig.MaxEncodedSize
 	// (the most an edge decodes), which it may not exceed.
 	MaxConfigBytes int64
+
+	// ---- staged rollout and signing (rollout.go, signing.go) ----
+
+	// RolloutLane is the lane revisions roll out in: rollout.LaneNormal
+	// (the default: canary, 10%, 50%, 100%, baking at each stage),
+	// LaneEmergency or LaneImmediate (the default in DevMode: every edge at
+	// once). A change of cache purges only takes the emergency lane unless
+	// the lane is immediate. Staging is enforced only when the Hub's
+	// HubOptions.Target calls RolloutTarget (fleet.go).
+	RolloutLane rollout.Lane
+	// RolloutLimits are the diff-magnitude guard's thresholds; zero fields
+	// take rollout.DefaultLimits.
+	RolloutLimits rollout.Limits
+	// RolloutPlans overrides the stages of a lane (e.g. short bakes in tests
+	// and the incident-replay harness); RolloutGate overrides the health
+	// gate. Zero values take internal/rollout's defaults.
+	RolloutPlans map[rollout.Lane][]rollout.Stage
+	RolloutGate  rollout.GateOptions
+	// RolloutTick is how often the rollout loop feeds the live edges'
+	// statuses to the controller. Default 2s.
+	RolloutTick time.Duration
+	// RolloutStateFile, if set, is where the stable revision and its config
+	// are saved (mode 0600; keep it next to the store file), so that a
+	// restarted control plane resumes from the stable revision instead of
+	// sending its next revision to every edge at once. Its directory must
+	// exist. Without it (or when it is unusable) the stable revision is
+	// learned from the edges after RolloutSeedWait.
+	RolloutStateFile string
+	// RolloutSeedWait is how long, after a start without a usable state
+	// file, the publisher waits for the edges to report (one poll round)
+	// before it seeds the stable revision from them; if no edge has
+	// reported by then, it keeps waiting for the first report. Edges keep
+	// their config meanwhile. Default 30s, at most 10m. Not used with
+	// LaneImmediate.
+	RolloutSeedWait time.Duration
+
+	// SigningKeys sign every published config (edgeconfig.Sign over the
+	// epoch, revision and final digest), each key adding one signature; nil
+	// or empty publishes unsigned configs (dev). At most
+	// edgeconfig.MaxSignatures keys. Keys never appear in logs, errors or
+	// API output; only their KeyID does (RolloutState.SigningKeys).
+	//
+	// Key rotation is make-before-break, because edges accept a config
+	// signed by any key they trust and ignore signatures by keys they do
+	// not know:
+	//  1. Restart the control plane with SigningKeys [old, new]. Every
+	//     config published from then on carries both signatures, and the
+	//     saved stable config is re-signed with both at the restart.
+	//  2. Add the new public key to every edge's trusted keys.
+	//  3. Once every edge runs a config signed by both, remove the old
+	//     public key from the edges (an edge's on-disk last-known-good
+	//     config signed only by the old key would then be refused).
+	//  4. Restart the control plane with SigningKeys [new].
+	SigningKeys []ed25519.PrivateKey
 }
 
 // Defaults and limits.
@@ -123,6 +181,9 @@ type Service struct {
 	secret platformSecret // challenge-key derivation secret (secret.go)
 
 	limits featureLimits // purge clock skew and budget, publish size limit (purge.go)
+
+	rollout *rolloutManager // staged rollout controller and its state (rollout.go)
+	signer  signer          // config signing keys (signing.go)
 }
 
 // New validates o and returns a Service.
@@ -162,6 +223,19 @@ func New(o Options) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
+	ro, err := newRolloutManager(o, clock)
+	if err != nil {
+		return nil, err
+	}
+	if o.RolloutStateFile != "" {
+		if fi, err := os.Stat(filepath.Dir(o.RolloutStateFile)); err != nil || !fi.IsDir() {
+			return nil, fmt.Errorf("control: the directory of RolloutStateFile %q does not exist", o.RolloutStateFile)
+		}
+	}
+	sign, err := newSigner(o.SigningKeys)
+	if err != nil {
+		return nil, err
+	}
 	return &Service{
 		store:           o.Store,
 		hub:             o.Hub,
@@ -179,6 +253,8 @@ func New(o Options) (*Service, error) {
 		lastChecked:     make(map[string]time.Time),
 		fleet:           fl,
 		limits:          limits,
+		rollout:         ro,
+		signer:          sign,
 	}, nil
 }
 
@@ -218,8 +294,9 @@ func (s *Service) issuer(name string) certs.Issuer {
 	return s.issuers[name]
 }
 
-// Run runs the background loops: the publisher (which publishes once at
-// start), the certificate manager, the fleet loop (health feed) and, if a
+// Run runs the background loops: the publisher (which restores the stable
+// rollout revision and publishes once at start), the rollout loop
+// (rollout.go), the certificate manager, the fleet loop (health feed) and, if a
 // DelegationChecker is configured, the activation checker. It blocks until
 // ctx is done, waits for the loops to stop and returns nil. Run may not be
 // called concurrently.
@@ -243,6 +320,7 @@ func (s *Service) Run(ctx context.Context) error {
 		s.log.Error("platform secret unavailable", "err", err)
 	}
 	start(s.runPublisher)
+	start(s.runRollout)
 	start(s.runCertManager)
 	start(s.runFleet)
 	if s.checkDelegation != nil {

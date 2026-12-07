@@ -360,15 +360,67 @@ The CP certificate manager handles certificates that are `pending`, or
 1. API write, then `store.Update`, which validates, dry-runs the compile,
    bumps the zone's `ContentRev` and commits revision N.
 2. The store's `Watch` fires. The single publisher goroutine compiles under a
-   `View` and calls `Hub.Publish(cfg)`.
-3. Each edge's `Source.Next` returns the new config, either in-process or
-   through the long-poll.
-4. The edge runs `Load`. If the digest is unchanged, it just records the new
+   `View`, signs the config with every `Options.SigningKeys` key (after the
+   digest is final; unsigned in dev), checks its size and calls
+   `Hub.Publish(cfg)`. Then it proposes the revision to the staged-rollout
+   controller (`internal/rollout`, wired in `control/rollout.go`).
+3. The rollout guard (`rollout.Check`) compares the new config with the
+   stable revision's config. A change that empties, shrinks or grows a
+   section past `Options.RolloutLimits` is **held**: no edge is served it
+   until `POST /config/rollout/approve`. Otherwise it rolls out in a lane:
+   `normal` (canary, 10%, 50%, 100%, with a bake at each stage), `emergency`
+   (a change of cache purges only, short bakes) or `immediate` (dev mode, and
+   content identical to the stable revision's). A stage passes once it
+   targets at least one live edge, all of them have applied the candidate
+   and its bake has elapsed. The candidate **halts** on any of these:
+   - an edge rejects or reverts it, or panics on it;
+   - its 5xx ratio exceeds that of the edges on the stable revision by
+     more than the gate allows;
+   - an edge fails to apply it within the apply timeout.
+
+   On a halt, every edge goes back to the stable revision.
+   `POST /config/rollout/abort` does the same by hand.
+4. The Hub retains up to 16 configs of the current epoch (the latest
+   ones, always including the stable and candidate revisions). It serves
+   each edge its target.
+   `HubOptions.Target` (wired to `Service.RolloutTarget` by the composition
+   root) names the target: the candidate for edges in a passed or current
+   stage, else the stable revision. It returns 0 (hold: the edge keeps what
+   it runs) while nothing is approved, and never falls back to the latest
+   revision. A target may be older than what the edge runs (after a halt).
+   `Hub.Retarget` wakes the long-polls when targets move. In-process edges
+   use `Hub.SourceFor(edgeID)`; `Hub` itself still serves the latest
+   revision. Without the Target hook, every edge gets the latest revision,
+   and `rollout.enforced` is false.
+5. The edge runs `Load`. If the digest is unchanged, it just records the new
    revision. Otherwise it builds a new snapshot and swaps it in atomically,
    then reconciles health checks, writes the LKG file and reports the applied
-   revision.
-5. `GET /api/v1/config/status?wait_rev=N` blocks until every live edge has
-   applied revision N. Tests use it.
+   revision. Its reports feed the controller every `RolloutTick` (2s).
+6. `GET /api/v1/config/status?wait_rev=N` blocks until every live edge has
+   applied revision N. Tests use it. With staging, that takes the whole
+   rollout, and never ends for a held revision.
+
+**Restart safety.** The stable revision and its config are saved in
+`Options.RolloutStateFile` (0600). A halted candidate is saved too. On
+start, the stable config is re-signed, published and re-proposed before any
+new revision. Without a usable file, the publisher waits one poll round
+(`RolloutSeedWait`, 30s), and longer if no edge has reported. It then
+takes the revision most live edges report as stable. If that revision's
+config is unknown, the next revision is held for approval. The first
+revision of a new store epoch completes at once.
+
+**Endpoints (admin token):**
+
+- `GET /config/rollout`: the state, plus each edge's target and applied
+  revision.
+- `POST /config/rollout/approve {"rev":N}`: 409 unless N is the held
+  candidate.
+- `POST /config/rollout/abort` (optionally `{"rev":N}`): 409 unless a
+  candidate is held or rolling.
+- `POST /config/preview`: compiles without publishing. It returns
+  `stats_stable`, `stats_next`, `violations` and `lane`.
+
+`GET /config/status` includes `rollout`.
 
 ### 6f. Fleet
 

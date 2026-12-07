@@ -129,6 +129,7 @@ func (s *server) routes(mux *http.ServeMux) {
 	// Feature groups register their endpoints in their own files.
 	s.fleetRoutes(mux)
 	s.featureRoutes(mux)
+	s.rolloutRoutes(mux)
 
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "no such endpoint: "+r.URL.Path, nil)

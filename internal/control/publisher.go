@@ -2,6 +2,7 @@ package control
 
 import (
 	"context"
+	"time"
 
 	"github.com/Praximations/cloudflare/internal/compile"
 	"github.com/Praximations/cloudflare/internal/configsync"
@@ -16,23 +17,38 @@ type ConfigStatus struct {
 	PublishedRev uint64 `json:"published_rev"` // revision of the config the Hub serves
 	Digest       string `json:"digest"`        // content digest of that config
 	// LastError is the publisher's last failure; "" once a publish succeeds.
-	LastError string                 `json:"last_error,omitempty"`
-	Edges     []configsync.EdgeState `json:"edges"`
+	LastError string `json:"last_error,omitempty"`
+	// Edges carries, per edge, the revision the Hub serves it (Target) and
+	// the one it runs (Applied).
+	Edges []configsync.EdgeState `json:"edges"`
 	// Warnings are conditions worth attention that do not stop publishing,
 	// e.g. steering kept draining nodes because no active node is left.
 	Warnings []string `json:"warnings,omitempty"`
+	// Rollout is the staged rollout's state (rollout.go): phase, stable and
+	// candidate revisions, lane, stage, held violations, halt reason.
+	Rollout *RolloutState `json:"rollout,omitempty"`
 }
 
 // runPublisher publishes at start and after every commit until ctx ends.
 // The store's Watch channel coalesces bursts, so a slow compile skips
 // intermediate revisions. A single goroutine keeps publishes monotonic.
+// Before the first publish it restores the stable rollout revision; without
+// a saved one it seeds it from the edges once the seeding round ends.
 func (s *Service) runPublisher(ctx context.Context) {
 	watch := s.store.Watch(ctx)
+	var seed <-chan time.Time
+	if t := s.rolloutStart(); t != nil {
+		defer t.Stop()
+		seed = t.C
+	}
 	s.publish(ctx)
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-seed:
+			seed = nil
+			s.rolloutSeed()
 		case _, ok := <-watch:
 			if !ok {
 				return
@@ -42,9 +58,10 @@ func (s *Service) runPublisher(ctx context.Context) {
 	}
 }
 
-// publish compiles the latest committed state and hands it to the Hub. On
-// failure the Hub keeps the last published config and the error is kept for
-// ConfigStatus.
+// publish compiles the latest committed state, signs it and hands it to the
+// Hub and the rollout controller, which decides which edges run it
+// (rollout.go). On failure the Hub keeps the last published config and the
+// error is kept for ConfigStatus.
 func (s *Service) publish(ctx context.Context) {
 	in, err := s.loadInput(ctx)
 	if err != nil {
@@ -58,13 +75,18 @@ func (s *Service) publish(ctx context.Context) {
 	}
 	cfg, err := compile.Compile(in)
 	if err == nil {
+		err = s.signer.sign(cfg) // signing.go: over the final digest
+	}
+	if err == nil {
 		err = s.checkConfigSize(cfg) // purge.go
+	}
+	if err == nil {
+		err = s.rolloutPublish(cfg) // rollout.go: the Hub retains it, the controller targets it
 	}
 	if err != nil {
 		s.setPublishErr(err)
 		return
 	}
-	s.hub.Publish(cfg)
 	s.setPublishErr(nil)
 }
 
@@ -140,6 +162,8 @@ func (s *Service) ConfigStatus(ctx context.Context) (ConfigStatus, error) {
 	st.LastError = s.publishErr
 	s.mu.Unlock()
 	st.Warnings = s.fleet.warnings()
+	ro := s.rolloutState()
+	st.Rollout = &ro
 	return st, nil
 }
 
