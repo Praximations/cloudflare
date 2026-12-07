@@ -534,10 +534,11 @@ func TestAuthorizeIndexLoadsFromStore(t *testing.T) {
 // snapshot has been read, until resume is closed; it counts Views.
 type pausingStore struct {
 	store.Store
-	views  atomic.Int32
-	armed  atomic.Bool
-	paused chan struct{}
-	resume chan struct{}
+	views   atomic.Int32
+	updates atomic.Int32 // committed Updates
+	armed   atomic.Bool
+	paused  chan struct{}
+	resume  chan struct{}
 }
 
 func newPausingStore(st store.Store) *pausingStore {
@@ -552,6 +553,14 @@ func (p *pausingStore) View(ctx context.Context, fn func(store.Tx) error) error 
 		<-p.resume
 	}
 	return err
+}
+
+func (p *pausingStore) Update(ctx context.Context, fn func(store.Tx) error) (model.Rev, error) {
+	rev, err := p.Store.Update(ctx, fn)
+	if err == nil {
+		p.updates.Add(1)
+	}
+	return rev, err
 }
 
 // A node write that commits while the lazy first load of the auth index
@@ -569,8 +578,12 @@ func TestAuthLazyLoadSerializedWithWrites(t *testing.T) {
 		t.Fatal(err)
 	}
 	ps.armed.Store(true)
-	loaded := make(chan bool, 1)
-	go func() { loaded <- svc2.Authorize(id.Token, id.NodeID) }() // lazy load; pauses after reading
+	type answer struct{ ok, afterDisable bool }
+	loaded := make(chan answer, 1)
+	go func() { // lazy load; pauses after reading
+		ok := svc2.Authorize(id.Token, id.NodeID)
+		loaded <- answer{ok, ps.updates.Load() > 0}
+	}()
 	<-ps.paused
 	disabled := make(chan error, 1)
 	go func() {
@@ -583,11 +596,18 @@ func TestAuthLazyLoadSerializedWithWrites(t *testing.T) {
 	case <-time.After(100 * time.Millisecond):
 	}
 	close(ps.resume)
-	if !<-loaded {
+	// The disable is concurrent with this first Authorize: once the load
+	// releases the write lock the queued disable may commit before
+	// Authorize reads the index, so either answer is correct; a refusal is
+	// wrong only if nothing had been disabled yet.
+	if a := <-loaded; !a.ok && !a.afterDisable {
 		t.Fatal("the node was refused before it was disabled")
 	}
 	if err := <-disabled; err != nil {
 		t.Fatal(err)
+	}
+	if !svc2.fleet.authReady() {
+		t.Fatal("the auth index was not loaded")
 	}
 	if svc2.Authorize(id.Token, id.NodeID) {
 		t.Fatal("a disabled node's token is still accepted: the lazy load lost the write")

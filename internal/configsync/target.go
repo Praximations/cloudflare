@@ -173,6 +173,12 @@ func (h *Hub) nextFor(ctx context.Context, edgeID string, have Version) (*publis
 		}
 		h.mu.Unlock()
 		if stale {
+			// Ask again, unless the caller gave up: under constant churn
+			// (Publish or Retarget faster than one hook call) the select
+			// below would never be reached.
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			continue
 		}
 		if p != nil && (exact && Of(p.cfg) != have || !exact && have.OlderThan(p.cfg)) {

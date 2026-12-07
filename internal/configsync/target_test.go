@@ -301,6 +301,33 @@ func TestHubTargetRaceWithEviction(t *testing.T) {
 	}
 }
 
+// A waiter whose target is re-evaluated under constant churn (every hook
+// call is raced by a Retarget, so every answer is stale) still honours its
+// context: once ctx has ended it returns instead of asking again for as
+// long as the churn lasts.
+func TestHubTargetChurnHonoursContext(t *testing.T) {
+	const churn = 1000 // bounds the loop of a waiter that ignores ctx
+	var (
+		h     *Hub
+		calls atomic.Int32
+	)
+	h, _ = newTestHub(HubOptions{Target: func(string, string) (uint64, bool) {
+		if calls.Add(1) <= churn {
+			h.Retarget() // the hook runs without the Hub's lock
+		}
+		return 0, true
+	}})
+	publishRevs(h, 1, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := h.SourceFor("edge-1").Next(ctx, Version{}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Next = %v, want context.Canceled", err)
+	}
+	if n := calls.Load(); n != 1 {
+		t.Fatalf("the target was evaluated %d times after the waiter's context ended, want 1", n)
+	}
+}
+
 // HTTP: per-edge targets over the poll endpoint, a held edge gets 204, and
 // Retarget wakes a held long-poll with an older target.
 func TestHTTPPerEdgeTargets(t *testing.T) {
