@@ -370,6 +370,24 @@ func TestGaugeFunc(t *testing.T) {
 	}
 }
 
+func TestCounterFunc(t *testing.T) {
+	r := NewRegistry()
+	r.CounterFunc("c_total", "C.", func() float64 { return 1 })
+	r.CounterFunc("c_total", "C.", func() float64 { return 3 }) // replaces
+	r.CounterFunc("p_total", "P.", func() float64 { panic("boom") })
+	r.GaugeFunc("c_total", "C.", func() float64 { return 9 }) // conflicting kind: rejected
+	got := exposition(t, r)
+	if !strings.Contains(got, "# TYPE c_total counter\nc_total 3\n") {
+		t.Errorf("CounterFunc not exported as a counter with the replaced fn:\n%s", got)
+	}
+	if !strings.Contains(got, "# TYPE p_total counter\n") || strings.Contains(got, "\np_total ") {
+		t.Errorf("panicking CounterFunc should keep its header and omit its sample:\n%s", got)
+	}
+	if r.Err() == nil {
+		t.Error("re-registering a CounterFunc as a GaugeFunc should be recorded as an error")
+	}
+}
+
 func TestNilMetricsAreNoops(t *testing.T) {
 	var c *Counter
 	var g *Gauge

@@ -163,7 +163,11 @@ type Stats struct {
 	Simulated      uint64 // simulated rules that would have acted
 	BudgetExceeded uint64 // evaluations stopped by the step budget
 	PhaseFailures  uint64 // phases that could not be evaluated (any cause)
-	Panics         uint64 // panics recovered at a phase boundary
+	// FailClosed counts the phase failures that were answered 503
+	// policy_unavailable (fail closed); they are part of PhaseFailures. The
+	// others were skipped (fail open) or made the request bypass the cache.
+	FailClosed uint64
+	Panics     uint64 // panics recovered at a phase boundary
 	// RateLimitUntracked counts rate-limit hits whose key could not be
 	// tracked; those requests were not limited (fail open). With the
 	// registry's eviction policy this only happens under extreme lock
@@ -176,6 +180,7 @@ type Stats struct {
 type counters struct {
 	evaluations, matches, blocks, challenges, rateLimited, simulated atomic.Uint64
 	budgetExceeded, phaseFailures, panics, untracked, solved         atomic.Uint64
+	failClosed                                                       atomic.Uint64
 }
 
 // Stats returns the counters.
@@ -190,6 +195,7 @@ func (rt *Runtime) Stats() Stats {
 		Simulated:          c.simulated.Load(),
 		BudgetExceeded:     c.budgetExceeded.Load(),
 		PhaseFailures:      c.phaseFailures.Load(),
+		FailClosed:         c.failClosed.Load(),
 		Panics:             c.panics.Load(),
 		RateLimitUntracked: c.untracked.Load(),
 		ChallengesSolved:   c.solved.Load(),

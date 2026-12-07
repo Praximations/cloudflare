@@ -169,7 +169,19 @@ func (r *Registry) Histogram(name, help string, buckets []float64, labels ...str
 // Registering the same name again replaces fn. fn must be fast and safe for
 // concurrent use; a panicking fn is recovered and its sample omitted.
 func (r *Registry) GaugeFunc(name, help string, fn func() float64) {
-	d := newDesc(name, help, "gauge", nil, nil)
+	r.funcMetric(name, help, "gauge", fn)
+}
+
+// CounterFunc registers a counter whose value is fn() at exposition time,
+// for counters kept elsewhere (a module's own statistics). fn must be
+// monotonic, fast and safe for concurrent use. Registering the same name
+// again replaces fn; a panicking fn is recovered and its sample omitted.
+func (r *Registry) CounterFunc(name, help string, fn func() float64) {
+	r.funcMetric(name, help, "counter", fn)
+}
+
+func (r *Registry) funcMetric(name, help, kind string, fn func() float64) {
+	d := newDesc(name, help, kind, nil, nil)
 	gf := &gaugeFunc{d: d}
 	gf.fn.Store(&fn)
 	got := r.register(d, gf)
@@ -385,6 +397,7 @@ func (hv *HistogramVec) Folded() uint64 { return hv.v.folded.Load() }
 func (hv *HistogramVec) desc() *desc           { return hv.v.d }
 func (hv *HistogramVec) write(b *bytes.Buffer) { hv.v.write(b) }
 
+// gaugeFunc is a GaugeFunc or CounterFunc (desc.kind tells which).
 type gaugeFunc struct {
 	d  *desc
 	fn atomic.Pointer[func() float64]

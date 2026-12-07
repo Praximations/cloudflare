@@ -363,6 +363,24 @@ func TestCollectorRecordContent(t *testing.T) {
 	}
 }
 
+// Observe (no request at hand, as in the proxy's completion hook) takes the
+// method and path from the Info set by ingress.
+func TestObserveUsesInfoMethodAndPath(t *testing.T) {
+	c, s := newTestCollector(t, Options{SampleRate: 1})
+	info := req("z", "a.test", "a.test")
+	info.Method, info.Path = "PUT", "/items/1"
+	c.Observe(info, 200, 0, 0)
+	sum := c.Summary()
+	c.Close()
+	recs := s.records()
+	if len(recs) != 1 || recs[0].Method != "PUT" || recs[0].Path != "/items/1" {
+		t.Fatalf("records = %+v, want method PUT and path /items/1", recs)
+	}
+	if len(sum.TopPaths) != 1 || sum.TopPaths[0].Key != "a.test/items/1" {
+		t.Errorf("top paths = %+v, want a.test/items/1", sum.TopPaths)
+	}
+}
+
 func TestCollectorQueueOverflowNeverBlocks(t *testing.T) {
 	entered := make(chan struct{}, 1)
 	release := make(chan struct{})

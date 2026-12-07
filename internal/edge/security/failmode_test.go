@@ -138,6 +138,13 @@ func TestFailModes(t *testing.T) {
 			if st.PhaseFailures != 1 {
 				t.Errorf("PhaseFailures = %d, want 1", st.PhaseFailures)
 			}
+			wantClosed := uint64(0)
+			if tc.status == 503 {
+				wantClosed = 1
+			}
+			if st.FailClosed != wantClosed {
+				t.Errorf("FailClosed = %d, want %d", st.FailClosed, wantClosed)
+			}
 			if st.Panics != tc.panics || st.BudgetExceeded != tc.budget {
 				t.Errorf("stats = %+v", st)
 			}

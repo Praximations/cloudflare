@@ -411,6 +411,7 @@ func (v *View) phaseFailed(st *reqState, pv *phaseView, w http.ResponseWriter, r
 	if mode != "closed" {
 		return false
 	}
+	v.rt.stats.failClosed.Add(1)
 	st.record(pv.name, f.rule, ActionFailClosed, false)
 	v.writeEdgeError(st, w, r, http.StatusServiceUnavailable, reqctx.ErrPolicyUnavailable, f.rule)
 	return true

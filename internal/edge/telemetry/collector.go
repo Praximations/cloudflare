@@ -245,14 +245,16 @@ func (c *Collector) Dropped() uint64 {
 
 // Observe records one finished HTTP request. The ingress stage calls it
 // once per request with the final status, response body bytes and duration.
-// Records built here carry no method or path (reqctx.Info has neither); use
-// ObserveRequest when the request is at hand.
+// The method and path of records and of the top-paths summary come from
+// info.Method and info.Path (set by ingress); use ObserveRequest when the
+// request is at hand.
 func (c *Collector) Observe(info *reqctx.Info, status int, bytes int64, dur time.Duration) {
 	c.ObserveRequest(nil, info, status, bytes, dur)
 }
 
 // ObserveRequest is Observe with the request, which supplies the method and
-// path for records and the top-paths summary. r may be nil.
+// path for records and the top-paths summary. r may be nil: info.Method and
+// info.Path are used instead.
 func (c *Collector) ObserveRequest(r *http.Request, info *reqctx.Info, status int, bytes int64, dur time.Duration) {
 	if c == nil {
 		return
@@ -277,9 +279,9 @@ func (c *Collector) ObserveRequest(r *http.Request, info *reqctx.Info, status in
 		c.edgeErrors.With(info.EdgeError).Inc()
 	}
 
-	var method, path string
+	method, path := info.Method, info.Path
 	if r != nil {
-		method = r.Method
+		method, path = r.Method, ""
 		if r.URL != nil {
 			path = r.URL.Path
 		}
