@@ -33,7 +33,10 @@ type pollRequest struct {
 // poll records the piggybacked status, then holds the request open for up
 // to min(wait_ms, MaxWait) until a config newer than the edge's is
 // available: 200 with the gzip-encoded config, or 204 if none arrives in
-// time. Both endpoints authenticate the same way (HubOptions.EdgeToken or
+// time. With HubOptions.Target the config is the edge's target instead,
+// served as soon as it differs from the edge's (newer or older; see
+// target.go), and a held edge gets 204. Both endpoints authenticate the
+// same way (HubOptions.EdgeToken or
 // HubOptions.Authorize) and answer 401 on failure. With Authorize, the edge
 // is authorized again before a held request is answered, so an edge
 // revoked during the wait (whose revocation's publish wakes the request)
@@ -70,7 +73,7 @@ func (h *Hub) servePoll(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithTimeout(r.Context(), h.pollWait(req.WaitMS))
 	defer cancel()
-	p, err := h.next(ctx, req.Have)
+	p, err := h.nextFor(ctx, req.EdgeID, req.Have)
 	if err != nil {
 		if r.Context().Err() != nil {
 			return // the edge went away; nobody is listening

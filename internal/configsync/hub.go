@@ -61,6 +61,20 @@ type HubOptions struct {
 	// cohort (e.g. canary); otherwise the reported one stays. It is called
 	// concurrently, without the Hub's lock held, and must not block for long.
 	Cohort func(edgeID string) (cohort string, ok bool)
+	// Target, if set, makes distribution per edge (staged rollout, see
+	// target.go): it gives the revision of the current epoch that edge
+	// edgeID should run. cohort is the cohort the edge last reported, or
+	// the registry's (Cohort) where it knows the edge.
+	//   - ok false: the edge gets the latest published config (as without
+	//     Target).
+	//   - ok true, rev 0: hold. The edge is served nothing new and keeps
+	//     what it runs; its long-poll keeps waiting. Never the latest.
+	//   - ok true, rev retained (Retained): exactly that config, even when
+	//     it is older than the edge's (a revert).
+	//   - ok true, rev not retained: the latest published config.
+	// It is called concurrently, without the Hub's lock held, and must not
+	// block for long. Call Retarget whenever its answers may have changed.
+	Target func(edgeID, cohort string) (rev uint64, ok bool)
 	// MaxWait caps how long one long-poll request is held open. Default 60s.
 	MaxWait time.Duration
 	// Logger defaults to slog.Default().
@@ -71,22 +85,27 @@ type HubOptions struct {
 
 // Hub is the control-plane end of config distribution. It holds the current
 // config, serves it to edges in-process (Hub implements Source) and over HTTP
-// (Handler), and tracks the status each edge reports.
+// (Handler), and tracks the status each edge reports. With HubOptions.Target
+// it serves each edge its own target revision (target.go).
 type Hub struct {
 	liveWindow time.Duration
 	maxWait    time.Duration
 	tokenSum   *[sha256.Size]byte // nil when authentication is disabled
 	authorize  func(token, edgeID string) bool
 	cohort     func(edgeID string) (string, bool)
+	target     func(edgeID, cohort string) (uint64, bool)
 	log        *slog.Logger
 	now        func() time.Time // replaceable in tests
 	recheck    time.Duration    // replaceable in tests
 
-	mu        sync.Mutex
-	cur       *published
-	published chan struct{} // closed and replaced by every Publish
-	changed   chan struct{} // closed and replaced by every Publish and Report
-	edges     map[string]*edgeRecord
+	mu       sync.Mutex
+	cur      *published
+	retained map[uint64]*published // configs of cur's epoch by revision, cur included; at most MaxRetained
+	pins     []uint64              // revisions eviction keeps (Pin)
+	gen      uint64                // advanced by every Publish and Retarget
+	wake     chan struct{}         // closed and replaced by every Publish and Retarget
+	changed  chan struct{}         // closed and replaced by every Publish and Report
+	edges    map[string]*edgeRecord
 
 	feed     *publishedFeed // nil before the first PublishFeed
 	feedWake chan struct{}  // closed and replaced by every PublishFeed
@@ -108,6 +127,10 @@ type EdgeState struct {
 	Status
 	LastSeen time.Time `json:"last_seen"`
 	Live     bool      `json:"live"`
+	// Target is the revision the Hub serves this edge now: its target
+	// (HubOptions.Target) or the latest config. 0 while the edge is held or
+	// nothing is published.
+	Target uint64 `json:"target"`
 }
 
 // RejectedError reports that a live edge failed to load a config that
@@ -141,10 +164,12 @@ func NewHub(o HubOptions) *Hub {
 		maxWait:    o.MaxWait,
 		authorize:  o.Authorize,
 		cohort:     o.Cohort,
+		target:     o.Target,
 		log:        o.Logger.With("component", "configsync.hub"),
 		now:        o.Now,
 		recheck:    maxRecheck,
-		published:  make(chan struct{}),
+		retained:   make(map[uint64]*published),
+		wake:       make(chan struct{}),
 		changed:    make(chan struct{}),
 		edges:      make(map[string]*edgeRecord),
 		feedWake:   make(chan struct{}),
@@ -163,7 +188,9 @@ func (h *Hub) LiveWindow() time.Duration { return h.liveWindow }
 // Publish makes c the current config and wakes every waiter. c must not be
 // modified afterwards. A config that is not newer than the current one (same
 // epoch, revision not higher) is ignored, as is one that cannot be encoded;
-// in both cases the current config stays in place.
+// in both cases the current config stays in place. Published configs are
+// retained by revision for per-edge targets (see Retained and Pin); a new
+// epoch drops the retained configs of the old one.
 func (h *Hub) Publish(c *edgeconfig.Config) {
 	if c == nil {
 		h.log.Error("publish: nil config ignored")
@@ -186,12 +213,14 @@ func (h *Hub) Publish(c *edgeconfig.Config) {
 		}
 		if prev.Epoch != c.Epoch {
 			h.log.Warn("publish: epoch changed (store reset)", "old_epoch", prev.Epoch, "epoch", c.Epoch)
+			clear(h.retained)
 		}
 	}
 	h.cur = &published{cfg: c, gz: gz}
+	h.retained[c.Rev] = h.cur
+	h.evictLocked()
 	h.log.Info("config published", "epoch", c.Epoch, "rev", c.Rev, "digest", c.Digest, "bytes", len(gz))
-	close(h.published)
-	h.published = make(chan struct{})
+	h.wakeLocked()
 	h.notifyLocked()
 }
 
@@ -206,7 +235,9 @@ func (h *Hub) Current() *edgeconfig.Config {
 }
 
 // Next implements Source: it returns the current config as soon as it is
-// newer than have, or ctx's error once ctx ends.
+// newer than have, or ctx's error once ctx ends. It ignores HubOptions.Target
+// (it serves the latest config; for tests and dev). An in-process edge that
+// takes part in staged rollouts uses SourceFor instead.
 func (h *Hub) Next(ctx context.Context, have Version) (*edgeconfig.Config, error) {
 	p, err := h.next(ctx, have)
 	if err != nil {
@@ -218,7 +249,7 @@ func (h *Hub) Next(ctx context.Context, have Version) (*edgeconfig.Config, error
 func (h *Hub) next(ctx context.Context, have Version) (*published, error) {
 	for {
 		h.mu.Lock()
-		cur, wake := h.cur, h.published
+		cur, wake := h.cur, h.wake
 		h.mu.Unlock()
 		if cur != nil && have.OlderThan(cur.cfg) {
 			return cur, nil
@@ -359,6 +390,7 @@ func (h *Hub) appliedLocked(rev uint64, now time.Time) (bool, error) {
 
 // Edges returns the state of every known edge, sorted by EdgeID. With
 // HubOptions.Cohort, Cohort is the registry's where it knows the edge.
+// Target is the revision the Hub serves each edge now.
 func (h *Hub) Edges() []EdgeState {
 	h.mu.Lock()
 	now := h.now()
@@ -378,6 +410,7 @@ func (h *Hub) Edges() []EdgeState {
 			}
 		}
 	}
+	h.fillTargets(out)
 	slices.SortFunc(out, func(a, b EdgeState) int { return strings.Compare(a.EdgeID, b.EdgeID) })
 	return out
 }
