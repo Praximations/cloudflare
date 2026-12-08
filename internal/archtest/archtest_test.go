@@ -65,9 +65,11 @@ var rules = []rule{
 	{pkg: "internal/edge", allow: []string{"internal/edge", "internal/edgeconfig", "internal/configsync", "internal/policy"}},
 
 	// Composition roots.
+	{pkg: "internal/assemble", any: true}, // shared wiring of cmd/platform and testenv
 	{pkg: "internal/testenv", any: true},
 	{pkg: "internal/archtest", any: true},
 	{pkg: "internal/conformance", any: true}, // cross-component tests (test-only)
+	{pkg: "internal/e2e", any: true},         // end-to-end tests (test-only)
 	{pkg: "cmd", any: true},
 }
 

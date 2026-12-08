@@ -4,3 +4,5 @@
 *.out
 coverage.*
 .DS_Store
+/.platform-dev/
+/.platform-edge/
