@@ -11,7 +11,7 @@ LDFLAGS := -s -w -X main.version=$(VERSION) -X main.commit=$(COMMIT) -X $(PKG)/i
 # Parallel test binaries of the race run (the race detector is memory hungry).
 RACE_P  ?= 2
 
-.PHONY: all build test race vet fmt archtest e2e cover dev clean
+.PHONY: all build test race vet fmt archtest e2e replay cover dev clean
 
 all: fmt vet archtest test build
 
@@ -42,6 +42,12 @@ archtest:
 ## e2e: the end-to-end tests (in-process platform on loopback ports)
 e2e:
 	$(GO) test -race -count=1 ./internal/e2e/...
+
+## replay: the incident replays (internal/replay); report in $(BIN)/replay-report.md
+replay:
+	@mkdir -p $(BIN)
+	REPLAY_REPORT=$(abspath $(BIN))/replay-report.md $(GO) test -race -count=1 -v -run TestReplay ./internal/replay/...
+	@echo "report: $(BIN)/replay-report.md"
 
 ## cover: coverage profile in $(BIN)/cover.out and the total
 cover:

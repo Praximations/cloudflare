@@ -70,6 +70,7 @@ var rules = []rule{
 	{pkg: "internal/archtest", any: true},
 	{pkg: "internal/conformance", any: true}, // cross-component tests (test-only)
 	{pkg: "internal/e2e", any: true},         // end-to-end tests (test-only)
+	{pkg: "internal/replay", any: true},      // incident-replay harness (O0; test harness)
 	{pkg: "cmd", any: true},
 }
 
