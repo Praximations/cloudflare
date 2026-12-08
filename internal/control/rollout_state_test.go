@@ -9,8 +9,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Praximations/cloudflare/internal/edgeconfig"
+	"github.com/Praximations/cloudflare/internal/rollout"
 )
 
 // The state file is read back only if it is exactly what was written for
@@ -75,5 +77,40 @@ func TestRolloutStateFileChecks(t *testing.T) {
 		if _, _, err := readRolloutFile(p); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
+	}
+}
+
+// The change budget's history is an optional field of format 1: it round
+// trips, and a file written before it existed reads with no budget.
+func TestRolloutStateFileBudget(t *testing.T) {
+	cfg := edgeconfig.Empty()
+	cfg.Epoch, cfg.Rev = "e1", 7
+	cfg.Digest = edgeconfig.ComputeDigest(cfg)
+	enc, err := encodeStable(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Date(2026, 2, 20, 17, 56, 0, 0, time.UTC)
+	budget := &rollout.BudgetState{Epoch: "e1", Entries: []rollout.BudgetEntry{
+		{Rev: 5, Since: at, Items: map[string]int{"zones": 20}},
+		{Rev: 7, Since: at.Add(time.Minute), Items: map[string]int{"zones": 17}},
+	}}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "with.json")
+	if err := writeRolloutFile(path, &rolloutFile{Format: rolloutFileFormat, Epoch: "e1", Stable: 7, Config: enc, Budget: budget}); err != nil {
+		t.Fatal(err)
+	}
+	f, _, err := readRolloutFile(path)
+	if err != nil || f.Budget == nil || len(f.Budget.Entries) != 2 || f.Budget.Entries[1].Items["zones"] != 17 ||
+		!f.Budget.Entries[0].Since.Equal(at) {
+		t.Fatalf("read back %+v: %v", f, err)
+	}
+	old := filepath.Join(dir, "old.json")
+	raw := `{"format":1,"epoch":"e1","stable":7,"config":` + string(enc) + `}`
+	if err := os.WriteFile(old, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if f, _, err := readRolloutFile(old); err != nil || f.Budget != nil {
+		t.Fatalf("file without a budget: %+v, %v", f, err)
 	}
 }

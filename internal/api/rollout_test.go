@@ -175,7 +175,8 @@ func TestRolloutEndpoints(t *testing.T) {
 		t.Fatalf("first state %+v", first)
 	}
 	raw := string(e.do(t, "GET", "/api/v1/config/rollout", nil).want(t, http.StatusOK).body)
-	for _, field := range []string{`"edges":[{"edge_id":"edge-0"`, `"phase":"complete"`, `"default_lane":"normal"`, `"signing_keys":[]`} {
+	for _, field := range []string{`"edges":[{"edge_id":"edge-0"`, `"phase":"complete"`, `"default_lane":"normal"`, `"signing_keys":[]`,
+		`"budget":{"window":"1h0m0s","revisions":[`} {
 		if !strings.Contains(raw, field) {
 			t.Errorf("GET /config/rollout lacks %s: %s", field, raw)
 		}

@@ -221,10 +221,15 @@ func withList(n, size int) *edgeconfig.Config {
 
 type hit struct{ section, rule string }
 
+// hits names each violation by section, and "section/artifact" for a
+// generated artifact's own.
 func hits(vs []Violation) []hit {
 	out := make([]hit, len(vs))
 	for i, v := range vs {
 		out[i] = hit{v.Section, v.Rule}
+		if v.Artifact != "" {
+			out[i].section += "/" + v.Artifact
+		}
 	}
 	return out
 }
@@ -264,17 +269,20 @@ func TestCheck(t *testing.T) {
 		{name: "MinItems negative means 0", prev: withZones(5), next: withZones(3), limits: &Limits{MinItems: -1},
 			want: []hit{{"zones", RuleShrink}}, msgs: []string{"zones: 5 -> 3 (-40%)"}},
 		{name: "custom shrink percent", prev: withZones(100), next: withZones(60), limits: &Limits{MaxShrinkPercent: 50}},
-		{name: "growth below MinGrowBytes", prev: withList(100, 1000), next: withList(900, 1000)},
-		{name: "growth within factor", prev: withList(800, 1000), next: withList(2000, 1000)},
+		{name: "growth below MinGrowBytes", prev: withList(100, 1000), next: withList(900, 1000),
+			limits: &Limits{MinArtifactItems: -1, MinArtifactBytes: 1 << 30}},
+		{name: "growth below both artifact floors", prev: withList(10, 100), next: withList(40, 100)},
+		{name: "growth within factor", prev: withList(800, 1000), next: withList(1500, 1000)},
 		{name: "growth past factor", prev: withList(500, 1000), next: withList(2000, 1000),
-			want: []hit{{"lists", RuleGrow}, {"list_items", RuleGrow}, {"total", RuleGrow}}},
+			want: []hit{{"lists", RuleGrow}, {"list_items", RuleGrow}, {"total", RuleGrow}, {"list_items/big", RuleGrow}}},
 		{name: "new large section", prev: withList(0, 0), next: withList(2000, 1000),
 			want: []hit{{"lists", RuleGrow}, {"list_items", RuleGrow}, {"total", RuleGrow}}},
 		{name: "grow rule disabled", prev: withList(500, 1000), next: withList(2000, 1000), limits: &Limits{MaxGrowFactor: -1}},
 		{name: "lower MinGrowBytes", prev: withList(10, 1000), next: withList(90, 1000), limits: &Limits{MinGrowBytes: 1},
-			want: []hit{{"lists", RuleGrow}, {"list_items", RuleGrow}, {"total", RuleGrow}}},
+			want: []hit{{"lists", RuleGrow}, {"list_items", RuleGrow}, {"total", RuleGrow}, {"list_items/big", RuleGrow}}},
 		{name: "shrink of a large list", prev: withList(2000, 1000), next: withList(100, 1000),
-			want: []hit{{"list_items", RuleShrink}}, msgs: []string{"list_items: 2000 -> 100 (-95%)"}},
+			want: []hit{{"list_items", RuleShrink}, {"list_items/big", RuleShrink}},
+			msgs: []string{"list_items: 2000 -> 100 (-95%)", "list big: 2000 -> 100 (-95%)"}},
 		{name: "next nil empties everything not exempt", prev: sampleConfig(), next: nil,
 			want: []hit{
 				{"zones", RuleEmptied}, {"records", RuleEmptied}, {"proxied", RuleEmptied}, {"hosts", RuleEmptied},
@@ -335,8 +343,13 @@ func TestLimitsDefaults(t *testing.T) {
 	if got := (Limits{}).withDefaults(); !limitsEqual(got, d) {
 		t.Errorf("Limits{}.withDefaults() = %+v, want %+v", got, d)
 	}
-	got := Limits{MaxShrinkPercent: -5, MinItems: -1, MaxGrowFactor: 0.5, MinGrowBytes: -1, Exempt: []string{}}.withDefaults()
-	want := Limits{MaxShrinkPercent: -5, MinItems: 0, MaxGrowFactor: 1, MinGrowBytes: 0, Exempt: []string{}}
+	if got := (Limits{}).Effective(); !limitsEqual(got, d) {
+		t.Errorf("Limits{}.Effective() = %+v, want %+v", got, d)
+	}
+	got := Limits{MaxShrinkPercent: -5, MinItems: -1, MaxGrowFactor: 0.5, MinGrowBytes: -1, MinArtifactItems: -1,
+		MinArtifactBytes: -1, BudgetWindow: -1, Exempt: []string{}}.withDefaults()
+	want := Limits{MaxShrinkPercent: -5, MinItems: 0, MaxGrowFactor: 1, MinGrowBytes: 0, MinArtifactItems: -1,
+		MinArtifactBytes: 0, BudgetWindow: -1, Exempt: []string{}}
 	if !limitsEqual(got, want) || got.Exempt == nil {
 		t.Errorf("withDefaults = %+v, want %+v", got, want)
 	}
@@ -350,7 +363,8 @@ func TestLimitsDefaults(t *testing.T) {
 
 func limitsEqual(a, b Limits) bool {
 	return a.MaxShrinkPercent == b.MaxShrinkPercent && a.MinItems == b.MinItems &&
-		a.MaxGrowFactor == b.MaxGrowFactor && a.MinGrowBytes == b.MinGrowBytes && slices.Equal(a.Exempt, b.Exempt)
+		a.MaxGrowFactor == b.MaxGrowFactor && a.MinGrowBytes == b.MinGrowBytes && a.MinArtifactItems == b.MinArtifactItems &&
+		a.MinArtifactBytes == b.MinArtifactBytes && a.BudgetWindow == b.BudgetWindow && slices.Equal(a.Exempt, b.Exempt)
 }
 
 func TestFormatBytes(t *testing.T) {
@@ -375,5 +389,73 @@ func TestSectionsIsACopy(t *testing.T) {
 	}
 	if Sections()[len(s)-1] != "total" {
 		t.Error("total must be the last section")
+	}
+}
+
+// Review finding guard-budget-churn-synth-records: records counts the apex
+// SOA and NS lines the compiler synthesises for every zone, and the ACME
+// dns-01 challenges, as Synthesized; the shrink rule does not count them.
+func TestStatsSynthesizedRecords(t *testing.T) {
+	if got := Stats(sampleConfig())["records"]; got.Items != 4 || got.Synthesized != 3 {
+		t.Fatalf("records %+v, want 4 items of which 3 synthesised (two apex NS, one SOA)", got)
+	}
+	for line, want := range map[string]bool{
+		"example.com. 3600 IN SOA ns1.test. hm.test. 1 7200 3600 1209600 300": true,
+		"EXAMPLE.com. 86400 IN NS ns1.platform.test.":                         true,
+		"_acme-challenge.www.example.com. 60 IN TXT \"tok\"":                  true,
+		"_acme-challenge.example.com. 60 IN TXT \"tok\"":                      true,
+		"sub.example.com. 300 IN NS ns.elsewhere.test.":                       false, // a delegation
+		"www.example.com. 300 IN TXT \"hello\"":                               false,
+		"example.com. 300 IN A 192.0.2.1":                                     false,
+		"_acme-challenge.www.example.com. 300 IN CNAME x.example.net.":        false,
+		"garbage": false,
+	} {
+		if got := synthesizedRecord("example.com", line); got != want {
+			t.Errorf("synthesizedRecord(%q) = %t, want %t", line, got, want)
+		}
+	}
+}
+
+// Deleting empty zones, or finishing dns-01 challenges, is not a records
+// shrink; deleting records is.
+func TestShrinkIgnoresSynthesizedRecords(t *testing.T) {
+	zone := func(name string, user, challenges int) edgeconfig.Zone {
+		z := edgeconfig.Zone{ID: name, Name: name, Records: []string{
+			name + ". 3600 IN SOA ns1.platform.test. hostmaster.platform.test. 1 7200 3600 1209600 300",
+			name + ". 86400 IN NS ns1.platform.test.",
+			name + ". 86400 IN NS ns2.platform.test.",
+		}}
+		for i := range user {
+			z.Records = append(z.Records, fmt.Sprintf("h%d.%s. 300 IN A 192.0.2.%d", i, name, i+1))
+		}
+		for i := range challenges {
+			z.Records = append(z.Records, fmt.Sprintf("_acme-challenge.h%d.%s. 60 IN TXT \"tok%d\"", i, name, i))
+		}
+		return z
+	}
+	cfg := func(zs ...edgeconfig.Zone) *edgeconfig.Config {
+		c := edgeconfig.Empty()
+		c.Epoch, c.Rev, c.Zones = "ep", 1, zs
+		return c
+	}
+	site := zone("site.test", 20, 0)
+	for _, tc := range []struct {
+		name       string
+		prev, next *edgeconfig.Config
+		want       []hit
+		msg        string
+	}{
+		{"three empty zones deleted (32 -> 23 lines)", cfg(site, zone("a.test", 0, 0), zone("b.test", 0, 0), zone("c.test", 0, 0)), cfg(site), nil, ""},
+		{"eight challenges finished (31 -> 23 lines)", cfg(zone("site.test", 20, 8)), cfg(site), nil, ""},
+		{"ten records deleted", cfg(site), cfg(zone("site.test", 10, 0)), []hit{{"records", RuleShrink}}, "records: 20 -> 10 (-50%)"},
+	} {
+		vs := Check(tc.prev, tc.next, Limits{})
+		if got := hits(vs); !slices.Equal(got, tc.want) {
+			t.Errorf("%s: %v, want %v", tc.name, vs, tc.want)
+			continue
+		}
+		if tc.msg != "" && vs[0].Message != tc.msg {
+			t.Errorf("%s: message %q, want %q", tc.name, vs[0].Message, tc.msg)
+		}
 	}
 }

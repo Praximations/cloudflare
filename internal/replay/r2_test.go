@@ -29,7 +29,7 @@ var scR2b = Scenario{
 	Name:       "generated artifact doubles (default guard limits)",
 	FaultClass: "a generated data file doubles in size",
 	Incident:   "2025-11-18 (the feature file doubled)",
-	Protection: "diff-magnitude guard (defaults: grow factor above 3.0, sections above 1 MiB)",
+	Protection: "diff-magnitude guard at its defaults (grow rule: x2.0 or more, for a section above 1 MiB and for a generated artifact above 64 KiB or 50 rows)",
 	Hypotheses: "H2 (100% of size doublings held before any edge receives them)",
 }
 
@@ -38,7 +38,7 @@ var scR2c = Scenario{
 	Name:       "one generated list doubles among others",
 	FaultClass: "one generated artifact doubles next to larger artifacts of the same kind",
 	Incident:   "2025-11-18 (one feature file among the generated artifacts doubled)",
-	Protection: "diff-magnitude guard (per section: every list counts in one 'lists' and one 'list_items' section)",
+	Protection: "diff-magnitude guard per generated artifact (each list is measured on its own, not only in the 'lists' and 'list_items' sections)",
 	Hypotheses: "H2 (100% of size doublings held before any edge receives them)",
 }
 
@@ -163,9 +163,9 @@ func testR2(t *testing.T, res *Result) {
 // sections are the list itself: a small list (60 -> 120 rows, a few KB,
 // like a feature file) and a large one (1,000 -> 2,000 rows of 600 B, 0.6
 // -> 1.2 MB). H2 asks for every doubling to be held before any edge
-// receives it. The guard's verdict on the same change under strict limits
-// (x1.5, no byte floor) is recorded to attribute the outcome: held there
-// means the default factor and floor let it through.
+// receives it, here by the grow rule. The guard's verdict on the same
+// change under strict limits (x1.5, no byte floor) is recorded for
+// comparison with the defaults.
 func testR2b(t *testing.T, res *Result) {
 	const bake = 150 * time.Millisecond
 	cases := []struct {
@@ -180,15 +180,13 @@ func testR2b(t *testing.T, res *Result) {
 		env, gens, ids, _ := r2Env(t, bake, map[string][]string{c.list: c.before})
 		r2Double(t, res, env, gens, c.name, ids[c.list], c.list, c.after)
 	}
-	res.GapCause("internal/rollout/guard.go:196 DefaultLimits (MaxGrowFactor 3.0, MinGrowBytes 1 MiB) and :283 checkSection: a section is held for growth only if its new size is above MinGrowBytes and more than MaxGrowFactor times its old size (a strict '>'). A doubling (x1.99-x2.00) is under the factor whatever its size, and a small artifact is under the byte floor whatever its factor; a factor of 2.0 with the same strict comparison would not hold an exact doubling either. The strict-limit verdicts above (held) attribute the outcome to the limits, not to the measurement.")
 }
 
 // testR2c: two generated lists in one zone, a small one (60 rows of 64 B)
-// and a large one (1,000 rows of 600 B); the small one doubles. The guard
-// measures every list of the platform as one "lists" and one "list_items"
-// section, so the doubling of one list is a growth of under 1% of those
-// sections, below any factor. The verdict under strict limits (x1.5, no
-// byte floor) shows that no limit setting holds it.
+// and a large one (1,000 rows of 600 B); the small one doubles. In the
+// "lists" and "list_items" sections, which sum every list, that is a
+// growth of under 1%, below any factor; the guard must hold it on the
+// list's own measure (a per-artifact grow violation).
 func testR2c(t *testing.T, res *Result) {
 	const bake = 150 * time.Millisecond
 	env, gens, ids, _ := r2Env(t, bake, map[string][]string{
@@ -196,7 +194,6 @@ func testR2c(t *testing.T, res *Result) {
 		"bot_large": botItems(1000, 600),
 	})
 	r2Double(t, res, env, gens, "small list 60 -> 120 rows next to a 1,000-row list", ids["bot_small"], "bot_small", botItems(120, 64))
-	res.GapCause("internal/rollout/guard.go:74-121 Stats adds every list into one \"lists\" section and every list item into one \"list_items\" section, and checkSection (:269-283) compares only those totals, so one artifact that doubles among others is invisible to the grow rule at any MaxGrowFactor and MinGrowBytes (the strict-limit verdict above: not held). Holding it needs growth measured per artifact (per list), not only per section.")
 }
 
 // r2Double replaces list id (name) by items on env's normal lane, records
@@ -220,6 +217,16 @@ func r2Double(t *testing.T, res *Result, env *testenv.Env, gens *Generations, la
 	res.Metric(label+": guard sections", "%s", sectionGrowth(prev, next, "lists", "list_items", "total"))
 	res.Metric(label+": guard with strict limits (x1.5, no byte floor) on the same change", "%s", strictVerdict(prev, next))
 	res.Check("doubling held: "+label, "held before any edge receives it", isHeld, "phase %s (%s); %d of 5 edges applied it", st.Phase, held(st), len(reached))
+	res.Check("held by the grow rule on the list itself: "+label, "a grow violation of list "+name, heldFor(st, rollout.RuleGrow, name),
+		"%s", held(st))
+}
+
+// heldFor reports whether st holds its candidate for rule (on artifact,
+// when not "").
+func heldFor(st control.RolloutStatus, rule, artifact string) bool {
+	return st.Phase == rollout.PhaseHeld && slices.ContainsFunc(st.Held, func(v rollout.Violation) bool {
+		return v.Rule == rule && (artifact == "" || v.Artifact == artifact)
+	})
 }
 
 // strictLimits hold any section growing more than x1.5, whatever its size.

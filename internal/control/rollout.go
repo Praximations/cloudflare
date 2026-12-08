@@ -26,7 +26,9 @@ import (
 //  1. The publisher compiles revision N, signs it (signing.go), checks its
 //     size, hands it to the Hub (which retains it) and proposes it. The
 //     guard compares it with the config of the STABLE revision (the last
-//     one that completed a rollout); violations hold it for approval.
+//     one that completed a rollout), and the change budget (budget.go) with
+//     the stable revisions of the last hour; violations hold it for
+//     approval, in every lane.
 //  2. The lane: Options.RolloutLane; a change of cache purges only (and the
 //     SOA serials they bump) takes the emergency lane (shorter bakes, the
 //     same stages); content identical to the stable revision's (a write
@@ -93,7 +95,9 @@ import (
 //     does. A first deployment without a state file needs that approval.
 //
 // Approvals are not saved: a candidate approved before a restart is held
-// again. A halt is saved and stays sticky.
+// again. A halt is saved and stays sticky, and so is the change budget's
+// history, with its hold (a candidate the budget held stays held across a
+// restart, however late).
 
 // ErrRolloutConflict means the rollout is not in the state a request needs,
 // e.g. approving a revision that is not the held candidate (HTTP 409).
@@ -151,6 +155,12 @@ type rolloutManager struct {
 	halt      *rolloutHalt       // sticky halt: the last halted candidate, until a later revision completes
 	keysSince configsync.Version // first revision this process compiled and signed with every current key
 
+	// Change budget (budget.go): the stable revisions of the window,
+	// persisted with the state file. budgetWindow <= 0 disables it.
+	budget       *rollout.Budget
+	budgetWindow time.Duration
+	budgetGen    uint64 // bumped whenever the budget's history changes, so the state file follows
+
 	last        rollout.State     // state at the last sync, for transition logs
 	lastTargets map[string]uint64 // live edges' targets at the last tick
 	lastSilent  []string          // edges observed as silent members at the last tick, for logs
@@ -168,6 +178,7 @@ type rolloutPersisted struct {
 	stable     uint64
 	halted     uint64
 	haltDigest string
+	budget     uint64 // rolloutManager.budgetGen
 }
 
 func newRolloutManager(o Options, clock func() time.Time) (*rolloutManager, error) {
@@ -203,7 +214,9 @@ func newRolloutManager(o Options, clock func() time.Time) (*rolloutManager, erro
 		seedWait: o.RolloutSeedWait,
 		file:     o.RolloutStateFile,
 		write:    writeRolloutFile,
+		budget:   &rollout.Budget{},
 	}
+	r.budgetWindow = r.limits.Effective().BudgetWindow
 	if r.tick == 0 {
 		r.tick = defaultRolloutTick
 	}
@@ -310,6 +323,7 @@ func (s *Service) loadRolloutFileLocked() error {
 	}
 	r.latest = cfg
 	r.fileStable, r.fileHalt = cfg, f.Halted
+	s.restoreBudgetLocked(f)
 	// The file is rewritten once the stable revision is decided (this
 	// process has written nothing yet): with the current keys' signatures
 	// (key rotation) and the decided state.
@@ -587,6 +601,7 @@ func (s *Service) proposeLocked(next *edgeconfig.Config) {
 	r.candidate, r.deferred = next, nil
 	r.addViewLocked(next.Rev) // servable before the controller can target it
 	r.ctrl.Propose(next.Epoch, next.Rev, a.Lane, a.Violations)
+	s.noteBudgetHoldLocked(next, a.Violations)
 }
 
 // waitLocked says why next must wait for the candidate in flight instead of
@@ -664,7 +679,7 @@ func (s *Service) assessLocked(next *edgeconfig.Config) rolloutAssessment {
 			"candidate %d was halted (%s); this revision still carries its changes unless they were reverted: approve to roll it out in stages, or revert the change",
 			h.Rev, h.Reason), maxLastErrorLen)})
 	}
-	a.Violations = append(a.Violations, rollout.Check(r.stable, next, r.limits)...)
+	a.Violations = append(a.Violations, rollout.CheckWithBudget(r.stable, next, r.budgetLocked(), s.now(), r.limits)...)
 	if r.lane != rollout.LaneImmediate && purgeOnly(r.stable, next) {
 		a.Lane = rollout.LaneEmergency
 	}
@@ -823,6 +838,7 @@ func (s *Service) advanceDeferredLocked() {
 func (s *Service) syncRolloutLocked(targets map[string]uint64) {
 	r := s.rollout
 	st := r.ctrl.State()
+	prev := r.stable
 	switch {
 	case st.Stable == 0:
 		r.stable = nil
@@ -832,6 +848,7 @@ func (s *Service) syncRolloutLocked(targets map[string]uint64) {
 			r.stable = c
 		}
 	}
+	s.noteBudgetLocked(prev)
 	switch h := r.halt; {
 	case st.Phase == rollout.PhaseHalted && st.Candidate > st.Stable && (h == nil || h.Rev != st.Candidate):
 		d := ""
@@ -932,6 +949,9 @@ func (r *rolloutManager) persistedLocked() rolloutPersisted {
 	if h := r.halt; h != nil && h.Rev > p.stable {
 		p.halted, p.haltDigest = h.Rev, h.Digest
 	}
+	if r.budgetWindow > 0 {
+		p.budget = r.budgetGen
+	}
 	return p
 }
 
@@ -953,11 +973,16 @@ func (s *Service) persistRollout() {
 		reason = r.halt.Reason
 	}
 	current := want == r.written
+	var budget *rollout.BudgetState
+	if !current && r.budgetWindow > 0 {
+		bs := r.budget.State()
+		budget = &bs
+	}
 	r.mu.Unlock()
 	if current || want.stable == 0 || stable == nil {
 		return
 	}
-	err := s.writeRolloutState(want, stable, reason)
+	err := s.writeRolloutState(want, stable, reason, budget)
 	removed := false
 	if err != nil {
 		rmErr := r.removeFile()
@@ -993,7 +1018,7 @@ func (r *rolloutManager) removeFile() error {
 
 // writeRolloutState writes the file for want. Called with persistMutex
 // held; the stable config's encoding is cached across writes.
-func (s *Service) writeRolloutState(want rolloutPersisted, stable *edgeconfig.Config, reason string) error {
+func (s *Service) writeRolloutState(want rolloutPersisted, stable *edgeconfig.Config, reason string, budget *rollout.BudgetState) error {
 	r := s.rollout
 	key := rolloutPersisted{epoch: want.epoch, stable: want.stable}
 	if r.encodedStab == nil || r.encodedOf != key {
@@ -1003,7 +1028,7 @@ func (s *Service) writeRolloutState(want rolloutPersisted, stable *edgeconfig.Co
 		}
 		r.encodedStab, r.encodedOf = b, key
 	}
-	f := &rolloutFile{Format: rolloutFileFormat, Epoch: want.epoch, Stable: want.stable, Config: r.encodedStab}
+	f := &rolloutFile{Format: rolloutFileFormat, Epoch: want.epoch, Stable: want.stable, Config: r.encodedStab, Budget: budget}
 	if want.halted != 0 {
 		f.Halted = &rolloutHalt{Rev: want.halted, Digest: want.haltDigest, Reason: truncate(reason, maxLastErrorLen)}
 	}
@@ -1053,6 +1078,16 @@ type RolloutState struct {
 	// run it keep their copy): see the rotation steps of
 	// Options.SigningKeys.
 	KeysSince uint64 `json:"keys_since"`
+	// Budget is the change budget (budget.go): the stable revisions of its
+	// window, the most items each section had in them and the members of
+	// zones, lists, tunnels and edge addresses they removed. A candidate
+	// that would leave a section more than the shrink limit below that
+	// peak, or empty it, or remove more than the shrink limit of a keyed
+	// section's peak within the window, is held (rules budget_shrink,
+	// budget_emptied). Held is set while such a hold keeps the window from
+	// sliding (until a revision is stable). nil when the budget is
+	// disabled.
+	Budget *RolloutBudget `json:"budget,omitempty"`
 }
 
 // RolloutEdge is one edge's view of the rollout.
@@ -1085,6 +1120,7 @@ func (s *Service) rolloutStateLocked() RolloutState {
 		Restored:     r.restored,
 		PersistError: r.persistErr,
 		SigningKeys:  s.signer.keyIDs(),
+		Budget:       s.budgetViewLocked(),
 	}
 	if out.Stable == 0 {
 		out.StableKnown = false
@@ -1159,6 +1195,7 @@ func (s *Service) ApproveRollout(ctx context.Context, rev uint64) (RolloutState,
 	if err := r.ctrl.Approve(rev); err != nil {
 		return RolloutState{}, fmt.Errorf("%w: %v", ErrRolloutConflict, err)
 	}
+	r.budget.Approve(rev) // once it is stable, the budget counts from it
 	s.log.Warn("rollout: held candidate approved", "rev", rev, "violations", len(st.Held))
 	s.syncRolloutLocked(nil)
 	return s.rolloutStateLocked(), nil
@@ -1180,6 +1217,7 @@ func (s *Service) approveSeedHoldLocked(rev uint64) (RolloutState, error) {
 	why := r.seedHold
 	s.endSeedLocked(RestoredApproved)
 	r.fileHalt = nil // the operator approved what the latest revision carries
+	r.budget.Approve(l.Rev)
 	r.candidate = l
 	r.addViewLocked(l.Rev)
 	r.ctrl.Propose(l.Epoch, l.Rev, r.lane, nil) // no stable revision: completes at once
@@ -1230,13 +1268,16 @@ type RolloutPreview struct {
 	Violations  []rollout.Violation             `json:"violations"`
 	StatsStable map[string]rollout.SectionStats `json:"stats_stable"`
 	StatsNext   map[string]rollout.SectionStats `json:"stats_next"`
+	// Budget is what the change budget compares it with (see
+	// RolloutState.Budget); its violations are among Violations.
+	Budget *RolloutBudget `json:"budget,omitempty"`
 	// PublishError is why the publisher would refuse it (e.g. its size).
 	PublishError string `json:"publish_error,omitempty"`
 }
 
 // PreviewRollout compiles the current store state without publishing it
 // and returns its diff statistics against the stable revision, the guard's
-// violations and the lane it would take. A state that does not compile is
+// and the change budget's violations and the lane it would take. A state that does not compile is
 // a validation error.
 func (s *Service) PreviewRollout(ctx context.Context) (*RolloutPreview, error) {
 	in, err := s.loadInput(ctx)
@@ -1255,6 +1296,7 @@ func (s *Service) PreviewRollout(ctx context.Context) (*RolloutPreview, error) {
 	r.mu.Lock()
 	a := s.assessLocked(cfg)
 	st := r.ctrl.State()
+	out.Budget = s.budgetViewLocked()
 	r.mu.Unlock()
 	if st.Epoch == cfg.Epoch {
 		out.Stable = st.Stable

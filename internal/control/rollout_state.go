@@ -11,16 +11,22 @@ import (
 	"path/filepath"
 
 	"github.com/Praximations/cloudflare/internal/edgeconfig"
+	"github.com/Praximations/cloudflare/internal/rollout"
 )
 
 // The rollout state file (Options.RolloutStateFile) keeps what a restarted
 // control plane needs so that a restart never bypasses staging: the stable
 // revision and its config (which can no longer be compiled from the store
-// once later revisions are committed), and the content digest of a
-// candidate halted after it, so that a restart does not roll the same
-// content out again. It is written atomically with mode 0600 (configs carry
-// private keys) whenever either changes. It is not part of the store: a
-// store write would itself be a new revision to roll out.
+// once later revisions are committed), the content digest of a candidate
+// halted after it, so that a restart does not roll the same content out
+// again, and the change budget's history (budget.go), so that a restart
+// does not reset the budget. It is written atomically with mode 0600
+// (configs carry private keys) whenever any of them changes. It is not part
+// of the store: a store write would itself be a new revision to roll out.
+//
+// The budget is an optional field of format 1: a file written before it
+// existed reads as having no history (the budget then starts from the
+// stable revision), and an older control plane ignores it.
 
 // rolloutFileFormat is the version of the file layout.
 const rolloutFileFormat = 1
@@ -37,6 +43,10 @@ type rolloutFile struct {
 	Halted *rolloutHalt `json:"halted,omitempty"`
 	// Config is the stable revision's config, as edgeconfig.Encode writes it.
 	Config json.RawMessage `json:"config"`
+	// Budget is the change budget's history and its sticky hold (nil:
+	// none saved). It is not covered by the config's signature;
+	// RestoreBudget checks its shape.
+	Budget *rollout.BudgetState `json:"budget,omitempty"`
 }
 
 // rolloutHalt identifies a halted candidate by revision and content.

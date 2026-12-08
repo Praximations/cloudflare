@@ -2,6 +2,7 @@ package replay
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -35,7 +36,7 @@ var scR3c = Scenario{
 	Name:       "mass deletion one by one (paced)",
 	FaultClass: "the same deletions, each waiting for the previous rollout to finish",
 	Incident:   "2026-02-20 (a cleanup task running for a while)",
-	Protection: "change budget over time (O9); today only the per-change guard against the last stable revision",
+	Protection: "change budget over time (O9): a section may not fall more than 20% below its peak in the stable revisions of the last hour without approval",
 	Hypotheses: "O9's approach (change budgets cap the rate of change); a paced mass delete is not one of H9's three classes",
 }
 
@@ -203,7 +204,7 @@ func testR3b(t *testing.T, res *Result) {
 // testR3c deletes the zones one at a time, each after the previous
 // deletion reached every edge (a slow cleanup task). Each step removes
 // fewer than 20% of the stable revision's zones, so the per-change guard
-// never fires; a change budget over time would.
+// never fires; the change budget over time must (rule budget_shrink).
 func testR3c(t *testing.T, res *Result) {
 	const (
 		edges = 2
@@ -215,11 +216,12 @@ func testR3c(t *testing.T, res *Result) {
 	baseZones := minZonesApplied(env, gens)
 	start := time.Now()
 	heldAfter := 0
+	var heldSt control.RolloutStatus
 	for i, id := range ids[:steps] {
 		rev := env.Call("DELETE", "/api/v1/zones/"+id, nil, nil)
 		st := waitProposed(t, env, rev)
 		if st.Phase == rollout.PhaseHeld {
-			heldAfter = i + 1
+			heldAfter, heldSt = i+1, st
 			break
 		}
 		env.WaitApplied(rev)
@@ -233,9 +235,12 @@ func testR3c(t *testing.T, res *Result) {
 	if heldAfter > 0 {
 		outcome = fmt.Sprintf("held at deletion %d", heldAfter)
 	}
-	res.GapCause("no change budget over time: the only guard call, rollout.Check(r.stable, next, r.limits) at internal/control/rollout.go:667, compares each candidate with the last stable revision (internal/rollout/guard.go:249 Check), and neither internal/control nor internal/rollout accumulates change over a window, so a sequence of changes each under the 20%% shrink rule is never held.")
+	res.Metric("held for", "%s", held(heldSt))
 	res.Check("paced mass deletion limited to the change budget", "held before more than 20% of the zones are gone", heldAfter > 0 && lost*100 <= 20*baseZones,
 		"%s; %d of %d zones (%s) removed from every edge", outcome, lost, baseZones, pct(float64(lost), float64(baseZones)))
+	res.Check("held by the change budget", "a zones budget_shrink violation", heldFor(heldSt, rollout.RuleBudgetShrink, "") &&
+		slices.ContainsFunc(heldSt.Held, func(v rollout.Violation) bool { return v.Section == "zones" && v.Rule == rollout.RuleBudgetShrink }),
+		"%s", held(heldSt))
 }
 
 // orNone joins l, or says "none".

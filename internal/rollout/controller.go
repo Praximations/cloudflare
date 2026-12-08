@@ -681,9 +681,10 @@ func cloneViolations(vs []Violation) []Violation {
 	out := make([]Violation, len(vs))
 	for i, v := range vs {
 		out[i] = Violation{
-			Section: truncate(v.Section, maxReason),
-			Rule:    truncate(v.Rule, maxReason),
-			Message: truncate(v.Message, maxReason),
+			Section:  truncate(v.Section, maxReason),
+			Artifact: truncate(v.Artifact, maxReason),
+			Rule:     truncate(v.Rule, maxReason),
+			Message:  truncate(v.Message, maxReason),
 		}
 	}
 	return out
