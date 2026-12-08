@@ -382,7 +382,8 @@ func rotationRefused(err error) bool {
 }
 
 // Identity returns the current node identity (after rotations), or nil
-// when the edge is not an enrolled node. The result must not be modified.
+// when the edge is not an enrolled node. A rotated identity is reported
+// only after the attempt to save it. The result must not be modified.
 func (e *Edge) Identity() *configsync.Identity {
 	e.idMu.Lock()
 	defer e.idMu.Unlock()
@@ -451,15 +452,18 @@ func (e *Edge) rotateLoop(ctx context.Context) {
 			continue
 		}
 		attempt = 0
-		// The old token is invalid now: use the new one in memory even if
-		// saving it fails, and say loudly what a restart would lose.
+		// Save first, so that Identity() only ever reports what a restart
+		// would load. The old token is invalid now: use the new one in
+		// memory even if saving it fails, and say loudly what a restart
+		// would lose.
+		saveErr := configsync.SaveIdentity(e.idFile, next)
 		e.HTTPSource.SetToken(next.Token)
 		e.idMu.Lock()
 		e.identity = next
 		e.idMu.Unlock()
-		if err := configsync.SaveIdentity(e.idFile, next); err != nil {
+		if saveErr != nil {
 			e.log.Error("node token rotated but the identity cannot be saved; after a restart this edge cannot authenticate "+
-				"(re-provision with POST /api/v1/nodes/{id}/rotate_token)", "node_id", next.NodeID, "file", e.idFile, "err", err)
+				"(re-provision with POST /api/v1/nodes/{id}/rotate_token)", "node_id", next.NodeID, "file", e.idFile, "err", saveErr)
 		} else {
 			e.log.Info("node token rotated", "node_id", next.NodeID, "expires", next.ExpiresAt)
 		}
