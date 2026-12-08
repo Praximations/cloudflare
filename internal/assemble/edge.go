@@ -6,11 +6,14 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
 	"maps"
 	"math/rand/v2"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -76,10 +79,13 @@ type EdgeConfig struct {
 	// It excludes JoinToken.
 	Token string
 	// JoinToken enrolls the edge when IdentityFile holds no identity yet;
-	// the identity received is saved there (mode 0600) and reused.
+	// the identity received is saved there (mode 0600) and reused, so the
+	// single-use join token is needed only once (a caller that reads it
+	// from a file may skip that when IdentityPath exists).
 	JoinToken string
 	// IdentityFile is where the node identity is kept. Default
-	// StateDir/identity.json; it is required for enrollment.
+	// StateDir/identity.json (see IdentityPath); it is required for
+	// enrollment.
 	IdentityFile string
 	// Addrs are the edge's public addresses, sent at enrollment so that
 	// proxied names steer to it.
@@ -142,6 +148,18 @@ type Edge struct {
 	idMu      sync.Mutex
 	identity  *configsync.Identity
 	now       func() time.Time
+	// Bounds of the rotation retry backoff (rotateBackoffMin and
+	// rotateBackoffMax; replaceable in tests).
+	rotateMin, rotateMax time.Duration
+}
+
+// IdentityPath returns the file the node identity is kept in:
+// IdentityFile, else StateDir/IdentityFileName, else "" (none).
+func (c *EdgeConfig) IdentityPath() string {
+	if c.IdentityFile != "" || c.StateDir == "" {
+		return c.IdentityFile
+	}
+	return filepath.Join(c.StateDir, IdentityFileName)
 }
 
 // NewEdge builds an edge from cfg: its config source (enrolling first when
@@ -171,7 +189,7 @@ func NewEdge(ctx context.Context, cfg EdgeConfig) (_ *Edge, err error) {
 	if cfg.ControlURL == "" && (cfg.Token != "" || cfg.JoinToken != "") {
 		return nil, errors.New("assemble: Token and JoinToken need ControlURL")
 	}
-	e := &Edge{log: log, listeners: cfg.Listeners, now: time.Now}
+	e := &Edge{log: log, listeners: cfg.Listeners, now: time.Now, rotateMin: rotateBackoffMin, rotateMax: rotateBackoffMax}
 	id := cfg.EdgeID
 	var feed configsync.FeedSource
 	switch {
@@ -251,10 +269,7 @@ func (e *Edge) httpIdentity(ctx context.Context, cfg EdgeConfig, log *slog.Logge
 	if cfg.Token != "" {
 		return cfg.Token, nil
 	}
-	e.idFile = cfg.IdentityFile
-	if e.idFile == "" && cfg.StateDir != "" {
-		e.idFile = filepath.Join(cfg.StateDir, IdentityFileName)
-	}
+	e.idFile = cfg.IdentityPath()
 	e.baseURL, e.client = cfg.ControlURL, cfg.HTTPClient
 	if cfg.AllowInsecure {
 		e.clientOpt = append(e.clientOpt, configsync.AllowInsecureHTTP())
@@ -286,9 +301,11 @@ func (e *Edge) httpIdentity(ctx context.Context, cfg EdgeConfig, log *slog.Logge
 	return ident.Token, nil
 }
 
-// enroll exchanges the join token for an identity and saves it. Network
-// failures, 429 and 5xx answers are retried with backoff until ctx ends;
-// any other refusal is final.
+// enroll exchanges the join token for an identity and saves it. Transport
+// failures, 429 and 5xx answers are retried with backoff until ctx ends
+// (the error then wraps ctx.Err()); any other error is final: a refusal,
+// but also a configuration error such as a bad ControlURL or an oversized
+// join token, which no retry can fix.
 func (e *Edge) enroll(ctx context.Context, cfg EdgeConfig, log *slog.Logger) (*configsync.Identity, error) {
 	if err := os.MkdirAll(filepath.Dir(e.idFile), 0o700); err != nil {
 		return nil, fmt.Errorf("assemble: identity directory: %w", err)
@@ -319,7 +336,7 @@ func (e *Edge) enroll(ctx context.Context, cfg EdgeConfig, log *slog.Logger) (*c
 			return ident, nil
 		}
 		if !retryable(err) {
-			return nil, fmt.Errorf("assemble: enrollment refused: %w", err)
+			return nil, fmt.Errorf("assemble: enrollment failed: %w", err)
 		}
 		d := backoff(attempt, enrollBackoffMin, enrollBackoffMax)
 		log.Warn("enrollment failed; retrying", "err", err, "in", d)
@@ -336,14 +353,32 @@ func takeLabel(labels map[string]string, k string) string {
 	return v
 }
 
-// retryable reports whether an enrollment or rotation error may succeed
-// later: a transport failure, 429 or a 5xx answer.
+// retryable reports whether an enrollment error may succeed later: a
+// transport failure (no answer, or an answer cut off), 429 or a 5xx
+// answer. Every other error is final: a refusal (any other status), or an
+// error configsync reports before sending anything (a base URL without a
+// host, an unsupported scheme, plain http to a non-loopback host without
+// AllowInsecure, an oversized join token) or about the answer (not an
+// identity).
 func retryable(err error) bool {
 	var se *configsync.StatusError
 	if errors.As(err, &se) {
 		return se.StatusCode == http.StatusTooManyRequests || se.StatusCode >= 500
 	}
-	return true
+	var ue *url.Error
+	var ne net.Error
+	return errors.As(err, &ue) || errors.As(err, &ne) || errors.Is(err, io.ErrUnexpectedEOF)
+}
+
+// rotationRefused reports whether a rotation error means that the control
+// plane refused the node token (401): no retry can help, the node must be
+// re-provisioned. The control plane answers every refused rotation with
+// 401, so any other failure (transport, 429, 5xx, another status from an
+// intermediary or a version skew, a malformed answer) may pass and is
+// retried.
+func rotationRefused(err error) bool {
+	var se *configsync.StatusError
+	return errors.As(err, &se) && se.StatusCode == http.StatusUnauthorized
 }
 
 // Identity returns the current node identity (after rotations), or nil
@@ -383,17 +418,17 @@ func (e *Edge) Close() error {
 }
 
 // rotateLoop rotates the node token at each identity's RotateAfter until
-// ctx ends. Failures that may pass are retried with backoff; a refused
-// token (401) ends the loop: the node must be re-provisioned. The edge
-// keeps serving either way (an expired identity blocks only config fetch
-// and reporting).
+// ctx ends. A refused token (401) ends the loop: the node must be
+// re-provisioned. Every other failure is retried with backoff (30s to
+// 30m). The edge keeps serving either way (an expired identity blocks only
+// config fetch and reporting).
 func (e *Edge) rotateLoop(ctx context.Context) {
 	attempt := 0
 	for {
 		cur := e.Identity()
 		wait := cur.RotateAfter().Sub(e.now())
 		if attempt > 0 {
-			wait = backoff(attempt-1, rotateBackoffMin, rotateBackoffMax)
+			wait = backoff(attempt-1, e.rotateMin, e.rotateMax)
 		}
 		if !sleepCtx(ctx, wait) {
 			return
@@ -405,7 +440,7 @@ func (e *Edge) rotateLoop(ctx context.Context) {
 			if ctx.Err() != nil {
 				return
 			}
-			if !retryable(err) {
+			if rotationRefused(err) {
 				e.log.Error("node token rotation refused; the edge keeps serving but cannot fetch configs once the token expires: "+
 					"re-provision with POST /api/v1/nodes/{id}/rotate_token and save the identity",
 					"node_id", cur.NodeID, "expires", cur.ExpiresAt, "err", err)

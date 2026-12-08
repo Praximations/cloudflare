@@ -1,6 +1,9 @@
 package main
 
 import (
+	"context"
+	"crypto/ed25519"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -18,6 +21,7 @@ import (
 
 	"github.com/Praximations/cloudflare/internal/assemble"
 	"github.com/Praximations/cloudflare/internal/configsync"
+	"github.com/Praximations/cloudflare/internal/edgeconfig"
 )
 
 // devArgs are the arguments of a `platform dev` on ephemeral loopback
@@ -141,7 +145,10 @@ func TestDevPortInUse(t *testing.T) {
 
 // TestControlAndEdge runs `platform control` (normal lane, signed configs)
 // and an enrolling `platform edge`, releases the seed hold of the first
-// deployment and checks that the edge answers DNS from the signed config.
+// deployment and checks that the edge answers DNS from the signed config
+// and refuses loopback origins by default. The edge restarts from its
+// saved identity without its (consumed and deleted) join-token file, and
+// an edge trusting another key rejects the config.
 func TestControlAndEdge(t *testing.T) {
 	dir := t.TempDir()
 	adminToken := writeFile(t, filepath.Join(dir, "admin-token"), "admin-secret-token\n", 0o600)
@@ -159,9 +166,20 @@ func TestControlAndEdge(t *testing.T) {
 	if !strings.Contains(cp.err.String(), "no saved rollout state") {
 		t.Errorf("control did not explain the seed hold at start:\n%s", cp.err.String())
 	}
+	if !strings.Contains(cp.err.String(), "no certificate issuer") {
+		t.Errorf("control without -dev-ca or -acme-directory did not warn that zones get no certificates:\n%s", cp.err.String())
+	}
 	api := apiClient{t: t, base: url, token: "admin-secret-token"}
-	zoneID, _ := api.id("POST", "/api/v1/zones", map[string]any{"name": "cmd.test"})
+	zoneID, _ := api.id("POST", "/api/v1/zones", map[string]any{"name": "cmd.test", "settings": map[string]any{"ssl_mode": "flexible"}})
 	api.do("POST", "/api/v1/zones/"+zoneID+"/dns_records", map[string]any{"name": "www", "type": "A", "content": "192.0.2.10"}, nil)
+	// A route to an origin on loopback, which a production edge (no
+	// -origin-allow-loopback) must refuse to dial.
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "loopback origin") }))
+	defer origin.Close()
+	_, oport, _ := net.SplitHostPort(origin.Listener.Addr().String())
+	port, _ := strconv.Atoi(oport)
+	poolID, _ := api.id("POST", "/api/v1/pools", map[string]any{"name": "lo", "origins": []map[string]any{{"name": "o1", "address": "127.0.0.1", "port": port}}})
+	api.do("POST", "/api/v1/zones/"+zoneID+"/routes", map[string]any{"host": "app.cmd.test", "pools": []string{poolID}}, nil)
 	var jt struct {
 		Token string `json:"token"`
 	}
@@ -169,10 +187,12 @@ func TestControlAndEdge(t *testing.T) {
 	joinFile := writeFile(t, filepath.Join(dir, "join-token"), jt.Token, 0o600)
 
 	stateDir := filepath.Join(dir, "edge-state")
-	ed := start(t, "edge", "-control", url, "-join-token-file", joinFile, "-state-dir", stateDir, "-edge-id", "edge-a",
-		"-trusted-key-file", keyFile+".pub", "-region", "eu-west", "-label", "rack=r1",
-		"-http", "127.0.0.1:0", "-https", "", "-dns", "127.0.0.1:0", "-tunnel", "", "-admin", "")
-	dnsAddr := ed.waitFor(ed.err, regexp.MustCompile(`msg="edge starting" edge_id=nd\S+ .* dns=(\S+)`))[1]
+	edgeArgs := []string{"edge", "-control", url, "-join-token-file", joinFile, "-state-dir", stateDir, "-edge-id", "edge-a",
+		"-trusted-key-file", keyFile + ".pub", "-region", "eu-west", "-label", "rack=r1",
+		"-http", "127.0.0.1:0", "-https", "", "-dns", "127.0.0.1:0", "-tunnel", "", "-admin", ""}
+	ed := start(t, edgeArgs...)
+	m := ed.waitFor(ed.err, reEdgeStarting)
+	edgeHTTP, dnsAddr := m[2], m[3]
 	id, err := configsync.LoadIdentity(filepath.Join(stateDir, assemble.IdentityFileName))
 	if err != nil {
 		t.Fatal(err)
@@ -194,11 +214,11 @@ func TestControlAndEdge(t *testing.T) {
 	}
 	api.do("POST", "/api/v1/config/rollout/approve", map[string]any{"rev": rs.Latest}, nil)
 
-	m := new(dns.Msg)
-	m.SetQuestion("www.cmd.test.", dns.TypeA)
+	q := new(dns.Msg)
+	q.SetQuestion("www.cmd.test.", dns.TypeA)
 	deadline = time.Now().Add(8 * time.Second)
 	for {
-		in, _, err := new(dns.Client).Exchange(m, dnsAddr)
+		in, _, err := new(dns.Client).Exchange(q, dnsAddr)
 		if err == nil && len(in.Answer) == 1 && in.Answer[0].(*dns.A).A.String() == "192.0.2.10" {
 			break
 		}
@@ -216,14 +236,149 @@ func TestControlAndEdge(t *testing.T) {
 	if node.Name != "edge-a" || node.Region != "eu-west" || node.Labels["rack"] != "r1" {
 		t.Fatalf("node %+v", node)
 	}
+
+	// The edge has no -origin-allow-loopback: the loopback origin is refused.
+	req, _ := http.NewRequest("GET", "http://"+edgeHTTP+"/", nil)
+	req.Host = "app.cmd.test"
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadGateway || resp.Header.Get("X-Edge-Error") != "origin_forbidden" {
+		t.Fatalf("GET app.cmd.test through the edge: %d %q %q, want 502 origin_forbidden", resp.StatusCode, resp.Header.Get("X-Edge-Error"), body)
+	}
 	if code := ed.stop(); code != exitOK {
 		t.Fatalf("edge exited %d\n%s", code, ed.err.String())
+	}
+
+	// The join token is used up and its file deleted: the edge restarts
+	// from its saved identity with the same command line.
+	if err := os.Remove(joinFile); err != nil {
+		t.Fatal(err)
+	}
+	ed = start(t, edgeArgs...)
+	if m := ed.waitFor(ed.err, reEdgeStarting); m[1] != id.NodeID {
+		t.Fatalf("restarted edge runs as %s, want %s", m[1], id.NodeID)
+	}
+	if code := ed.stop(); code != exitOK {
+		t.Fatalf("restarted edge exited %d\n%s", code, ed.err.String())
+	}
+
+	// An edge that trusts another key rejects the signed config.
+	otherKey := filepath.Join(dir, "other.key")
+	if code, _, stderr := runCmd("keygen", "-out", otherKey); code != exitOK {
+		t.Fatalf("keygen: %s", stderr)
+	}
+	api.do("POST", "/api/v1/join_tokens", map[string]any{"description": "test"}, &jt)
+	joinFile = writeFile(t, filepath.Join(dir, "join-token-b"), jt.Token, 0o600)
+	wrong := start(t, "edge", "-control", url, "-join-token-file", joinFile, "-state-dir", filepath.Join(dir, "edge-b"), "-edge-id", "edge-b",
+		"-trusted-key-file", otherKey+".pub", "-http", "", "-https", "", "-dns", "127.0.0.1:0", "-tunnel", "", "-admin", "")
+	wrongID := wrong.waitFor(wrong.err, reEdgeStarting)[1]
+	var status struct {
+		Edges []struct {
+			EdgeID   string          `json:"edge_id"`
+			Applied  json.RawMessage `json:"applied"`
+			Rejected *struct {
+				Rev uint64 `json:"rev"`
+			} `json:"rejected"`
+			Error string `json:"error"`
+		} `json:"edges"`
+	}
+	deadline = time.Now().Add(8 * time.Second)
+	for rejected := false; !rejected; {
+		if time.Now().After(deadline) {
+			t.Fatalf("the edge trusting another key did not reject the config: %+v\n%s", status, wrong.err.String())
+		}
+		time.Sleep(50 * time.Millisecond)
+		api.do("GET", "/api/v1/config/status", nil, &status)
+		for _, e := range status.Edges {
+			if e.EdgeID == wrongID && e.Rejected != nil && strings.Contains(e.Error, "signature") {
+				rejected = true
+			}
+		}
+	}
+	if code := wrong.stop(); code != exitOK {
+		t.Fatalf("edge-b exited %d\n%s", code, wrong.err.String())
 	}
 	if code := cp.stop(); code != exitOK {
 		t.Fatalf("control exited %d\n%s", code, cp.err.String())
 	}
 	if _, err := os.Stat(filepath.Join(dir, "store.json"+assemble.RolloutStateSuffix)); err != nil {
 		t.Errorf("rollout state file: %v", err)
+	}
+}
+
+// reEdgeStarting matches the start line of `platform edge`: node ID, HTTP
+// and DNS addresses.
+var reEdgeStarting = regexp.MustCompile(`msg="edge starting" edge_id=(nd\S+) .* http=(\S+) .*dns=(\S+)`)
+
+// TestEdgeEnrollmentConfigErrors checks that configuration errors that no
+// retry can fix (a bad -control URL, an oversized join token) end
+// `platform edge` at once instead of being retried, and that a stop while
+// the edge waits for an unreachable control plane is a clean exit.
+func TestEdgeEnrollmentConfigErrors(t *testing.T) {
+	dir := t.TempDir()
+	join := writeFile(t, filepath.Join(dir, "join-token"), "jt_x.secret", 0o600)
+	long := writeFile(t, filepath.Join(dir, "long-join-token"), strings.Repeat("x", configsync.MaxTokenLen+88), 0o600)
+	noListeners := []string{"-http", "", "-https", "", "-dns", "", "-tunnel", "", "-admin", ""}
+	for _, tc := range []struct {
+		name, control, token, want string
+	}{
+		{"plain http to a remote host", "http://10.11.12.13:8000", join, "refusing plain http to non-loopback host"},
+		{"no scheme", "cp.example.net:8443", join, "has no host"},
+		{"unsupported scheme", "ftp://127.0.0.1:1", join, "unsupported base URL scheme"},
+		{"oversized join token", "http://127.0.0.1:1", long, "join token must be"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			var out, errb syncBuffer
+			args := append([]string{"edge", "-control", tc.control, "-join-token-file", tc.token, "-state-dir", filepath.Join(t.TempDir(), "s")}, noListeners...)
+			code := run(ctx, args, &out, &errb)
+			if ctx.Err() != nil {
+				t.Fatalf("the edge retried a configuration error until stopped:\n%s", errb.String())
+			}
+			if code != exitFail || !strings.Contains(errb.String(), tc.want) || strings.Contains(errb.String(), "retrying") {
+				t.Fatalf("exit %d, want %d with %q and no retry:\n%s", code, exitFail, tc.want, errb.String())
+			}
+		})
+	}
+
+	// An unreachable control plane is retried; a stop meanwhile exits 0.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed := ln.Addr().String()
+	ln.Close()
+	p := start(t, append([]string{"edge", "-control", "http://" + closed, "-join-token-file", join, "-state-dir", filepath.Join(dir, "s")}, noListeners...)...)
+	p.waitFor(p.err, regexp.MustCompile(`enrollment failed; retrying`))
+	if code := p.stop(); code != exitOK || strings.Contains(p.err.String(), "level=ERROR") {
+		t.Fatalf("stop while enrolling: exit %d, want %d without an error:\n%s", code, exitOK, p.err.String())
+	}
+}
+
+// TestDevEdgeConfig checks the dev edge's wiring: it verifies configs with
+// the dev signing key, protects its admin endpoints with the admin token
+// and may dial local origins.
+func TestDevEdgeConfig(t *testing.T) {
+	key, _, _, err := generateSigningKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	hub := configsync.NewHub(configsync.HubOptions{})
+	cfg := devEdgeConfig("state", hub, key, "tok", nil)
+	pub := key.Public().(ed25519.PublicKey)
+	if len(cfg.TrustedKeys) != 1 || !cfg.TrustedKeys[edgeconfig.KeyID(pub)].Equal(pub) {
+		t.Errorf("trusted keys %v, want the dev signing key only", cfg.TrustedKeys)
+	}
+	if cfg.Hub != hub || cfg.EdgeID != devEdgeID || cfg.AdminToken != "tok" || cfg.StateDir != filepath.Join("state", devEdgeDir) {
+		t.Errorf("config %+v", cfg)
+	}
+	if !cfg.Origins.AllowLoopback || !cfg.Origins.AllowPrivate {
+		t.Errorf("origin policy %+v, want local origins allowed", cfg.Origins)
 	}
 }
 

@@ -26,6 +26,17 @@ import (
 	"github.com/Praximations/cloudflare/internal/rollout"
 )
 
+// Bounds of `platform control` flag values. control.New enforces the same
+// ones on its Options (TestControlFlagBoundsMatchControl keeps them in
+// step); checking them on the flags first names the flag and makes a bad
+// value a usage error (exit 2) before anything is opened or created.
+const (
+	maxRolloutSeedWait   = 10 * time.Minute
+	maxClockSkew         = time.Hour
+	maxAnalyticsInterval = 15 * time.Second
+	maxAnalyticsWindow   = 3 * time.Hour
+)
+
 // controlFlags are the flags of `platform control`.
 type controlFlags struct {
 	listen, storeFile, rolloutStateFile string
@@ -62,15 +73,15 @@ func (f *controlFlags) define(fs *flag.FlagSet) {
 	fs.StringVar(&f.tlsKey, "tls-key-file", "", "PEM private key `file` for the API listener")
 	fs.BoolVar(&f.insecurePlaintext, "insecure-plaintext", false, "allow plain HTTP on a non-loopback -listen (tokens and private keys then travel in clear text)")
 
-	fs.BoolVar(&f.devCA, "dev-ca", false, "issue certificates from the dev CA kept in the store (development and private deployments)")
+	fs.BoolVar(&f.devCA, "dev-ca", false, "issue certificates from the dev CA kept in the store (development and private deployments; enables the devca issuer)")
 	fs.BoolVar(&f.devMode, "dev-mode", false, "development mode: immediate rollout lane unless -rollout-lane is set, and forced zone activation")
 	fs.StringVar(&f.acmeDirectory, "acme-directory", "", "ACME directory `URL` (e.g. Let's Encrypt); enables the acme issuer")
 	fs.StringVar(&f.acmeEmail, "acme-email", "", "ACME account contact `address`")
 	fs.StringVar(&f.acmeKey, "acme-account-key-file", "", "ACME account key `file` (PEM, ECDSA or RSA; created on first start if missing)")
-	fs.StringVar(&f.defaultIssuer, "default-issuer", "", "certificate issuer of zones that name none: devca or acme (default: acme when only -acme-directory is set, else devca)")
+	fs.StringVar(&f.defaultIssuer, "default-issuer", "", "certificate issuer of zones that name none: devca (needs -dev-ca) or acme (needs -acme-directory) (default: acme when only -acme-directory is set, else devca)")
 
 	fs.StringVar(&f.rolloutLane, "rollout-lane", "", "rollout lane of new revisions: normal, emergency or immediate (default normal; immediate with -dev-mode)")
-	fs.DurationVar(&f.rolloutSeedWait, "rollout-seed-wait", 0, "report round after a start before the stable revision is decided (default 30s)")
+	fs.DurationVar(&f.rolloutSeedWait, "rollout-seed-wait", 0, "report round after a start before the stable revision is decided (default 30s, at most "+maxRolloutSeedWait.String()+")")
 	fs.DurationVar(&f.rolloutTick, "rollout-tick", 0, "how often edge reports feed the rollout (default 2s)")
 
 	fs.Var(&f.edgeAddrs, "edge-addr", "static edge `IP[@region]` proxied names resolve to (repeatable; enrolled nodes add theirs)")
@@ -84,10 +95,10 @@ func (f *controlFlags) define(fs *flag.FlagSet) {
 	fs.DurationVar(&f.nodeTokenTTL, "node-token-ttl", 0, "lifetime of node tokens (default 720h)")
 	fs.DurationVar(&f.feedInterval, "feed-interval", 0, "health feed interval (default 5s)")
 	fs.DurationVar(&f.certLoopInterval, "cert-loop-interval", 0, "certificate manager interval (default 30s)")
-	fs.DurationVar(&f.maxClockSkew, "max-clock-skew", 0, "how far edge clocks may run ahead, for cache purges (default 2s)")
-	fs.Int64Var(&f.maxConfigBytes, "max-config-bytes", 0, "largest encoded config published, in `bytes` (default 256 MiB)")
-	fs.DurationVar(&f.analyticsInterval, "analytics-interval", 0, "analytics collection interval (default 5s, at most 15s; negative disables)")
-	fs.DurationVar(&f.analyticsWindow, "analytics-window", 0, "analytics window kept, whole minutes (default 60m, at most 3h)")
+	fs.DurationVar(&f.maxClockSkew, "max-clock-skew", 0, "how far edge clocks may run ahead, for cache purges (default 2s, at most "+maxClockSkew.String()+")")
+	fs.Int64Var(&f.maxConfigBytes, "max-config-bytes", 0, fmt.Sprintf("largest encoded config published, in `bytes` (default %d MiB, at most %d MiB)", edgeconfig.MaxEncodedSize/2>>20, edgeconfig.MaxEncodedSize>>20))
+	fs.DurationVar(&f.analyticsInterval, "analytics-interval", 0, "analytics collection interval (default 5s, at most "+maxAnalyticsInterval.String()+"; negative disables)")
+	fs.DurationVar(&f.analyticsWindow, "analytics-window", 0, "analytics window kept, whole minutes (default 60m, at most "+maxAnalyticsWindow.String()+")")
 	fs.DurationVar(&f.liveWindow, "live-window", 0, "how long after its last poll or report an edge counts as live (default 90s)")
 	fs.StringVar(&f.fleetConfigFile, "fleet-config-file", "", "JSON `file` of scaling providers, targets and guards (enables GET /api/v1/fleet/plan dry runs)")
 }
@@ -153,7 +164,7 @@ func runControl(ctx context.Context, e *env, f *controlFlags) int {
 	}
 	var tlsConfig *tls.Config
 	if f.tlsCert != "" {
-		if tlsConfig, err = loadServerTLS(e, f.tlsCert, f.tlsKey); err != nil {
+		if tlsConfig, err = loadServerTLS(e, "tls-cert-file", f.tlsCert, "tls-key-file", f.tlsKey); err != nil {
 			return e.fail(err)
 		}
 	}
@@ -165,7 +176,7 @@ func runControl(ctx context.Context, e *env, f *controlFlags) int {
 	ctl, err := assemble.NewControl(ctx, cfg)
 	if err != nil {
 		_ = ln.Close()
-		return e.fail(fmt.Errorf("control: %w", err))
+		return e.fail(err) // already says where it comes from (assemble: or control:)
 	}
 	defer ctl.Close()
 	scheme := "http"
@@ -181,6 +192,9 @@ func runControl(ctx context.Context, e *env, f *controlFlags) int {
 	if len(keyIDs) == 0 {
 		e.log.Warn("configs are published unsigned: give edges no trusted keys, or set -signing-key-file (platform keygen)")
 	}
+	if !f.devCA && f.acmeDirectory == "" {
+		e.log.Warn("no certificate issuer: zones get no certificates, so HTTPS does not work; set -dev-ca or -acme-directory")
+	}
 	if err := ctl.Run(ctx, ln, tlsConfig); err != nil {
 		return e.fail(fmt.Errorf("control: %w", err))
 	}
@@ -188,8 +202,70 @@ func runControl(ctx context.Context, e *env, f *controlFlags) int {
 	return exitOK
 }
 
-// options builds control.Options from the flags (no secrets).
+// check validates the flag values that control.New would refuse (and a
+// few it would accept but that cannot work), naming the flag.
+func (f *controlFlags) check() error {
+	switch rollout.Lane(f.rolloutLane) {
+	case "", rollout.LaneNormal, rollout.LaneEmergency, rollout.LaneImmediate:
+	default:
+		return fmt.Errorf("-rollout-lane %q: want %s, %s or %s", f.rolloutLane, rollout.LaneNormal, rollout.LaneEmergency, rollout.LaneImmediate)
+	}
+	switch f.defaultIssuer {
+	case "":
+	case "devca":
+		if !f.devCA {
+			return errors.New("-default-issuer devca needs -dev-ca (the devca issuer exists only then)")
+		}
+	case "acme":
+		if f.acmeDirectory == "" {
+			return errors.New("-default-issuer acme needs -acme-directory (the acme issuer exists only then)")
+		}
+	default:
+		return fmt.Errorf("-default-issuer %q: want devca or acme", f.defaultIssuer)
+	}
+	const unbounded = time.Duration(1<<63 - 1)
+	for _, d := range []struct {
+		name   string
+		v, max time.Duration
+	}{
+		{"rollout-seed-wait", f.rolloutSeedWait, maxRolloutSeedWait},
+		{"rollout-tick", f.rolloutTick, unbounded},
+		{"node-token-ttl", f.nodeTokenTTL, unbounded},
+		{"feed-interval", f.feedInterval, unbounded},
+		{"cert-loop-interval", f.certLoopInterval, unbounded},
+		{"max-clock-skew", f.maxClockSkew, maxClockSkew},
+		{"live-window", f.liveWindow, unbounded},
+	} {
+		switch {
+		case d.v < 0:
+			return fmt.Errorf("-%s %s: must not be negative", d.name, d.v)
+		case d.v > d.max:
+			return fmt.Errorf("-%s %s: at most %s", d.name, d.v, d.max)
+		}
+	}
+	if f.analyticsInterval > maxAnalyticsInterval {
+		return fmt.Errorf("-analytics-interval %s: at most %s (negative disables the collector)", f.analyticsInterval, maxAnalyticsInterval)
+	}
+	if w := f.analyticsWindow; w != 0 && (w < time.Minute || w > maxAnalyticsWindow || w%time.Minute != 0) {
+		return fmt.Errorf("-analytics-window %s: want whole minutes from 1m to %s", w, maxAnalyticsWindow)
+	}
+	if b := f.maxConfigBytes; b < 0 || b > edgeconfig.MaxEncodedSize {
+		return fmt.Errorf("-max-config-bytes %d: want 1 to %d (0: the default)", b, int64(edgeconfig.MaxEncodedSize))
+	}
+	return nil
+}
+
+// options builds control.Options from the flags (no secrets) after
+// checking them.
 func (f *controlFlags) options() (control.Options, error) {
+	if err := f.check(); err != nil {
+		return control.Options{}, err
+	}
+	return f.build()
+}
+
+// build builds control.Options from the flags without check.
+func (f *controlFlags) build() (control.Options, error) {
 	o := control.Options{
 		DevMode:           f.devMode,
 		DefaultIssuer:     f.defaultIssuer,
@@ -277,19 +353,21 @@ func loadOrCreateACMEKey(e *env, path string) (crypto.Signer, error) {
 	return key, nil
 }
 
-// loadServerTLS reads the API listener's certificate chain and key.
-func loadServerTLS(e *env, certFile, keyFile string) (*tls.Config, error) {
+// loadServerTLS reads a listener's certificate chain and key from the
+// files of flags certFlag and keyFlag (named without the dash in messages
+// and the key file's permission warning).
+func loadServerTLS(e *env, certFlag, certFile, keyFlag, keyFile string) (*tls.Config, error) {
 	chain, err := readBoundedFile(certFile)
 	if err != nil {
-		return nil, fmt.Errorf("-tls-cert-file: %w", err)
+		return nil, fmt.Errorf("-%s: %w", certFlag, err)
 	}
-	key, err := readPrivateFile(e.log, "tls-key-file", keyFile)
+	key, err := readPrivateFile(e.log, keyFlag, keyFile)
 	if err != nil {
 		return nil, err
 	}
 	cert, err := tls.X509KeyPair(chain, key)
 	if err != nil {
-		return nil, fmt.Errorf("-tls-cert-file/-tls-key-file: %w", err)
+		return nil, fmt.Errorf("-%s/-%s: %w", certFlag, keyFlag, err)
 	}
 	return &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{cert}}, nil
 }

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"net"
 	"net/netip"
 	"os"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/Praximations/cloudflare/internal/assemble"
 	"github.com/Praximations/cloudflare/internal/compile"
+	"github.com/Praximations/cloudflare/internal/configsync"
 	"github.com/Praximations/cloudflare/internal/control"
 	"github.com/Praximations/cloudflare/internal/edge/egress"
 	"github.com/Praximations/cloudflare/internal/edgeconfig"
@@ -121,17 +123,7 @@ func runDev(ctx context.Context, e *env, f *devFlags) int {
 	}
 
 	listen := assemble.ListenAddrs{HTTP: f.http, HTTPS: f.https, DNS: f.dns, Tunnel: f.tunnel, Admin: f.admin}
-	cfg := assemble.EdgeConfig{
-		EdgeID:      devEdgeID,
-		Hub:         ctl.Hub,
-		StateDir:    filepath.Join(dir, devEdgeDir),
-		TrustedKeys: edgeconfig.NewKeys(key.Public().(ed25519.PublicKey)),
-		AdminToken:  token,
-		Logger:      e.log,
-		// Local origins: loopback and private addresses are fine here,
-		// never in production.
-		Origins: egress.Policy{AllowLoopback: true, AllowPrivate: true},
-	}
+	cfg := devEdgeConfig(dir, ctl.Hub, key, token, e.log)
 	if f.tunnel != "" {
 		if cfg.TunnelTLS, err = assemble.DevTLSConfig(ctx, ctl.DevCA, devTunnelName); err != nil {
 			_ = apiLn.Close()
@@ -173,6 +165,24 @@ func runDev(ctx context.Context, e *env, f *devFlags) int {
 	}
 	e.log.Info("platform dev stopped")
 	return exitOK
+}
+
+// devEdgeConfig is the configuration of the dev edge in state directory
+// dir: it polls hub in process, verifies configs with the dev signing key
+// (the control plane signs with it), protects its admin endpoints with the
+// admin token and may dial local origins.
+func devEdgeConfig(dir string, hub *configsync.Hub, key ed25519.PrivateKey, token string, log *slog.Logger) assemble.EdgeConfig {
+	return assemble.EdgeConfig{
+		EdgeID:      devEdgeID,
+		Hub:         hub,
+		StateDir:    filepath.Join(dir, devEdgeDir),
+		TrustedKeys: edgeconfig.NewKeys(key.Public().(ed25519.PublicKey)),
+		AdminToken:  token,
+		Logger:      log,
+		// Local origins: loopback and private addresses are fine here,
+		// never in production.
+		Origins: egress.Policy{AllowLoopback: true, AllowPrivate: true},
+	}
 }
 
 // devAdminToken returns the admin token kept in path, creating it (mode

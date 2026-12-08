@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Praximations/cloudflare/internal/assemble"
+	"github.com/Praximations/cloudflare/internal/certs"
 	"github.com/Praximations/cloudflare/internal/configsync"
 	"github.com/Praximations/cloudflare/internal/control"
 	"github.com/Praximations/cloudflare/internal/edgeconfig"
@@ -73,6 +74,42 @@ func TestReadSecretFile(t *testing.T) {
 	}
 	if _, err := readSecretFile(slog.Default(), "token-file", dir); err == nil || !strings.Contains(err.Error(), "not a regular file") {
 		t.Errorf("directory: %v", err)
+	}
+}
+
+// TestEdgeTunnelTLSFlagNames checks that `platform edge` names its own
+// flags (-tunnel-cert-file, -tunnel-key-file) in tunnel certificate errors
+// and in the key file's permission warning.
+func TestEdgeTunnelTLSFlagNames(t *testing.T) {
+	dir := t.TempDir()
+	certPEM, _, err := certs.GenerateCA("tunnel", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, otherKey, err := certs.GenerateCA("other", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert := writeFile(t, filepath.Join(dir, "tunnel.pem"), string(certPEM), 0o644)
+	key := writeFile(t, filepath.Join(dir, "tunnel.key"), string(otherKey), 0o644) // shared, and not cert's key
+	base := []string{"edge", "-config-file", filepath.Join(dir, "config.json"), "-http", "", "-https", "", "-dns", "", "-admin", "", "-tunnel", "127.0.0.1:0"}
+	for _, tc := range []struct {
+		name       string
+		cert, key  string
+		want, warn string
+	}{
+		{"missing certificate", filepath.Join(dir, "missing.pem"), key, "-tunnel-cert-file: open", ""},
+		{"mismatched key", cert, key, "-tunnel-cert-file/-tunnel-key-file:", "flag=-tunnel-key-file"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			code, _, stderr := runCmd(append(base, "-tunnel-cert-file", tc.cert, "-tunnel-key-file", tc.key)...)
+			if code != exitFail || !strings.Contains(stderr, tc.want) || strings.Contains(stderr, "-tls-") {
+				t.Fatalf("exit %d, want %d naming %q and no -tls- flag:\n%s", code, exitFail, tc.want, stderr)
+			}
+			if tc.warn != "" && (!strings.Contains(stderr, "chmod 600") || !strings.Contains(stderr, tc.warn)) {
+				t.Fatalf("no permission warning naming %s:\n%s", tc.warn, stderr)
+			}
+		})
 	}
 }
 

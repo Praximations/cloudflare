@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,10 +14,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -202,9 +205,11 @@ func TestInProcessStack(t *testing.T) {
 		CloseListeners(lns)
 		t.Fatal(err)
 	}
+	const edgeAdminToken = "edge-admin-token"
 	e, err := NewEdge(context.Background(), EdgeConfig{
 		EdgeID: "dev-1", Hub: s.ctl.Hub, Listeners: lns, TunnelTLS: tunnelTLS,
 		Origins: egress.Policy{AllowLoopback: true}, Logger: quiet(), StateDir: t.TempDir(),
+		AdminToken: edgeAdminToken,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -298,14 +303,48 @@ func TestInProcessStack(t *testing.T) {
 		t.Fatalf("strict edge: %d %q, want 502 origin_forbidden", rec.Code, rec.Header().Get("X-Edge-Error"))
 	}
 
-	// The admin listener answers.
-	resp, err = http.Get("http://" + addrs.Admin + "/readyz")
-	if err != nil {
-		t.Fatal(err)
+	// The admin listener: /readyz is open, /status and /debug/* need the
+	// admin token.
+	for _, tc := range []struct {
+		path, token string
+		want        int
+	}{
+		{"/readyz", "", http.StatusOK},
+		{"/status", "", http.StatusUnauthorized},
+		{"/status", "wrong", http.StatusUnauthorized},
+		{"/status", edgeAdminToken, http.StatusOK},
+		{"/debug/config", "", http.StatusUnauthorized},
+		{"/debug/config", edgeAdminToken, http.StatusOK},
+	} {
+		req, _ := http.NewRequest("GET", "http://"+addrs.Admin+tc.path, nil)
+		if tc.token != "" {
+			req.Header.Set("Authorization", "Bearer "+tc.token)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != tc.want {
+			t.Errorf("admin %s with token %q: %d, want %d", tc.path, tc.token, resp.StatusCode, tc.want)
+		}
 	}
-	resp.Body.Close()
-	if resp.StatusCode != 200 {
-		t.Fatalf("readyz: %d", resp.StatusCode)
+
+	// The in-process source goes through the wire format: the edge never
+	// holds the Hub's own config (configsync.RoundTrip).
+	for i := 0; ; i++ {
+		got, err := e.Source.Next(context.Background(), configsync.Version{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cur := s.ctl.Hub.Current()
+		if got.Rev != cur.Rev && i < 10 { // a revision landed in between (a certificate)
+			continue
+		}
+		if got == cur {
+			t.Fatal("the in-process edge gets the Hub's config itself, not a decoded copy")
+		}
+		break
 	}
 }
 
@@ -633,13 +672,408 @@ func TestDefaultEdgeIDAndBackoff(t *testing.T) {
 			t.Errorf("backoff(%d) = %s", attempt, d)
 		}
 	}
-	if !retryable(errors.New("connection refused")) || retryable(&configsync.StatusError{StatusCode: 401}) ||
-		!retryable(&configsync.StatusError{StatusCode: 503}) || !retryable(&configsync.StatusError{StatusCode: 429}) {
-		t.Error("retryable misclassifies")
+	for _, tc := range []struct {
+		err             error
+		retry, rotation bool // retryable at enrollment; retried at rotation
+	}{
+		{&url.Error{Op: "Post", URL: "http://127.0.0.1:1/edge/v1/enroll", Err: errors.New("connection refused")}, true, true},
+		{fmt.Errorf("configsync: enroll: %w", &url.Error{Op: "Post", URL: "x", Err: context.DeadlineExceeded}), true, true},
+		{fmt.Errorf("configsync: enroll: read response: %w", io.ErrUnexpectedEOF), true, true},
+		{&configsync.StatusError{StatusCode: 503}, true, true},
+		{&configsync.StatusError{StatusCode: 429}, true, true},
+		{&configsync.StatusError{StatusCode: 401}, false, false},
+		{&configsync.StatusError{StatusCode: 404}, false, true},
+		{&configsync.StatusError{StatusCode: 403}, false, true},
+		{errors.New(`configsync: refusing plain http to non-loopback host "10.0.0.1"`), false, true},
+		{errors.New("configsync: enroll: join token must be 1-512 bytes"), false, true},
+	} {
+		if got := retryable(tc.err); got != tc.retry {
+			t.Errorf("retryable(%v) = %v, want %v", tc.err, got, tc.retry)
+		}
+		if got := !rotationRefused(tc.err); got != tc.rotation {
+			t.Errorf("rotation of %v retried %v, want %v", tc.err, got, tc.rotation)
+		}
 	}
 	tok, err := RandomToken()
 	if err != nil || len(tok) < 40 {
 		t.Fatalf("RandomToken %q %v", tok, err)
 	}
 	_ = edge.Listeners{}
+}
+
+// TestEnrollmentConfigErrorsAreFinal checks that errors no retry can fix
+// end NewEdge at once instead of being retried until ctx ends: a bad
+// ControlURL and an oversized join token.
+func TestEnrollmentConfigErrorsAreFinal(t *testing.T) {
+	for _, tc := range []struct {
+		name, url, token, want string
+	}{
+		{"plain http to a remote host", "http://10.11.12.13:8000", "jt_x.secret", "refusing plain http"},
+		{"no host", "cp.example.net:8443", "jt_x.secret", "has no host"},
+		{"unsupported scheme", "ftp://127.0.0.1:1", "jt_x.secret", "unsupported base URL scheme"},
+		{"oversized join token", "http://127.0.0.1:1", strings.Repeat("x", configsync.MaxTokenLen+1), "join token must be"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_, err := NewEdge(ctx, EdgeConfig{EdgeID: "e", ControlURL: tc.url, JoinToken: tc.token, StateDir: t.TempDir(), Logger: quiet()})
+			if err == nil || ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("NewEdge: %v (ctx %v); want a final error mentioning %q", err, ctx.Err(), tc.want)
+			}
+		})
+	}
+}
+
+// TestRotateLoopRetries checks the rotation loop: an answer other than 401
+// (an intermediary's 404, a 503) is retried with backoff until the token
+// is rotated; 401 ends the loop.
+func TestRotateLoopRetries(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		statuses []int // answers in order; the last one repeats
+		rotated  bool
+	}{
+		{"404 then success", []int{http.StatusNotFound, http.StatusOK}, true},
+		{"503 then success", []int{http.StatusServiceUnavailable, http.StatusOK}, true},
+		{"refused", []int{http.StatusUnauthorized, http.StatusOK}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				n := int(calls.Add(1)) - 1
+				status := tc.statuses[min(n, len(tc.statuses)-1)]
+				if r.URL.Path != configsync.RotatePath || r.Header.Get("Authorization") != "Bearer old-token" {
+					status = http.StatusBadRequest
+				}
+				if status != http.StatusOK {
+					http.Error(w, "no", status)
+					return
+				}
+				now := time.Now()
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(configsync.Identity{NodeID: "nd_rotate", Token: "new-token", IssuedAt: now, ExpiresAt: now.Add(time.Hour)})
+			}))
+			defer srv.Close()
+			src, err := configsync.NewHTTPSource(configsync.HTTPSourceOptions{BaseURL: srv.URL, EdgeID: "nd_rotate", Token: "old-token"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			now := time.Now()
+			e := &Edge{
+				log: quiet(), now: time.Now, rotateMin: 10 * time.Millisecond, rotateMax: 20 * time.Millisecond,
+				idFile: filepath.Join(t.TempDir(), IdentityFileName), baseURL: srv.URL, HTTPSource: src,
+				// Past its half-life: rotate at once.
+				identity: &configsync.Identity{NodeID: "nd_rotate", Token: "old-token", IssuedAt: now.Add(-2 * time.Hour), ExpiresAt: now.Add(time.Hour)},
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				e.rotateLoop(ctx)
+			}()
+			defer func() { cancel(); <-done }()
+
+			rotated := func() bool {
+				saved, err := configsync.LoadIdentity(e.idFile)
+				return err == nil && saved.Token == "new-token" && e.Identity().Token == "new-token"
+			}
+			deadline := time.Now().Add(5 * time.Second)
+			for {
+				if tc.rotated && rotated() {
+					return
+				}
+				select {
+				case <-done:
+					if tc.rotated {
+						t.Fatalf("the rotation loop ended after %d calls without rotating the token", calls.Load())
+					}
+					if n := calls.Load(); n != 1 {
+						t.Fatalf("refused rotation: %d calls, want 1", n)
+					}
+					return
+				default:
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("no rotation after %d calls (want rotated %v)", calls.Load(), tc.rotated)
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		})
+	}
+}
+
+// TestCohortAndLabels checks what the control plane learns about each
+// edge's placement: an enrolled node's cohort comes from the registry (its
+// join token's defaults), whatever the edge claims; an edge in
+// shared-token mode keeps the cohort and labels it reports.
+func TestCohortAndLabels(t *testing.T) {
+	const shared = "shared-edge-token"
+	s := startControl(t, ControlConfig{EdgeToken: shared, Options: control.Options{DevMode: true}})
+	ctx := context.Background()
+	canaryJoin, _, _, err := s.ctl.Service.CreateJoinToken(ctx, "canary", time.Hour, 1, model.NodeDefaults{Cohort: "canary"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	plainJoin, _, _, err := s.ctl.Service.CreateJoinToken(ctx, "plain", time.Hour, 1, model.NodeDefaults{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	type want struct {
+		cohort string
+		labels map[string]string
+	}
+	wants := map[string]want{}
+	for _, c := range []struct {
+		cfg  EdgeConfig
+		want want
+	}{
+		// Enrolled nodes: the registry decides the cohort.
+		{EdgeConfig{EdgeID: "node-canary", JoinToken: canaryJoin, StateDir: t.TempDir()}, want{cohort: "canary"}},
+		{EdgeConfig{EdgeID: "node-plain", JoinToken: plainJoin, StateDir: t.TempDir(), Cohort: "canary"}, want{cohort: ""}},
+		// Shared token: the edge's own report stands.
+		{EdgeConfig{EdgeID: "edge-shared", Token: shared, Cohort: "canary", Labels: map[string]string{"region": "eu-west", "rack": "r1"}},
+			want{cohort: "canary", labels: map[string]string{"region": "eu-west", "rack": "r1"}}},
+	} {
+		c.cfg.ControlURL, c.cfg.Logger, c.cfg.PollWait = s.url, quiet(), time.Second
+		e, err := NewEdge(ctx, c.cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		runEdge(t, e)
+		wants[e.ID] = c.want
+	}
+	_, rev := s.createZone(t, "cohort.test")
+	s.waitApplied(t, rev)
+
+	deadline := time.Now().Add(8 * time.Second)
+	for {
+		var bad []string
+		seen := 0
+		for _, st := range s.ctl.Hub.Edges() {
+			w, ok := wants[st.EdgeID]
+			if !ok {
+				continue
+			}
+			seen++
+			if st.Cohort != w.cohort || fmt.Sprint(st.Labels) != fmt.Sprint(w.labels) {
+				bad = append(bad, fmt.Sprintf("%s: cohort %q labels %v, want %q %v", st.EdgeID, st.Cohort, st.Labels, w.cohort, w.labels))
+			}
+		}
+		if seen == len(wants) && bad == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d of %d edges known; %v", seen, len(wants), bad)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// TestControlRunEndsLongPolls checks that stopping the control plane cuts
+// an edge's open long-poll after a short grace instead of waiting for it
+// to end (up to ShutdownTimeout).
+func TestControlRunEndsLongPolls(t *testing.T) {
+	const shared = "shared-edge-token"
+	ctl, err := NewControl(context.Background(), ControlConfig{
+		AdminTokens: []string{adminToken}, EdgeToken: shared, Logger: quiet(), ShutdownTimeout: 10 * time.Second,
+		Options: control.Options{DevMode: true, Platform: testPlatform()},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctl.Close()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- ctl.Run(ctx, ln, nil) }()
+
+	src, err := configsync.NewHTTPSource(configsync.HTTPSourceOptions{BaseURL: "http://" + ln.Addr().String(), EdgeID: "poller", Token: shared, Wait: 30 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pctx, pcancel := context.WithCancel(context.Background())
+	defer pcancel()
+	var cfg *edgeconfig.Config
+	deadline := time.Now().Add(8 * time.Second)
+	for cfg == nil { // the node index loads at start; the shared token is refused until then
+		if cfg, err = src.Next(pctx, configsync.Version{}); err != nil {
+			if time.Now().After(deadline) {
+				t.Fatalf("first poll: %v", err)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	polled := make(chan struct{})
+	go func() {
+		defer close(polled)
+		_, _ = src.Next(pctx, configsync.Of(cfg)) // waits: nothing newer
+	}()
+	time.Sleep(300 * time.Millisecond) // the long-poll is open
+
+	start := time.Now()
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("Run did not return")
+	}
+	if took := time.Since(start); took > 3*time.Second {
+		t.Fatalf("Run took %s to stop with a long-poll open, want about %s (the long-poll must be cut, not drained)", took, shutdownGrace)
+	}
+	pcancel()
+	<-polled
+}
+
+// TestServeHTTPBounds checks the API server's bounds: a request body must
+// arrive within the read timeout, a long-poll that read its body (or has
+// none) is not cut by it, and connections beyond the cap wait.
+func TestServeHTTPBounds(t *testing.T) {
+	const readTimeout = 200 * time.Millisecond
+	serveTLS := func(t *testing.T, h http.Handler, maxConns int, tlsConfig *tls.Config) string {
+		t.Helper()
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() {
+			done <- serveHTTP(ctx, ln, h, tlsConfig, serverLimits{shutdown: time.Second, readTimeout: readTimeout, maxConns: maxConns}, quiet())
+		}()
+		t.Cleanup(func() {
+			cancel()
+			if err := <-done; err != nil {
+				t.Errorf("serveHTTP: %v", err)
+			}
+		})
+		return ln.Addr().String()
+	}
+	serve := func(t *testing.T, h http.Handler, maxConns int) string {
+		t.Helper()
+		return serveTLS(t, h, maxConns, nil)
+	}
+
+	t.Run("slow body", func(t *testing.T) {
+		readErr := make(chan error, 1)
+		addr := serve(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
+			readErr <- err
+			if err != nil {
+				http.Error(w, "slow", http.StatusRequestTimeout)
+			}
+		}), 0)
+		c, err := net.Dial("tcp", addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		// Promise 100 bytes, send 2, then nothing.
+		if _, err := io.WriteString(c, "POST /edge/v1/enroll HTTP/1.1\r\nHost: cp\r\nContent-Length: 100\r\n\r\nab"); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case err := <-readErr:
+			if err == nil {
+				t.Fatal("the handler read a body that never arrived")
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("the handler still waits for the body after 3s (read timeout %s)", readTimeout)
+		}
+	})
+
+	t.Run("long-poll", func(t *testing.T) {
+		const wait = 4 * readTimeout
+		h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if _, err := io.ReadAll(r.Body); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			select {
+			case <-r.Context().Done():
+				http.Error(w, "cut", http.StatusServiceUnavailable) // never seen if the connection is gone
+			case <-time.After(wait):
+				_, _ = io.WriteString(w, "waited")
+			}
+		})
+		// Over TLS the server speaks HTTP/2, which applies ReadTimeout per
+		// stream: borrow httptest's certificate and the client trusting it.
+		ts := httptest.NewUnstartedServer(http.NotFoundHandler())
+		ts.EnableHTTP2 = true
+		ts.StartTLS()
+		h2Client, h2Config := ts.Client(), &tls.Config{Certificates: ts.TLS.Certificates}
+		ts.Close()
+		h2Client.Timeout = 5 * time.Second
+		for _, c := range []struct {
+			name   string
+			url    string
+			client *http.Client
+			proto  int
+		}{
+			{"HTTP/1.1", "http://" + serve(t, h, 0), &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{}}, 1},
+			{"HTTP/2", "https://" + serveTLS(t, h, 0, h2Config), h2Client, 2},
+		} {
+			for _, method := range []string{"POST", "GET"} {
+				var body io.Reader
+				if method == "POST" {
+					body = strings.NewReader(`{"edge_id":"e","wait_ms":60000}`)
+				}
+				req, _ := http.NewRequest(method, c.url+"/edge/v1/poll", body)
+				resp, err := c.client.Do(req)
+				if err != nil {
+					t.Fatalf("%s %s long-poll: %v", c.name, method, err)
+				}
+				b, _ := io.ReadAll(resp.Body)
+				resp.Body.Close()
+				if resp.ProtoMajor != c.proto {
+					t.Fatalf("%s %s long-poll answered over %s", c.name, method, resp.Proto)
+				}
+				if resp.StatusCode != http.StatusOK || string(b) != "waited" {
+					t.Fatalf("%s %s long-poll: %d %q; it must outlive the read timeout", c.name, method, resp.StatusCode, b)
+				}
+			}
+			c.client.CloseIdleConnections()
+		}
+	})
+
+	t.Run("connection cap", func(t *testing.T) {
+		addr := serve(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, "ok")
+		}), 1)
+		hog, err := net.Dial("tcp", addr) // holds the only connection
+		if err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(100 * time.Millisecond) // accepted
+		got := make(chan error, 1)
+		go func() {
+			client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
+			resp, err := client.Get("http://" + addr + "/")
+			if err == nil {
+				resp.Body.Close()
+			}
+			got <- err
+		}()
+		select {
+		case err := <-got:
+			hog.Close()
+			t.Fatalf("a second connection was served while the cap was reached: %v", err)
+		case <-time.After(300 * time.Millisecond):
+		}
+		hog.Close() // frees the slot
+		select {
+		case err := <-got:
+			if err != nil {
+				t.Fatalf("after the first connection closed: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("the waiting connection was not served after the first one closed")
+		}
+	})
 }

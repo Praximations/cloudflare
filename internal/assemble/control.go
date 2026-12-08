@@ -16,6 +16,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"golang.org/x/net/netutil"
+
 	"github.com/Praximations/cloudflare/internal/api"
 	"github.com/Praximations/cloudflare/internal/certs"
 	"github.com/Praximations/cloudflare/internal/configsync"
@@ -28,6 +30,15 @@ import (
 const (
 	// DefaultShutdownTimeout bounds the API server's drain in Control.Run.
 	DefaultShutdownTimeout = 5 * time.Second
+	// DefaultReadTimeout bounds how long the API server waits for one
+	// request, header and body (bodies are at most a few MiB; long-polls
+	// send a small body and then wait unbounded by it).
+	DefaultReadTimeout = 30 * time.Second
+	// DefaultMaxConns caps the API server's open connections: room for
+	// every edge the Hub tracks (configsync.MaxEdges) to hold its config
+	// and feed long-polls and a report at once, plus API clients. Further
+	// connections wait in the listen backlog.
+	DefaultMaxConns = 3*configsync.MaxEdges + 1024
 	// RolloutStateSuffix is appended to ControlConfig.StoreFile to name the
 	// rollout state file when ControlConfig.Options.RolloutStateFile is
 	// unset.
@@ -79,6 +90,16 @@ type ControlConfig struct {
 	// ShutdownTimeout bounds the API server's drain in Run. Default
 	// DefaultShutdownTimeout.
 	ShutdownTimeout time.Duration
+	// ReadTimeout bounds how long the API server waits for one request,
+	// header and body (http.Server.ReadTimeout), so that a client cannot
+	// hold a handler (its goroutine and connection) by sending a body
+	// slowly. It does not cut long-polls: net/http clears the deadline once
+	// a request's body has been read to its end (at once for a request
+	// without one). Default DefaultReadTimeout.
+	ReadTimeout time.Duration
+	// MaxConns caps the API server's open connections. Default
+	// DefaultMaxConns.
+	MaxConns int
 }
 
 // ACMEConfig configures the ACME issuer of a control stack.
@@ -113,7 +134,7 @@ type Control struct {
 
 	log       *slog.Logger
 	stateFile string
-	shutdown  time.Duration
+	limits    serverLimits
 	ran       atomic.Bool
 }
 
@@ -152,6 +173,12 @@ func NewControl(ctx context.Context, cfg ControlConfig) (*Control, error) {
 	}
 	if cfg.ShutdownTimeout <= 0 {
 		cfg.ShutdownTimeout = DefaultShutdownTimeout
+	}
+	if cfg.ReadTimeout <= 0 {
+		cfg.ReadTimeout = DefaultReadTimeout
+	}
+	if cfg.MaxConns <= 0 {
+		cfg.MaxConns = DefaultMaxConns
 	}
 
 	var st *store.Memory
@@ -198,7 +225,7 @@ func NewControl(ctx context.Context, cfg ControlConfig) (*Control, error) {
 		Service:   svc,
 		log:       log,
 		stateFile: o.RolloutStateFile,
-		shutdown:  cfg.ShutdownTimeout,
+		limits:    serverLimits{shutdown: cfg.ShutdownTimeout, readTimeout: cfg.ReadTimeout, maxConns: cfg.MaxConns},
 	}
 	if cfg.DevCA {
 		ca, err := svc.EnsureDevCA(ctx)
@@ -299,7 +326,7 @@ func (c *Control) Run(ctx context.Context, ln net.Listener, tlsConfig *tls.Confi
 
 	var err error
 	if ln != nil {
-		err = serveHTTP(runCtx, ln, c.Handler, tlsConfig, c.shutdown, c.log)
+		err = serveHTTP(runCtx, ln, c.Handler, tlsConfig, c.limits, c.log)
 	} else {
 		<-runCtx.Done()
 	}
@@ -385,17 +412,34 @@ func (c *Control) stateFileExists() bool {
 	return !errors.Is(err, fs.ErrNotExist)
 }
 
+// serverLimits bound the API server (see ControlConfig).
+type serverLimits struct {
+	shutdown    time.Duration // the drain at shutdown
+	readTimeout time.Duration // reading one request, header and body; 0: unbounded
+	maxConns    int           // open connections; 0: unbounded
+}
+
 // serveHTTP serves h on ln until ctx ends, then shuts the server down: new
 // connections are refused at once, in-flight requests get shutdownGrace,
 // then the request contexts are cancelled (ending long-polls) and whatever
-// is left is closed after timeout. It returns nil after ctx ended, or the
+// is left is closed after lim.shutdown. While it serves, at most
+// lim.maxConns connections are open and a request (header and body) must
+// arrive within lim.readTimeout. It returns nil after ctx ended, or the
 // error that stopped the server.
-func serveHTTP(ctx context.Context, ln net.Listener, h http.Handler, tlsConfig *tls.Config, timeout time.Duration, log *slog.Logger) error {
+func serveHTTP(ctx context.Context, ln net.Listener, h http.Handler, tlsConfig *tls.Config, lim serverLimits, log *slog.Logger) error {
 	base, cancelBase := context.WithCancel(context.Background())
 	defer cancelBase()
+	if lim.maxConns > 0 {
+		ln = netutil.LimitListener(ln, lim.maxConns)
+	}
+	// ReadTimeout bounds a slow body too. It does not cut long-polls:
+	// net/http clears the read deadline once the body is read to its end
+	// (its background read that watches for the client going away starts
+	// then), at once for a request without a body.
 	srv := &http.Server{
 		Handler:           h,
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       lim.readTimeout,
 		IdleTimeout:       120 * time.Second,
 		MaxHeaderBytes:    64 << 10,
 		BaseContext:       func(net.Listener) context.Context { return base },
@@ -423,7 +467,7 @@ func serveHTTP(ctx context.Context, ln net.Listener, h http.Handler, tlsConfig *
 		return serveErr
 	}
 
-	sctx, cancel := context.WithTimeout(context.Background(), timeout)
+	sctx, cancel := context.WithTimeout(context.Background(), lim.shutdown)
 	defer cancel()
 	done := make(chan error, 1)
 	go func() { done <- srv.Shutdown(sctx) }()

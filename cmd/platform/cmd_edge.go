@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"flag"
 	"fmt"
+	"io/fs"
 	"maps"
 	"net/http"
 	"os"
@@ -45,7 +47,7 @@ func (f *edgeFlags) define(fs *flag.FlagSet) {
 	fs.StringVar(&f.controlCA, "control-ca-file", "", "PEM `file` of CAs that verify the control plane's certificate (default: the system pool)")
 	fs.BoolVar(&f.insecurePlaintext, "insecure-plaintext", false, "allow a plain http:// -control on a non-loopback host (tokens and private keys then travel in clear text)")
 	fs.StringVar(&f.edgeID, "edge-id", assemble.DefaultEdgeID(host), "edge `ID`; when enrolling, the node name (one lowercase DNS label)")
-	fs.StringVar(&f.joinTokenFile, "join-token-file", "", "`file` holding a join token: enroll on first start (the identity is saved in -state-dir and reused)")
+	fs.StringVar(&f.joinTokenFile, "join-token-file", "", "`file` holding a join token: enroll on first start (the identity is saved in -state-dir and reused; the file is not read once it is saved)")
 	fs.StringVar(&f.tokenFile, "token-file", "", "`file` holding the shared edge token (shared-token mode instead of enrollment)")
 	fs.StringVar(&f.configFile, "config-file", "", "serve this config `file` (standalone or air-gapped edge; excludes -control)")
 	fs.StringVar(&f.stateDir, "state-dir", ".platform-edge", "`directory` of the last-known-good config and the node identity (mode 0700)")
@@ -55,7 +57,7 @@ func (f *edgeFlags) define(fs *flag.FlagSet) {
 	fs.StringVar(&f.https, "https", ":443", "HTTPS listen `address` (empty: disabled)")
 	fs.StringVar(&f.dns, "dns", ":53", "DNS listen `address`, UDP and TCP (empty: disabled)")
 	fs.StringVar(&f.tunnel, "tunnel", ":7844", "tunnel listen `address` for connectors (needs -tunnel-cert-file and -tunnel-key-file; empty: disabled)")
-	fs.StringVar(&f.admin, "admin", "127.0.0.1:9090", "admin listen `address`: /livez, /readyz, /metrics, /status (empty: disabled)")
+	fs.StringVar(&f.admin, "admin", "127.0.0.1:9090", "admin listen `address`: /livez, /readyz, /metrics, /status (empty: disabled; a non-loopback address needs -admin-token-file)")
 	fs.StringVar(&f.tunnelCert, "tunnel-cert-file", "", "PEM certificate chain `file` of the tunnel listener")
 	fs.StringVar(&f.tunnelKey, "tunnel-key-file", "", "PEM private key `file` of the tunnel listener")
 	fs.StringVar(&f.adminTokenFile, "admin-token-file", "", "`file` holding the token that protects /status and /debug/* on the admin listener")
@@ -91,6 +93,8 @@ func runEdge(ctx context.Context, e *env, f *edgeFlags) int {
 		return e.usageErr(cmd, "-tunnel-cert-file and -tunnel-key-file go together")
 	case f.edgeID == "":
 		return e.usageErr(cmd, "-edge-id is required (the host name is not available)")
+	case f.admin != "" && !isLoopbackListen(f.admin) && f.adminTokenFile == "":
+		return e.usageErr(cmd, "refusing an unauthenticated admin listener on non-loopback address %q: set -admin-token-file (it protects /status and /debug/*), or bind -admin to 127.0.0.1", f.admin)
 	}
 	labels := maps.Clone(map[string]string(f.labels))
 	if f.region != "" {
@@ -133,7 +137,12 @@ func runEdge(ctx context.Context, e *env, f *edgeFlags) int {
 		}
 	}
 	if f.joinTokenFile != "" {
-		if cfg.JoinToken, err = readSecretFile(e.log, "join-token-file", f.joinTokenFile); err != nil {
+		// The join token is used once: with a saved identity it is not
+		// needed, and its file may be gone (deleting it after enrollment is
+		// good hygiene).
+		if id := cfg.IdentityPath(); id != "" && fileExists(id) {
+			e.log.Info("a node identity is saved; -join-token-file is not read", "identity", id)
+		} else if cfg.JoinToken, err = readSecretFile(e.log, "join-token-file", f.joinTokenFile); err != nil {
 			return e.fail(err)
 		}
 	}
@@ -161,7 +170,7 @@ func runEdge(ctx context.Context, e *env, f *edgeFlags) int {
 	}
 	tunnelAddr := f.tunnel
 	if f.tunnelCert != "" {
-		if cfg.TunnelTLS, err = loadServerTLS(e, f.tunnelCert, f.tunnelKey); err != nil {
+		if cfg.TunnelTLS, err = loadServerTLS(e, "tunnel-cert-file", f.tunnelCert, "tunnel-key-file", f.tunnelKey); err != nil {
 			return e.fail(err)
 		}
 	} else if tunnelAddr != "" {
@@ -182,6 +191,12 @@ func runEdge(ctx context.Context, e *env, f *edgeFlags) int {
 	addrs := assemble.Addrs(cfg.Listeners)
 	ed, err := assemble.NewEdge(ctx, cfg) // owns the listeners from here on
 	if err != nil {
+		if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+			// Stopped (SIGINT/SIGTERM) while waiting to enroll: a requested
+			// shutdown, not a failure.
+			e.log.Info("edge stopped before it enrolled")
+			return exitOK
+		}
 		return e.fail(fmt.Errorf("edge: %w", err))
 	}
 	e.log.Info("edge starting", "edge_id", ed.ID, "source", sourceName(f), "state_dir", absPath(f.stateDir),
@@ -197,6 +212,13 @@ func sourceName(f *edgeFlags) string {
 		return "file:" + f.configFile
 	}
 	return f.controlURL
+}
+
+// fileExists reports whether path exists (or cannot be checked: then the
+// caller's attempt to use it reports why).
+func fileExists(path string) bool {
+	_, err := os.Stat(path)
+	return !errors.Is(err, fs.ErrNotExist)
 }
 
 func absPath(p string) string {
