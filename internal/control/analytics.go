@@ -1,0 +1,806 @@
+package control
+
+import (
+	"cmp"
+	"context"
+	"fmt"
+	"hash/fnv"
+	"log/slog"
+	"math/bits"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/Praximations/cloudflare/internal/configsync"
+)
+
+// Network analytics aggregation (capability map row 21, contract C5;
+// docs/research/compute-storage-queues.md §3).
+//
+// Every edge sends the telemetry summary of its last reporting interval
+// (about 15s) in configsync.Status.Summary; the Hub keeps each edge's latest
+// status. Every AnalyticsInterval a collector pass folds the summary of each
+// live edge whose report changed since the last pass into one-minute
+// buckets, keyed by the minute of the summary's End. The control plane keeps
+// AnalyticsWindow of buckets (a bounded rolling window, deliberately not a
+// time-series database) and answers queries over it (analytics_query.go).
+//
+//   - A summary is identified by (edge ID, Start, End): an edge re-sends the
+//     summary of its last interval with every state report, so a repeated
+//     summary is never counted twice.
+//   - An edge starts each interval where the previous one ended, so a
+//     summary starting later than the edge's last End reveals summaries
+//     that never reached analytics: the Hub keeps only the latest status, so
+//     two summaries arriving between two passes lose the first, and an edge
+//     or its transport may drop one. The gap is counted (Gaps) and its
+//     minutes are partial. Passes run every 5s by default, a third of the
+//     edges' default report interval, so that delivery jitter does not make
+//     a pass miss a summary. (An edge restart also shows as a gap: the
+//     control plane cannot tell it from a lost summary.)
+//   - A summary whose End lies before the window is dropped (Late), one more
+//     than analyticsFutureMinutes ahead of the control plane's clock too
+//     (Future); both are counted and make the current minute partial (the
+//     edge's clock is off; its traffic is of now).
+//   - A bucket lists at most 10,000 zones, and at most 512 added by any one
+//     edge; the traffic of further zones is folded into the "__other__" zone
+//     and counted (ZonesFolded).
+//   - Top lists are merged by summing each key's counts (the edge's counts
+//     are space-saving upper bounds) and pruned to the bucketTopKeep largest
+//     keys whenever a bucket's list exceeds bucketTopPrune keys; queries
+//     report the 20 largest. They are approximate.
+//   - Unique visitors merge the edges' HyperLogLog sketches register-wise
+//     (exact union); a summary without a sketch adds its own estimate, and
+//     the result is then labelled an approximate upper bound.
+//
+// Memory is bounded by construction: at most AnalyticsWindow/1m +
+// analyticsFutureMinutes + 1 buckets (the window is at most 3h); per bucket
+// at most maxBucketZones zones, maxBucketEdgePairs (zone, edge) pairs, one
+// zone counter per edge, maxBucketErrors error codes, bucketTopPrune keys
+// per top list (keys at most 256 bytes) and one 16 KiB sketch; at most
+// configsync.MaxEdges edges with a 4-entry de-duplication ring each. A
+// bucket holding the most zones costs a few MB; a typical one (hundreds of
+// zones) a few tens of KB. A pass decodes and folds one summary at a time:
+// a decoded summary is at most a few tens of KB (analytics_wire.go), and
+// decoding a hostile 64 KiB one allocates at most a few MB before it is
+// rejected. A query keeps at most maxQueryZones zones and maxQueryItems
+// keys per top list (analytics_query.go). (The snapshot of the edges'
+// statuses a pass starts from, Hub.Edges, is the Hub's copy.)
+//
+// Analytics is T3-like (D6): the collector runs on its own goroutine under
+// its own locks, never holds the Hub's lock (Hub.Edges returns copies), and
+// a failure of any kind (an undecodable summary, a recovered panic) is
+// counted and never affects publishing, polling or the request path.
+// Decoding is bounded and panic-free by construction (analytics_wire.go);
+// panics are still recovered at each summary and at each pass.
+
+// Defaults and limits of the analytics window.
+const (
+	// The Hub keeps only each edge's latest status, so a pass must look at
+	// every edge between two of its reports: the default is a third of the
+	// edges' default report interval (15s), the maximum that interval.
+	// Summaries missed anyway are detected (AnalyticsIngestion.Gaps).
+	defaultAnalyticsInterval = 5 * time.Second
+	maxAnalyticsInterval     = 15 * time.Second
+	defaultAnalyticsWindow   = 60 * time.Minute
+	maxAnalyticsWindow       = 3 * time.Hour
+
+	// analyticsFutureMinutes is how many minutes past the control plane's
+	// current minute a summary's End may lie (edge clocks running ahead).
+	analyticsFutureMinutes = 2
+	// analyticsDeliveryGrace is how long after its End a summary may take to
+	// reach the Hub: a report request (5s timeout) normally, the edge's
+	// next long poll (30s wait) when the report request failed or the
+	// server lacks it. A minute is open (partial) until this long after it
+	// ends and until a pass has run since (analytics_query.go walk).
+	analyticsDeliveryGrace = 45 * time.Second
+	// analyticsGapTolerance is how much later than the edge's last End a
+	// summary may start before it counts as a gap (edges chain intervals
+	// exactly; this absorbs encodings that round times).
+	analyticsGapTolerance = time.Second
+
+	maxBucketZones     = 10000 // zones listed per bucket; more fold into "__other__"
+	maxBucketEdgeZones = 512   // zones one edge may add to a bucket's table (4 summaries of 101 fit)
+	maxBucketEdgePairs = 100000
+	maxBucketErrors    = 64 // edge error codes per bucket; more fold into "__other__"
+	bucketTopKeep      = 128
+	bucketTopPrune     = 512
+	analyticsTopK      = 20 // entries of each top list in query results
+	analyticsDedupRing = 4  // recent summary keys remembered per edge
+)
+
+// AnalyticsIngestion counts what the analytics collector did since the
+// control plane started.
+type AnalyticsIngestion struct {
+	// Passes is the number of collector passes.
+	Passes uint64 `json:"passes"`
+	// Summaries is the number of summaries folded into the window.
+	Summaries uint64 `json:"summaries"`
+	// Duplicates were seen before (same edge, Start and End, or the same
+	// bytes) and not counted again.
+	Duplicates uint64 `json:"duplicates"`
+	// Late summaries ended before the window and were dropped; Future ones
+	// ended too far ahead of the control plane's clock.
+	Late   uint64 `json:"late"`
+	Future uint64 `json:"future"`
+	// SchemaRejected summaries had a schema this build does not decode;
+	// Malformed ones did not decode; Oversize ones exceeded 64 KiB.
+	SchemaRejected uint64 `json:"schema_rejected"`
+	Malformed      uint64 `json:"malformed"`
+	Oversize       uint64 `json:"oversize"`
+	// SketchErrors counts unique-visitor sketches that did not decode (the
+	// summary's own estimate was used instead).
+	SketchErrors uint64 `json:"sketch_errors"`
+	// Gaps counts summaries that started later than their edge's previous
+	// one ended: the summaries in between never reached analytics (lost
+	// between two passes or in transport, rejected, or the edge restarted).
+	// The minutes of each gap are partial.
+	Gaps uint64 `json:"gaps"`
+	// ZonesFolded counts zone entries folded into "__other__" because a
+	// bucket was full, or held as many zones added by the reporting edge as
+	// one edge may add.
+	ZonesFolded uint64 `json:"zones_folded"`
+	// EdgePairsDropped counts (zone, edge) pairs not recorded because a
+	// bucket's budget was spent: per-zone edge counts are then lower bounds.
+	EdgePairsDropped uint64 `json:"edge_pairs_dropped"`
+	// EdgesOverflow counts summaries dropped because the edge table was
+	// full of edges whose data is still in the window.
+	EdgesOverflow uint64 `json:"edges_overflow"`
+	// Panics counts recovered panics (each also drops what it was doing).
+	Panics uint64 `json:"panics"`
+	// LastPass is when the last pass ran (zero before the first).
+	LastPass time.Time `json:"last_pass"`
+}
+
+// analytics is the rolling window and its collector state.
+type analytics struct {
+	interval time.Duration // < 0: no collector loop
+	window   int64         // minutes kept, the current one included
+	grace    time.Duration // a bucket stays open this long after its minute ends
+	log      *slog.Logger
+
+	// Limits (fields so tests can lower them).
+	maxZones, maxEdgeZones, maxEdgePairs, maxEdges, maxErrors int
+	queryZones, queryItems                                    int
+
+	// decode decodes one summary (safeDecode; tests wrap it).
+	decode func([]byte) (*summaryData, decodeFailure)
+
+	faultLogged atomic.Bool
+
+	passMu  sync.Mutex // one pass at a time; guards edges, free and nextIdx
+	edges   map[string]*anEdge
+	free    []uint16 // released edge indices
+	nextIdx int
+
+	mu      sync.RWMutex // guards buckets and stats
+	buckets map[int64]*anBucket
+	stats   AnalyticsIngestion
+}
+
+// anEdge is the collector's state of one edge.
+type anEdge struct {
+	idx        uint16    // index in the buckets' edge sets
+	reported   time.Time // Status.Reported at the last pass that looked at it
+	recent     [analyticsDedupRing]sumKey
+	nRecent    int       // valid entries in recent
+	next       int       // ring slot written next
+	lastMinute int64     // latest bucket minute holding this edge's data
+	lastEnd    time.Time // latest End of its decoded summaries (zero: none yet)
+}
+
+// sumKey identifies a summary: (Start, End) once decoded, and the hash of
+// its encoding (which also identifies summaries that did not decode).
+type sumKey struct {
+	start, end time.Time
+	hash       uint64
+}
+
+// anBucket is one minute of the window.
+type anBucket struct {
+	minute    int64 // Unix minute
+	summaries uint64
+	// total: requests and bytes from the summaries' totals; the
+	// breakdowns (status, cache, decisions) from their zones.
+	total          counters
+	recordsDropped uint64 // telemetry records the edges dropped (not traffic)
+	zonesOmitted   uint64 // zones the edges folded into "__other__"
+	zonesFolded    uint64 // zones this bucket folded into "__other__"
+	errors         map[string]uint64
+	dnsQueries     uint64
+	rcodes         [nRcodes]uint64
+	hosts          map[string]uint64
+	paths          map[string]uint64
+	ips            map[string]uint64
+	hll            []uint8 // merged visitor sketch; nil until one arrives
+	noSketch       uint64  // summed estimates of summaries without a sketch
+	edges          []uint64
+	zones          map[string]*zoneAgg
+	listed         int               // zones other than "__other__"
+	added          map[uint16]uint16 // zones listed, by the edge (index) that added them
+	pairs          int               // (zone, edge) pairs recorded
+	truncated      bool
+	lossy          bool // ingestion dropped or folded data of this minute
+}
+
+// zoneAgg is one zone's traffic in a bucket.
+type zoneAgg struct {
+	counters
+	name  string
+	edges []uint16 // sorted edge indices
+}
+
+// counters are traffic counts with their breakdowns.
+type counters struct {
+	requests  uint64
+	bytes     uint64
+	status    [nStatusClasses]uint64
+	cache     [nCacheStatuses]uint64
+	decisions [nActions]uint64
+	simulated [nActions]uint64
+}
+
+// addBreakdown adds o's status, cache and decision counts.
+func (c *counters) addBreakdown(o *counters) {
+	addArray(c.status[:], o.status[:])
+	addArray(c.cache[:], o.cache[:])
+	addArray(c.decisions[:], o.decisions[:])
+	addArray(c.simulated[:], o.simulated[:])
+}
+
+// add adds all of o.
+func (c *counters) add(o *counters) {
+	c.requests = satAdd(c.requests, o.requests)
+	c.bytes = satAdd(c.bytes, o.bytes)
+	c.addBreakdown(o)
+}
+
+func addArray(dst, src []uint64) {
+	for i, v := range src {
+		dst[i] = satAdd(dst[i], v)
+	}
+}
+
+// newAnalytics applies the defaults of o's analytics options.
+func newAnalytics(o Options) (*analytics, error) {
+	iv := o.AnalyticsInterval
+	switch {
+	case iv == 0:
+		iv = defaultAnalyticsInterval
+	case iv > maxAnalyticsInterval:
+		return nil, fmt.Errorf("control: AnalyticsInterval must be at most %s", maxAnalyticsInterval)
+	}
+	w := o.AnalyticsWindow
+	switch {
+	case w == 0:
+		w = defaultAnalyticsWindow
+	case w < time.Minute || w > maxAnalyticsWindow || w%time.Minute != 0:
+		return nil, fmt.Errorf("control: AnalyticsWindow must be a whole number of minutes from 1m to %s", maxAnalyticsWindow)
+	}
+	log := o.Logger
+	if log == nil {
+		log = slog.Default()
+	}
+	return &analytics{
+		interval:     iv,
+		window:       int64(w / time.Minute),
+		grace:        analyticsDeliveryGrace,
+		log:          log.With("component", "analytics"),
+		maxZones:     maxBucketZones,
+		maxEdgeZones: maxBucketEdgeZones,
+		maxEdgePairs: maxBucketEdgePairs,
+		maxEdges:     configsync.MaxEdges,
+		maxErrors:    maxBucketErrors,
+		queryZones:   maxQueryZones,
+		queryItems:   maxQueryItems,
+		decode:       safeDecode,
+		edges:        make(map[string]*anEdge),
+		buckets:      make(map[int64]*anBucket),
+	}, nil
+}
+
+// runAnalytics runs the collector every AnalyticsInterval until ctx ends.
+// A pass in progress stops between two summaries when ctx ends.
+func (s *Service) runAnalytics(ctx context.Context) {
+	if s.analytics.interval < 0 {
+		return
+	}
+	tick := time.NewTicker(s.analytics.interval)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+			s.collectAnalytics(ctx)
+		}
+	}
+}
+
+// CollectAnalytics runs one collector pass now: the telemetry summary of
+// every live edge whose report changed since the last pass is folded into
+// the analytics window. Run calls it every Options.AnalyticsInterval; tests
+// and tools may call it directly (passes are serialised). It never fails
+// and never affects anything but analytics: rejected summaries and
+// recovered panics are counted (AnalyticsIngestion).
+func (s *Service) CollectAnalytics() { s.collectAnalytics(context.Background()) }
+
+// collectAnalytics runs one pass; it stops between two summaries when ctx
+// ends (the rest waits for the next pass).
+func (s *Service) collectAnalytics(ctx context.Context) {
+	a := s.analytics
+	defer func() {
+		if p := recover(); p != nil {
+			a.recovered("collect", p, s.now())
+		}
+	}()
+	// The time of the pass is taken before the snapshot: every summary the
+	// Hub held then is in it (closing minutes relies on that).
+	now := s.now()
+	a.collect(ctx, s.hub.Edges(), now)
+}
+
+// recovered counts a panic recovered outside a.mu and logs the first one.
+func (a *analytics) recovered(where string, p any, now time.Time) {
+	a.mu.Lock()
+	a.stats.Panics++
+	a.markLossyLocked(minuteOf(now))
+	a.mu.Unlock()
+	a.fault(where, p)
+}
+
+// fault logs the first recovered panic; later ones are only counted.
+func (a *analytics) fault(where string, p any) {
+	if a.faultLogged.CompareAndSwap(false, true) {
+		a.log.Error("analytics: recovered a panic; further ones are only counted", "where", where, "panic", fmt.Sprint(p))
+	}
+}
+
+// ingestJob is one summary a pass looks at.
+type ingestJob struct {
+	edgeID   string
+	reported time.Time
+	hash     uint64
+	dup      bool // its encoding matches a summary seen before
+	sd       *summaryData
+	fail     decodeFailure
+}
+
+// collect runs one pass over edges (Hub.Edges) at now. Each summary is
+// decoded without a.mu held, so queries are not blocked by decoding, and
+// folded at once: a pass holds one decoded summary at a time. When ctx ends
+// the pass stops between two summaries; the edges it did not reach keep
+// their report for the next pass, and the pass does not count (LastPass).
+func (a *analytics) collect(ctx context.Context, edges []configsync.EdgeState, now time.Time) {
+	a.passMu.Lock()
+	defer a.passMu.Unlock()
+	cur := minuteOf(now)
+	a.locked(func() { a.evictBucketsLocked(cur) })
+	live := make(map[string]bool, len(edges))
+	for i := range edges {
+		e := &edges[i]
+		if !e.Live {
+			continue
+		}
+		live[e.EdgeID] = true
+		ent := a.edges[e.EdgeID]
+		if len(e.Summary) == 0 || (ent != nil && ent.reported.Equal(e.Reported)) {
+			continue
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		j := ingestJob{edgeID: e.EdgeID, reported: e.Reported, hash: hashBytes(e.Summary)}
+		if ent != nil && ent.seenHash(j.hash) {
+			j.dup = true
+		} else {
+			j.sd, j.fail = a.decode(e.Summary)
+		}
+		a.locked(func() { a.ingestLocked(&j, cur) })
+	}
+	a.locked(func() {
+		a.evictEdgesLocked(live, cur)
+		a.stats.Passes++
+		a.stats.LastPass = now
+	})
+}
+
+// locked runs f with a.mu held (released even if f panics).
+func (a *analytics) locked(f func()) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	f()
+}
+
+// safeDecode is decodeSummary with a recover boundary.
+func safeDecode(raw []byte) (sd *summaryData, fail decodeFailure) {
+	defer func() {
+		if p := recover(); p != nil {
+			sd, fail = nil, decodePanic
+		}
+	}()
+	return decodeSummary(raw)
+}
+
+// ingestLocked folds one job into the window (cur is the current minute).
+// A panic drops the summary and is counted. a.mu held.
+func (a *analytics) ingestLocked(j *ingestJob, cur int64) {
+	defer func() {
+		if p := recover(); p != nil {
+			a.stats.Panics++
+			a.markLossyLocked(cur)
+			a.fault("ingest", p)
+		}
+	}()
+	ent := a.edges[j.edgeID]
+	if ent == nil {
+		if ent = a.newEdgeLocked(j.edgeID, cur); ent == nil {
+			a.stats.EdgesOverflow++
+			a.markLossyLocked(cur)
+			return
+		}
+	}
+	ent.reported = j.reported
+	if j.dup {
+		a.stats.Duplicates++
+		return
+	}
+	key := sumKey{hash: j.hash}
+	if j.sd != nil {
+		key.start, key.end = j.sd.start, j.sd.end
+		if ent.seenInterval(key.start, key.end) {
+			ent.remember(key)
+			a.stats.Duplicates++
+			return
+		}
+	}
+	ent.remember(key)
+	switch j.fail {
+	case decodeOK:
+	case decodeOversize:
+		a.stats.Oversize++
+	case decodeSchema:
+		a.stats.SchemaRejected++
+	case decodePanic:
+		a.stats.Panics++
+	default:
+		a.stats.Malformed++
+	}
+	if j.fail != decodeOK {
+		a.markLossyLocked(cur) // most likely data of the last minute
+		return
+	}
+	a.chainLocked(ent, j.sd, cur)
+	minute := minuteOf(j.sd.end)
+	switch {
+	case minute < cur-a.window+1:
+		a.stats.Late++
+		a.markLossyLocked(cur) // the edge's clock is behind: its traffic is of now
+		return
+	case minute > cur+analyticsFutureMinutes:
+		a.stats.Future++
+		a.markLossyLocked(cur) // the edge's clock is ahead: its traffic is of now
+		return
+	}
+	a.mergeLocked(a.bucketLocked(minute), ent.idx, j.sd)
+	ent.lastMinute = max(ent.lastMinute, minute)
+	a.stats.Summaries++
+}
+
+// chainLocked checks that sd continues ent's chain of summaries: an edge
+// starts each interval where the previous one ended, so a Start later than
+// the edge's last End means the summaries of [last End, Start) never
+// reached analytics. Such a gap is counted and the minutes their Ends fall
+// in (within the window) are marked lossy.
+func (a *analytics) chainLocked(ent *anEdge, sd *summaryData, cur int64) {
+	if !ent.lastEnd.IsZero() && sd.start.Sub(ent.lastEnd) > analyticsGapTolerance {
+		a.stats.Gaps++
+		lo := max(minuteOf(ent.lastEnd), cur-a.window+1)
+		hi := min(minuteOf(sd.start), cur+analyticsFutureMinutes)
+		for m := lo; m <= hi; m++ {
+			a.markLossyLocked(m)
+		}
+	}
+	if sd.end.After(ent.lastEnd) {
+		ent.lastEnd = sd.end
+	}
+}
+
+// mergeLocked adds sd, reported by the edge with index idx, to b.
+func (a *analytics) mergeLocked(b *anBucket, idx uint16, sd *summaryData) {
+	b.summaries++
+	b.total.requests = satAdd(b.total.requests, sd.requests)
+	b.total.bytes = satAdd(b.total.bytes, sd.bytes)
+	b.recordsDropped = satAdd(b.recordsDropped, sd.dropped)
+	b.zonesOmitted = satAdd(b.zonesOmitted, sd.zonesOmitted)
+	b.truncated = b.truncated || sd.truncated
+	for k, v := range sd.errors {
+		if _, ok := b.errors[k]; !ok && len(b.errors) >= a.maxErrors {
+			k = otherZoneID
+		}
+		if b.errors == nil {
+			b.errors = make(map[string]uint64)
+		}
+		b.errors[k] = satAdd(b.errors[k], v)
+	}
+	b.dnsQueries = satAdd(b.dnsQueries, sd.dnsQueries)
+	addArray(b.rcodes[:], sd.rcodes[:])
+	b.edges = setBit(b.edges, idx)
+	for i := range sd.zones {
+		a.mergeZoneLocked(b, idx, &sd.zones[i])
+	}
+	b.hosts = addTop(b.hosts, sd.hosts)
+	b.paths = addTop(b.paths, sd.paths)
+	b.ips = addTop(b.ips, sd.ips)
+	switch {
+	case sd.visitors != nil:
+		if b.hll == nil {
+			b.hll = make([]uint8, hllM)
+		}
+		sd.visitors.mergeInto(b.hll)
+	case sd.uniqueVisitors > 0:
+		b.noSketch = satAdd(b.noSketch, sd.uniqueVisitors)
+	}
+	if sd.sketchErr {
+		a.stats.SketchErrors++
+	}
+}
+
+// mergeZoneLocked adds one zone of a summary to b, folding it into
+// "__other__" when b already lists maxZones zones, or maxEdgeZones zones
+// added by edge idx (so that one edge cannot crowd out the others' zones).
+func (a *analytics) mergeZoneLocked(b *anBucket, idx uint16, z *zoneCounts) {
+	id := z.id
+	za := b.zones[id]
+	if za == nil && id != otherZoneID && (b.listed >= a.maxZones || int(b.added[idx]) >= a.maxEdgeZones) {
+		id = otherZoneID
+		za = b.zones[id]
+		b.zonesFolded++
+		b.lossy = true
+		a.stats.ZonesFolded++
+	}
+	if za == nil {
+		if b.zones == nil {
+			b.zones = make(map[string]*zoneAgg)
+		}
+		za = &zoneAgg{}
+		b.zones[id] = za
+		if id != otherZoneID {
+			b.listed++
+			if b.added == nil {
+				b.added = make(map[uint16]uint16)
+			}
+			b.added[idx]++
+		}
+	}
+	if za.name == "" && id == z.id {
+		za.name = z.name
+	}
+	za.add(&z.counters)
+	b.total.addBreakdown(&z.counters)
+	if i, found := slices.BinarySearch(za.edges, idx); !found {
+		if b.pairs >= a.maxEdgePairs {
+			b.lossy = true
+			a.stats.EdgePairsDropped++
+			return
+		}
+		za.edges = slices.Insert(za.edges, i, idx)
+		b.pairs++
+	}
+}
+
+// bucketLocked returns the bucket of minute, creating it.
+func (a *analytics) bucketLocked(minute int64) *anBucket {
+	b := a.buckets[minute]
+	if b == nil {
+		b = &anBucket{minute: minute}
+		a.buckets[minute] = b
+	}
+	return b
+}
+
+// markLossyLocked flags the bucket of minute: ingestion lost data there.
+func (a *analytics) markLossyLocked(minute int64) {
+	a.bucketLocked(minute).lossy = true
+}
+
+// evictBucketsLocked drops the buckets outside [cur-window+1,
+// cur+analyticsFutureMinutes] (also after the clock stepped back).
+func (a *analytics) evictBucketsLocked(cur int64) {
+	for m := range a.buckets {
+		if m < cur-a.window+1 || m > cur+analyticsFutureMinutes {
+			delete(a.buckets, m)
+		}
+	}
+}
+
+// newEdgeLocked adds edge id to the table, or returns nil when every index
+// is in use by edges whose data is still in the window.
+func (a *analytics) newEdgeLocked(id string, cur int64) *anEdge {
+	var idx uint16
+	switch {
+	case len(a.free) > 0:
+		idx = a.free[len(a.free)-1]
+		a.free = a.free[:len(a.free)-1]
+	case a.nextIdx < a.maxEdges && a.nextIdx <= 0xffff:
+		idx = uint16(a.nextIdx)
+		a.nextIdx++
+	default:
+		return nil
+	}
+	e := &anEdge{idx: idx, lastMinute: cur - a.window} // nothing in the window yet
+	a.edges[strings.Clone(id)] = e
+	return e
+}
+
+// evictEdgesLocked forgets edges that are not live and have no data left
+// in the window, releasing their indices (no bucket refers to them).
+func (a *analytics) evictEdgesLocked(live map[string]bool, cur int64) {
+	for id, e := range a.edges {
+		if !live[id] && e.lastMinute < cur-a.window+1 {
+			delete(a.edges, id)
+			a.free = append(a.free, e.idx)
+		}
+	}
+}
+
+func (e *anEdge) seenHash(h uint64) bool {
+	for _, k := range e.recent[:e.nRecent] {
+		if k.hash == h {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *anEdge) seenInterval(start, end time.Time) bool {
+	for _, k := range e.recent[:e.nRecent] {
+		if !k.end.IsZero() && k.start.Equal(start) && k.end.Equal(end) {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *anEdge) remember(k sumKey) {
+	e.recent[e.next] = k
+	e.next = (e.next + 1) % len(e.recent)
+	e.nRecent = min(e.nRecent+1, len(e.recent))
+}
+
+// addTop adds items to a bucket top list, pruning it to bucketTopKeep keys
+// when it exceeds bucketTopPrune.
+func addTop(m map[string]uint64, items []wireItem) map[string]uint64 {
+	if len(items) == 0 {
+		return m
+	}
+	if m == nil {
+		m = make(map[string]uint64, len(items))
+	}
+	for _, it := range items {
+		m[it.Key] = satAdd(m[it.Key], it.Count)
+	}
+	if len(m) > bucketTopPrune {
+		keep := topItems(m, bucketTopKeep)
+		clear(m)
+		for _, it := range keep {
+			m[it.Key] = it.Count
+		}
+	}
+	return m
+}
+
+// topItems returns the n largest entries of m by count (ties by key), in
+// O(len(m) log n).
+func topItems(m map[string]uint64, n int) []TopItem {
+	b := newBestN(n, compareItems)
+	for k, v := range m {
+		b.push(TopItem{Key: k, Count: v})
+	}
+	return b.sorted()
+}
+
+// compareItems ranks larger counts first, then keys in order.
+func compareItems(x, y TopItem) int {
+	if c := cmp.Compare(y.Count, x.Count); c != 0 {
+		return c
+	}
+	return strings.Compare(x.Key, y.Key)
+}
+
+// bestN keeps the n entries of a stream that rank first under cmp
+// (negative: x ranks before y) in a heap whose root ranks last.
+type bestN[T any] struct {
+	n   int
+	cmp func(x, y T) int
+	h   []T
+}
+
+func newBestN[T any](n int, cmp func(x, y T) int) *bestN[T] {
+	n = max(n, 0)
+	return &bestN[T]{n: n, cmp: cmp, h: make([]T, 0, min(n, 64))}
+}
+
+func (b *bestN[T]) push(x T) {
+	switch {
+	case len(b.h) < b.n:
+		b.h = append(b.h, x)
+		for i := len(b.h) - 1; i > 0; {
+			p := (i - 1) / 2
+			if b.cmp(b.h[i], b.h[p]) <= 0 { // h[i] ranks before its parent
+				break
+			}
+			b.h[i], b.h[p] = b.h[p], b.h[i]
+			i = p
+		}
+	case b.n > 0 && b.cmp(x, b.h[0]) < 0:
+		b.h[0] = x
+		for i := 0; ; {
+			l, worst := 2*i+1, i
+			if l < len(b.h) && b.cmp(b.h[l], b.h[worst]) > 0 {
+				worst = l
+			}
+			if r := l + 1; r < len(b.h) && b.cmp(b.h[r], b.h[worst]) > 0 {
+				worst = r
+			}
+			if worst == i {
+				break
+			}
+			b.h[i], b.h[worst] = b.h[worst], b.h[i]
+			i = worst
+		}
+	}
+}
+
+// sorted returns the kept entries in rank order (never nil).
+func (b *bestN[T]) sorted() []T {
+	slices.SortFunc(b.h, b.cmp)
+	return b.h
+}
+
+// setBit sets bit i of the bitset bs, growing it.
+func setBit(bs []uint64, i uint16) []uint64 {
+	w := int(i) / 64
+	if w >= len(bs) {
+		bs = append(bs, make([]uint64, w+1-len(bs))...)
+	}
+	bs[w] |= 1 << (i % 64)
+	return bs
+}
+
+// orBits ORs src into dst, growing it.
+func orBits(dst, src []uint64) []uint64 {
+	if len(src) > len(dst) {
+		dst = append(dst, make([]uint64, len(src)-len(dst))...)
+	}
+	for i, w := range src {
+		dst[i] |= w
+	}
+	return dst
+}
+
+// countBits returns the number of set bits.
+func countBits(bs []uint64) int {
+	n := 0
+	for _, w := range bs {
+		n += bits.OnesCount64(w)
+	}
+	return n
+}
+
+// minuteOf returns the Unix minute of t.
+func minuteOf(t time.Time) int64 {
+	s := t.Unix()
+	if s < 0 && s%60 != 0 {
+		return s/60 - 1
+	}
+	return s / 60
+}
+
+// hashBytes is FNV-1a (64-bit) of b.
+func hashBytes(b []byte) uint64 {
+	h := fnv.New64a()
+	_, _ = h.Write(b)
+	return h.Sum64()
+}

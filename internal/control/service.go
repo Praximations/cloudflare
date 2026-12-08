@@ -168,6 +168,20 @@ type Options struct {
 	//     longer has is refused at the start (the restart then decides the
 	//     stable revision from the edges' reports).
 	SigningKeys []ed25519.PrivateKey
+
+	// ---- network analytics (analytics.go) ----
+
+	// AnalyticsInterval is how often the analytics collector folds the
+	// edges' telemetry summaries into the rolling window. Default 5s, at
+	// most 15s; negative disables the collector (queries see an empty
+	// window). The Hub keeps only each edge's latest summary, so keep it
+	// well below the edges' report interval (edge Options.ReportInterval,
+	// default 15s): a summary replaced before a pass saw it is lost (counted
+	// in the ingestion's gaps; its minutes are partial).
+	AnalyticsInterval time.Duration
+	// AnalyticsWindow is how much of it is kept, in 1-minute buckets: whole
+	// minutes, default 60m, at most 3h.
+	AnalyticsWindow time.Duration
 }
 
 // Defaults and limits.
@@ -210,6 +224,8 @@ type Service struct {
 
 	rollout *rolloutManager // staged rollout controller and its state (rollout.go)
 	signer  signer          // config signing keys (signing.go)
+
+	analytics *analytics // rolling network analytics window (analytics.go)
 }
 
 // New validates o and returns a Service.
@@ -262,6 +278,10 @@ func New(o Options) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
+	an, err := newAnalytics(o)
+	if err != nil {
+		return nil, err
+	}
 	return &Service{
 		store:           o.Store,
 		hub:             o.Hub,
@@ -281,6 +301,7 @@ func New(o Options) (*Service, error) {
 		limits:          limits,
 		rollout:         ro,
 		signer:          sign,
+		analytics:       an,
 	}, nil
 }
 
@@ -322,8 +343,9 @@ func (s *Service) issuer(name string) certs.Issuer {
 
 // Run runs the background loops: the publisher (which restores the stable
 // rollout revision and publishes once at start), the rollout loop
-// (rollout.go), the certificate manager, the fleet loop (health feed) and, if a
-// DelegationChecker is configured, the activation checker. It blocks until
+// (rollout.go), the certificate manager, the fleet loop (health feed), the
+// analytics collector (analytics.go) and, if a DelegationChecker is
+// configured, the activation checker. It blocks until
 // ctx is done, waits for the loops to stop and returns nil. Run may not be
 // called concurrently.
 func (s *Service) Run(ctx context.Context) error {
@@ -349,6 +371,7 @@ func (s *Service) Run(ctx context.Context) error {
 	start(s.runRollout)
 	start(s.runCertManager)
 	start(s.runFleet)
+	start(s.runAnalytics)
 	if s.checkDelegation != nil {
 		start(s.runActivation)
 	}

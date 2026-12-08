@@ -130,6 +130,7 @@ func (s *server) routes(mux *http.ServeMux) {
 	s.fleetRoutes(mux)
 	s.featureRoutes(mux)
 	s.rolloutRoutes(mux)
+	s.analyticsRoutes(mux)
 
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "no such endpoint: "+r.URL.Path, nil)
