@@ -44,6 +44,12 @@ type Stats struct {
 	// HookPanics counts panics recovered in Options.OnComplete. They are
 	// telemetry faults and are deliberately not part of Panics.
 	HookPanics uint64
+	// OriginForbidden counts requests answered 502 origin_forbidden: the
+	// origin dial policy (Options.OriginGuard) refused the origin's
+	// address. They are part of Requests, Errors5xx and EdgeResponses but
+	// never of EdgeErrors: a forbidden origin is the tenant's
+	// configuration, not an edge fault.
+	OriginForbidden uint64
 }
 
 // counters is the atomic backing store of Stats.
@@ -54,16 +60,18 @@ type counters struct {
 	edgeResponses atomic.Uint64
 	panics        atomic.Uint64
 	hookPanics    atomic.Uint64
+	forbidden     atomic.Uint64
 }
 
 func (c *counters) load() Stats {
 	return Stats{
-		Requests:      c.requests.Load(),
-		Errors5xx:     c.errors5xx.Load(),
-		EdgeErrors:    c.edgeErrors.Load(),
-		EdgeResponses: c.edgeResponses.Load(),
-		Panics:        c.panics.Load(),
-		HookPanics:    c.hookPanics.Load(),
+		Requests:        c.requests.Load(),
+		Errors5xx:       c.errors5xx.Load(),
+		EdgeErrors:      c.edgeErrors.Load(),
+		EdgeResponses:   c.edgeResponses.Load(),
+		Panics:          c.panics.Load(),
+		HookPanics:      c.hookPanics.Load(),
+		OriginForbidden: c.forbidden.Load(),
 	}
 }
 
@@ -96,6 +104,9 @@ func (v *View) countRequest(status int, code string) {
 		}
 		if isEdgeFault(code) {
 			c.edgeErrors.Add(1)
+		}
+		if code == ErrOriginForbidden {
+			c.forbidden.Add(1)
 		}
 	}
 }

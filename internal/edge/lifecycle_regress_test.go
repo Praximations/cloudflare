@@ -556,6 +556,12 @@ func TestIdentityIsBounded(t *testing.T) {
 		{"long label key", Options{Labels: labels(1, maxLabelKeyLen+1, 1)}, false},
 		{"long label value", Options{Labels: labels(1, 3, maxLabelValueLen+1)}, false},
 		{"empty label key", Options{Labels: map[string]string{"": "v"}}, false},
+		// The hub measures strings as JSON decodes them: each invalid byte
+		// becomes a 3-byte U+FFFD, so invalid UTF-8 is refused outright.
+		{"multi-byte cohort at the limit", Options{Cohort: strings.Repeat("\u00e9", maxCohortLen/2)}, true},
+		{"invalid UTF-8 cohort", Options{Cohort: strings.Repeat("\xff", maxCohortLen/3)}, false},
+		{"invalid UTF-8 label key", Options{Labels: map[string]string{"k\xff": "v"}}, false},
+		{"invalid UTF-8 label value", Options{Labels: map[string]string{"k": strings.Repeat("v", 200) + strings.Repeat("\xe9", 30)}}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tc.o.EdgeID, tc.o.Source, tc.o.Logger = "edge-1", &fakeSource{}, quietLogger()

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"maps"
 	"slices"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -13,15 +14,15 @@ import (
 )
 
 const (
-	// maxAlarms bounds Status.Alarms.
-	maxAlarms = 64
+	// maxAlarms bounds Status.Alarms (the hub's limit).
+	maxAlarms = configsync.MaxAlarms
 	// maxAlarmIDLen bounds the certificate ID inside an alarm.
 	maxAlarmIDLen = 128
-	// maxTunnels bounds Status.Tunnels.
-	maxTunnels = 4096
+	// maxTunnels bounds Status.Tunnels (the hub's limit).
+	maxTunnels = configsync.MaxTunnels
 	// maxStatusEntryLen bounds each entry of Status.Unhealthy and
-	// Status.Tunnels; longer ones are clipped.
-	maxStatusEntryLen = 256
+	// Status.Tunnels (the hub's limit); longer ones are clipped.
+	maxStatusEntryLen = configsync.MaxStatusEntryLen
 	// maxUnhealthyBytes and maxTunnelsBytes bound the lists' encodings, so
 	// a whole status (with the 64 KiB summary, the bounded identity, error
 	// and alarms) stays well within configsync.MaxRequestBody (1 MiB), the
@@ -30,7 +31,8 @@ const (
 	maxTunnelsBytes   = 128 << 10
 	// reportTimeout bounds one Source.Report call.
 	reportTimeout = 5 * time.Second
-	// finalReportTimeout bounds the report sent at shutdown.
+	// finalReportTimeout bounds the report sent at shutdown, its delivery
+	// (configsync.Flusher) included.
 	finalReportTimeout = 2 * time.Second
 )
 
@@ -119,8 +121,11 @@ func (e *Edge) addRuntimeLists(st *configsync.Status) (truncated bool) {
 }
 
 // boundList returns the longest prefix of l with at most n entries whose
-// JSON encoding fits budget bytes, each entry clipped to maxStatusEntryLen,
-// and whether anything was cut. nil for an empty list.
+// JSON encoding fits budget bytes, each entry made valid UTF-8 and clipped
+// to maxStatusEntryLen, and whether anything was cut. nil for an empty
+// list. An entry is measured as the hub will: JSON decoding turns each
+// invalid byte into a 3-byte U+FFFD, so an invalid entry is replaced by its
+// valid form (each invalid run as one U+FFFD) before it is measured.
 func boundList(l []string, n, budget int) ([]string, bool) {
 	if len(l) == 0 {
 		return nil, false
@@ -129,6 +134,9 @@ func boundList(l []string, n, budget int) ([]string, bool) {
 	truncated := false
 	budget -= 2 // brackets
 	for _, x := range l {
+		if !utf8.ValidString(x) {
+			x = strings.ToValidUTF8(x, "\uFFFD")
+		}
 		if len(x) > maxStatusEntryLen {
 			x, truncated = clip(x, maxStatusEntryLen), true
 		}
@@ -275,11 +283,12 @@ func (e *Edge) reportOnce(ctx context.Context, timeout time.Duration) {
 
 // reportState sends the current state at once (after a swap, revert or
 // rejection) without ending the telemetry interval: it carries the summary
-// of the last ended interval again. A source that keeps only the latest
-// report until its next poll (HTTPSource) then loses no summary to a state
-// report; a summary may thus reach the control plane more than once, as it
-// does on every poll of such a source, and is identified by its interval
-// (Start, End).
+// of the last ended interval again. A source that keeps the latest report
+// for its next poll (HTTPSource, which also sends each new summary at once
+// in a report-only request) then loses no summary to a state report; a
+// summary may thus reach the control plane more than once, as it does on
+// every poll of such a source, and is identified by its interval (Start,
+// End).
 func (e *Edge) reportState(ctx context.Context) {
 	e.report(ctx, reportTimeout, false)
 }

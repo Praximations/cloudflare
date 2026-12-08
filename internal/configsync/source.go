@@ -90,8 +90,21 @@ type Source interface {
 	// revision of the same epoch; edges must apply it (revert is the only
 	// fast global path, D3).
 	Next(ctx context.Context, have Version) (*edgeconfig.Config, error)
-	// Report sends edge status (HTTPSource piggybacks it on the next poll).
+	// Report sends edge status. The Hub records it at once; HTTPSource
+	// carries it on every following poll and sends a status with a new
+	// telemetry summary at once in a report-only request (see Flusher).
 	Report(ctx context.Context, st Status) error
+}
+
+// Flusher is implemented by sources whose Report may leave a status to be
+// delivered later (HTTPSource keeps it for its next poll unless it carries
+// a new telemetry summary). Flush delivers the latest reported status now,
+// bounded by ctx; edges call it at shutdown so that their final report,
+// which no poll follows, reaches the control plane. Sources that deliver
+// Report synchronously (Hub, SourceFor) do not implement it; RoundTrip
+// forwards it to the source it wraps.
+type Flusher interface {
+	Flush(ctx context.Context) error
 }
 
 // ContactReporter is implemented by sources that can tell when they last

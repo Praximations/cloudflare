@@ -100,6 +100,63 @@ func TestDecodeSchemaSkew(t *testing.T) {
 	}
 }
 
+// An epoch travels as a JSON string: an invalid UTF-8 one would arrive
+// changed (each invalid byte as a 3-byte U+FFFD), possibly over the limit,
+// so CheckEpoch refuses it; multi-byte characters count in bytes.
+func TestCheckEpoch(t *testing.T) {
+	for _, tt := range []struct {
+		epoch string
+		ok    bool
+	}{
+		{"", true},
+		{strings.Repeat("\u00e9", MaxEpochLen/2), true},
+		{strings.Repeat("\u00e9", MaxEpochLen/2) + "e", false},
+		{"epoch-\xff", false},
+		{strings.Repeat("\xff", MaxEpochLen/3), false},
+	} {
+		if err := CheckEpoch(tt.epoch); (err == nil) != tt.ok || (err != nil && strings.Contains(err.Error(), tt.epoch)) {
+			t.Errorf("CheckEpoch(%q) = %v", tt.epoch, err)
+		}
+	}
+}
+
+func TestDecodeEpochBound(t *testing.T) {
+	tests := []struct {
+		name  string
+		epoch string
+		ok    bool
+	}{
+		{"empty", "", true},
+		{"at the limit", strings.Repeat("e", MaxEpochLen), true},
+		{"one over", strings.Repeat("e", MaxEpochLen+1), false},
+		{"far over", strings.Repeat("e", 1<<20+1), false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := sample()
+			c.Epoch = tt.epoch
+			c.Digest = ComputeDigest(c) // a valid digest: only the bound may refuse it
+			b, err := encodeBytes(c)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := Decode(bytes.NewReader(b))
+			if tt.ok {
+				if err != nil || got.Epoch != tt.epoch {
+					t.Fatalf("Decode = %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), "exceeds the limit") {
+				t.Fatalf("Decode = %v, want an epoch bound error", err)
+			}
+			if len(err.Error()) > 200 {
+				t.Fatalf("the error quotes the epoch: %d bytes", len(err.Error()))
+			}
+		})
+	}
+}
+
 func TestDecodeGarbage(t *testing.T) {
 	for _, in := range []string{"", "{", "[]", "null x", `{"schema":"one"}`} {
 		if _, err := Decode(strings.NewReader(in)); err == nil {

@@ -24,14 +24,21 @@ type prober struct {
 	host    string // Host header / TLS server name, http(s) only
 	lo, hi  int    // accepted status range, http(s) only
 	timeout time.Duration
-	dialer  *net.Dialer
+	dial    func(ctx context.Context, network, address string) (net.Conn, error)
 	client  *http.Client // http(s) only
 	tr      *http.Transport
 	initErr error // a permanent configuration problem; every probe fails
 }
 
 func newProber(key string, s spec, o Options) *prober {
-	p := &prober{key: key, kind: s.check.Type, dialer: &net.Dialer{Timeout: o.DialTimeout}}
+	d := &net.Dialer{Timeout: o.DialTimeout}
+	p := &prober{key: key, kind: s.check.Type, dial: d.DialContext}
+	if g := o.OriginGuard; g != nil {
+		// Judged after DNS resolution, on every probe; a refusal is
+		// reported as such even when another address of the name failed
+		// first.
+		p.dial = g.DialFunc(d)
+	}
 	if p.kind == "" {
 		p.kind = "http"
 	}
@@ -75,7 +82,7 @@ func newProber(key string, s spec, o Options) *prober {
 
 	p.tr = &http.Transport{
 		Proxy:                  nil,
-		DialContext:            p.dialer.DialContext,
+		DialContext:            p.dial,
 		DisableKeepAlives:      true, // every probe exercises a fresh connection
 		DisableCompression:     true,
 		ForceAttemptHTTP2:      false,
@@ -98,7 +105,11 @@ func newProber(key string, s spec, o Options) *prober {
 	p.client = &http.Client{
 		Transport: p.tr,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse // judge the redirect status itself
+			// Judge the redirect status itself. Never following one also
+			// means a probe cannot be sent elsewhere (a redirect to a
+			// forbidden address would be refused at connect time anyway:
+			// the transport dials through the guarded dialer).
+			return http.ErrUseLastResponse
 		},
 	}
 	return p
@@ -119,7 +130,7 @@ func (p *prober) probe(parent context.Context) error {
 	defer cancel()
 
 	if p.kind == "tcp" {
-		conn, err := p.dialer.DialContext(ctx, "tcp", p.addr)
+		conn, err := p.dial(ctx, "tcp", p.addr)
 		if err != nil {
 			return err
 		}

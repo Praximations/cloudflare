@@ -9,11 +9,13 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"sync"
 	"time"
 
 	"github.com/Praximations/cloudflare/internal/configsync"
+	"github.com/Praximations/cloudflare/internal/edge/egress"
 	"github.com/Praximations/cloudflare/internal/edge/tunnel"
 )
 
@@ -28,14 +30,18 @@ const (
 // configured listeners, then runs the sync, feed, report and watchdog
 // loops. When ctx ends it shuts down gracefully, within about 10s:
 // listeners stop accepting, HTTP servers drain, DNS stops, tunnels, health
-// probes and telemetry are released, and one final best-effort report is
-// handed to the source (with a source that piggybacks reports on polls,
-// such as configsync.HTTPSource, no poll follows to carry it: the control
-// plane keeps the last report sent while the edge ran). It returns nil
-// after a shutdown caused by ctx, or the error that stopped it (a listener
-// that cannot be opened or that failed). Run takes ownership of
-// Options.Listeners (it closes them whatever it returns) and may be called
-// once.
+// probes and telemetry are released, and one final best-effort report (with
+// the summary of the last telemetry interval) is handed to the source and,
+// for a source that is a configsync.Flusher (configsync.HTTPSource, which
+// otherwise sends a status with its next poll), delivered, all within
+// about 2s. It returns nil after a shutdown caused by ctx, or the error
+// that stopped it (a listener that cannot be opened or that failed). Run
+// takes ownership of Options.Listeners (it closes them whatever it
+// returns) and may be called once.
+//
+// Once the listeners are open, their addresses (every address of the host
+// for a wildcard bind) are refused as origins by the origin dial policy
+// (Options.Origins).
 func (e *Edge) Run(ctx context.Context) error {
 	if !e.ran.CompareAndSwap(false, true) {
 		return errors.New("edge: Run called more than once")
@@ -64,6 +70,7 @@ func (e *Edge) Run(ctx context.Context) error {
 		e.releaseRuntimes(context.Background())
 		return err
 	}
+	e.guard.SetLocal(e.localAddrs(lns))
 
 	runCtx, stop := context.WithCancelCause(ctx)
 	defer stop(nil)
@@ -162,10 +169,190 @@ func (e *Edge) Run(ctx context.Context) error {
 		e.log.Warn("dns server did not stop in time", "err", err)
 	}
 	e.releaseRuntimes(sctx)
-	e.reportOnce(context.Background(), e.finalReportTimeout)
+	e.finalReport()
 	serveWG.Wait()
 	e.log.Info("edge stopped")
 	return result
+}
+
+// finalReport sends the last report at shutdown and, for a source that is a
+// configsync.Flusher, delivers it, within finalReportTimeout in all.
+func (e *Edge) finalReport() {
+	ctx, cancel := context.WithTimeout(context.Background(), e.finalReportTimeout)
+	defer cancel()
+	e.reportOnce(ctx, e.finalReportTimeout)
+	f, ok := e.o.Source.(configsync.Flusher)
+	if !ok {
+		return
+	}
+	if err := f.Flush(ctx); err != nil {
+		e.log.Warn("final status report not delivered", "err", err)
+	}
+}
+
+// localAddrs returns what the edge's own listeners of l are reachable at,
+// for the origin dial policy, as prefixes (egress.Guard.SetLocal): the
+// address of each listener bound to a specific one, and for a wildcard
+// bind (0.0.0.0, ::) every address of the host's interfaces. A prefix
+// assigned to a loopback interface (anycast, AnyIP: ip addr add
+// 192.0.2.1/24 dev lo) is returned whole, because the host accepts every
+// address it covers as its own, so each one reaches a wildcard listener;
+// the addresses of other interfaces are their own only. Local routes not
+// tied to an interface address (ip route add local ...) are not seen:
+// list them in Options.Origins.DenyCIDRs. At most egress.MaxLocal prefixes
+// are returned.
+func (e *Edge) localAddrs(l Listeners) []netip.Prefix {
+	var out []netip.Prefix
+	seen := make(map[netip.Prefix]bool)
+	wildcard := false
+	add := func(p netip.Prefix) {
+		if !p.IsValid() || len(out) >= egress.MaxLocal {
+			return
+		}
+		a, bits := p.Addr(), p.Bits()
+		if a.Is4In6() {
+			a = a.Unmap()
+			if bits -= 96; bits < 0 {
+				bits = 32 // not a prefix of IPv4 addresses: the address alone
+			}
+		}
+		p = netip.PrefixFrom(a, bits).Masked()
+		switch {
+		case a.IsUnspecified():
+			wildcard = true
+		case !seen[p]:
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	for _, a := range []net.Addr{
+		listenerAddr(l.HTTP), listenerAddr(l.HTTPS), listenerAddr(l.DNSTCP),
+		listenerAddr(l.Tunnel), listenerAddr(l.Admin), packetAddr(l.DNSUDP),
+	} {
+		add(single(ipOf(a)))
+	}
+	if wildcard {
+		host, err := e.hostAddrs()
+		if err != nil {
+			e.log.Warn("cannot list all the host's addresses; a wildcard listener is not refused as an origin at the missing ones", "err", err)
+		}
+		for _, h := range host {
+			if p := prefixOf(h.addr); h.loopback && p.IsValid() {
+				add(p)
+			} else {
+				add(single(ipOf(h.addr)))
+			}
+		}
+	}
+	return out
+}
+
+// hostAddr is an address of one of the host's interfaces.
+type hostAddr struct {
+	addr     net.Addr // *net.IPNet, as net.Interface.Addrs lists them
+	loopback bool     // the interface is a loopback interface
+}
+
+// interfaceAddrs lists the addresses of the host's interfaces. On an error
+// it returns what it could list, and the first error.
+func interfaceAddrs() ([]hostAddr, error) {
+	ifs, err := net.Interfaces()
+	if err != nil {
+		return nil, err
+	}
+	var out []hostAddr
+	var first error
+	for _, ifc := range ifs {
+		addrs, err := ifc.Addrs()
+		if err != nil {
+			if first == nil {
+				first = fmt.Errorf("interface %s: %w", ifc.Name, err)
+			}
+			continue
+		}
+		for _, a := range addrs {
+			out = append(out, hostAddr{addr: a, loopback: ifc.Flags&net.FlagLoopback != 0})
+		}
+	}
+	return out, first
+}
+
+// single returns the single-address prefix of a (invalid if a is).
+func single(a netip.Addr) netip.Prefix {
+	if !a.IsValid() {
+		return netip.Prefix{}
+	}
+	return netip.PrefixFrom(a.WithZone(""), a.BitLen())
+}
+
+// prefixOf returns the prefix of an interface address (invalid if a has
+// none).
+func prefixOf(a net.Addr) netip.Prefix {
+	switch a := a.(type) {
+	case *net.IPNet:
+		ip, ok := netip.AddrFromSlice(a.IP)
+		ones, bits := a.Mask.Size()
+		if !ok || bits == 0 {
+			return netip.Prefix{}
+		}
+		if ip.Is4In6() && bits == 32 {
+			ip = ip.Unmap() // a 4-byte mask on a 16-byte IPv4 address
+		}
+		if ip.BitLen() != bits {
+			return netip.Prefix{}
+		}
+		return netip.PrefixFrom(ip, ones)
+	case nil:
+		return netip.Prefix{}
+	default:
+		p, err := netip.ParsePrefix(a.String())
+		if err != nil {
+			return netip.Prefix{}
+		}
+		return p
+	}
+}
+
+// ipOf returns the IP address of a listener or interface address (invalid
+// if a has none).
+func ipOf(a net.Addr) netip.Addr {
+	var ip net.IP
+	switch a := a.(type) {
+	case *net.TCPAddr:
+		ip = a.IP
+	case *net.UDPAddr:
+		ip = a.IP
+	case *net.IPNet:
+		ip = a.IP
+	case *net.IPAddr:
+		ip = a.IP
+	case nil:
+		return netip.Addr{}
+	default:
+		if ap, err := netip.ParseAddrPort(a.String()); err == nil {
+			return ap.Addr()
+		}
+		if p, err := netip.ParsePrefix(a.String()); err == nil {
+			return p.Addr()
+		}
+		return netip.Addr{}
+	}
+	addr, _ := netip.AddrFromSlice(ip)
+	return addr
+}
+
+func listenerAddr(l net.Listener) net.Addr {
+	if l == nil {
+		return nil
+	}
+	return l.Addr()
+}
+
+func packetAddr(c net.PacketConn) net.Addr {
+	if c == nil {
+		return nil
+	}
+	return c.LocalAddr()
 }
 
 // newServer returns an http.Server with the edge's limits.

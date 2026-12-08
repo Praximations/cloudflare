@@ -5,10 +5,11 @@
 // from a query to a response over that View, and Server owns the long-lived
 // UDP/TCP listeners and asks a callback for the current View on every query.
 //
-// Nothing in a View is mutated after Build returns. Resolve shares the View's
-// RRs with the responses it builds and copies any RR whose owner or TTL has to
-// change (wildcard synthesis), so concurrent queries against one View are
-// safe without locks.
+// Nothing in a View is mutated after Build returns, except its query
+// counters (atomics; see ViewStats). Resolve shares the View's RRs with the
+// responses it builds and copies any RR whose owner or TTL has to change
+// (wildcard synthesis), so concurrent queries against one View are safe
+// without locks.
 //
 // Proxied names answer with the platform edge addresses. The Server steers
 // those answers (ResolveSteered): it withholds the addresses of nodes that
@@ -25,6 +26,7 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"sync/atomic"
 
 	"github.com/miekg/dns"
 
@@ -50,6 +52,9 @@ const (
 type View struct {
 	zones    map[string]*zone // apex (lowercase FQDN) -> zone
 	warnings []string
+
+	// Counters of the queries a Server answered from this View (Stats).
+	queries, panics atomic.Uint64
 
 	// edge4 and edge6 are the usable platform edge addresses by family, in
 	// config order. The A and AAAA RRsets of every proxied name hold one RR
@@ -96,6 +101,22 @@ type node struct {
 type referral struct {
 	ns   []dns.RR // NS RRset at the cut
 	glue []dns.RR // in-zone A/AAAA for the NS targets
+}
+
+// ViewStats are the counters of the queries a Server answered from one
+// View, so that a config generation is judged by its own queries (the
+// edge watchdog's gate metrics) rather than by process-wide deltas.
+type ViewStats struct {
+	Queries uint64 // queries answered from this View, SERVFAIL after a recovered panic included
+	Panics  uint64 // panics recovered while answering from this View
+}
+
+// Stats returns the View's query counters (zero for a nil View).
+func (v *View) Stats() ViewStats {
+	if v == nil {
+		return ViewStats{}
+	}
+	return ViewStats{Queries: v.queries.Load(), Panics: v.panics.Load()}
 }
 
 // Warnings returns the per-item problems Build skipped over (unparsable

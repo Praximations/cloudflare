@@ -19,10 +19,12 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Praximations/cloudflare/internal/configsync"
 	"github.com/Praximations/cloudflare/internal/edge/cache"
 	"github.com/Praximations/cloudflare/internal/edge/dnsserver"
+	"github.com/Praximations/cloudflare/internal/edge/egress"
 	"github.com/Praximations/cloudflare/internal/edge/health"
 	"github.com/Praximations/cloudflare/internal/edge/proxy"
 	"github.com/Praximations/cloudflare/internal/edge/reqctx"
@@ -73,6 +75,21 @@ type Options struct {
 	// OriginRootCAs verify origins in ssl_mode strict and https health
 	// checks; nil = the system pool.
 	OriginRootCAs *x509.CertPool
+	// Origins is the origin dial policy (operator configuration, never
+	// tenant configuration): which addresses the proxy and the active
+	// health checks may connect to for tenants, judged at connect time
+	// after DNS resolution (see package egress). The zero value is the
+	// secure production default: loopback, link-local (169.254.169.254),
+	// the other cloud metadata and host-agent addresses egress lists
+	// (168.63.129.16, 100.100.100.200, fd00:ec2::254, ...), unspecified,
+	// multicast and broadcast addresses and the addresses of the edge
+	// itself (its listeners' and, for a wildcard bind, the host's, with
+	// whole prefixes of loopback interfaces) are refused, and so are
+	// private ranges (RFC 1918, fc00::/7, 100.64/10) and other non-global
+	// ones, which are reached through tunnels. A refused request is
+	// answered 502 origin_forbidden; it is not an edge fault for the
+	// watchdog. Tunnel origins are not affected.
+	Origins egress.Policy
 
 	// AdminToken, if set, protects /status and /debug/* on the admin
 	// server (Authorization: Bearer). Surrounding white space is ignored
@@ -133,33 +150,34 @@ const (
 	// maxSummaryBytes bounds the telemetry summary in a status report.
 	maxSummaryBytes = telemetry.MaxSummaryBytes
 	// maxUnhealthy bounds Status.Unhealthy (the hub truncates there too).
-	maxUnhealthy = 4096
+	maxUnhealthy = configsync.MaxUnhealthy
 	// maxStatusError bounds Status.Error.
-	maxStatusError = 4 << 10
+	maxStatusError = configsync.MaxStatusError
 	// maxEpochLen bounds the epoch of a config the edge accepts. Epochs
 	// come from unverified input (any mirror may serve configs) and travel
 	// back in every poll (have, Status.Rejected): an unbounded one could
-	// push the poll past the hub's request limit for good.
-	maxEpochLen = 128
-	// Bounds of the identity reported in every status.
-	maxCohortLen     = 64
-	maxLabels        = 64
-	maxLabelKeyLen   = 64
-	maxLabelValueLen = 256
+	// push the poll past the hub's request limit for good. It is the
+	// bound edgeconfig.Decode and the hub enforce too.
+	maxEpochLen = edgeconfig.MaxEpochLen
+	// Bounds of the identity reported in every status: the hub's limits,
+	// so a status the edge builds is never refused by the hub.
+	maxCohortLen     = configsync.MaxCohortLen
+	maxLabels        = configsync.MaxLabels
+	maxLabelKeyLen   = configsync.MaxLabelKeyLen
+	maxLabelValueLen = configsync.MaxLabelValueLen
 )
 
 // install is one installation of a generation as the live one: a swap, a
 // revert or a load from LKG. Gate counters are taken relative to the
-// counters at that moment: the generation's own view counters (views are
-// reinstalled by reverts, with counts from their earlier life), and the
-// DNS server's process-wide ones.
+// counters of the generation's own views at that moment (views are
+// reinstalled by reverts, with counts from their earlier life).
 type install struct {
 	gen       *generation
 	at        time.Time
-	proxyBase proxy.Stats        // the view's own counters
-	secBase   security.ViewStats // the view's own fault counters
-	cacheBase cache.ViewStats    // the view's own fault counters
-	dnsBase   dnsserver.Stats    // process-wide: deltas since the install
+	proxyBase proxy.Stats         // the view's own counters
+	secBase   security.ViewStats  // the view's own fault counters
+	cacheBase cache.ViewStats     // the view's own fault counters
+	dnsBase   dnsserver.ViewStats // the view's own counters
 }
 
 // Edge is one edge process: module runtimes, the live generation, and the
@@ -178,6 +196,7 @@ type Edge struct {
 	dns       *dnsserver.Server
 	contact   configsync.ContactReporter // nil: always in contact
 	tokenSum  *[sha256.Size]byte         // nil: admin endpoints open
+	guard     *egress.Guard              // origin dial policy (never nil)
 
 	live atomic.Pointer[generation] // nil until the first successful load
 
@@ -223,6 +242,7 @@ type Edge struct {
 	jitter                                       func(n int64) int64
 	shutdownTimeout                              time.Duration
 	finalReportTimeout                           time.Duration
+	hostAddrs                                    func() ([]hostAddr, error) // host addresses (wildcard binds)
 }
 
 // New validates o, applies defaults and creates the module runtimes. It
@@ -247,6 +267,10 @@ func New(o Options) (*Edge, error) {
 	}
 	if (o.TunnelAddr != "" || o.Listeners.Tunnel != nil) && o.TunnelTLS == nil {
 		return nil, errors.New("edge: Options.TunnelTLS is required to serve tunnels")
+	}
+	guard, err := egress.NewGuard(o.Origins)
+	if err != nil {
+		return nil, fmt.Errorf("edge: Options.Origins: %w", err)
 	}
 	if o.Logger == nil {
 		o.Logger = slog.Default()
@@ -280,6 +304,8 @@ func New(o Options) (*Edge, error) {
 		backoffMax:      30 * time.Second,
 		jitter:          rand.Int64N,
 		shutdownTimeout: 10 * time.Second,
+		guard:           guard,
+		hostAddrs:       interfaceAddrs,
 
 		finalReportTimeout: finalReportTimeout,
 	}
@@ -295,7 +321,7 @@ func New(o Options) (*Edge, error) {
 
 	e.reg = telemetry.NewRegistry()
 	e.collector = telemetry.NewCollector(telemetry.Options{Registry: e.reg, Logger: o.Logger, Now: o.Now})
-	e.checker = health.NewChecker(health.Options{Logger: o.Logger, RootCAs: o.OriginRootCAs, DialTimeout: 5 * time.Second, Jitter: true})
+	e.checker = health.NewChecker(health.Options{Logger: o.Logger, RootCAs: o.OriginRootCAs, OriginGuard: guard, DialTimeout: 5 * time.Second, Jitter: true})
 	e.outliers = health.NewOutliers(o.Now)
 	e.tunnels = tunnel.NewRegistry(tunnel.Options{Logger: o.Logger, TLSConfig: o.TunnelTLS, Now: o.Now})
 	e.rts = runtimes{
@@ -304,6 +330,7 @@ func New(o Options) (*Edge, error) {
 			Health:        e.checker,
 			Passive:       e.outliers,
 			OriginRootCAs: o.OriginRootCAs,
+			OriginGuard:   guard,
 			Tunnels:       e.tunnels.RoundTripper,
 			Now:           o.Now,
 			OnComplete:    e.onComplete,
@@ -322,10 +349,16 @@ func New(o Options) (*Edge, error) {
 	return e, nil
 }
 
-// checkIdentity bounds the identity every status report carries.
+// checkIdentity bounds the identity every status report carries. The
+// strings must be valid UTF-8: the hub measures them as JSON decodes them,
+// where each invalid byte has become a 3-byte U+FFFD, so an invalid string
+// within the bound here could exceed it there and get every poll refused.
 func checkIdentity(o Options) error {
 	if len(o.Cohort) > maxCohortLen {
 		return fmt.Errorf("edge: Cohort longer than %d bytes", maxCohortLen)
+	}
+	if !utf8.ValidString(o.Cohort) {
+		return errors.New("edge: Cohort is not valid UTF-8")
 	}
 	if len(o.Labels) > maxLabels {
 		return fmt.Errorf("edge: more than %d Labels", maxLabels)
@@ -333,6 +366,9 @@ func checkIdentity(o Options) error {
 	for k, v := range o.Labels {
 		if k == "" || len(k) > maxLabelKeyLen || len(v) > maxLabelValueLen {
 			return fmt.Errorf("edge: label %q: keys must be 1 to %d bytes, values at most %d", clip(k, maxLabelKeyLen), maxLabelKeyLen, maxLabelValueLen)
+		}
+		if !utf8.ValidString(k) || !utf8.ValidString(v) {
+			return fmt.Errorf("edge: label %q: keys and values must be valid UTF-8", clip(k, maxLabelKeyLen))
 		}
 	}
 	return nil
@@ -503,7 +539,7 @@ func (e *Edge) installLocked(g *generation, watch bool) {
 		proxyBase: g.proxy.Stats(),
 		secBase:   g.sec.Stats(),
 		cacheBase: g.cache.Stats(),
-		dnsBase:   e.dns.Stats(),
+		dnsBase:   g.dns.Stats(),
 	}
 	e.live.Store(g)
 	e.noFallback, e.inconclusive = false, false
@@ -641,16 +677,17 @@ func (e *Edge) gateLocked() configsync.GateMetrics {
 	p := in.gen.proxy.Stats()
 	s := in.gen.sec.Stats()
 	c := in.gen.cache.Stats()
-	d := e.dns.Stats()
+	d := in.gen.dns.Stats()
 	pb, sb, cb, db := in.proxyBase, in.secBase, in.cacheBase, in.dnsBase
 	// Module faults that did not already produce an edge-error response:
 	// fail-open (and cache-bypass) phase failures and cache internal
 	// errors. Fail-closed failures are answered 503 policy_unavailable and
-	// already counted by the proxy. Proxy, security and cache faults are
-	// the generation's own (its views count the requests they served, so
-	// requests still in flight on a replaced generation are not charged to
-	// this one); DNS panics are process-wide deltas (queries are answered
-	// at once, so a swap mid-query is a negligible window).
+	// already counted by the proxy. Every counter is the generation's own:
+	// its views count the requests and queries they served, so a request
+	// or query still in flight on a replaced generation is not charged to
+	// this one. Requests refused by the origin dial policy
+	// (origin_forbidden) are tenant misconfiguration, not edge faults, and
+	// are not counted.
 	secFaults := sub(s.PhaseFailures, sb.PhaseFailures) - min(sub(s.FailClosed, sb.FailClosed), sub(s.PhaseFailures, sb.PhaseFailures))
 	return configsync.GateMetrics{
 		Since:      in.at,

@@ -13,6 +13,7 @@ import (
 	"net/http/httputil"
 	"sync/atomic"
 
+	"github.com/Praximations/cloudflare/internal/edge/egress"
 	"github.com/Praximations/cloudflare/internal/edge/reqctx"
 )
 
@@ -388,13 +389,23 @@ func errString(err error) string {
 	return err.Error()
 }
 
+// ErrOriginForbidden is the edge error code (X-Edge-Error) of a request
+// whose origin address the origin dial policy refused (Options.OriginGuard):
+// answered 502, like any origin that cannot be reached. It sits with the
+// shared codes of internal/edge/reqctx in spirit; it is declared here
+// because only the proxy produces it.
+const ErrOriginForbidden = "origin_forbidden"
+
 // classifyError maps a transport error to an edge status and code. For a
 // tunnel origin, a dial-type error means nothing reached a connector (none
 // connected, or none could take the request): 502 tunnel_unavailable. It
 // stays a 502, as for any origin that cannot be reached (and as before the
-// code existed); the code tells the two apart.
+// code existed); the code tells the two apart. A dial the origin dial
+// policy refused is 502 origin_forbidden.
 func classifyError(err error, tunnel bool) (int, string) {
 	switch {
+	case egress.IsForbidden(err):
+		return http.StatusBadGateway, ErrOriginForbidden
 	case tunnel && isDialError(err):
 		return http.StatusBadGateway, reqctx.ErrTunnelUnavailable
 	case isTLSVerifyError(err):

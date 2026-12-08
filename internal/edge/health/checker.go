@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Praximations/cloudflare/internal/edge/egress"
 	"github.com/Praximations/cloudflare/internal/edgeconfig"
 )
 
@@ -41,6 +42,13 @@ type Options struct {
 	// Production wiring should set it; the zero value (false) probes
 	// immediately, which is what tests want.
 	Jitter bool
+	// OriginGuard, if set, is the origin dial policy: every probe
+	// connection (http, https and tcp checks) is checked against it at
+	// connect time, after DNS resolution. A probe to a refused address
+	// fails (the origin goes unhealthy) and is logged once per origin, not
+	// per probe. nil means no check; the edge composition root always
+	// installs one. Probes never follow redirects.
+	OriginGuard *egress.Guard
 }
 
 // Checker runs active health checks. Reads (Healthy, Unhealthy) are
@@ -247,10 +255,17 @@ func (c *Checker) run(ctx context.Context, w *worker) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	var m machine
+	forbiddenLogged := false
 	for {
 		err := p.probe(ctx)
 		if ctx.Err() != nil {
 			return // stopped mid-probe: the outcome means nothing
+		}
+		forbidden := err != nil && egress.IsForbidden(err)
+		if forbidden && !forbiddenLogged {
+			forbiddenLogged = true
+			c.log.Warn("health probe refused by the origin dial policy; the origin will be reported unhealthy",
+				"origin", t.key, "type", p.kind, "error", err.Error())
 		}
 		from := m.state
 		if m.observe(err == nil, t.spec.check.Rise, t.spec.check.Fall) {
@@ -264,7 +279,7 @@ func (c *Checker) run(ctx context.Context, w *worker) {
 			} else {
 				c.log.Info("origin health changed", attrs...)
 			}
-		} else if err != nil {
+		} else if err != nil && !forbidden {
 			c.log.Debug("health probe failed", "origin", t.key, "error", err.Error())
 		}
 		select {

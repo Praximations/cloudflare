@@ -13,7 +13,7 @@ import (
 // edgeconfig.Encode and edgeconfig.Decode. The in-process path then exercises
 // the wire format exactly like a remote edge, and the edge never shares
 // memory with the control plane. Report passes through unchanged. The result
-// also implements FeedSource (see roundTrip.NextFeed).
+// also implements FeedSource (see roundTrip.NextFeed) and Flusher.
 func RoundTrip(s Source) Source { return roundTrip{src: s} }
 
 type roundTrip struct{ src Source }
@@ -35,6 +35,15 @@ func (r roundTrip) Next(ctx context.Context, have Version) (*edgeconfig.Config, 
 }
 
 func (r roundTrip) Report(ctx context.Context, st Status) error { return r.src.Report(ctx, st) }
+
+// Flush implements Flusher: it flushes the wrapped source if that is a
+// Flusher; otherwise Report already delivered everything.
+func (r roundTrip) Flush(ctx context.Context) error {
+	if f, ok := r.src.(Flusher); ok {
+		return f.Flush(ctx)
+	}
+	return nil
+}
 
 // NextFeed implements FeedSource. If the wrapped source is a FeedSource,
 // its feeds are passed through a JSON encode and decode like the wire

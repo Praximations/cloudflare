@@ -29,6 +29,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Praximations/cloudflare/internal/edge/egress"
 	"github.com/Praximations/cloudflare/internal/edge/reqctx"
 	"github.com/Praximations/cloudflare/internal/edgeconfig"
 )
@@ -53,6 +54,14 @@ type Options struct {
 	DialTimeout           time.Duration  // default 5s
 	ResponseHeaderTimeout time.Duration  // default 100s
 	OriginRootCAs         *x509.CertPool // verifies origins in ssl_mode strict; nil = system pool
+
+	// OriginGuard, if set, is the origin dial policy: every origin
+	// connection is checked against it at connect time, after DNS
+	// resolution, and refused ones are answered 502 with X-Edge-Error
+	// origin_forbidden (ErrOriginForbidden). nil means no check (module
+	// tests dial origins on loopback); the edge composition root always
+	// installs one. Tunnel origins are not dialed and not checked.
+	OriginGuard *egress.Guard
 
 	// Tunnels returns the round tripper of a connected tunnel. nil (or a
 	// false result) makes tunnel origins fail with 502 tunnel_unavailable,
@@ -286,9 +295,16 @@ func (rt *Runtime) evictLocked() {
 
 func (rt *Runtime) newTransport(k transportKey) *http.Transport {
 	d := &net.Dialer{Timeout: rt.opts.DialTimeout, KeepAlive: 30 * time.Second}
+	dial := d.DialContext
+	if g := rt.opts.OriginGuard; g != nil {
+		// Judged after DNS resolution, on every attempt; a refusal is
+		// reported as such even when another address of the name failed
+		// first.
+		dial = g.DialFunc(d)
+	}
 	t := &http.Transport{
 		Proxy:                 nil,
-		DialContext:           d.DialContext,
+		DialContext:           dial,
 		ResponseHeaderTimeout: rt.opts.ResponseHeaderTimeout,
 		MaxIdleConnsPerHost:   64,
 		IdleConnTimeout:       90 * time.Second,

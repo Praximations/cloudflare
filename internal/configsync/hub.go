@@ -3,6 +3,7 @@ package configsync
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -17,17 +18,42 @@ import (
 )
 
 // Limits on what edges may report. They bound the Hub's memory no matter
-// what (possibly misbehaving) edges send.
+// what (possibly misbehaving) edges send. Free text (Error, Reverted.Reason)
+// and the Unhealthy list are truncated; every other limit rejects the
+// status (Report fails; Handler answers 400). Edges bound their reports
+// with the same constants, so a conforming edge is never rejected.
 const (
 	// MaxEdgeIDLen is the longest accepted edge ID, in bytes.
 	MaxEdgeIDLen = 128
 	// MaxEdges is the most edges the Hub tracks. When the table is full,
 	// edges that are no longer live are forgotten to make room.
 	MaxEdges = 10000
-	// maxStatusError bounds Status.Error; longer messages are truncated.
-	maxStatusError = 4 << 10
-	// maxUnhealthy bounds Status.Unhealthy; longer lists are truncated.
-	maxUnhealthy = 4096
+	// MaxStatusError bounds Status.Error and Status.Reverted.Reason, in
+	// bytes; longer messages are truncated.
+	MaxStatusError = 4 << 10
+	// MaxUnhealthy bounds Status.Unhealthy; longer lists are truncated.
+	MaxUnhealthy = 4096
+	// MaxCohortLen bounds Status.Cohort, in bytes.
+	MaxCohortLen = 64
+	// MaxLabels bounds the entries of Status.Labels; each key is 1 to
+	// MaxLabelKeyLen bytes and each value at most MaxLabelValueLen bytes.
+	MaxLabels        = 64
+	MaxLabelKeyLen   = 64
+	MaxLabelValueLen = 256
+	// MaxAlarms bounds Status.Alarms.
+	MaxAlarms = 64
+	// MaxTunnels bounds Status.Tunnels.
+	MaxTunnels = 4096
+	// MaxStatusEntryLen bounds each entry of Status.Unhealthy,
+	// Status.Tunnels and Status.Alarms, in bytes.
+	MaxStatusEntryLen = 256
+	// MaxSummaryBytes bounds Status.Summary (the telemetry summary), in
+	// bytes; it must be valid JSON.
+	MaxSummaryBytes = 64 << 10
+
+	// Unexported names kept for brevity inside the package.
+	maxStatusError = MaxStatusError
+	maxUnhealthy   = MaxUnhealthy
 )
 
 // Defaults for HubOptions.
@@ -187,13 +213,19 @@ func (h *Hub) LiveWindow() time.Duration { return h.liveWindow }
 
 // Publish makes c the current config and wakes every waiter. c must not be
 // modified afterwards. A config that is not newer than the current one (same
-// epoch, revision not higher) is ignored, as is one that cannot be encoded;
-// in both cases the current config stays in place. Published configs are
+// epoch, revision not higher) is ignored, as is one that cannot be encoded
+// or whose epoch edgeconfig.CheckEpoch refuses (longer than
+// edgeconfig.MaxEpochLen, or not valid UTF-8, which edges would receive
+// changed); in each case the current config stays in place. Published configs are
 // retained by revision for per-edge targets (see Retained and Pin); a new
 // epoch drops the retained configs of the old one.
 func (h *Hub) Publish(c *edgeconfig.Config) {
 	if c == nil {
 		h.log.Error("publish: nil config ignored")
+		return
+	}
+	if err := edgeconfig.CheckEpoch(c.Epoch); err != nil { // edges would refuse it at decode
+		h.log.Error("publish: config ignored; keeping current", "rev", c.Rev, "err", err)
 		return
 	}
 	gz, err := edgeconfig.EncodeGzip(c)
@@ -263,9 +295,15 @@ func (h *Hub) next(ctx context.Context, have Version) (*published, error) {
 }
 
 // Report implements Source: it records st as the latest status of edge
-// st.EdgeID and marks the edge as seen now.
+// st.EdgeID and marks the edge as seen now. A status that breaks the
+// reporting limits (see MaxCohortLen and the constants around it) is
+// rejected with an error that names the limit; Error, Reverted.Reason and
+// Unhealthy are truncated instead.
 func (h *Hub) Report(_ context.Context, st Status) error {
 	if err := checkEdgeID(st.EdgeID); err != nil {
+		return err
+	}
+	if err := checkStatus(&st); err != nil {
 		return err
 	}
 	st = sanitizeStatus(st)
@@ -427,17 +465,89 @@ func checkEdgeID(id string) error {
 	return nil
 }
 
+// errStatusLimit marks a status rejected for breaking a reporting limit.
+var errStatusLimit = errors.New("configsync: status exceeds a reporting limit")
+
+// checkStatus enforces the reporting limits that reject a status (the
+// truncated fields are handled by sanitizeStatus). It does not quote the
+// offending values.
+func checkStatus(st *Status) error {
+	fail := func(format string, args ...any) error {
+		return fmt.Errorf("%w: "+format, append([]any{errStatusLimit}, args...)...)
+	}
+	if len(st.Cohort) > MaxCohortLen {
+		return fail("cohort of %d bytes (limit %d)", len(st.Cohort), MaxCohortLen)
+	}
+	if len(st.Labels) > MaxLabels {
+		return fail("%d labels (limit %d)", len(st.Labels), MaxLabels)
+	}
+	for k, v := range st.Labels {
+		if k == "" || len(k) > MaxLabelKeyLen {
+			return fail("label key of %d bytes (limit 1 to %d)", len(k), MaxLabelKeyLen)
+		}
+		if len(v) > MaxLabelValueLen {
+			return fail("label value of %d bytes (limit %d)", len(v), MaxLabelValueLen)
+		}
+	}
+	type epoch struct{ what, epoch string }
+	epochs := []epoch{{"applied", st.Applied.Epoch}}
+	if r := st.Rejected; r != nil {
+		epochs = append(epochs, epoch{"rejected", r.Epoch})
+	}
+	if r := st.Reverted; r != nil {
+		epochs = append(epochs, epoch{"reverted.from", r.From.Epoch}, epoch{"reverted.to", r.To.Epoch})
+	}
+	for _, x := range epochs {
+		if len(x.epoch) > edgeconfig.MaxEpochLen {
+			return fail("%s epoch of %d bytes (limit %d)", x.what, len(x.epoch), edgeconfig.MaxEpochLen)
+		}
+	}
+	if len(st.Alarms) > MaxAlarms {
+		return fail("%d alarms (limit %d)", len(st.Alarms), MaxAlarms)
+	}
+	if len(st.Tunnels) > MaxTunnels {
+		return fail("%d tunnels (limit %d)", len(st.Tunnels), MaxTunnels)
+	}
+	for _, l := range []struct {
+		what string
+		list []string
+	}{{"unhealthy", st.Unhealthy}, {"tunnels", st.Tunnels}, {"alarms", st.Alarms}} {
+		for _, x := range l.list {
+			if len(x) > MaxStatusEntryLen {
+				return fail("%s entry of %d bytes (limit %d)", l.what, len(x), MaxStatusEntryLen)
+			}
+		}
+	}
+	if len(st.Summary) > MaxSummaryBytes {
+		return fail("summary of %d bytes (limit %d)", len(st.Summary), MaxSummaryBytes)
+	}
+	if len(st.Summary) > 0 && !json.Valid(st.Summary) {
+		return fail("summary is not valid JSON")
+	}
+	return nil
+}
+
 // sanitizeStatus returns a private copy of st with informational fields
 // truncated to their limits.
 func sanitizeStatus(st Status) Status {
 	st = cloneStatus(st)
-	if len(st.Error) > maxStatusError {
-		st.Error = strings.ToValidUTF8(st.Error[:maxStatusError], "")
+	st.Error = clipText(st.Error, maxStatusError)
+	if st.Reverted != nil {
+		st.Reverted.Reason = clipText(st.Reverted.Reason, maxStatusError)
 	}
 	if len(st.Unhealthy) > maxUnhealthy {
 		st.Unhealthy = st.Unhealthy[:maxUnhealthy:maxUnhealthy]
 	}
 	return st
+}
+
+// clipText truncates s to at most n bytes without splitting a UTF-8
+// sequence.
+func clipText(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return strings.ToValidUTF8(s[:n], "")
 }
 
 // cloneStatus returns a copy of st that shares no memory with it.

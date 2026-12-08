@@ -17,7 +17,13 @@ import (
 // PollPath is the URL path of the edge long-poll endpoint.
 const PollPath = "/edge/v1/poll"
 
-// MaxRequestBody bounds the size of a poll request body.
+// ReportPath is the URL path of the report-only endpoint: the edge posts
+// its status and the Hub records it and answers at once, without a config
+// (see serveReport). It lets a status reach the control plane without
+// waiting for the next long poll.
+const ReportPath = "/edge/v1/report"
+
+// MaxRequestBody bounds the size of a poll (or report) request body.
 const MaxRequestBody = 1 << 20
 
 // pollRequest is the JSON body of a poll.
@@ -28,24 +34,73 @@ type pollRequest struct {
 	WaitMS int64   `json:"wait_ms"`
 }
 
-// Handler returns the HTTP handler edges poll: POST PollPath for configs
-// and POST FeedPath for the observed-state feed (see serveFeed). A config
-// poll records the piggybacked status, then holds the request open for up
-// to min(wait_ms, MaxWait) until a config newer than the edge's is
-// available: 200 with the gzip-encoded config, or 204 if none arrives in
-// time. With HubOptions.Target the config is the edge's target instead,
-// served as soon as it differs from the edge's (newer or older; see
-// target.go), and a held edge gets 204. Both endpoints authenticate the
-// same way (HubOptions.EdgeToken or
-// HubOptions.Authorize) and answer 401 on failure. With Authorize, the edge
-// is authorized again before a held request is answered, so an edge
-// revoked during the wait (whose revocation's publish wakes the request)
-// receives nothing.
+// reportRequest is the JSON body of a report-only request.
+type reportRequest struct {
+	EdgeID string  `json:"edge_id"`
+	Status *Status `json:"status"`
+}
+
+// Handler returns the HTTP handler edges poll: POST PollPath for configs,
+// POST ReportPath for report-only requests (see serveReport) and POST
+// FeedPath for the observed-state feed (see serveFeed). A config poll
+// records the piggybacked status, then holds the request open for up to
+// min(wait_ms, MaxWait) until a config newer than the edge's is available:
+// 200 with the gzip-encoded config, or 204 if none arrives in time. With
+// HubOptions.Target the config is the edge's target instead, served as soon
+// as it differs from the edge's (newer or older; see target.go), and a held
+// edge gets 204. Every endpoint authenticates the same way
+// (HubOptions.EdgeToken or HubOptions.Authorize) and answers 401 on
+// failure. With Authorize, the edge is authorized again before a held
+// request is answered, so an edge revoked during the wait (whose
+// revocation's publish wakes the request) receives nothing. A status that
+// breaks the reporting limits (see Hub.Report) is answered 400.
 func (h *Hub) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc(PollPath, h.servePoll)
+	mux.HandleFunc(ReportPath, h.serveReport)
 	mux.HandleFunc(FeedPath, h.serveFeed)
 	return mux
+}
+
+// serveReport answers POST ReportPath: it authenticates and validates the
+// request exactly like a poll (same body limit, same status checks),
+// records the status and answers 204 at once. The status is required.
+func (h *Hub) serveReport(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	token, ok := h.preAuth(w, r)
+	if !ok {
+		return
+	}
+	var req reportRequest
+	if code, err := decodeBody(w, r, &req, "report"); err != nil {
+		http.Error(w, err.Error(), code)
+		return
+	}
+	if err := checkEdgeID(req.EdgeID); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if req.Status == nil {
+		http.Error(w, "report request without a status", http.StatusBadRequest)
+		return
+	}
+	if err := checkStatusOwner(req.EdgeID, req.Status); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if !h.edgeAuth(w, token, req.EdgeID) {
+		return
+	}
+	if code, err := h.recordPoll(r.Context(), pollRequest{EdgeID: req.EdgeID, Status: req.Status}); err != nil {
+		http.Error(w, err.Error(), code)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (h *Hub) servePoll(w http.ResponseWriter, r *http.Request) {
@@ -140,24 +195,45 @@ func bearerToken(r *http.Request) (string, bool) {
 // the HTTP status to answer with.
 func decodePoll(w http.ResponseWriter, r *http.Request) (pollRequest, int, error) {
 	var req pollRequest
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, MaxRequestBody)).Decode(&req); err != nil {
-		if tooBig := (*http.MaxBytesError)(nil); errors.As(err, &tooBig) {
-			return req, http.StatusRequestEntityTooLarge, errors.New("request body too large")
-		}
-		return req, http.StatusBadRequest, errors.New("malformed poll request: " + err.Error())
+	if code, err := decodeBody(w, r, &req, "poll"); err != nil {
+		return req, code, err
 	}
 	if err := checkEdgeID(req.EdgeID); err != nil {
 		return req, http.StatusBadRequest, err
 	}
+	if err := edgeconfig.CheckEpoch(req.Have.Epoch); err != nil {
+		return req, http.StatusBadRequest, errors.New("have: " + err.Error())
+	}
 	if st := req.Status; st != nil {
-		if st.EdgeID == "" {
-			st.EdgeID = req.EdgeID
-		}
-		if st.EdgeID != req.EdgeID {
-			return req, http.StatusBadRequest, errors.New("status edge_id does not match request edge_id")
+		if err := checkStatusOwner(req.EdgeID, st); err != nil {
+			return req, http.StatusBadRequest, err
 		}
 	}
 	return req, 0, nil
+}
+
+// decodeBody decodes a JSON request body of at most MaxRequestBody bytes
+// into v. On failure it returns the HTTP status to answer with.
+func decodeBody(w http.ResponseWriter, r *http.Request, v any, what string) (int, error) {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, MaxRequestBody)).Decode(v); err != nil {
+		if tooBig := (*http.MaxBytesError)(nil); errors.As(err, &tooBig) {
+			return http.StatusRequestEntityTooLarge, errors.New("request body too large")
+		}
+		return http.StatusBadRequest, errors.New("malformed " + what + " request: " + err.Error())
+	}
+	return 0, nil
+}
+
+// checkStatusOwner fills in an empty st.EdgeID with edgeID and rejects a
+// status that names another edge.
+func checkStatusOwner(edgeID string, st *Status) error {
+	if st.EdgeID == "" {
+		st.EdgeID = edgeID
+	}
+	if st.EdgeID != edgeID {
+		return errors.New("status edge_id does not match request edge_id")
+	}
+	return nil
 }
 
 // recordPoll records the piggybacked status, or refreshes the liveness of a

@@ -19,9 +19,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -431,7 +433,15 @@ func EncodeGzip(c *Config) ([]byte, error) {
 // MaxEncodedSize bounds a decoded config (defence against unbounded input).
 const MaxEncodedSize = 512 << 20
 
-// Decode reads a JSON config and checks its schema version and digest.
+// MaxEpochLen bounds Config.Epoch, in bytes. Epochs arrive from unverified
+// input (any mirror may serve configs) and travel back to the control plane
+// in every poll and status report, so they must stay small. Decode rejects
+// a longer one; it is the limit both planes use for every epoch they
+// exchange (configsync bounds reported versions with it).
+const MaxEpochLen = 128
+
+// Decode reads a JSON config and checks its schema version, the length of
+// its epoch (MaxEpochLen) and its digest.
 func Decode(r io.Reader) (*Config, error) {
 	dec := json.NewDecoder(io.LimitReader(r, MaxEncodedSize))
 	var c Config
@@ -441,12 +451,30 @@ func Decode(r io.Reader) (*Config, error) {
 	if c.Schema < MinSchema || c.Schema > SchemaVersion {
 		return nil, &SchemaError{Got: c.Schema}
 	}
+	if err := CheckEpoch(c.Epoch); err != nil {
+		return nil, err
+	}
 	if c.Digest != "" {
 		if d := ComputeDigest(&c); d != c.Digest {
 			return nil, fmt.Errorf("edgeconfig: digest mismatch (have %s, computed %s)", c.Digest, d)
 		}
 	}
 	return &c, nil
+}
+
+// CheckEpoch reports an error for an epoch longer than MaxEpochLen or that
+// is not valid UTF-8. An epoch travels as a JSON string, which decodes
+// each invalid byte as a 3-byte U+FFFD: an invalid epoch would arrive
+// changed, and possibly over the limit. (An epoch Decode returns is always
+// valid UTF-8.) The error does not quote the epoch.
+func CheckEpoch(epoch string) error {
+	if len(epoch) > MaxEpochLen {
+		return fmt.Errorf("edgeconfig: epoch of %d bytes exceeds the limit of %d", len(epoch), MaxEpochLen)
+	}
+	if !utf8.ValidString(epoch) {
+		return errors.New("edgeconfig: epoch is not valid UTF-8")
+	}
+	return nil
 }
 
 // SchemaError reports an unsupported schema version (CP/edge version skew).

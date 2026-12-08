@@ -136,9 +136,21 @@ func (s *contactSource) setContact(t time.Time) {
 // ---- edges ------------------------------------------------------------------------
 
 // newTestEdge returns an Edge with test defaults (quiet logger, fake source,
-// fake clock, fast loops) for zero fields of o. It is closed at the end of
-// the test.
+// fake clock, fast loops) for zero fields of o. Test origins listen on
+// 127.0.0.1, so unless o sets an origin dial policy of its own the edge
+// opts in to loopback origins (newStrictTestEdge keeps the production
+// default). It is closed at the end of the test.
 func newTestEdge(t testing.TB, o Options) *Edge {
+	t.Helper()
+	if p := o.Origins; !p.AllowPrivate && !p.AllowLoopback && len(p.AllowCIDRs) == 0 && len(p.DenyCIDRs) == 0 {
+		o.Origins.AllowLoopback = true
+	}
+	return newStrictTestEdge(t, o)
+}
+
+// newStrictTestEdge is newTestEdge with o.Origins as given (the zero value
+// is the production default, which refuses loopback origins).
+func newStrictTestEdge(t testing.TB, o Options) *Edge {
 	t.Helper()
 	if o.EdgeID == "" {
 		o.EdgeID = "edge-1"

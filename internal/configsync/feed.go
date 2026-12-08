@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/Praximations/cloudflare/internal/edgeconfig"
 )
 
 // FeedPath is the URL path of the observed-state feed long-poll endpoint.
@@ -49,6 +51,9 @@ func cloneFeed(f *Feed) *Feed {
 
 // checkFeed validates a feed received from or handed to the network.
 func checkFeed(f *Feed) error {
+	if err := edgeconfig.CheckEpoch(f.Epoch); err != nil {
+		return fmt.Errorf("configsync: feed: %w", err)
+	}
 	if len(f.Down) > MaxEdges {
 		return fmt.Errorf("configsync: feed lists %d down edges (limit %d)", len(f.Down), MaxEdges)
 	}
@@ -157,6 +162,10 @@ func (h *Hub) serveFeed(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := checkEdgeID(req.EdgeID); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if err := edgeconfig.CheckEpoch(req.Have.Epoch); err != nil {
+		http.Error(w, "have: "+err.Error(), http.StatusBadRequest)
 		return
 	}
 	if !h.edgeAuth(w, token, req.EdgeID) {

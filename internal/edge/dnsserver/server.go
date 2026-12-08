@@ -89,25 +89,35 @@ func NewServer(view func() *View, o Options) *Server {
 }
 
 // ServeDNS implements dns.Handler. It never panics: a panic while resolving
-// is logged and answered with SERVFAIL.
+// is logged and answered with SERVFAIL. The query and a recovered panic are
+// counted on the Server and on the View that answered (View.Stats), if the
+// view callback returned one.
 func (s *Server) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 	start := time.Now()
-	var rep Report
+	var (
+		rep Report
+		v   *View
+	)
 	rcode := dns.RcodeServerFailure
 	defer func() {
 		if p := recover(); p != nil {
 			s.panics.Add(1)
+			if v != nil {
+				v.panics.Add(1)
+			}
 			s.log.Error("dnsserver: panic while answering query", "panic", p, "stack", string(debug.Stack()))
 			s.writeServFail(w, r)
 			rcode = dns.RcodeServerFailure
 		}
 		s.queries.Add(1)
+		if v != nil {
+			v.queries.Add(1)
+		}
 		if s.onQuery != nil {
 			s.callOnQuery(rep.Zone, qtypeOf(r), rcode, time.Since(start))
 		}
 	}()
 	tcp := isTCP(w)
-	var v *View
 	if s.view != nil {
 		v = s.view()
 	}
@@ -142,7 +152,8 @@ func (s *Server) callOnQuery(zone string, qtype uint16, rcode int, dur time.Dura
 	s.onQuery(zone, qtype, rcode, dur)
 }
 
-// Stats are the Server's query counters.
+// Stats are the Server's query counters (all Views; see View.Stats for
+// one View's).
 type Stats struct {
 	Queries    uint64 // queries answered, including SERVFAIL after a recovered panic
 	Panics     uint64 // panics recovered while answering

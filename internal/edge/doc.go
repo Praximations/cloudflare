@@ -57,9 +57,35 @@
 // requests answered internal_error or policy_unavailable, plus security
 // phase failures that did not fail closed (fail open, cache bypass) and
 // cache internal errors; panics are those recovered by the proxy, by the
-// security phases and while answering DNS. Security, cache and DNS
-// counters are process-wide, so a request still in flight on the previous
-// generation can be counted against the new one.
+// security phases and while answering DNS. Every counter is the
+// generation's own (its proxy, security, cache and DNS views count what
+// they served), so a request or query still in flight on the previous
+// generation is never charged to the new one. Requests refused by the
+// origin dial policy (origin_forbidden) are not edge errors.
+//
+// # Origin dial policy
+//
+// Tenants choose origin addresses, so the edge must not connect wherever
+// they point it (server-side request forgery). Options.Origins (package
+// egress) is enforced at connect time, after DNS resolution, by the
+// proxy's origin transport and by the active health checks (HTTP, HTTPS
+// and TCP; health checks do not follow redirects). Its zero value is the
+// production default: loopback, link-local (169.254.169.254, the metadata
+// service of most clouds), the cloud metadata and host-agent addresses
+// outside link-local ranges (Azure's 168.63.129.16, Alibaba's
+// 100.100.100.200, AWS's fd00:ec2::254 and the others egress lists; never
+// opened by AllowPrivate), unspecified, multicast and broadcast addresses,
+// private and other non-global ranges, and the addresses of the edge
+// itself are refused: those of its listeners, and for a wildcard bind
+// every host address and every address of a prefix assigned to a loopback
+// interface (anycast, AnyIP; local routes that are not interface
+// addresses must be listed in Origins.DenyCIDRs). A refused request is
+// answered 502 with X-Edge-Error origin_forbidden, also when another
+// address of the origin's name failed first for another reason, and
+// counted (proxy statistics, telemetry, edge_proxy_origin_forbidden_total);
+// a refused health probe marks the origin unhealthy and is logged once per
+// origin. Private origins are reached through tunnels, which the policy
+// does not affect.
 //
 // # Fault injection
 //

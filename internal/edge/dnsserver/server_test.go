@@ -403,3 +403,68 @@ func TestLimitListener(t *testing.T) {
 		t.Fatal("Close did not unblock Accept")
 	}
 }
+
+// panicWriter panics on its first WriteMsg: a fault while answering from a
+// View that was already chosen.
+type panicWriter struct {
+	fakeWriter
+	panicked bool
+	entered  chan struct{} // closed when the first WriteMsg starts
+	release  chan struct{} // the first WriteMsg waits for it
+}
+
+func (p *panicWriter) WriteMsg(m *dns.Msg) error {
+	if !p.panicked {
+		p.panicked = true
+		close(p.entered)
+		<-p.release
+		panic("write fault")
+	}
+	return p.fakeWriter.WriteMsg(m)
+}
+
+// A recovered panic is charged to the View that answered the query, even
+// when the server has moved on to another View in the meantime; the
+// Server's counters cover every View.
+func TestViewStats(t *testing.T) {
+	v1, v2 := mustBuild(t, testConfig()), mustBuild(t, testConfig())
+	var cur atomic.Pointer[View]
+	cur.Store(v1)
+	s := NewServer(cur.Load, Options{Logger: quietLogger()})
+
+	s.ServeDNS(&fakeWriter{local: udpAddr}, query("host.example.com.", dns.TypeA))
+	w := &panicWriter{fakeWriter: fakeWriter{local: udpAddr}, entered: make(chan struct{}), release: make(chan struct{})}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.ServeDNS(w, query("host.example.com.", dns.TypeA))
+	}()
+	<-w.entered
+	cur.Store(v2) // swapped while the query on v1 is still being answered
+	s.ServeDNS(&fakeWriter{local: udpAddr}, query("host.example.com.", dns.TypeA))
+	close(w.release)
+	<-done
+
+	if w.msg == nil || w.msg.Rcode != dns.RcodeServerFailure {
+		t.Fatalf("panicked query answered %v, want SERVFAIL", w.msg)
+	}
+	if got, want := v1.Stats(), (ViewStats{Queries: 2, Panics: 1}); got != want {
+		t.Errorf("v1 stats %+v, want %+v", got, want)
+	}
+	if got, want := v2.Stats(), (ViewStats{Queries: 1}); got != want {
+		t.Errorf("v2 stats %+v, want %+v", got, want)
+	}
+	if got := s.Stats(); got.Queries != 3 || got.Panics != 1 {
+		t.Errorf("server stats %+v, want 3 queries and 1 panic", got)
+	}
+	if (*View)(nil).Stats() != (ViewStats{}) {
+		t.Error("nil View stats not zero")
+	}
+
+	// A panic before any View was chosen is the Server's alone.
+	s2 := NewServer(func() *View { panic("boom") }, Options{Logger: quietLogger()})
+	s2.ServeDNS(&fakeWriter{local: udpAddr}, query("host.example.com.", dns.TypeA))
+	if s2.Stats().Panics != 1 || v1.Stats().Panics != 1 || v2.Stats().Panics != 0 {
+		t.Error("a panic in the view callback was charged to a View")
+	}
+}

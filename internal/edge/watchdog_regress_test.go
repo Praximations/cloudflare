@@ -20,7 +20,6 @@ import (
 
 	"github.com/Praximations/cloudflare/internal/configsync"
 	"github.com/Praximations/cloudflare/internal/edge/cache"
-	"github.com/Praximations/cloudflare/internal/edge/dnsserver"
 	"github.com/Praximations/cloudflare/internal/edgeconfig"
 )
 
@@ -401,6 +400,21 @@ func TestInconclusiveWindowKeepsTheLastGood(t *testing.T) {
 
 // ---- gate counters of each module (spec-3) --------------------------------------------
 
+// panicDNSWriter is a fakeDNSWriter whose first WriteMsg panics if boom is
+// set (a fault while answering); the SERVFAIL that follows is recorded.
+type panicDNSWriter struct {
+	fakeDNSWriter
+	boom bool
+}
+
+func (w *panicDNSWriter) WriteMsg(m *dns.Msg) error {
+	if w.boom {
+		w.boom = false
+		panic("dns: injected fault")
+	}
+	return w.fakeDNSWriter.WriteMsg(m)
+}
+
 // fakeDNSWriter records the answers of a dns.Handler.
 type fakeDNSWriter struct {
 	dns.ResponseWriter // nil: only the methods below are used
@@ -425,16 +439,12 @@ func TestDNSPanicRevertsAndIsNotChargedToTheNextRevision(t *testing.T) {
 	clock := newClock()
 	e := newTestEdge(t, Options{Now: clock.Now})
 	var boom atomic.Bool
-	e.dns = dnsserver.NewServer(func() *dnsserver.View {
-		if boom.Load() {
-			panic("dns: injected fault")
-		}
-		return e.dnsView()
-	}, dnsserver.Options{Logger: quietLogger()})
 	query := func() {
 		m := new(dns.Msg)
 		m.SetQuestion(dns.Fqdn(testHost), dns.TypeA)
-		w := &fakeDNSWriter{}
+		// The fault strikes while answering, with the live view in hand:
+		// it is charged to that view's generation.
+		w := &panicDNSWriter{boom: boom.Swap(false)}
 		e.dns.ServeDNS(w, m)
 		if len(w.msgs) != 1 {
 			t.Fatalf("%d answers", len(w.msgs))
@@ -445,7 +455,6 @@ func TestDNSPanicRevertsAndIsNotChargedToTheNextRevision(t *testing.T) {
 	mustLoad(t, e, testConfig(t, 2, origin.URL))
 	boom.Store(true)
 	query()
-	boom.Store(false)
 	if g := e.Status().Gate; g.Panics != 1 {
 		t.Fatalf("gate = %+v", g)
 	}

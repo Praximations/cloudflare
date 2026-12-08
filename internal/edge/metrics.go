@@ -90,6 +90,7 @@ func (e *Edge) registerMetrics() {
 		{"edge_proxy_5xx_total", "Requests answered with a 5xx status (origin or edge).", px(func(s proxy.Stats) uint64 { return s.Errors5xx })},
 		{"edge_proxy_edge_errors_total", "Requests answered internal_error or policy_unavailable.", px(func(s proxy.Stats) uint64 { return s.EdgeErrors })},
 		{"edge_proxy_edge_responses_total", "Requests the edge answered itself (any edge error code).", px(func(s proxy.Stats) uint64 { return s.EdgeResponses })},
+		{"edge_proxy_origin_forbidden_total", "Requests answered 502 origin_forbidden: the origin dial policy refused the origin address (not an edge error).", px(func(s proxy.Stats) uint64 { return s.OriginForbidden })},
 		{"edge_proxy_panics_total", "Panics recovered by the proxy.", px(func(s proxy.Stats) uint64 { return s.Panics })},
 		{"edge_proxy_hook_panics_total", "Panics recovered in the request completion hook.", px(func(s proxy.Stats) uint64 { return s.HookPanics })},
 

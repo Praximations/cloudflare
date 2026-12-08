@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -176,9 +177,10 @@ func TestHTTPSourceSeesSwapsAndRevertsPromptly(t *testing.T) {
 }
 
 // A config with an absurd epoch (from a broken or hostile mirror: signatures
-// exist so that any mirror may serve configs) is rejected without its epoch
-// reaching have or Status.Rejected; polls stay small and the edge goes on
-// syncing (security-2).
+// exist so that any mirror may serve configs) never reaches have or
+// Status.Rejected; polls stay small and the edge goes on syncing
+// (security-2). Over HTTP, edgeconfig.Decode refuses it (the poll fails);
+// from an in-process source, Load rejects it under a bounded stand-in.
 func TestOversizedEpochDoesNotWedgeSync(t *testing.T) {
 	origin := newOrigin(t, "a")
 	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
@@ -189,64 +191,100 @@ func TestOversizedEpochDoesNotWedgeSync(t *testing.T) {
 		}
 		return c
 	}
-	hub := configsync.NewHub(configsync.HubOptions{Logger: quietLogger(), MaxWait: 200 * time.Millisecond})
-	hub.Publish(signed(1))
-	hostile := configsync.NewHub(configsync.HubOptions{Logger: quietLogger()})
-	hostile.Publish(testConfig(t, 9, origin.URL, func(c *edgeconfig.Config) {
+	oversized := testConfig(t, 9, origin.URL, func(c *edgeconfig.Config) {
 		c.Epoch = strings.Repeat("e", configsync.MaxRequestBody+1)
-	}))
-	var polls, tooLarge atomic.Int64
-	mirror := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == configsync.PollPath && polls.Add(1) == 1 {
-			hostile.Handler().ServeHTTP(w, r)
-			return
-		}
-		rec := httptest.NewRecorder()
-		hub.Handler().ServeHTTP(rec, r)
-		if rec.Code == http.StatusRequestEntityTooLarge {
-			tooLarge.Add(1)
-		}
-		for k, v := range rec.Header() {
-			w.Header()[k] = v
-		}
-		w.WriteHeader(rec.Code)
-		_, _ = w.Write(rec.Body.Bytes())
-	}))
-	t.Cleanup(mirror.Close)
-	src, err := configsync.NewHTTPSource(configsync.HTTPSourceOptions{BaseURL: mirror.URL, EdgeID: "edge-1", Wait: 200 * time.Millisecond})
-	if err != nil {
-		t.Fatal(err)
-	}
-	e := newTestEdge(t, Options{Source: src, Now: time.Now, TrustedKeys: edgeconfig.NewKeys(pub)})
-	runEdge(t, e)
-
-	waitFor(t, 10*time.Second, "the oversized config rejected", func() bool { return e.rejects.Value() == 1 })
-	st := e.Status()
-	if st.Rejected == nil || len(st.Rejected.Epoch) > maxEpochLen || !strings.HasPrefix(st.Rejected.Epoch, "oversized:") || st.Rejected.Rev != 9 {
-		t.Fatalf("rejected = %.200v", st.Rejected)
-	}
-	if !strings.Contains(st.Error, "epoch") {
-		t.Fatalf("error = %q", st.Error)
-	}
-	if b, _ := json.Marshal(st); len(b) > 64<<10 {
-		t.Fatalf("status of %d bytes", len(b))
-	}
-	waitFor(t, 10*time.Second, "rev 1 applied", func() bool { return e.Status().Applied.Rev == 1 })
-	hub.Publish(signed(2))
-	waitFor(t, 10*time.Second, "rev 2 applied", func() bool { return e.Status().Applied.Rev == 2 })
-	waitFor(t, 10*time.Second, "rev 2 reported", func() bool {
-		st, ok := lastHubStatus(hub)
-		return ok && st.Applied.Rev == 2
 	})
-	if n := tooLarge.Load(); n != 0 {
-		t.Fatalf("the hub refused %d polls as too large", n)
-	}
-	e.mu.Lock()
-	fetched := e.fetched
-	e.mu.Unlock()
-	if len(fetched.Epoch) > maxEpochLen {
-		t.Fatalf("fetched epoch of %d bytes", len(fetched.Epoch))
-	}
+
+	t.Run("http", func(t *testing.T) {
+		hub := configsync.NewHub(configsync.HubOptions{Logger: quietLogger(), MaxWait: 200 * time.Millisecond})
+		hub.Publish(signed(1))
+		var polls, hostile, tooLarge atomic.Int64
+		mirror := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == configsync.PollPath && polls.Add(1) <= 2 {
+				// A hub refuses to publish such a config: serve it raw.
+				hostile.Add(1)
+				w.Header().Set("Content-Type", edgeconfig.ContentType)
+				_ = edgeconfig.Encode(w, oversized)
+				return
+			}
+			rec := httptest.NewRecorder()
+			hub.Handler().ServeHTTP(rec, r)
+			if rec.Code == http.StatusRequestEntityTooLarge {
+				tooLarge.Add(1)
+			}
+			for k, v := range rec.Header() {
+				w.Header()[k] = v
+			}
+			w.WriteHeader(rec.Code)
+			_, _ = w.Write(rec.Body.Bytes())
+		}))
+		t.Cleanup(mirror.Close)
+		src, err := configsync.NewHTTPSource(configsync.HTTPSourceOptions{BaseURL: mirror.URL, EdgeID: "edge-1", Wait: 200 * time.Millisecond})
+		if err != nil {
+			t.Fatal(err)
+		}
+		e := newTestEdge(t, Options{Source: src, Now: time.Now, TrustedKeys: edgeconfig.NewKeys(pub)})
+		runEdge(t, e)
+
+		waitFor(t, 10*time.Second, "rev 1 applied", func() bool { return e.Status().Applied.Rev == 1 })
+		if hostile.Load() != 2 {
+			t.Fatalf("%d hostile answers", hostile.Load())
+		}
+		if st := e.Status(); st.Rejected != nil || e.rejects.Value() != 0 {
+			t.Fatalf("a config refused at decode was recorded: %.200v", st.Rejected)
+		}
+		hub.Publish(signed(2))
+		waitFor(t, 10*time.Second, "rev 2 applied", func() bool { return e.Status().Applied.Rev == 2 })
+		waitFor(t, 10*time.Second, "rev 2 reported", func() bool {
+			st, ok := lastHubStatus(hub)
+			return ok && st.Applied.Rev == 2
+		})
+		if n := tooLarge.Load(); n != 0 {
+			t.Fatalf("the hub refused %d polls as too large", n)
+		}
+		e.mu.Lock()
+		fetched := e.fetched
+		e.mu.Unlock()
+		if len(fetched.Epoch) > maxEpochLen {
+			t.Fatalf("fetched epoch of %d bytes", len(fetched.Epoch))
+		}
+	})
+
+	t.Run("in-process", func(t *testing.T) {
+		var calls atomic.Int64
+		src := &fakeSource{next: func(ctx context.Context, have configsync.Version) (*edgeconfig.Config, error) {
+			switch calls.Add(1) {
+			case 1:
+				return oversized, nil
+			case 2:
+				return signed(1), nil
+			}
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}}
+		e := newTestEdge(t, Options{Source: src, Now: time.Now, TrustedKeys: edgeconfig.NewKeys(pub)})
+		runEdge(t, e)
+		waitFor(t, 10*time.Second, "rev 1 applied", func() bool { return e.Status().Applied.Rev == 1 })
+		st := e.Status()
+		if e.rejects.Value() != 1 || st.Rejected == nil || len(st.Rejected.Epoch) > maxEpochLen ||
+			!strings.HasPrefix(st.Rejected.Epoch, "oversized:") || st.Rejected.Rev != 9 {
+			t.Fatalf("rejected = %.200v", st.Rejected)
+		}
+		if !strings.Contains(st.Error, "epoch") {
+			t.Fatalf("error = %q", st.Error)
+		}
+		if b, _ := json.Marshal(st); len(b) > 64<<10 {
+			t.Fatalf("status of %d bytes", len(b))
+		}
+		src.mu.Lock()
+		haves := slices.Clone(src.haves)
+		src.mu.Unlock()
+		for _, h := range haves {
+			if len(h.Epoch) > maxEpochLen {
+				t.Fatalf("have of %d bytes", len(h.Epoch))
+			}
+		}
+	})
 }
 
 func TestBoundVersion(t *testing.T) {
