@@ -270,8 +270,8 @@ func writeConfig(w http.ResponseWriter, p *published) {
 	hdr.Set("Content-Encoding", "gzip")
 	hdr.Set("Content-Length", strconv.Itoa(len(p.gz)))
 	hdr.Set("Cache-Control", "no-store")
-	hdr.Set("X-Config-Epoch", p.cfg.Epoch)
-	hdr.Set("X-Config-Rev", strconv.FormatUint(p.cfg.Rev, 10))
+	hdr.Set(HeaderConfigEpoch, p.cfg.Epoch)
+	hdr.Set(HeaderConfigRev, strconv.FormatUint(p.cfg.Rev, 10))
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(p.gz) // a failed write means the edge went away
 }

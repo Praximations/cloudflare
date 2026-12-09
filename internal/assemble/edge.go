@@ -141,13 +141,22 @@ type Edge struct {
 	listeners edge.Listeners
 
 	// Node identity and its rotation (nil identity: no rotation).
-	idFile    string
-	baseURL   string
+	idFile  string
+	baseURL string
+	// client enrolls and rotates: the caller's HTTPClient, else a client
+	// with a private transport (privateClient).
 	client    *http.Client
 	clientOpt []configsync.ClientOption
-	idMu      sync.Mutex
-	identity  *configsync.Identity
-	now       func() time.Time
+	// given is the caller's HTTPClient (EdgeConfig.HTTPClient), used only
+	// by this edge's HTTP source, enrollment and rotation; closeSource
+	// closes its idle connections.
+	given    *http.Client
+	idMu     sync.Mutex
+	identity *configsync.Identity
+	now      func() time.Time
+	// jitter is the randomness of the retry backoffs and of the rotation
+	// schedule (math/rand/v2.Int64N; tests inject a fixed one).
+	jitter func(n int64) int64
 	// Bounds of the rotation retry backoff (rotateBackoffMin and
 	// rotateBackoffMax; replaceable in tests).
 	rotateMin, rotateMax time.Duration
@@ -189,7 +198,7 @@ func NewEdge(ctx context.Context, cfg EdgeConfig) (_ *Edge, err error) {
 	if cfg.ControlURL == "" && (cfg.Token != "" || cfg.JoinToken != "") {
 		return nil, errors.New("assemble: Token and JoinToken need ControlURL")
 	}
-	e := &Edge{log: log, listeners: cfg.Listeners, now: time.Now, rotateMin: rotateBackoffMin, rotateMax: rotateBackoffMax}
+	e := &Edge{log: log, listeners: cfg.Listeners, now: time.Now, jitter: rand.Int64N, rotateMin: rotateBackoffMin, rotateMax: rotateBackoffMax}
 	id := cfg.EdgeID
 	var feed configsync.FeedSource
 	switch {
@@ -202,8 +211,9 @@ func NewEdge(ctx context.Context, cfg EdgeConfig) (_ *Edge, err error) {
 		if id == "" {
 			return nil, errors.New("assemble: EdgeID is required")
 		}
-		e.Source = configsync.NewFileSource(cfg.ConfigFile, DefaultFilePoll)
+		e.Source = configsync.NewFileSourceWith(configsync.FileSourceOptions{Path: cfg.ConfigFile, Poll: DefaultFilePoll, Logger: log})
 	default:
+		e.given = cfg.HTTPClient
 		token, err := e.httpIdentity(ctx, cfg, log)
 		if err != nil {
 			return nil, err
@@ -271,6 +281,9 @@ func (e *Edge) httpIdentity(ctx context.Context, cfg EdgeConfig, log *slog.Logge
 	}
 	e.idFile = cfg.IdentityPath()
 	e.baseURL, e.client = cfg.ControlURL, cfg.HTTPClient
+	if e.client == nil {
+		e.client = privateClient()
+	}
 	if cfg.AllowInsecure {
 		e.clientOpt = append(e.clientOpt, configsync.AllowInsecureHTTP())
 	}
@@ -338,7 +351,7 @@ func (e *Edge) enroll(ctx context.Context, cfg EdgeConfig, log *slog.Logger) (*c
 		if !retryable(err) {
 			return nil, fmt.Errorf("assemble: enrollment failed: %w", err)
 		}
-		d := backoff(attempt, enrollBackoffMin, enrollBackoffMax)
+		d := configsync.Backoff(attempt+1, enrollBackoffMin, enrollBackoffMax, e.jitter)
 		log.Warn("enrollment failed; retrying", "err", err, "in", d)
 		if !sleepCtx(ctx, d) {
 			return nil, fmt.Errorf("assemble: enrollment: %w", ctx.Err())
@@ -392,9 +405,11 @@ func (e *Edge) Identity() *configsync.Identity {
 
 // Run serves until ctx ends (edge.Edge.Run: listeners, config sync,
 // reports, watchdog; bounded graceful shutdown) and, for an enrolled node,
-// rotates the node token at half-life (Identity.RotateAfter): the new
-// identity is saved and handed to the HTTP source. It returns nil after
-// ctx ended, or the error that stopped the edge. Run may be called once.
+// rotates the node token at half-life (Identity.RotateAfter, spread by
+// rotateSpread): the new identity is saved and handed to the HTTP source.
+// Once the edge stopped, its idle connections to the control plane are
+// closed (closeSource). It returns nil after ctx ended, or the error that
+// stopped the edge. Run may be called once.
 func (e *Edge) Run(ctx context.Context) error {
 	rctx, cancel := context.WithCancel(ctx)
 	var wg sync.WaitGroup
@@ -408,28 +423,68 @@ func (e *Edge) Run(ctx context.Context) error {
 	err := e.Edge.Run(ctx)
 	cancel()
 	wg.Wait()
+	e.closeSource()
 	return err
 }
 
-// Close releases an edge that is not running: its runtimes and listeners.
-// Run releases both itself.
+// Close releases an edge that is not running: its runtimes, listeners and
+// idle connections to the control plane (closeSource). Run releases them
+// itself.
 func (e *Edge) Close() error {
 	CloseListeners(e.listeners)
-	return e.Edge.Close()
+	err := e.Edge.Close()
+	e.closeSource()
+	return err
 }
 
-// rotateLoop rotates the node token at each identity's RotateAfter until
-// ctx ends. A refused token (401) ends the loop: the node must be
-// re-provisioned. Every other failure is retried with backoff (30s to
-// 30m). The edge keeps serving either way (an expired identity blocks only
-// config fetch and reporting).
+// closeSource closes the edge's idle connections to the control plane:
+// those of the HTTP source's own transport (configsync.HTTPSource.Close),
+// of the client that enrolls and rotates, and of the caller's HTTPClient
+// (with a private CA, cmd/platform builds one per edge), which the HTTP
+// source uses instead of a transport of its own. A client with a nil
+// Transport uses http.DefaultTransport, which the whole process shares:
+// it is left alone.
+func (e *Edge) closeSource() {
+	if e.HTTPSource != nil {
+		_ = e.HTTPSource.Close()
+	}
+	for _, c := range []*http.Client{e.given, e.client} {
+		if c != nil && c.Transport != nil {
+			c.CloseIdleConnections()
+		}
+	}
+}
+
+// privateClient returns a client with a transport of its own, with
+// http.DefaultTransport's settings (proxy from the environment, dial and
+// TLS-handshake timeouts, HTTP/2), for enrollment and rotation when the
+// caller gave no HTTPClient: closeSource can then close its idle
+// connections without touching anyone else's.
+func privateClient() *http.Client {
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
+		return &http.Client{Transport: dt.Clone()}
+	}
+	return &http.Client{Transport: &http.Transport{
+		Proxy:               http.ProxyFromEnvironment,
+		ForceAttemptHTTP2:   true,
+		IdleConnTimeout:     90 * time.Second,
+		TLSHandshakeTimeout: 10 * time.Second,
+	}}
+}
+
+// rotateLoop rotates the node token at each identity's RotateAfter, spread
+// by up to rotateSpread of the time left after it, until ctx ends. A
+// refused token (401) ends the loop: the node must be re-provisioned.
+// Every other failure is retried with jittered backoff (configsync.Backoff,
+// bounds 30s to 30m). The edge keeps serving either way (an expired
+// identity blocks only config fetch and reporting).
 func (e *Edge) rotateLoop(ctx context.Context) {
 	attempt := 0
 	for {
 		cur := e.Identity()
-		wait := cur.RotateAfter().Sub(e.now())
+		wait := e.rotateWait(cur)
 		if attempt > 0 {
-			wait = backoff(attempt-1, e.rotateMin, e.rotateMax)
+			wait = configsync.Backoff(attempt, e.rotateMin, e.rotateMax, e.jitter)
 		}
 		if !sleepCtx(ctx, wait) {
 			return
@@ -470,15 +525,26 @@ func (e *Edge) rotateLoop(ctx context.Context) {
 	}
 }
 
-// backoff returns the jittered delay before retry attempt (0-based):
-// exponential from lo, capped at hi, jittered within [d/2, d).
-func backoff(attempt int, lo, hi time.Duration) time.Duration {
-	d := lo
-	for i := 0; i < attempt && d < hi; i++ {
-		d *= 2
+// rotateSpread is the share of an identity's time between RotateAfter
+// and ExpiresAt over which its rotation is spread at random: nodes
+// enrolled (or rotated) together would otherwise rotate together at every
+// half-life, for good. A tenth leaves 90% of the second half of the
+// lifetime for retries.
+const rotateSpread = 10
+
+// rotateWait returns how long to wait before rotating id: until its
+// RotateAfter plus a random part of (ExpiresAt - RotateAfter)/rotateSpread,
+// or at once if RotateAfter has passed (no spread: the token is due).
+func (e *Edge) rotateWait(id *configsync.Identity) time.Duration {
+	at := id.RotateAfter()
+	wait := at.Sub(e.now())
+	if wait <= 0 {
+		return 0
 	}
-	d = min(d, hi)
-	return d/2 + time.Duration(rand.Int64N(int64(d/2)+1))
+	if spread := int64(id.ExpiresAt.Sub(at) / rotateSpread); spread > 0 && e.jitter != nil {
+		wait += time.Duration(min(max(e.jitter(spread), 0), spread-1))
+	}
+	return wait
 }
 
 // sleepCtx waits d (nothing for d <= 0) and reports whether ctx is still

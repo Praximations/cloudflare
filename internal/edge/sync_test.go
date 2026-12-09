@@ -177,10 +177,12 @@ func TestHTTPSourceSeesSwapsAndRevertsPromptly(t *testing.T) {
 }
 
 // A config with an absurd epoch (from a broken or hostile mirror: signatures
-// exist so that any mirror may serve configs) never reaches have or
-// Status.Rejected; polls stay small and the edge goes on syncing
-// (security-2). Over HTTP, edgeconfig.Decode refuses it (the poll fails);
-// from an in-process source, Load rejects it under a bounded stand-in.
+// exist so that any mirror may serve configs) never reaches have, and
+// reaches Status.Rejected only under a bounded version; polls stay small
+// and the edge goes on syncing (security-2). Over HTTP, edgeconfig.Decode
+// refuses it (the poll fails with a *configsync.RejectError, reported:
+// F5); from an in-process source, Load rejects it under a bounded
+// stand-in.
 func TestOversizedEpochDoesNotWedgeSync(t *testing.T) {
 	origin := newOrigin(t, "a")
 	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
@@ -230,8 +232,12 @@ func TestOversizedEpochDoesNotWedgeSync(t *testing.T) {
 		if hostile.Load() != 2 {
 			t.Fatalf("%d hostile answers", hostile.Load())
 		}
-		if st := e.Status(); st.Rejected != nil || e.rejects.Value() != 0 {
-			t.Fatalf("a config refused at decode was recorded: %.200v", st.Rejected)
+		// A config refused at decode is reported (F5) under a bounded
+		// version: its epoch is too long for the envelope prefix and the
+		// mirror sent no version headers, so the version is unknown.
+		if st := e.Status(); st.Rejected == nil || len(st.Rejected.Epoch) > maxEpochLen || e.rejects.Value() == 0 ||
+			!strings.Contains(st.Error, "epoch") {
+			t.Fatalf("a config refused at decode: rejected %.200v, error %.200q, %d rejects", st.Rejected, st.Error, e.rejects.Value())
 		}
 		hub.Publish(signed(2))
 		waitFor(t, 10*time.Second, "rev 2 applied", func() bool { return e.Status().Applied.Rev == 2 })

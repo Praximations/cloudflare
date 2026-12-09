@@ -179,12 +179,19 @@ func TestFileSource(t *testing.T) {
 	mustWrite(t, path, c1)
 	expect(ch, c1)
 
-	// Unchanged, invalid, and older files are not returned.
+	// Unchanged, invalid, and older files are not returned; an invalid
+	// one is reported once as a *RejectError (finding F6).
 	ch = next(Of(c1))
 	assertPending(t, ch)
 	if err := os.WriteFile(path, []byte("{garbage"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	r := await(t, ch, 5*time.Second)
+	var rej *RejectError
+	if !errors.As(r.err, &rej) || r.v != nil || rej.Version != (Version{}) {
+		t.Fatalf("Next = %v, %v; want a *RejectError of an unknown version", r.v, r.err)
+	}
+	ch = next(Of(c1))
 	assertPending(t, ch)
 	mustWrite(t, path, testConfig("e1", 0, "old"))
 	assertPending(t, ch)

@@ -237,7 +237,7 @@ func TestReportSummaryAndBounds(t *testing.T) {
 	}
 	e.reportOnce(context.Background(), time.Second)
 	st, ok := src.lastReport()
-	if !ok || len(st.Summary) == 0 {
+	if !ok || len(st.Summary) == 0 || st.SummaryDropped != 0 {
 		t.Fatalf("report without summary: %+v", st)
 	}
 	var sum telemetry.Summary
@@ -262,8 +262,12 @@ func TestReportSummaryAndBounds(t *testing.T) {
 	if e.summaryDrops.Value() != 1 {
 		t.Fatalf("summary drops = %d", e.summaryDrops.Value())
 	}
-	if s := e.Status(); s.Summary != nil {
-		t.Fatal("Status carries an oversized summary")
+	// The control plane learns of the drop from the report that lost it.
+	if st.SummaryDropped != 1 {
+		t.Fatalf("report SummaryDropped = %d, want 1", st.SummaryDropped)
+	}
+	if s := e.Status(); s.Summary != nil || s.SummaryDropped != 1 {
+		t.Fatalf("Status: summary %q, SummaryDropped %d", s.Summary, s.SummaryDropped)
 	}
 
 	// Report errors are counted, not fatal.

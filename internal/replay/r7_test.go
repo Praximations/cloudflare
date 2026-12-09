@@ -83,5 +83,4 @@ func testR7(t *testing.T, res *Result) {
 	res.Metric("API down", "%s (stop %s, start %s)", ms(listening.Sub(stopAt)), ms(restartAt.Sub(stopAt)), ms(listening.Sub(restartAt)))
 	res.Check("no herd: largest 100 ms bucket", "<= 50% of the edges", maxBucket*2 <= edges, "%d of %d", maxBucket, edges)
 	res.Check("every edge reconnects", "within "+bound.String(), back && reconverge <= bound, "%s", msIf(back, reconverge))
-	res.GapCause("internal/edge/run.go:618-629 Edge.backoff: the delay before retry n is max(d/2 + jitter(d/2+1), backoffMin) with d = backoffMin * 2^(n-1); for the first retry d = backoffMin, so d/2 + jitter <= backoffMin and the max clamps it to exactly backoffMin (1 s) on every edge: the first retry after a shared disconnect is not jittered.")
 }

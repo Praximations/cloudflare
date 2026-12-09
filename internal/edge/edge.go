@@ -110,8 +110,55 @@ type Options struct {
 	// takes precedence. Default 15m.
 	MaxStale time.Duration
 	// CertExpiryWarning raises "cert_expiring:<id>" for a served
-	// certificate expiring sooner. Default 7 days.
+	// certificate expiring within it. Default 7 days. The lead actually
+	// used for a certificate is the larger of this and
+	// CertExpiryWarningFraction of its validity period (at most
+	// CertExpiryWarningFractionMax).
 	CertExpiryWarning time.Duration
+	// CertExpiryWarningFraction raises "cert_expiring:<id>" once the
+	// certificate whose expiry ends a name's coverage has less than this
+	// share of its validity period (NotAfter - NotBefore) left, when that
+	// is longer than CertExpiryWarning: the effective lead is
+	// max(CertExpiryWarning, fraction*validity). A fixed lead alone is
+	// 7.8% of a 90-day certificate and more than the whole life of a
+	// 6-day one; a share scales with the lifetime.
+	//
+	// Default 0.25 (DefaultCertExpiryWarningFraction): the platform renews
+	// managed certificates when a third of their lifetime is left
+	// (model.Certificate.RenewAfter), as ACME clients usually do (30 of 90
+	// days), so a quarter alarms only once a renewal has been failing for
+	// a twelfth of the lifetime (7.5 days of a 90-day certificate), and
+	// never on a healthy managed certificate; 0.5 would fire on every
+	// healthy certificate for weeks. Negative disables it
+	// (CertExpiryWarning alone); at most 1.
+	CertExpiryWarningFraction float64
+	// CertExpiryWarningFractionMax caps the lead CertExpiryWarningFraction
+	// gives: the effective lead is max(CertExpiryWarning,
+	// min(fraction*validity, CertExpiryWarningFractionMax)). The edge
+	// cannot tell a managed certificate from one the platform never renews
+	// (uploaded by the user: a 398-day public one, a multi-year private-CA
+	// one), and a quarter of those is months to years: every edge serving
+	// a healthy one would raise cert_expiring for a quarter of its life.
+	//
+	// Default 30 days (DefaultCertExpiryWarningFractionMax): managed
+	// certificates live at most 90 days (ACME; the development CA issues
+	// 30), so their quarter, at most 22.5 days, is never capped, while a
+	// long-lived uploaded certificate is warned 30 days ahead, as CAs'
+	// own expiry notices do. Negative removes the cap.
+	CertExpiryWarningFractionMax time.Duration
+
+	// RequestBodyIdleTimeout bounds how long the edge's HTTP servers
+	// wait for the next bytes of a request body (an idle timeout between
+	// reads, not a deadline for the whole body): a client that stops
+	// sending mid-body has its request failed and its connection closed
+	// instead of holding them, and a goroutine, indefinitely. A large
+	// upload that keeps sending is never cut, however long it takes.
+	// Default 60s (DefaultRequestBodyIdleTimeout), the default of the
+	// common proxies for the time between two reads of a client body
+	// (nginx client_body_timeout), long enough for a client on a stalled
+	// mobile link to resume. The time to read the request headers is
+	// bounded separately (10s). Negative disables it.
+	RequestBodyIdleTimeout time.Duration
 
 	// Country is an optional geo signal (ip.src.country) for security.
 	Country func(netip.Addr) string
@@ -144,6 +191,13 @@ const (
 	DefaultReportInterval    = 15 * time.Second
 	DefaultMaxStale          = 15 * time.Minute
 	DefaultCertExpiryWarning = 7 * 24 * time.Hour
+	// DefaultCertExpiryWarningFraction: see Options.CertExpiryWarningFraction.
+	DefaultCertExpiryWarningFraction = 0.25
+	// DefaultCertExpiryWarningFractionMax: see
+	// Options.CertExpiryWarningFractionMax.
+	DefaultCertExpiryWarningFractionMax = 30 * 24 * time.Hour
+	// DefaultRequestBodyIdleTimeout: see Options.RequestBodyIdleTimeout.
+	DefaultRequestBodyIdleTimeout = 60 * time.Second
 
 	// lkgFile is the last-known-good file inside StateDir.
 	lkgFile = "lkg.json"
@@ -195,8 +249,11 @@ type Edge struct {
 	reg       *telemetry.Registry
 	dns       *dnsserver.Server
 	contact   configsync.ContactReporter // nil: always in contact
-	tokenSum  *[sha256.Size]byte         // nil: admin endpoints open
-	guard     *egress.Guard              // origin dial policy (never nil)
+	// feedContact tells when the feed endpoint last answered (nil: only a
+	// delivered feed restarts the feed loop's failure count).
+	feedContact configsync.ContactReporter
+	tokenSum    *[sha256.Size]byte // nil: admin endpoints open
+	guard       *egress.Guard      // origin dial policy (never nil)
 
 	live atomic.Pointer[generation] // nil until the first successful load
 
@@ -287,6 +344,26 @@ func New(o Options) (*Edge, error) {
 	if o.CertExpiryWarning <= 0 {
 		o.CertExpiryWarning = DefaultCertExpiryWarning
 	}
+	switch {
+	case o.RequestBodyIdleTimeout == 0:
+		o.RequestBodyIdleTimeout = DefaultRequestBodyIdleTimeout
+	case o.RequestBodyIdleTimeout < 0:
+		o.RequestBodyIdleTimeout = 0
+	}
+	switch f := o.CertExpiryWarningFraction; {
+	case f != f || f > 1: // NaN or above 1
+		return nil, errors.New("edge: CertExpiryWarningFraction must be at most 1 (negative disables it)")
+	case f == 0:
+		o.CertExpiryWarningFraction = DefaultCertExpiryWarningFraction
+	case f < 0:
+		o.CertExpiryWarningFraction = 0
+	}
+	switch {
+	case o.CertExpiryWarningFractionMax == 0:
+		o.CertExpiryWarningFractionMax = DefaultCertExpiryWarningFractionMax
+	case o.CertExpiryWarningFractionMax < 0:
+		o.CertExpiryWarningFractionMax = 0 // no cap
+	}
 	o.Watchdog = o.Watchdog.withDefaults()
 	o.Labels = maps.Clone(o.Labels)
 	o.TrustedKeys = maps.Clone(o.TrustedKeys)
@@ -317,6 +394,9 @@ func New(o Options) (*Edge, error) {
 	}
 	if cr, ok := o.Source.(configsync.ContactReporter); ok {
 		e.contact = cr
+	}
+	if fr, ok := o.Feed.(configsync.FeedContactReporter); ok {
+		e.feedContact = feedContact{fr}
 	}
 
 	e.reg = telemetry.NewRegistry()

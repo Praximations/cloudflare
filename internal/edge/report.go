@@ -46,10 +46,12 @@ const (
 	// persisted, so a restart could re-apply one.
 	AlarmRevertedWriteFailed = "reverted_write_failed"
 	// AlarmCertExpiringPrefix: a name stops being covered by a valid
-	// certificate within CertExpiryWarning (the one a handshake serves now
-	// expires, and so does every certificate that would take over without
-	// a gap); the alarm names the certificate whose expiry ends the
-	// coverage.
+	// certificate within the expiry lead, max(CertExpiryWarning,
+	// CertExpiryWarningFraction of that certificate's validity, at most
+	// CertExpiryWarningFractionMax) (the one a
+	// handshake serves now expires, and so does every certificate that
+	// would take over without a gap); the alarm names the certificate
+	// whose expiry ends the coverage.
 	AlarmCertExpiringPrefix = "cert_expiring:"
 	// AlarmCertExpiredPrefix: no certificate of a name is valid now, and a
 	// handshake serves this one, outside its validity window (expired, or
@@ -82,6 +84,7 @@ func (e *Edge) buildStatus(now time.Time) (configsync.Status, bool) {
 	e.mu.Lock()
 	st := e.baseStatusLocked(now)
 	e.mu.Unlock()
+	st.SummaryDropped = e.summaryDrops.Value()
 	return st, e.addRuntimeLists(&st)
 }
 
@@ -215,7 +218,7 @@ func (e *Edge) alarmsLocked(now time.Time) []string {
 		out = append(out, AlarmRevertedWriteFailed)
 	}
 	if g != nil {
-		certs := certAlarms(g.certs, now, e.o.CertExpiryWarning)
+		certs := certAlarms(g.certs, now, e.o.CertExpiryWarning, e.o.CertExpiryWarningFraction, e.o.CertExpiryWarningFractionMax)
 		out = append(out, certs[:min(len(certs), maxAlarms-len(out))]...)
 	}
 	slices.Sort(out)
@@ -258,14 +261,21 @@ func (e *Edge) contactAgeLocked(now time.Time) (time.Duration, bool) {
 
 // reportLoop reports every ReportInterval (ending a telemetry interval) and
 // whenever poked (after swaps, reverts and rejections: a state report).
+// The first periodic report comes after reportPhase, then one every
+// ReportInterval.
 func (e *Edge) reportLoop(ctx context.Context) {
-	t := time.NewTicker(e.o.ReportInterval)
+	t := time.NewTicker(e.reportPhase())
 	defer t.Stop()
+	phased := false
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
+			if !phased {
+				t.Reset(e.o.ReportInterval)
+				phased = true
+			}
 			e.reportOnce(ctx, reportTimeout)
 		case <-e.reportCh:
 			e.reportState(ctx)
@@ -273,10 +283,27 @@ func (e *Edge) reportLoop(ctx context.Context) {
 	}
 }
 
+// reportPhase returns when the first periodic report is due: a random part
+// of ReportInterval, in (0, ReportInterval]. Every periodic report sends a
+// new telemetry summary, which HTTPSource delivers at once in a
+// report-only POST, so edges started in the same instant (a PoP back from
+// a power loss, an orchestrated upgrade) would otherwise POST in lockstep
+// for the life of the process. A nil jitter, or one that returns 0, gives
+// a whole interval.
+func (e *Edge) reportPhase() time.Duration {
+	iv := e.o.ReportInterval
+	if e.jitter == nil || iv <= 1 {
+		return max(iv, 1)
+	}
+	j := min(max(e.jitter(int64(iv)), 0), int64(iv)-1)
+	return iv - time.Duration(j)
+}
+
 // reportOnce sends a periodic status report with the summary of the
 // telemetry interval it ends. A summary whose encoding exceeds the bound is
-// dropped (and counted); the status is sent without it. Errors are logged
-// at debug: the next interval reports again.
+// dropped and counted (Status.SummaryDropped, so the control plane can
+// tell a dropped summary from a lost one); the status is sent without it.
+// Errors are logged at debug: the next interval reports again.
 func (e *Edge) reportOnce(ctx context.Context, timeout time.Duration) {
 	e.report(ctx, timeout, true)
 }
@@ -309,6 +336,7 @@ func (e *Edge) report(ctx context.Context, timeout time.Duration, rotate bool) {
 		b, ok := e.encodeSummary(e.collector.Rotate())
 		if !ok {
 			e.summaryDrops.Inc()
+			st.SummaryDropped = e.summaryDrops.Value()
 			e.log.Warn("telemetry summary too large for the status report; dropped", "limit_bytes", e.maxSummary)
 		}
 		e.lastSummary = b

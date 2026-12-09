@@ -355,14 +355,133 @@ func packetAddr(c net.PacketConn) net.Addr {
 	return c.LocalAddr()
 }
 
-// newServer returns an http.Server with the edge's limits.
+// newServer returns an http.Server with the edge's limits: request
+// headers within readHeaderTimeout, then no more than
+// Options.RequestBodyIdleTimeout between two reads of a request body
+// (bodyIdle), idle keep-alive connections closed after idleTimeout.
 func (e *Edge) newServer(h http.Handler, maxHeaderBytes int) *http.Server {
+	if d := e.o.RequestBodyIdleTimeout; d > 0 {
+		h = bodyIdle(h, d)
+	}
 	return &http.Server{
 		Handler:           h,
 		MaxHeaderBytes:    maxHeaderBytes,
 		ReadHeaderTimeout: readHeaderTimeout,
 		IdleTimeout:       idleTimeout,
 		ErrorLog:          slog.NewLogLogger(e.log.Handler(), slog.LevelDebug),
+	}
+}
+
+// bodyIdle wraps h so that reading a request body waits at most about d
+// for the next bytes (http.Server has only a deadline for the whole
+// request, which would cut large uploads). Before each read of the body
+// the connection's read deadline is pushed to now+d (through
+// http.ResponseController, for HTTP/1 and HTTP/2), unless it was pushed
+// less than d/4 ago: a client idle for longer than d fails, one idle for
+// less than 3d/4 never does.
+//
+// When the body ends (EOF), the deadline is cleared, so that the server's
+// own reads afterwards (it watches for the client going away while the
+// response is written) do not hit it: a response may stream for longer
+// than d. After a failed read (the timeout) it stays: every further read
+// of that connection fails at once, and the server closes it after the
+// response. A body closed before its end (an origin that answered without
+// reading all of it) gets one more d for the server to drain what is left,
+// then the deadline is cleared.
+//
+// Once the handler has returned the body no longer touches deadlines,
+// whoever still reads or closes it (a transport may, from its own
+// goroutine): the connection may be serving its next request by then, and
+// an HTTP/2 stream must not be used after its handler. A deadline still
+// set then bounds the server's own drain of the unread body; the server
+// sets its own for the next request. The handler gets a shallow copy of
+// the request with the wrapped body. A writer that cannot set deadlines
+// leaves the body as it is.
+func bodyIdle(h http.Handler, d time.Duration) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Body == nil || r.Body == http.NoBody {
+			h.ServeHTTP(w, r)
+			return
+		}
+		b := &idleBody{rc: r.Body, ctl: http.NewResponseController(w), idle: d}
+		defer b.end(bodyDetached)
+		r2 := *r
+		r2.Body = b
+		h.ServeHTTP(w, &r2)
+	})
+}
+
+// idleBody is a request body whose reads push the connection's read
+// deadline (see bodyIdle). Close may race a Read (a transport closes a
+// request body from its own goroutine); mu guards the state.
+type idleBody struct {
+	rc   io.ReadCloser
+	ctl  *http.ResponseController
+	idle time.Duration
+
+	mu    sync.Mutex
+	armed time.Time // when the deadline was last pushed; zero: never
+	state bodyState
+}
+
+type bodyState int
+
+const (
+	bodyActive      bodyState = iota
+	bodyDone                  // ended (EOF) or closed: deadline cleared
+	bodyFailed                // a read failed: deadline left in place
+	bodyUnsupported           // the writer cannot set deadlines
+	bodyDetached              // the handler returned: deadline left in place
+)
+
+func (b *idleBody) Read(p []byte) (int, error) {
+	b.arm(false)
+	n, err := b.rc.Read(p)
+	switch {
+	case err == io.EOF:
+		b.end(bodyDone)
+	case err != nil:
+		b.end(bodyFailed)
+	}
+	return n, err
+}
+
+func (b *idleBody) Close() error {
+	b.arm(true) // the server drains what is left within one more timeout
+	err := b.rc.Close()
+	b.end(bodyDone)
+	return err
+}
+
+// arm pushes the read deadline to now+idle while the body is active,
+// unless it was pushed within the last idle/4 (force: in any case).
+func (b *idleBody) arm(force bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.state != bodyActive {
+		return
+	}
+	now := time.Now()
+	if !force && !b.armed.IsZero() && now.Sub(b.armed) < b.idle/4 {
+		return
+	}
+	if err := b.ctl.SetReadDeadline(now.Add(b.idle)); err != nil {
+		b.state = bodyUnsupported
+		return
+	}
+	b.armed = now
+}
+
+// end leaves the active state for s; bodyDone clears a deadline set.
+func (b *idleBody) end(s bodyState) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.state != bodyActive {
+		return
+	}
+	b.state = s
+	if s == bodyDone && !b.armed.IsZero() {
+		_ = b.ctl.SetReadDeadline(time.Time{})
 	}
 }
 
@@ -471,7 +590,14 @@ func packetAddrOf(c net.PacketConn) string {
 // syncLoop fetches configs from the source and loads them, starting from
 // have (the LKG version, or zero). have is the last FETCHED version, so a
 // rejected config is not fetched again in a hot loop. Errors back off with
-// jitter (1s..30s); the loop only ends with ctx.
+// full jitter (configsync.Backoff: retry n after [d/10, d], d = 1s*2^(n-1)
+// capped at 30s), so edges cut off together do not come back together;
+// the count of failures restarts once the source was in contact again
+// (configsync.ContactReporter), so every outage starts from the first
+// bound. A config the source received but could not decode
+// (*configsync.RejectError) is recorded as rejected and reported at once,
+// then backed off like any error: have does not change, so the source
+// offers it again later. The loop only ends with ctx.
 //
 // The loop reports the status itself before its first poll and after every
 // load (applied or rejected), and the watchdog cuts a poll in flight short
@@ -480,7 +606,7 @@ func packetAddrOf(c net.PacketConn) string {
 // instead of a long poll later.
 func (e *Edge) syncLoop(ctx context.Context, have configsync.Version) {
 	e.reportState(ctx)
-	fails := 0
+	var fails failures
 	for {
 		if e.takeKick() {
 			e.reportState(ctx)
@@ -503,9 +629,14 @@ func (e *Edge) syncLoop(ctx context.Context, have configsync.Version) {
 			err = errors.New("source returned no config")
 		}
 		if err != nil {
-			fails++
-			d := e.backoff(fails)
-			e.log.Warn("config source unavailable; serving the current config", "err", err, "retry_in", d)
+			d := e.backoff(fails.next(e.contact))
+			var rej *configsync.RejectError
+			if errors.As(err, &rej) {
+				e.reject(boundVersion(rej.Version), rej) // logged and recorded; have stays
+				e.reportState(ctx)
+			} else {
+				e.log.Warn("config source unavailable; serving the current config", "err", err, "retry_in", d)
+			}
 			if !sleepCtx(ctx, d) {
 				return
 			}
@@ -521,7 +652,7 @@ func (e *Edge) syncLoop(ctx context.Context, have configsync.Version) {
 			}
 			continue
 		}
-		fails = 0
+		fails.reset()
 		have = ver
 		e.mu.Lock()
 		e.fetched = have
@@ -562,10 +693,16 @@ func (e *Edge) disarmPoll() bool {
 }
 
 // feedLoop hands each new observed-state feed (C4) to the DNS steering,
-// which enforces the floors and max-staleness itself.
+// which enforces the floors and max-staleness itself. Errors back off like
+// syncLoop's; the count of failures restarts on a delivered feed, or once
+// the feed endpoint answered again (configsync.FeedContactReporter). The
+// config source's contact does not count: config polls that succeed say
+// nothing about a feed endpoint that keeps failing (missing on an older
+// control plane, not routed by a proxy, undecodable), whose retries must
+// still reach the backoff cap.
 func (e *Edge) feedLoop(ctx context.Context) {
 	var have configsync.FeedVersion
-	fails := 0
+	var fails failures
 	for {
 		f, err := e.o.Feed.NextFeed(ctx, have)
 		if ctx.Err() != nil {
@@ -575,8 +712,7 @@ func (e *Edge) feedLoop(ctx context.Context) {
 			err = errors.New("feed source returned no feed")
 		}
 		if err != nil {
-			fails++
-			d := e.backoff(fails)
+			d := e.backoff(fails.next(e.feedContact))
 			e.log.Warn("feed source unavailable; keeping the current feed", "err", err, "retry_in", d)
 			if !sleepCtx(ctx, d) {
 				return
@@ -589,7 +725,7 @@ func (e *Edge) feedLoop(ctx context.Context) {
 			}
 			continue
 		}
-		fails = 0
+		fails.reset()
 		have = configsync.FeedOf(f)
 		e.dns.SetFeed(f)
 		e.log.Debug("feed applied", "epoch", f.Epoch, "seq", f.Seq, "down", len(f.Down))
@@ -612,21 +748,50 @@ func (e *Edge) watchdogLoop(ctx context.Context) {
 	}
 }
 
-// backoff returns the delay before retry number attempt (1-based):
-// exponential from backoffMin, capped at backoffMax, jittered within
-// [d/2, d] but never below backoffMin.
+// backoff returns the delay before retry number attempt (1-based) of the
+// control plane: configsync.Backoff with full jitter over [d/10, d], where
+// d is exponential from backoffMin, capped at backoffMax. Every retry is
+// jittered, the first included: the first retry after a disconnect shared
+// by the fleet (a control-plane restart cuts every long-poll at once) is
+// spread over [backoffMin/10, backoffMin] instead of landing at exactly
+// backoffMin on every edge (finding F1, replay R7), and no retry comes
+// later than its bound d, so a control plane back within the first k
+// bounds is reached by every edge within backoffMin*(2^k-1).
 func (e *Edge) backoff(attempt int) time.Duration {
-	d := e.backoffMin
-	for i := 1; i < attempt && d < e.backoffMax; i++ {
-		d *= 2
-	}
-	d = min(d, e.backoffMax)
-	half := int64(d / 2)
-	if half <= 0 {
-		return d
-	}
-	return max(time.Duration(half+e.jitter(half+1)), e.backoffMin)
+	return configsync.Backoff(attempt, e.backoffMin, e.backoffMax, e.jitter)
 }
+
+// failures counts consecutive failures of a loop that retries the control
+// plane. A failure after the source was in contact again (its
+// configsync.ContactReporter's LastContact moved: an empty long-poll
+// succeeded in between, which ends no loop iteration) starts a new count,
+// so every outage starts from the first backoff bound.
+type failures struct {
+	n       int
+	contact time.Time // the source's LastContact at the last failure
+}
+
+// next counts a failure and returns the attempt number for backoff.
+func (f *failures) next(cr configsync.ContactReporter) int {
+	if cr != nil {
+		if c := cr.LastContact(); !c.Equal(f.contact) {
+			f.n, f.contact = 0, c
+		}
+	}
+	f.n++
+	return f.n
+}
+
+// reset clears the count after a success.
+func (f *failures) reset() { f.n = 0 }
+
+// feedContact reads a feed source's FeedContactReporter as the
+// ContactReporter that failures.next takes.
+type feedContact struct {
+	r configsync.FeedContactReporter
+}
+
+func (f feedContact) LastContact() time.Time { return f.r.LastFeedContact() }
 
 // sleepCtx waits d or until ctx ends; it reports whether d elapsed.
 func sleepCtx(ctx context.Context, d time.Duration) bool {

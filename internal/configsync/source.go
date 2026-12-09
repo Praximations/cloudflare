@@ -12,6 +12,7 @@ package configsync
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"time"
 
 	"github.com/Praximations/cloudflare/internal/edgeconfig"
@@ -61,6 +62,14 @@ type Status struct {
 	// interval (contract C5: mergeable sketches with sample rates). Opaque
 	// here; bounded to 64 KiB by the edge. Analytics aggregation decodes it.
 	Summary json.RawMessage `json:"summary,omitempty"`
+	// SummaryDropped counts the telemetry summaries this edge dropped
+	// since it started because their encoding exceeded the bound (each
+	// such interval's status is reported without a summary). It only
+	// grows, so a report that overwrites another loses nothing: a gap in
+	// the summaries' intervals that this count does not account for was
+	// lost in transit (C5: drops are counted, never silent). Omitted by
+	// edges that never dropped one, and by older edges.
+	SummaryDropped uint64 `json:"summary_dropped,omitempty"`
 }
 
 // GateMetrics are request-path health counters since a config was applied.
@@ -89,12 +98,52 @@ type Source interface {
 	// revision, so after an aborted rollout the result can be an OLDER
 	// revision of the same epoch; edges must apply it (revert is the only
 	// fast global path, D3).
+	//
+	// A source that received a config it cannot decode (an unsupported
+	// schema, a corrupt or truncated encoding, a digest mismatch) returns
+	// a *RejectError naming it, so that the edge reports the rejection
+	// (Status.Rejected and Status.Error) instead of only going stale. It
+	// is reporting only: the edge keeps serving what it runs and keeps
+	// have unchanged, so the source may offer the config again later.
 	Next(ctx context.Context, have Version) (*edgeconfig.Config, error)
 	// Report sends edge status. The Hub records it at once; HTTPSource
 	// carries it on every following poll and sends a status with a new
 	// telemetry summary at once in a report-only request (see Flusher).
 	Report(ctx context.Context, st Status) error
 }
+
+// MaxRejectError bounds the text of a RejectError, in bytes: it travels
+// in Status.Error, and decoder messages are not under the edge's control.
+const MaxRejectError = 1 << 10
+
+// RejectError is returned by Source.Next for a config the source received
+// in full but cannot decode: an unsupported schema (version skew with a
+// newer control plane), a corrupt or truncated encoding, a digest
+// mismatch, a content type that is not a config. A failure to receive
+// (transport errors, a body cut short, HTTP errors) is not a RejectError:
+// the edge retries those without reporting a rejection.
+//
+// Version is what the config claims to be (its envelope: "epoch" and "rev"
+// at the start of the encoding) or, failing that, what the server said it
+// served (HTTPSource: the X-Config-Epoch and X-Config-Rev headers); the
+// zero Version when neither could be read. Its epoch is always valid
+// UTF-8 within edgeconfig.MaxEpochLen (a longer or invalid one is replaced
+// by a bounded stand-in), so reporting it never breaks the hub's limits.
+// Nothing about it is verified: an edge uses it for reporting only, never
+// to decide what to run.
+type RejectError struct {
+	Version Version
+	Err     error
+}
+
+func (e *RejectError) Error() string {
+	if e.Err == nil {
+		return "configsync: config rejected"
+	}
+	return clipText(strings.ToValidUTF8(e.Err.Error(), "\uFFFD"), MaxRejectError)
+}
+
+func (e *RejectError) Unwrap() error { return e.Err }
 
 // Flusher is implemented by sources whose Report may leave a status to be
 // delivered later (HTTPSource keeps it for its next poll unless it carries
@@ -112,6 +161,18 @@ type Flusher interface {
 // "stale" alarm (MaxStale). Sources without it count as always in contact.
 type ContactReporter interface {
 	LastContact() time.Time
+}
+
+// FeedContactReporter is implemented by feed sources that can tell when
+// their feed endpoint last answered (a feed, or an empty long-poll). Edges
+// use it to restart the feed loop's failure count, and so its backoff,
+// once the feed answers again. A source's ContactReporter says nothing
+// about its feed, which can fail on its own (a control plane without the
+// feed endpoint, a proxy that routes only polls and reports, a feed the
+// edge cannot decode) while config polls succeed. Feed sources without it
+// restart the count only when a feed is delivered.
+type FeedContactReporter interface {
+	LastFeedContact() time.Time
 }
 
 // Feed is a bounded observed-state feed (contract C4): fast-changing facts

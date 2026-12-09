@@ -172,14 +172,17 @@ func certGroups(cands map[string][]proxy.CertCandidate) []certGroup {
 // would (proxy.View.CertCandidates): a handshake serves the first candidate
 // valid at that moment, so the name stays covered from now for as long as
 // the validity windows of its candidates overlap without a gap.
-// "cert_expiring:<id>" when that coverage ends within warn, naming the
+// "cert_expiring:<id>" when that coverage ends within the lead (inclusive:
+// a lead of 90 minutes alarms at 90 minutes before), naming the
 // certificate whose expiry ends it (renewing it, or adding one that takes
-// over, clears the alarm). Without a candidate valid now, the first one is
+// over, clears the alarm). The lead is the larger of warn and frac of that
+// certificate's validity period, the latter capped at fracMax (see
+// certLead). Without a candidate valid now, the first one is
 // served as a last resort, outside its validity window:
 // "cert_expired:<id>" (expired, or not valid yet). Certificates no
 // handshake would serve (superseded renewals, ones the proxy skipped)
 // raise nothing; the skipped ones are load warnings.
-func certAlarms(groups []certGroup, now time.Time, warn time.Duration) []string {
+func certAlarms(groups []certGroup, now time.Time, warn time.Duration, frac float64, fracMax time.Duration) []string {
 	var out []string
 	for _, g := range groups {
 		served := -1
@@ -193,12 +196,32 @@ func certAlarms(groups []certGroup, now time.Time, warn time.Duration) []string 
 			out = append(out, AlarmCertExpiredPrefix+clip(g.order[0].ID, maxAlarmIDLen))
 			continue
 		}
-		if last := coverageEnd(g.byStart, g.order[served]); last.NotAfter.Sub(now) < warn {
+		if last := coverageEnd(g.byStart, g.order[served]); last.NotAfter.Sub(now) <= certLead(last, warn, frac, fracMax) {
 			out = append(out, AlarmCertExpiringPrefix+clip(last.ID, maxAlarmIDLen))
 		}
 	}
 	slices.Sort(out)
 	return slices.Compact(out)
+}
+
+// certLead returns how long before c expires its expiry alarm starts:
+// max(warn, min(frac*(c.NotAfter-c.NotBefore), fracMax)), with the share
+// bounded by the validity itself (frac in [0, 1]; a validity too long for
+// a Duration saturates, and a negative one counts as none) and by fracMax
+// (none if fracMax <= 0).
+func certLead(c proxy.CertCandidate, warn time.Duration, frac float64, fracMax time.Duration) time.Duration {
+	validity := c.NotAfter.Sub(c.NotBefore)
+	if frac <= 0 || validity <= 0 {
+		return warn
+	}
+	share := validity
+	if frac < 1 {
+		share = time.Duration(float64(validity) * frac) // < validity: no overflow
+	}
+	if fracMax > 0 {
+		share = min(share, fracMax)
+	}
+	return max(warn, share)
 }
 
 // coverageEnd returns the candidate whose expiry ends the coverage that

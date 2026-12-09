@@ -244,6 +244,7 @@ func (s *HTTPSource) pollFeed(ctx context.Context, have FeedVersion) (*Feed, err
 
 	switch resp.StatusCode {
 	case http.StatusNoContent:
+		s.feedContact.Store(time.Now().UnixNano())
 		return nil, nil
 	case http.StatusOK:
 		f, err := decodeFeed(resp)
@@ -256,6 +257,7 @@ func (s *HTTPSource) pollFeed(ctx context.Context, have FeedVersion) (*Feed, err
 		if FeedOf(f) == have {
 			return nil, fmt.Errorf("configsync: feed poll: server returned feed %s/%d, the version the edge already has", f.Epoch, f.Seq)
 		}
+		s.feedContact.Store(time.Now().UnixNano())
 		return f, nil
 	default:
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody))

@@ -666,9 +666,13 @@ func TestDefaultEdgeIDAndBackoff(t *testing.T) {
 			t.Errorf("DefaultEdgeID(%q) = %q, want %q", in, got, want)
 		}
 	}
+	// Enrollment retries back off with full jitter (configsync.Backoff):
+	// even the first retry is spread, over [100ms, 1s].
+	e := &Edge{jitter: func(n int64) int64 { return n / 2 }}
 	for attempt := range 10 {
-		d := backoff(attempt, time.Second, 30*time.Second)
-		if d < 500*time.Millisecond || d > 30*time.Second {
+		d := configsync.Backoff(attempt+1, enrollBackoffMin, enrollBackoffMax, e.jitter)
+		lo := min(enrollBackoffMin<<attempt, enrollBackoffMax) / configsync.BackoffFloorDiv
+		if d < lo || d > enrollBackoffMax {
 			t.Errorf("backoff(%d) = %s", attempt, d)
 		}
 	}

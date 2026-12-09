@@ -5,7 +5,9 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"errors"
+	mrand "math/rand/v2"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -28,6 +30,7 @@ func TestNewValidatesOptions(t *testing.T) {
 		{"edge ID too long", Options{Source: src, EdgeID: strings.Repeat("x", configsync.MaxEdgeIDLen+1)}, "longer than"},
 		{"tunnel listener without TLS", Options{Source: src, EdgeID: "e", TunnelAddr: "127.0.0.1:0"}, "TunnelTLS is required"},
 		{"blank admin token", Options{Source: src, EdgeID: "e", AdminToken: " \n"}, "AdminToken is blank"},
+		{"expiry fraction above 1", Options{Source: src, EdgeID: "e", CertExpiryWarningFraction: 1.5}, "CertExpiryWarningFraction"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -389,25 +392,87 @@ func TestSyncLoopFetchesWithLastFetchedVersion(t *testing.T) {
 	}
 }
 
+// Retry n waits within [d/10, d], d = 1s*2^(n-1) capped at 30s (full
+// jitter, configsync.Backoff): never later than its bound, never at once,
+// and the first retry is jittered too (F1).
 func TestBackoffIsBoundedAndJittered(t *testing.T) {
 	e := newTestEdge(t, Options{})
 	e.backoffMin, e.backoffMax = time.Second, 30*time.Second
-	for _, jitter := range []func(int64) int64{func(int64) int64 { return 0 }, func(n int64) int64 { return n - 1 }} {
-		e.jitter = jitter
+	for _, tc := range []struct {
+		name   string
+		jitter func(int64) int64
+	}{
+		{"shortest", func(int64) int64 { return 0 }},
+		{"longest", func(n int64) int64 { return n - 1 }},
+		{"out of range", func(n int64) int64 { return n * 3 }},
+	} {
+		e.jitter = tc.jitter
 		prev := time.Duration(0)
 		for attempt := 1; attempt <= 20; attempt++ {
+			bound := min(time.Second<<min(attempt-1, 10), 30*time.Second)
 			d := e.backoff(attempt)
-			if d < time.Second || d > 30*time.Second {
-				t.Fatalf("attempt %d: backoff %s out of [1s, 30s]", attempt, d)
+			if d < bound/10 || d > bound {
+				t.Fatalf("%s: attempt %d: backoff %s out of [%s, %s]", tc.name, attempt, d, bound/10, bound)
 			}
 			if d < prev {
-				t.Fatalf("attempt %d: backoff %s shrank from %s", attempt, d, prev)
+				t.Fatalf("%s: attempt %d: backoff %s shrank from %s", tc.name, attempt, d, prev)
 			}
 			prev = d
 		}
-		if prev < 15*time.Second {
-			t.Fatalf("backoff never approached the cap: %s", prev)
+		if prev < 3*time.Second {
+			t.Fatalf("%s: backoff never approached the cap: %s", tc.name, prev)
 		}
+	}
+	e.jitter = func(int64) int64 { return 0 }
+	if d := e.backoff(1); d != 100*time.Millisecond {
+		t.Fatalf("shortest first retry = %s, want 100ms (the floor)", d)
+	}
+}
+
+// F1 (replay R7): edges cut off at the same moment must not retry at the
+// same moment. With a seeded jitter source, the first retries of 1000
+// edges spread evenly over [100ms, 1s]: no 100ms bucket holds more than a
+// sixth of them (even: a ninth), every retry is within the bound, and the
+// first two retries of every edge end within 3s (1s + 2s).
+func TestFirstRetriesSpreadWithinTheBound(t *testing.T) {
+	e := newTestEdge(t, Options{})
+	e.backoffMin, e.backoffMax = time.Second, 30*time.Second
+	for _, seed := range []uint64{1, 2, 42} {
+		rng := mrand.New(mrand.NewPCG(seed, seed^0x9e3779b97f4a7c15))
+		e.jitter = rng.Int64N
+		const edges = 1000
+		var buckets [10]int
+		for range edges {
+			first := e.backoff(1)
+			if first < 100*time.Millisecond || first > time.Second {
+				t.Fatalf("seed %d: first retry %s out of [100ms, 1s]", seed, first)
+			}
+			buckets[min(int(first/(100*time.Millisecond)), 9)]++
+			if both := first + e.backoff(2); both > 3*time.Second {
+				t.Fatalf("seed %d: two retries take %s, beyond 1s + 2s", seed, both)
+			}
+		}
+		if buckets[0] != 0 {
+			t.Fatalf("seed %d: %d retries before the 100ms floor", seed, buckets[0])
+		}
+		for i, n := range buckets[1:] {
+			if n > edges/6 || n < edges/18 {
+				t.Fatalf("seed %d: bucket %d holds %d of %d first retries: %v", seed, i+1, n, edges, buckets)
+			}
+		}
+	}
+	// Deterministic under an injected source: the same seed, the same delays.
+	delays := func() []time.Duration {
+		rng := mrand.New(mrand.NewPCG(7, 7))
+		e.jitter = rng.Int64N
+		var out []time.Duration
+		for attempt := 1; attempt <= 8; attempt++ {
+			out = append(out, e.backoff(attempt))
+		}
+		return out
+	}
+	if a, b := delays(), delays(); !slices.Equal(a, b) {
+		t.Fatalf("same seed, different delays: %v vs %v", a, b)
 	}
 }
 

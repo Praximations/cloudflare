@@ -185,9 +185,10 @@ func testR4(t *testing.T, res *Result) {
 	sum := Summarize(tr.Samples(pub, end))
 	st := e.Status()
 	var cpRejected *configsync.Version
+	var cpError string
 	for _, s := range hub.Edges() {
 		if s.EdgeID == "edge-skew" {
-			cpRejected = s.Rejected
+			cpRejected, cpError = s.Rejected, s.Error
 		}
 	}
 	res.KeyMetric("requests answered during the skew", "%d of %d (%.2f%%)", sum.OK, sum.Total, sum.OKPercent())
@@ -199,17 +200,15 @@ func testR4(t *testing.T, res *Result) {
 	res.Check("unknown schema not applied", "applied revision unchanged", st.Applied.Rev == cfg1.Rev, "%d", st.Applied.Rev)
 	res.Check("'stale' alarm on the edge", "<= MaxStale + 2 s ("+ms(maxStale+2*time.Second)+")", stale && staleAt.Sub(pub) <= maxStale+2*time.Second, "%s", msIf(stale, staleAt.Sub(pub)))
 	res.Check("'stale' alarm reaches the control plane", "<= MaxStale + 5 s", cpStale && cpAt.Sub(pub) <= maxStale+5*time.Second, "%s", msIf(cpStale, cpAt.Sub(pub)))
-	res.Soft("the control plane learns why (Status.Rejected with the schema error)", "rejection reported", cpRejected != nil && cpRejected.Rev == cfg2.Rev,
-		"not reported: HTTPSource returns the decode error to the sync loop, which backs off without calling Load (Rejected stays %v)", cpRejected)
+	res.Check("the control plane learns why (Status.Rejected with the schema error)", "rejection reported",
+		cpRejected != nil && cpRejected.Rev == cfg2.Rev && strings.Contains(cpError, "schema"), "rejected %v: %q", cpRejected, cpError)
 
 	// The same with a config file (standalone or air-gapped edge).
 	file := filepath.Join(t.TempDir(), "config.json")
 	if err := configsync.WriteFile(file, cfg1); err != nil {
 		t.Fatal(err)
 	}
-	// FileSource logs to slog.Default as it is when the source is built
-	// (it takes no logger): hand it this test's logger.
-	fsrc := withDefaultLogger(log, func() *configsync.FileSource { return configsync.NewFileSource(file, 50*time.Millisecond) })
+	fsrc := configsync.NewFileSourceWith(configsync.FileSourceOptions{Path: file, Poll: 50 * time.Millisecond, Logger: log})
 	fe, faddrs := runEdge(t, edge.Options{EdgeID: "edge-file", Source: fsrc, MaxStale: maxStale, Logger: log},
 		assemble.ListenAddrs{HTTP: "127.0.0.1:0"})
 	waitEdgeApplied(t, fe, cfg1.Rev)
@@ -237,18 +236,24 @@ func testR4(t *testing.T, res *Result) {
 	}
 	res.Metric("file source: edge logged the skipped file / alarms / Rejected", "%t / %v / %v", skipped, fst.Alarms, fst.Rejected)
 	res.Check("file source: edge keeps serving its config", "200, applied revision unchanged", fileOK && fst.Applied.Rev == cfg1.Rev, "ok=%t applied %d", fileOK, fst.Applied.Rev)
-	res.Soft("file source: an unreadable newer config raises an alarm", "alarm or Status.Rejected", len(fst.Alarms) > 0 || fst.Rejected != nil,
-		"silent: only a log line (FileSource keeps the last good config; it has no ContactReporter, so 'stale' never fires)")
+	res.Check("file source: an unreadable newer config raises an alarm", "'stale' after MaxStale and Status.Rejected with the schema error",
+		slices.Contains(fst.Alarms, edge.AlarmStale) && fst.Rejected != nil && fst.Rejected.Rev == cfg2.Rev && strings.Contains(fst.Error, "schema"),
+		"alarms %v, rejected %v: %q", fst.Alarms, fst.Rejected, fst.Error)
 }
 
 // testR4b: an edge serves a certificate valid [T0-1h, T0+2h] with
-// CertExpiryWarning 1h; a fake clock steps through the expiry one minute
-// at a time while no newer config arrives. The cert_expiring alarm must
-// lead the expiry by at least half the warning, an expired certificate
-// must never be served without cert_expired, and the alarms must reach the
+// CertExpiryWarning 1h and CertExpiryWarningFraction 0.5 (H3's "half the
+// validity window"; the default share is 0.25); a fake clock steps through
+// the expiry one minute at a time while no newer config arrives. The
+// cert_expiring alarm must lead the expiry by at least half the warning
+// and by half the certificate's validity, an expired certificate must
+// never be served without cert_expired, and the alarms must reach the
 // control plane.
 func testR4b(t *testing.T, res *Result) {
-	const warn = time.Hour
+	const (
+		warn = time.Hour
+		frac = 0.5
+	)
 	cfg, zone := compiledSite(t, "aging.test")
 	t0 := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 	notBefore, notAfter := t0.Add(-time.Hour), t0.Add(2*time.Hour)
@@ -262,7 +267,7 @@ func testR4b(t *testing.T, res *Result) {
 	hub := configsync.NewHub(configsync.HubOptions{Logger: log})
 	hub.Publish(cfg)
 	clock := &fakeClock{now: t0}
-	e, addrs := runEdge(t, edge.Options{EdgeID: "edge-aging", Source: hub, Now: clock.Now, CertExpiryWarning: warn,
+	e, addrs := runEdge(t, edge.Options{EdgeID: "edge-aging", Source: hub, Now: clock.Now, CertExpiryWarning: warn, CertExpiryWarningFraction: frac,
 		ReportInterval: 50 * time.Millisecond, Logger: log}, assemble.ListenAddrs{HTTP: "127.0.0.1:0", HTTPS: "127.0.0.1:0"})
 	waitEdgeApplied(t, e, cfg.Rev)
 
@@ -302,14 +307,13 @@ func testR4b(t *testing.T, res *Result) {
 		lead = notAfter.Sub(firstWarn)
 	}
 	window := notAfter.Sub(notBefore)
-	res.KeyMetric("cert_expiring lead time", "%s (warning %s, validity %s)", lead, warn, window)
+	res.KeyMetric("cert_expiring lead time", "%s (warning %s, share of validity %.2f, validity %s)", lead, warn, frac, window)
 	res.KeyMetric("expired certificate served without cert_expired", "%d of %d handshakes past expiry", silent, expiredServed)
 	res.Metric("handshakes", "%d steps of 1 min, %d failed, %d served the expired certificate (served as a last resort)", steps, failedHandshakes, expiredServed)
 	res.Check("cert_expiring lead time", ">= 50% of CertExpiryWarning ("+(warn/2).String()+")", lead >= warn/2, "%s", lead)
 	res.Check("expired certificate served silently", "0", silent == 0, "%d", silent)
 	res.Check("cert_expired reaches the control plane", "reported", cpExpired, "%t", cpExpired)
-	res.Soft("H3 as written: alarm >= half the certificate's validity window before expiry", ">= "+(window/2).String(), lead >= window/2,
-		"%s: the warning is a fixed duration (Options.CertExpiryWarning, default 7 days = 7.8%% of a 90-day certificate), not a share of the validity", lead)
+	res.Check("H3 as written: alarm >= half the certificate's validity window before expiry", ">= "+(window/2).String(), lead >= window/2, "%s", lead)
 }
 
 // fakeClock is a settable clock.

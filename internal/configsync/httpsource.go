@@ -46,8 +46,11 @@ type HTTPSourceOptions struct {
 	// Token is the edge bearer token; "" sends none.
 	Token string
 	// Client defaults to a client with no overall timeout (each poll gets
-	// its own deadline of Wait plus a grace period). A custom Client's
-	// Timeout, if set, must exceed Wait. Redirects are never followed.
+	// its own deadline of Wait plus a grace period) and a private
+	// Transport (a clone of http.DefaultTransport's settings), whose idle
+	// connections Close closes. A custom Client's Timeout, if set, must
+	// exceed Wait; its Transport is the caller's to close. Redirects are
+	// never followed.
 	Client *http.Client
 	// Wait is the long-poll wait requested from the server. Default 30s.
 	Wait time.Duration
@@ -55,8 +58,8 @@ type HTTPSourceOptions struct {
 	AllowInsecure bool
 }
 
-// HTTPSource is a Source (and FeedSource and Flusher) that long-polls a
-// Hub's Handler over HTTP.
+// HTTPSource is a Source (and FeedSource, Flusher, ContactReporter and
+// FeedContactReporter) that long-polls a Hub's Handler over HTTP.
 //
 // Every poll carries the latest reported status. A status that carries a
 // telemetry summary not sent yet is also sent at once in a report-only
@@ -72,10 +75,14 @@ type HTTPSource struct {
 	feedURL   string
 	edgeID    string
 	client    *http.Client
+	own       *http.Transport // the default client's private transport; nil with a custom Client
 	wait      time.Duration
 	minGap    time.Duration // minimum interval between empty polls
 
 	contact atomic.Int64 // unix nanos of the last successful poll (200 or 204)
+	// feedContact is the unix nanos of the last successful feed poll (a
+	// new feed, or 204): the feed endpoint fails on its own.
+	feedContact atomic.Int64
 	// noReportUntil is when report-only requests resume (unix nanos; 0 =
 	// not suspended) after the server answered one 404: until then polls
 	// carry every status.
@@ -111,8 +118,12 @@ func NewHTTPSource(o HTTPSourceOptions) (*HTTPSource, error) {
 		o.Wait = defaultPollWait
 	}
 	client := http.Client{}
+	var own *http.Transport
 	if o.Client != nil {
 		client = *o.Client
+	} else {
+		own = newTransport()
+		client.Transport = own
 	}
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	return &HTTPSource{
@@ -122,10 +133,50 @@ func NewHTTPSource(o HTTPSourceOptions) (*HTTPSource, error) {
 		edgeID:    o.EdgeID,
 		token:     o.Token,
 		client:    &client,
+		own:       own,
 		wait:      o.Wait,
 		minGap:    min(o.Wait, time.Second),
 		now:       time.Now,
 	}, nil
+}
+
+// newTransport returns the private transport of a default client: the
+// settings of http.DefaultTransport (proxy from the environment, dial and
+// TLS handshake timeouts, HTTP/2) in a transport of its own, so that
+// closing its idle connections (Close) touches no one else's and other
+// users of http.DefaultTransport do not share the source's connections.
+// An edge holds at most a poll, a feed poll and a report-only request to
+// its control plane at once.
+func newTransport() *http.Transport {
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
+		t := dt.Clone()
+		t.MaxIdleConnsPerHost = 4
+		return t
+	}
+	return &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          100,
+		MaxIdleConnsPerHost:   4,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: time.Second,
+	}
+}
+
+// Close closes the idle connections of the source's own transport (that of
+// the default client; a Client passed in HTTPSourceOptions is the
+// caller's), so that the control plane is not left holding keep-alive
+// connections of an edge that stopped polling: a control plane that shuts
+// down gracefully waits for connections that never carried a request. Call
+// it once the edge stopped using the source (after edge.Edge.Run
+// returned). The source stays usable: a later request opens a new
+// connection. It always returns nil.
+func (s *HTTPSource) Close() error {
+	if s.own != nil {
+		s.own.CloseIdleConnections()
+	}
+	return nil
 }
 
 // checkBaseURL enforces https, except for loopback hosts or AllowInsecure.
@@ -325,6 +376,17 @@ func (s *HTTPSource) LastContact() time.Time {
 	return time.Unix(0, n)
 }
 
+// LastFeedContact returns when a feed poll last succeeded (a new feed or
+// an empty 204), or the zero time if none has. Config polls do not count:
+// see FeedContactReporter. Implements FeedContactReporter.
+func (s *HTTPSource) LastFeedContact() time.Time {
+	n := s.feedContact.Load()
+	if n == 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, n)
+}
+
 // Next long-polls until the server returns a config other than have, or ctx
 // ends. Transport and HTTP errors are returned at once so the caller can back
 // off; empty polls are spaced at least min(Wait, 1s) apart.
@@ -417,30 +479,63 @@ func (s *HTTPSource) newRequest(ctx context.Context, have Version) (*http.Reques
 	return req, cancel, nil
 }
 
-// decodeResponse decodes a 200 poll response body.
+// decodeResponse decodes a 200 poll response body. A response that is not
+// a config (another content type) or whose body could not be received in
+// full (a transport error while reading it) fails with a plain error, to
+// be retried. A config received in full that cannot be decoded (an
+// unsupported encoding or schema, corrupt or truncated content, a digest
+// mismatch) fails with a *RejectError naming it (see rejectError), so the
+// edge reports the rejection.
 func decodeResponse(resp *http.Response) (*edgeconfig.Config, error) {
 	mt, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 	if err != nil || mt != edgeconfig.ContentType {
-		return nil, fmt.Errorf("configsync: poll: unexpected content type %q", resp.Header.Get("Content-Type"))
+		return nil, fmt.Errorf("configsync: poll: unexpected content type %q", clipText(resp.Header.Get("Content-Type"), maxErrorBody))
 	}
-	var body io.Reader = resp.Body
+	reject := func(err error, env Version, ok bool) error {
+		return rejectError(fmt.Errorf("configsync: poll: %w", err), env, ok, resp.Header)
+	}
+	src := &errReader{r: resp.Body}
+	var body io.Reader = src
 	switch enc := strings.ToLower(resp.Header.Get("Content-Encoding")); enc {
 	case "gzip":
-		zr, err := gzip.NewReader(resp.Body)
+		zr, err := gzip.NewReader(src)
 		if err != nil {
-			return nil, fmt.Errorf("configsync: poll: gunzip: %w", err)
+			if src.err != nil {
+				return nil, fmt.Errorf("configsync: poll: %w", src.err)
+			}
+			return nil, reject(fmt.Errorf("gunzip: %w", err), Version{}, false)
 		}
 		defer zr.Close()
 		body = zr
 	case "", "identity":
 	default:
-		return nil, fmt.Errorf("configsync: poll: unsupported content encoding %q", enc)
+		return nil, reject(fmt.Errorf("unsupported content encoding %q", clipText(enc, maxErrorBody)), Version{}, false)
 	}
-	cfg, err := edgeconfig.Decode(body)
+	cfg, env, ok, err := decodeEnvelope(body)
 	if err != nil {
-		return nil, fmt.Errorf("configsync: poll: %w", err)
+		if src.err != nil { // cut short: not the config's fault
+			return nil, fmt.Errorf("configsync: poll: %w", src.err)
+		}
+		return nil, reject(err, env, ok)
 	}
 	return cfg, nil
+}
+
+// errReader records the first error other than io.EOF its reader returns:
+// a body that could not be received in full (connection reset, a body
+// shorter than its Content-Length, a deadline) as opposed to one that was
+// received and does not decode.
+type errReader struct {
+	r   io.Reader
+	err error
+}
+
+func (e *errReader) Read(p []byte) (int, error) {
+	n, err := e.r.Read(p)
+	if err != nil && err != io.EOF && e.err == nil {
+		e.err = err
+	}
+	return n, err
 }
 
 // drainClose reads a little of what is left of body, so the connection can
