@@ -21,13 +21,19 @@ var errDryRun = errors.New("control: dry run")
 
 // RuleWarning is a static-analysis finding about a zone's compiled rules:
 // a rule duplicating an earlier one or a rule no request can reach
-// (policy.Analyze), or a rule reading access signals the zone cannot
-// produce, which therefore fails closed (compile.AccessFindings). Warnings
-// never block a write.
+// (policy.Analyze), a rule reading access signals the zone cannot
+// produce, which therefore fails closed (compile.AccessFindings), or a
+// rule or phase stored over the tenant cost or regex size limits
+// (compile.FindingOverBudget). Warnings never block a write.
 type RuleWarning struct {
 	// Kind is "duplicate", "shadowed", "no_access" (reads auth.* without
-	// an access configuration or unexpired service token) or
-	// "no_client_cas" (reads tls.client.* without client CAs).
+	// an access configuration or unexpired service token),
+	// "no_client_cas" (reads tls.client.* without client CAs) or
+	// "over_budget" (rules stored before the tenant limits: a rule
+	// costing more than the per-rule limit or with a regex over the size
+	// limit, or a phase costing more than the phase limit; the warning
+	// names the rule, for a phase its costliest, and what drives its
+	// cost).
 	Kind    string `json:"kind"`
 	Phase   string `json:"phase"`
 	RuleID  string `json:"rule_id"`
@@ -42,8 +48,12 @@ type RulesetResult struct {
 	// Warnings are the analyzer findings over the zone's whole compiled
 	// policy (all phases, including the rules the settings add).
 	Warnings []RuleWarning
-	// PhaseCost is the static cost of the phase as compiled (enabled rules
-	// plus implicit rules); the limit is policy.MaxPhaseCost.
+	// PhaseCost is the static cost of the phase's enabled rules as
+	// compiled, the implicit rule the zone settings add included (the cost
+	// the edge's evaluation budget pays for); the limit is
+	// policy.MaxPhaseCost. The managed rules the WAF executes are not
+	// included: they have their own limit (policy.MaxManagedPhaseCost)
+	// and budget.
 	PhaseCost int
 	// DryRun reports that nothing was committed.
 	DryRun bool
@@ -65,6 +75,44 @@ func (s *Service) ListRulesets(ctx context.Context, zoneID string) ([]*model.Rul
 	})
 	slices.SortFunc(out, func(a, b *model.Ruleset) int { return policy.PhaseIndex(a.Phase) - policy.PhaseIndex(b.Phase) })
 	return out, err
+}
+
+// DescribeRuleset returns the ruleset of phase in zone zoneID with the
+// warnings over the zone's compiled policy (as PutRuleset reports them,
+// over_budget included) and the phase's cost, for GET: a zone whose
+// stored rules exceed the tenant cost limits is reported without a write.
+// The result's Rev is the current revision; store.ErrNotFound when the
+// zone has no ruleset for phase (or phase is not a phase).
+func (s *Service) DescribeRuleset(ctx context.Context, zoneID, phase string) (*RulesetResult, error) {
+	if err := knownPhase(phase); err != nil {
+		return nil, err
+	}
+	var res *RulesetResult
+	err := s.store.View(ctx, func(tx store.Tx) error {
+		z, err := getZone(tx, zoneID)
+		if err != nil {
+			return err
+		}
+		rs, err := findRuleset(tx, z.ID, phase)
+		if err != nil {
+			return err
+		}
+		if rs == nil {
+			return fmt.Errorf("%w: zone %s has no %s ruleset", store.ErrNotFound, z.ID, phase)
+		}
+		cz, zf, err := s.compileZoneWith(tx, z, nil)
+		if err != nil {
+			return err
+		}
+		res = &RulesetResult{Ruleset: rs}
+		res.Warnings, res.PhaseCost, err = analyzeZone(cz, zf, phase)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	res.Rev = s.store.Rev()
+	return res, nil
 }
 
 // GetRuleset returns the ruleset of phase in zone zoneID; store.ErrNotFound
@@ -94,9 +142,16 @@ func (s *Service) GetRuleset(ctx context.Context, zoneID, phase string) (*model.
 //
 // Rules are normalised (missing IDs generated, Enabled made explicit),
 // checked (model.Ruleset.Validate, rule IDs unique across the zone's
-// phases, compile.ValidateRules with the existing lists) and the zone is
-// dry-run compiled. With dryRun nothing is committed and the result
-// carries the current revision.
+// phases, compile.ValidateRulesUpdate against the phase's stored rules
+// with the existing lists, which applies the tenant cost limits: each
+// enabled rule within policy.MaxRuleCost, and the enabled rules with the
+// room reserved for the implicit rule the zone settings may add within
+// policy.MaxPhaseCost, the edge's evaluation budget; the managed WAF's
+// rules are accounted apart) and the zone is dry-run compiled. Rules
+// stored over the limits do not block the write: rules of other phases,
+// and the phase's own rules kept unchanged (see ValidateRulesUpdate), are
+// reported as over_budget warnings. With dryRun nothing is committed and
+// the result carries the current revision.
 func (s *Service) PutRuleset(ctx context.Context, zoneID, phase string, rules []model.Rule, version uint64, dryRun bool) (*RulesetResult, error) {
 	if policy.PhaseIndex(phase) < 0 {
 		return nil, model.Invalid("phase", "unknown phase %q (phases: %s)", phase, strings.Join(policy.Phases(), ", "))
@@ -131,23 +186,16 @@ func (s *Service) PutRuleset(ctx context.Context, zoneID, phase string, rules []
 		if err := checkRuleIDsInZone(tx, z.ID, rs); err != nil {
 			return err
 		}
-		kinds, err := listKindsFor(tx, rs.Rules)
+		var stored []model.Rule
+		if cur != nil {
+			stored = cur.Rules
+		}
+		kinds, err := listKindsFor(tx, slices.Concat(rs.Rules, stored))
 		if err != nil {
 			return err
 		}
-		checked, err := compile.ValidateRules(phase, rs.Rules, kinds)
-		if err != nil {
+		if _, err := compile.ValidateRulesUpdate(phase, stored, rs.Rules, kinds); err != nil {
 			return err
-		}
-		// The edge counts the rules the zone settings add (the managed WAF
-		// rules at the zone's paranoia level, the bot rule) in the phase.
-		extra, err := compile.SettingsPhaseCost(phase, z.Settings)
-		if err != nil {
-			return err
-		}
-		if total := checked.Cost + extra; extra > 0 && total > policy.MaxPhaseCost {
-			return model.Invalid("rules", "the enabled rules cost %d and the zone settings add %d (%s), %d in total; the phase cost limit is %d",
-				checked.Cost, extra, settingsRuleNames(phase), total, policy.MaxPhaseCost)
 		}
 		res = &RulesetResult{Created: cur == nil}
 		changed := true
@@ -217,14 +265,6 @@ func (s *Service) DeleteRuleset(ctx context.Context, zoneID, phase string, versi
 		}
 		return touchZone(tx, z)
 	})
-}
-
-// settingsRuleNames names the rules zone settings add to phase.
-func settingsRuleNames(phase string) string {
-	if phase == policy.PhaseFirewallManaged {
-		return "the managed WAF rules security.waf runs"
-	}
-	return "the bot rule security.bot adds"
 }
 
 // knownPhase returns store.ErrNotFound unless phase is a policy phase.

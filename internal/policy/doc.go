@@ -41,17 +41,39 @@
 //
 // # Cost
 //
-// Compile computes a static upper bound on the steps an evaluation takes:
-// every AST node costs 1; a field reference adds Field.Cost; a string
-// operation adds ceil(len/64) over the maximum lengths of its operands; a
-// regex adds (20 + size/4) * ceil(maxLen/256), where size is the larger of
-// the pattern length and its compiled program size; a set lookup adds
-// ceil(maxLen/64) (strings), 1 (integers) or log2(ranges)+1 (IPs), and an
-// IP $list lookup adds 18 (log2 of MaxListItems, +1). Rules above
-// MaxRuleCost are rejected; PhaseCost checks MaxPhaseCost. Eval charges the
-// same unit costs against a Budget using actual lengths, so it never takes
-// more steps than the static bound, and fails with ErrBudget when the
-// (phase-shared) budget runs out.
+// Compile computes a static upper bound on the cost units an evaluation
+// charges. One unit is about one step of Go's regex NFA (one program
+// instruction against one input byte), a few nanoseconds of CPU; the other
+// operators are priced to cost at most about as much CPU per unit
+// (BenchmarkCostModel; the measurements are next to MaxRuleCost). Every AST
+// node costs 1 (a matches or in node 2); a field reference adds
+// Field.Cost; ==, !=, starts_with and ends_with add ceil(len/64) over the
+// maximum lengths of both operands, contains adds ceil(len/2), and lower,
+// upper and url_decode add ceil(len/2) of their argument; a regex adds
+// insts * (maxLen + 1), where insts is the size of its compiled program
+// (at most MaxRegexInsts, or MaxStoredRegexInsts for a rule compiled with
+// Options.Stored: counted repetitions such as [a-z]{1000} are short to
+// write but large to run); a set lookup adds ceil(maxLen/64) (strings),
+// 1 (integers) or log2(ranges)+1 (IPs), and an IP $list lookup adds 18
+// (log2 of MaxListItems, +1). Program.CostDriver names the costliest
+// length-dependent operation (its field and length bound), so that a
+// refusal can say what to change.
+//
+// The limits depend on the class of the rule, and Compile does not apply
+// them: a zone's own rules are limited to MaxRuleCost each and
+// MaxPhaseCost per phase (PhaseCost), which is the edge's default
+// evaluation budget, so that whatever the API admits evaluates within it
+// for any input; platform-managed rules have their own ceilings,
+// MaxManagedRuleCost and MaxManagedPhaseCost, and their own budget at the
+// edge (see the measurements next to MaxRuleCost).
+//
+// Eval charges the same unit costs against a Budget using actual lengths,
+// so it never charges more than the static bound, and fails with
+// ErrBudget when the (phase-shared) budget runs out. A regex match is
+// charged before it runs: a budget that cannot pay for the match fails
+// without spending its CPU, and without taking the units, which stay in
+// the budget for the next rule. The edge's per-request budget is the CPU
+// bound.
 //
 // # Phases and actions
 //

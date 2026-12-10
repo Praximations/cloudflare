@@ -10,6 +10,7 @@ import (
 	"net/textproto"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Praximations/cloudflare/internal/edge/reqctx"
 	"github.com/Praximations/cloudflare/internal/edge/security/access"
@@ -31,6 +32,17 @@ const (
 
 // env implements policy.Env for one request. Fields are computed on first
 // use and memoised; it is used by one goroutine at a time (the request's).
+//
+// Every value a reference builds (a concatenation, a join of several
+// header values, a canonicalised header name) is memoised: the cost model
+// charges a field reference a few units whatever the value's length, so a
+// reference must not copy it. A rule may read a field hundreds of times.
+// The query arguments and the cookies are parsed into maps once, on the
+// first reference to http.request.args or http.request.cookies, in time
+// linear in the query or Cookie header (joinPairs): that parse is not
+// charged, and is bounded by the proxy's 8 KiB limits on both (about
+// 0.25-0.35 ms each at the worst, thousands of pairs; BenchmarkPolicyCPU
+// map-fields).
 type env struct {
 	v    *View
 	zone *zoneView
@@ -38,19 +50,83 @@ type env struct {
 	r    *http.Request
 
 	path, rawPath, query *string
+	uri, version         *string
+	named                [nNamedHeaders]*string // joined values of the header fields
+	headers              map[string]string      // http.request.headers, by lowercase name
 	cookies              map[string]string
 	args                 map[string]string
 	ip                   netip.Addr
 	ipDone               bool
+	countryV             *policy.Value
 	cert                 *access.ClientCert
+	// io is the time spent outside the zone's rules (reading the body,
+	// writing responses, Options.Country), which is not charged to the
+	// zone's policy CPU (Options.ZoneCPUShare).
+	io time.Duration
+	// slot is the zone's evaluation slot the current phase holds (nil:
+	// none, or given up meanwhile, see outside). slotLost: the phase gave
+	// it up and could not get it back within the wait; every field then
+	// reads unknown, and the phase fails (see evaluator.eval).
+	slot     *zoneCPU
+	slotLost bool
+}
+
+// The header fields whose joined values env memoises (env.named).
+const (
+	hdrUserAgent = iota
+	hdrReferer
+	hdrCookie
+	hdrContentType
+	nNamedHeaders
+)
+
+// namedHeaders are the canonical names and separators of the header fields.
+var namedHeaders = [nNamedHeaders]struct{ name, sep string }{
+	hdrUserAgent:   {"User-Agent", ", "},
+	hdrReferer:     {"Referer", ", "},
+	hdrCookie:      {"Cookie", "; "},
+	hdrContentType: {"Content-Type", ", "},
 }
 
 func newEnv(v *View, z *zoneView, info *reqctx.Info, r *http.Request) *env {
 	return &env{v: v, zone: z, info: info, r: r}
 }
 
+// releaseSlot gives the zone's evaluation slot back, if the phase holds it.
+func (e *env) releaseSlot() {
+	if e.slot != nil {
+		e.v.rt.cpu.release(e.slot)
+		e.slot = nil
+	}
+}
+
+// outside runs f, which waits for or works for something other than the
+// zone's rules (the client sending its body, the composition root's
+// Country lookup), without the phase's evaluation slot: a slow client or
+// lookup must not hold the zone's slots. Its time, and the wait to get the
+// slot back, are not charged to the zone (e.io). A phase that cannot get
+// its slot back within the wait reads every field as unknown from then on
+// (slotLost) and fails.
+func (e *env) outside(f func()) {
+	start := e.v.rt.cpu.clock()
+	held := e.slot
+	e.releaseSlot()
+	f()
+	if held != nil {
+		if _, ok := e.v.rt.cpu.acquire(held); ok {
+			e.slot = held
+		} else {
+			e.slotLost = true
+		}
+	}
+	e.io += time.Duration(e.v.rt.cpu.clock() - start)
+}
+
 // Get implements policy.Env.
 func (e *env) Get(ref policy.FieldRef) policy.Value {
+	if e.slotLost {
+		return policy.UnknownValue(ref.Field.Type)
+	}
 	r := e.r
 	switch ref.Name {
 	case "http.host":
@@ -63,7 +139,11 @@ func (e *env) Get(ref policy.FieldRef) policy.Value {
 		}
 		return policy.StringValue("http")
 	case "http.version":
-		return policy.StringValue("HTTP/" + strconv.Itoa(r.ProtoMajor) + "." + strconv.Itoa(r.ProtoMinor))
+		if e.version == nil {
+			v := "HTTP/" + strconv.Itoa(r.ProtoMajor) + "." + strconv.Itoa(r.ProtoMinor)
+			e.version = &v
+		}
+		return policy.StringValue(*e.version)
 	case "http.path":
 		return policy.StringValue(e.normPath())
 	case "http.path.raw":
@@ -71,16 +151,20 @@ func (e *env) Get(ref policy.FieldRef) policy.Value {
 	case "http.query":
 		return policy.StringValue(e.rawQuery())
 	case "http.uri":
-		if q := e.rawQuery(); q != "" {
-			return policy.StringValue(e.rawPathValue() + "?" + q)
+		if e.uri == nil {
+			u := e.rawPathValue()
+			if q := e.rawQuery(); q != "" {
+				u += "?" + q
+			}
+			e.uri = &u
 		}
-		return policy.StringValue(e.rawPathValue())
+		return policy.StringValue(*e.uri)
 	case "http.user_agent":
-		return policy.StringValue(strings.Join(r.Header.Values("User-Agent"), ", "))
+		return policy.StringValue(e.namedHeader(hdrUserAgent))
 	case "http.referer":
-		return policy.StringValue(strings.Join(r.Header.Values("Referer"), ", "))
+		return policy.StringValue(e.namedHeader(hdrReferer))
 	case "http.cookie":
-		return policy.StringValue(strings.Join(r.Header.Values("Cookie"), "; "))
+		return policy.StringValue(e.namedHeader(hdrCookie))
 	case "http.request.headers":
 		return policy.StringValue(e.header(ref.Key))
 	case "http.request.cookies":
@@ -88,11 +172,14 @@ func (e *env) Get(ref policy.FieldRef) policy.Value {
 	case "http.request.args":
 		return policy.StringValue(e.arg(ref.Key))
 	case "http.request.content_type":
-		return policy.StringValue(strings.Join(r.Header.Values("Content-Type"), ", "))
+		return policy.StringValue(e.namedHeader(hdrContentType))
 	case "http.request.content_length":
 		return policy.IntValue(contentLength(r))
 	case "http.request.body":
-		return e.body()
+		if v := e.body(); !e.slotLost {
+			return v
+		}
+		return policy.UnknownValue(ref.Field.Type)
 	case "ip.src":
 		return policy.IPValue(e.clientIP())
 	case "ip.src.country":
@@ -164,12 +251,21 @@ func clientAddr(info *reqctx.Info, r *http.Request) netip.Addr {
 }
 
 func (e *env) country() policy.Value {
+	if e.countryV == nil {
+		v := e.lookupCountry()
+		e.countryV = &v
+	}
+	return *e.countryV
+}
+
+func (e *env) lookupCountry() policy.Value {
 	f := e.v.rt.opts.Country
 	ip := e.clientIP()
 	if f == nil || !ip.IsValid() {
 		return policy.UnknownValue(policy.TString)
 	}
-	c := f(ip)
+	var c string
+	e.outside(func() { c = f(ip) })
 	if len(c) != 2 || !isASCIILetter(c[0]) || !isASCIILetter(c[1]) {
 		return policy.UnknownValue(policy.TString)
 	}
@@ -324,20 +420,40 @@ func removeDotSegments(p string) string {
 	return "/" + strings.Join(out, "/")
 }
 
+// namedHeader returns the values of one of the header fields (namedHeaders)
+// joined with its separator, "" when absent.
+func (e *env) namedHeader(i int) string {
+	if p := e.named[i]; p != nil {
+		return *p
+	}
+	h := namedHeaders[i]
+	v := strings.Join(e.r.Header[h.name], h.sep)
+	e.named[i] = &v
+	return v
+}
+
 // header returns a request header (key is lowercase), all values joined
 // with ", "; "" when absent. Host is the request's Host.
 func (e *env) header(key string) string {
 	if key == "host" {
 		return e.r.Host
 	}
-	vals := e.r.Header[textproto.CanonicalMIMEHeaderKey(key)]
-	switch len(vals) {
-	case 0:
-		return ""
-	case 1:
-		return vals[0]
+	if v, ok := e.headers[key]; ok {
+		return v
 	}
-	return strings.Join(vals, ", ")
+	v := ""
+	switch vals := e.r.Header[textproto.CanonicalMIMEHeaderKey(key)]; len(vals) {
+	case 0:
+	case 1:
+		v = vals[0]
+	default:
+		v = strings.Join(vals, ", ")
+	}
+	if e.headers == nil {
+		e.headers = make(map[string]string, 4)
+	}
+	e.headers[key] = v // keys come from the rules: bounded by the config
+	return v
 }
 
 // cookie returns the value of the cookies named name, several values
@@ -363,15 +479,53 @@ func (e *env) arg(name string) string {
 	return e.args[name]
 }
 
-// joinPairs maps each name to its values joined with ", ", in order.
+// joinPairs maps each name to its values joined with ", ", in order. It
+// takes time and memory linear in the pairs, however often a name repeats:
+// the joined length of a repeated name is summed first and its values are
+// then copied once, into a buffer of that size. (Appending each value to
+// the joined value so far copied that value again for every repetition: a
+// query of 4,000 "a&" pairs, or a Cookie header of 2,000 "a=;" pairs, made
+// the first reference to an argument or a cookie copy megabytes, while the
+// cost model charges a reference a few units.)
 func joinPairs(pairs []lenient.Pair) map[string]string {
-	m := make(map[string]string, len(pairs))
+	m := map[string]string{}
+	var size map[string]int // joined length of the names seen twice or more
 	for _, p := range pairs {
-		if prev, ok := m[p.Name]; ok {
-			m[p.Name] = prev + ", " + p.Value
-		} else {
+		first, ok := m[p.Name]
+		switch {
+		case !ok:
 			m[p.Name] = p.Value
+		case size == nil:
+			size = map[string]int{p.Name: len(first) + len(", ") + len(p.Value)}
+		default:
+			n, ok := size[p.Name]
+			if !ok {
+				n = len(first)
+			}
+			size[p.Name] = n + len(", ") + len(p.Value)
 		}
+	}
+	if size == nil {
+		return m
+	}
+	joined := make(map[string]*strings.Builder, len(size))
+	for _, p := range pairs {
+		n, ok := size[p.Name]
+		if !ok {
+			continue
+		}
+		b := joined[p.Name]
+		if b == nil {
+			b = &strings.Builder{}
+			b.Grow(n)
+			joined[p.Name] = b
+		} else {
+			b.WriteString(", ")
+		}
+		b.WriteString(p.Value)
+	}
+	for name, b := range joined {
+		m[name] = b.String()
 	}
 	return m
 }
@@ -413,7 +567,9 @@ func (e *env) readBody() policy.Value {
 		n = int(r.ContentLength)
 	}
 	buf := make([]byte, n)
-	read, err := io.ReadFull(r.Body, buf)
+	var read int
+	var err error
+	e.outside(func() { read, err = io.ReadFull(r.Body, buf) }) // waits for the client
 	buf = buf[:read]
 	r.Body = &replayBody{Reader: io.MultiReader(bytes.NewReader(buf), r.Body), body: r.Body}
 	switch err {

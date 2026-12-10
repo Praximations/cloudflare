@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Praximations/cloudflare/internal/configsync"
+	"github.com/Praximations/cloudflare/internal/edge/security"
 	"github.com/Praximations/cloudflare/internal/edge/telemetry"
 	"github.com/Praximations/cloudflare/internal/edgeconfig"
 )
@@ -318,5 +319,57 @@ func TestGateEdgeErrorsCountModuleFaultsOnce(t *testing.T) {
 				t.Fatalf("security stats = %+v", s)
 			}
 		})
+	}
+}
+
+// TestZoneThrottledAlarm: a zone its policy CPU share keeps failing for
+// ZoneThrottledAlarmAfter is named by an alarm, which clears once the zone
+// goes security.ThrottleStreakGap without a throttled phase.
+func TestZoneThrottledAlarm(t *testing.T) {
+	e, clk := throttlingEdge(t)
+	alarm := AlarmZoneThrottledPrefix + testZoneID
+	raised := func() bool { return slices.Contains(e.Status().Alarms, alarm) }
+	throttleOnce(t, e)
+	if raised() {
+		t.Fatal("alarm on the first throttled phase")
+	}
+	// Throttled every 9 s: the alarm after a minute.
+	for range 6 {
+		clk.Advance(security.ThrottleStreakGap - time.Second)
+		throttleOnce(t, e)
+	}
+	if raised() {
+		t.Fatal("alarm before ZoneThrottledAlarmAfter")
+	}
+	clk.Advance(security.ThrottleStreakGap - time.Second)
+	throttleOnce(t, e)
+	if !raised() {
+		t.Fatalf("no alarm after %s of throttling: %v (zones %+v)", 63*time.Second, e.Status().Alarms, e.rts.sec.ThrottledZones(0))
+	}
+	clk.Advance(security.ThrottleStreakGap + time.Second)
+	if raised() {
+		t.Fatalf("alarm after the zone stopped being throttled: %v", e.Status().Alarms)
+	}
+}
+
+func TestZoneThrottledAlarmsAreBounded(t *testing.T) {
+	var zones []security.ThrottledZone
+	for i := range 40 {
+		zones = append(zones, security.ThrottledZone{ZoneID: fmt.Sprintf("z%02d", i)})
+	}
+	zones = append(zones, security.ThrottledZone{ZoneID: strings.Repeat("x", 300)})
+	for _, tc := range []struct{ zones, room, want int }{{3, 16, 3}, {41, 16, 16}, {41, 0, 0}, {41, -2, 0}} {
+		got := zoneThrottledAlarms(zones[:tc.zones], tc.room)
+		if len(got) != tc.want {
+			t.Errorf("%d zones, room %d: %d alarms, want %d", tc.zones, tc.room, len(got), tc.want)
+		}
+		for _, a := range got {
+			if !strings.HasPrefix(a, AlarmZoneThrottledPrefix) || len(a) > len(AlarmZoneThrottledPrefix)+maxAlarmIDLen {
+				t.Errorf("alarm %q", a)
+			}
+		}
+	}
+	if got := zoneThrottledAlarms(zones[40:], 1); len(got) != 1 || len(got[0]) != len(AlarmZoneThrottledPrefix)+maxAlarmIDLen {
+		t.Errorf("long zone ID: %q", got)
 	}
 }

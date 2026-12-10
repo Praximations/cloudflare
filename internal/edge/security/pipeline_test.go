@@ -830,14 +830,16 @@ func TestBrokenVerifier(t *testing.T) {
 func TestAccessPhasesFailClosed(t *testing.T) {
 	// A firewall phase reading auth.* fails closed on a runtime failure even
 	// though the zone fails open; one that does not read it fails open.
+	// (The rules log: a limit that stops a block rule fails closed anyway,
+	// see TestLimitsNeverSkipMitigations.)
 	o := Options{PhaseBudget: 3}
 	te := newTestEnv(t, o, accessConfig(pol(phase("firewall",
-		rule("a", `http.path contains "/admin" and not auth.valid`, "block")))))
+		rule("a", `http.path contains "/admin" and not auth.valid`, "log")))))
 	if rec, _ := te.do(req("GET", "/", "")); rec.Code != 503 || te.rt.Stats().BudgetExceeded != 1 {
 		t.Errorf("auth phase over budget: %d %+v", rec.Code, te.rt.Stats())
 	}
 	te = newTestEnv(t, o, accessConfig(pol(phase("firewall",
-		rule("a", `http.path contains "/admin" or http.user_agent contains "x"`, "block")))))
+		rule("a", `http.path contains "/admin" or http.user_agent contains "x"`, "log")))))
 	if rec, _ := te.do(req("GET", "/", "")); rec.Code != 200 {
 		t.Errorf("plain phase over budget: %d", rec.Code)
 	}

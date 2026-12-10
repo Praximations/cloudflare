@@ -46,7 +46,7 @@ func FuzzCompile(f *testing.F) {
 			_ = FormatError(expr, err)
 			return
 		}
-		if p.Cost() < 1 || p.Cost() > MaxRuleCost {
+		if p.Cost() < 1 || p.Cost() > maxProgramCost {
 			t.Fatalf("Compile(%q): cost %d", expr, p.Cost())
 		}
 		h := fnv.New64a()

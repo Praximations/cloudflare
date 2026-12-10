@@ -96,7 +96,7 @@ func StripCookie(values []string, name string) ([]string, bool) {
 // names and values are decoded by Unescape with '+' as a space. Empty pairs
 // are skipped; nothing else is dropped.
 func Query(raw string) []Pair {
-	var out []Pair
+	out := make([]Pair, 0, strings.Count(raw, "&")+1)
 	for raw != "" {
 		var part string
 		part, raw, _ = strings.Cut(raw, "&")

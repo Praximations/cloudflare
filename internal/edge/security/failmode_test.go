@@ -88,8 +88,14 @@ func TestFailModes(t *testing.T) {
 			status: 200, warn: "unknown managed ruleset",
 		},
 		{
-			name:   "budget exhausted, fail open",
+			// A limit never lets a request past a rule that could block it.
+			name:   "budget exhausted on a block rule, fail open zone",
 			phases: []edgeconfig.Phase{phase("firewall", rule("b", `http.user_agent contains "x" or http.path contains "y"`, "block"))},
+			opts:   Options{PhaseBudget: 3}, status: 503, budget: 1,
+		},
+		{
+			name:   "budget exhausted on a log rule, fail open",
+			phases: []edgeconfig.Phase{phase("firewall", rule("l", `http.user_agent contains "x" or http.path contains "y"`, "log"))},
 			opts:   Options{PhaseBudget: 3}, status: 200, budget: 1,
 		},
 		{
@@ -136,15 +142,21 @@ func TestFailModes(t *testing.T) {
 				t.Fatalf("status = %d, want %d (%s)", rec.Code, tc.status, rec.Body.String())
 			}
 			st := te.rt.Stats()
-			if st.PhaseFailures != 1 {
-				t.Errorf("PhaseFailures = %d, want 1", st.PhaseFailures)
+			// A budget exhausted by the zone's rules is a limit, not a
+			// fault: it fails the phase the same way but is counted apart
+			// (BudgetExceeded, LimitFailClosed).
+			wantFaults, wantClosed, wantLimitClosed := uint64(1), uint64(0), uint64(0)
+			if tc.budget > 0 {
+				wantFaults = 0
 			}
-			wantClosed := uint64(0)
 			if tc.status == 503 {
-				wantClosed = 1
+				wantClosed, wantLimitClosed = wantFaults, 1-wantFaults
 			}
-			if st.FailClosed != wantClosed {
-				t.Errorf("FailClosed = %d, want %d", st.FailClosed, wantClosed)
+			if st.PhaseFailures != wantFaults {
+				t.Errorf("PhaseFailures = %d, want %d", st.PhaseFailures, wantFaults)
+			}
+			if st.FailClosed != wantClosed || st.LimitFailClosed != wantLimitClosed {
+				t.Errorf("FailClosed = %d, LimitFailClosed = %d; want %d, %d", st.FailClosed, st.LimitFailClosed, wantClosed, wantLimitClosed)
 			}
 			if st.Panics != tc.panics || st.BudgetExceeded != tc.budget {
 				t.Errorf("stats = %+v", st)
@@ -154,8 +166,14 @@ func TestFailModes(t *testing.T) {
 				t.Errorf("view stats = %+v, runtime stats = %+v", vs, st)
 			}
 			if tc.status == 503 {
-				if rec.Header().Get("X-Edge-Error") != "policy_unavailable" || info.EdgeError != reqctx.ErrPolicyUnavailable {
-					t.Errorf("headers = %v", rec.Header())
+				// A fault is answered policy_unavailable (an edge fault for
+				// the watchdog), a limit policy_limited (not one).
+				code := reqctx.ErrPolicyUnavailable
+				if tc.budget > 0 {
+					code = ErrPolicyLimited
+				}
+				if rec.Header().Get("X-Edge-Error") != code || info.EdgeError != code {
+					t.Errorf("headers = %v, want X-Edge-Error %s", rec.Header(), code)
 				}
 				d := decisions(info)
 				if len(d) != 1 || d[0].Action != ActionFailClosed || d[0].ConfigRev != testRev {

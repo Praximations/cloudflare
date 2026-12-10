@@ -102,7 +102,9 @@ func (e *Edge) registerMetrics() {
 		{"edge_security_rate_limited_total", "Requests mitigated by a rate-limit rule.", sec(func(s security.Stats) uint64 { return s.RateLimited })},
 		{"edge_security_rate_limit_untracked_total", "Rate-limit hits whose key could not be tracked (not limited).", sec(func(s security.Stats) uint64 { return s.RateLimitUntracked })},
 		{"edge_security_simulated_total", "Simulated rules that would have acted.", sec(func(s security.Stats) uint64 { return s.Simulated })},
-		{"edge_security_budget_exceeded_total", "Evaluations stopped by the step budget.", sec(func(s security.Stats) uint64 { return s.BudgetExceeded })},
+		{"edge_security_budget_exceeded_total", "Evaluations stopped by the cost budget: a limit on the zone's rules, not an edge fault.", sec(func(s security.Stats) uint64 { return s.BudgetExceeded })},
+		{"edge_security_zone_throttled_total", "Phases failed without (complete) evaluation because their zone was over its policy CPU share or its evaluation slots stayed busy.", sec(func(s security.Stats) uint64 { return s.ZoneThrottled })},
+		{"edge_security_limit_fail_closed_total", "Phases failed by a limit (cost budget, zone CPU share) and answered 503 policy_limited (not an edge fault).", sec(func(s security.Stats) uint64 { return s.LimitFailClosed })},
 		{"edge_security_phase_failures_total", "Phases that could not be evaluated.", sec(func(s security.Stats) uint64 { return s.PhaseFailures })},
 		{"edge_security_fail_closed_total", "Phase failures answered 503 policy_unavailable.", sec(func(s security.Stats) uint64 { return s.FailClosed })},
 		{"edge_security_panics_total", "Panics recovered at a security phase boundary.", sec(func(s security.Stats) uint64 { return s.Panics })},
@@ -127,6 +129,12 @@ func (e *Edge) registerMetrics() {
 	} {
 		r.CounterFunc(c.name, c.help, c.fn)
 	}
+	r.CounterFunc("edge_security_zone_cpu_seconds_total", "Policy evaluation time charged to the zones' CPU shares (body reads, response writes and waits for a slot excluded).", func() float64 {
+		return e.rts.sec.ZoneCPUTotal().Seconds()
+	})
+	r.GaugeFunc("edge_security_zones_throttled", "Zones whose policy CPU share failed a phase within the last 10 seconds (alarm zone_throttled:<zone_id> after a minute).", func() float64 {
+		return float64(len(e.rts.sec.ThrottledZones(0)))
+	})
 
 	// Steering feed gauges.
 	r.GaugeFunc("edge_dns_steering_feed_seq", "Sequence number of the installed observed-state feed (0 without one).", st(func(s dnsserver.SteeringStats) uint64 { return s.FeedSeq }))

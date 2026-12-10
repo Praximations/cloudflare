@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -70,33 +71,104 @@ type CheckedRules struct {
 	Programs []*policy.Program
 	// Cost is the summed static cost of the enabled rules.
 	Cost int
+	// Reserved is the cost reserved in the phase for the implicit rule the
+	// zone settings may add (ReservedPhaseCost); Cost + Reserved must fit
+	// policy.MaxPhaseCost.
+	Reserved int
 }
 
-// ValidateRules checks the rules of one phase as the edge will run them:
-// the phase exists; every expression (of enabled and disabled rules)
-// compiles with the given lists (name -> kind); every action is allowed in
-// the phase (execute is reserved for the managed WAF); parameters match the
-// action; and the enabled rules fit policy.MaxPhaseCost. Rule IDs are
-// checked by model.Ruleset.Validate. Errors are a *model.ValidationError
-// whose fields follow the request body ("rules[3].expression");
-// expression errors carry policy.FormatError's caret rendering.
+// ValidateRules checks the rules of one phase for a write, as the edge
+// will run them: the phase exists; every expression (of enabled and
+// disabled rules) compiles with the given lists (name -> kind); every
+// action is allowed in the phase (execute is reserved for the managed
+// WAF); parameters match the action; and the enabled rules fit the tenant
+// limits: each policy.MaxRuleCost, with regexes of at most
+// policy.MaxRegexInsts instructions, and together, with the cost reserved
+// for the implicit rule the zone settings may add to the phase
+// (ReservedPhaseCost), policy.MaxPhaseCost, the edge's default evaluation
+// budget. So whatever it accepts evaluates at the edge within that budget
+// for any input, and changing the zone settings later cannot push the
+// phase over it. A disabled rule costs nothing at the edge (it is not
+// published): it compiles with the bounds of stored rules
+// (policy.Options.Stored) and the cost limits do not apply to it until a
+// write enables it. A cost error names the costliest operation (its field
+// and length bound). Rule IDs are checked by model.Ruleset.Validate.
+// Errors are a *model.ValidationError whose fields follow the request body
+// ("rules[3].expression"); expression errors carry policy.FormatError's
+// caret rendering.
+//
+// Compiling a stored configuration does not apply the cost limits (rules
+// stored under earlier, higher limits keep compiling and publishing;
+// AnalyzePolicy reports them as FindingOverBudget). ValidateRulesUpdate
+// keeps such rules writable.
 func ValidateRules(phase string, rules []model.Rule, lists map[string]string) (CheckedRules, error) {
+	return checkRules(phase, rules, nil, lists, true)
+}
+
+// ValidateRulesUpdate is ValidateRules for a write that replaces stored,
+// the rules the phase holds (nil when it has none). An enabled rule that
+// keeps the ID and the expression of an enabled stored rule was admitted
+// when it was stored: it compiles with the bounds of stored rules and the
+// per-rule limits do not apply to it, so a phase holding rules stored
+// under earlier, higher limits stays writable (a rule can be disabled,
+// rules reordered, a rule added in an emergency) while the edge's budget
+// bounds it (FindingOverBudget). Rules the write adds, changes or enables
+// meet the per-rule limits. The enabled rules must fit the phase limit
+// as for ValidateRules, unless the phase is stored over the limits: then
+// it is enough that the enabled rules within the per-rule limits fit it
+// (the kept rules over those limits come on top), or that the write does
+// not raise the cost of the phase's enabled rules. Either way the cost of
+// a phase stored over the limits never grows past what it was stored
+// with, plus a phase limit's worth of rules within the limits.
+func ValidateRulesUpdate(phase string, stored, rules []model.Rule, lists map[string]string) (CheckedRules, error) {
+	return checkRules(phase, rules, stored, lists, true)
+}
+
+// checkRules is ValidateRulesUpdate; the tenant cost limits apply only
+// with limits (writes).
+func checkRules(phase string, rules, stored []model.Rule, lists map[string]string, limits bool) (CheckedRules, error) {
 	ve := &model.ValidationError{}
 	out := CheckedRules{Programs: make([]*policy.Program, len(rules))}
 	if policy.PhaseIndex(phase) < 0 {
 		ve.Add("phase", "unknown phase %q (phases: %s)", phase, strings.Join(policy.Phases(), ", "))
 		return out, ve
 	}
-	var enabled []*policy.Program
+	storedExpr := make(map[string]string, len(stored)) // enabled stored rules: ID -> expression
+	for _, r := range stored {
+		if r.IsEnabled() {
+			storedExpr[r.ID] = r.Expression
+		}
+	}
+	var enabled, within []*policy.Program // within: the enabled rules within the per-rule limits
+	costliest := -1
 	for i, r := range rules {
 		f := fmt.Sprintf("rules[%d]", i)
-		prog, err := policy.Compile(r.Expression, policy.Options{Lists: lists})
-		if err != nil {
+		// The tenant limits apply to the enabled rules a write adds,
+		// changes or enables. Those compile with the regex size bound
+		// of writes (policy.MaxRegexInsts); a stored configuration, a
+		// disabled rule and an enabled rule kept as stored compile with
+		// the bound of stored rules (policy.MaxStoredRegexInsts).
+		expr, ok := storedExpr[r.ID]
+		kept := ok && expr == r.Expression
+		strict := limits && r.IsEnabled() && !kept
+		prog, err := policy.Compile(r.Expression, policy.Options{Lists: lists, Stored: !strict})
+		switch {
+		case err != nil:
 			ve.Add(f+".expression", "rule %s: %s", r.ID, policy.FormatError(r.Expression, err))
-		} else {
+		case strict && prog.Cost() > policy.MaxRuleCost:
+			out.Programs[i] = prog
+			ve.Add(f+".expression", "rule %s: expression cost %d exceeds the limit of %d per rule (the edge's evaluation budget). %s",
+				r.ID, prog.Cost(), policy.MaxRuleCost, costAdvice(prog))
+		default:
 			out.Programs[i] = prog
 			if r.IsEnabled() {
 				enabled = append(enabled, prog)
+				if !overRuleLimits(prog) {
+					within = append(within, prog)
+				}
+				if costliest < 0 || prog.Cost() > out.Programs[costliest].Cost() {
+					costliest = i
+				}
 			}
 		}
 		if r.Action == policy.ActionExecute {
@@ -109,12 +181,93 @@ func ValidateRules(phase string, rules []model.Rule, lists map[string]string) (C
 		}
 		ve.Merge(f+".params", checkParams(phase, r))
 	}
-	cost, err := policy.PhaseCost(enabled...)
-	out.Cost = cost
-	if err != nil {
-		ve.Add("rules", "%s", strings.TrimPrefix(err.Error(), "policy: "))
+	out.Cost = policy.SumCost(enabled...)
+	if !limits {
+		return out, ve.Err()
 	}
+	reserved, err := ReservedPhaseCost(phase)
+	if err != nil {
+		return out, err
+	}
+	out.Reserved = reserved
+	total := satAdd(out.Cost, reserved)
+	if total <= policy.MaxPhaseCost || costliest < 0 {
+		return out, ve.Err()
+	}
+	// Over the phase limit: refused, unless the phase is stored over the
+	// limits and the write keeps within what ValidateRulesUpdate allows.
+	storedCost, storedOver := storedPhaseCost(stored, lists, reserved)
+	switch {
+	case storedOver && satAdd(policy.SumCost(within...), reserved) <= policy.MaxPhaseCost:
+		return out, ve.Err() // the rules over the per-rule limits are kept as stored
+	case storedOver && out.Cost <= storedCost:
+		return out, ve.Err() // the write does not raise the phase's cost
+	}
+	r := rules[costliest]
+	prog := out.Programs[costliest]
+	why := fmt.Sprintf("the enabled rules cost %d", out.Cost)
+	if reserved > 0 {
+		why += fmt.Sprintf(" and %d are reserved for %s, %d in total", reserved, implicitRuleName(phase), total)
+	}
+	msg := fmt.Sprintf("%s, over the phase cost limit of %d (the edge's evaluation budget for one phase of one request). The costliest is rule %s (cost %d): %s",
+		why, policy.MaxPhaseCost, r.ID, prog.Cost(), costAdvice(prog))
+	if storedOver {
+		msg += fmt.Sprintf(" The phase is stored over the limits (its enabled rules cost %d): a write may keep its rules over the per-rule limits unchanged if the other enabled rules fit the phase limit, or must not raise the phase's cost.", storedCost)
+	}
+	ve.Add("rules", "%s", msg)
 	return out, ve.Err()
+}
+
+// overRuleLimits reports whether p exceeds a per-rule tenant limit (cost or
+// regex size): only a rule stored under earlier limits can.
+func overRuleLimits(p *policy.Program) bool {
+	return p.Cost() > policy.MaxRuleCost || p.RegexInsts() > policy.MaxRegexInsts
+}
+
+// storedPhaseCost returns the summed cost of the enabled rules of stored
+// (compiled as stored rules) and whether the phase is stored over the
+// tenant limits: a rule over a per-rule limit, or the rules with reserved
+// over policy.MaxPhaseCost. A stored rule that no longer compiles (a list
+// it names is gone) makes the phase count as within the limits, which
+// only refuses more.
+func storedPhaseCost(stored []model.Rule, lists map[string]string, reserved int) (int, bool) {
+	var progs []*policy.Program
+	over := false
+	for _, r := range stored {
+		if !r.IsEnabled() {
+			continue
+		}
+		prog, err := policy.Compile(r.Expression, policy.Options{Lists: lists, Stored: true})
+		if err != nil {
+			return 0, false
+		}
+		progs = append(progs, prog)
+		over = over || overRuleLimits(prog)
+	}
+	cost := policy.SumCost(progs...)
+	return cost, over || satAdd(cost, reserved) > policy.MaxPhaseCost
+}
+
+// costAdvice explains a program's cost to its author: its costliest
+// operation and what makes it cheaper.
+func costAdvice(p *policy.Program) string {
+	d := p.CostDriver()
+	if d.Op == "" {
+		return "Its cost comes from its expression nodes; split it into fewer, simpler rules."
+	}
+	advice := "inspect a shorter field (a header, the path or the query instead of the body), or compare with ==, starts_with or contains instead of a regex"
+	if d.Insts > 0 {
+		advice = "inspect a shorter field (a header, the path or the query instead of the body), shorten the regex, or use contains or starts_with instead"
+	}
+	return fmt.Sprintf("Its costliest operation is %s, priced at the field's full length; %s.", d, advice)
+}
+
+// satAdd adds non-negative costs, saturating instead of overflowing.
+func satAdd(a, b int) int {
+	if a > math.MaxInt-b {
+		return math.MaxInt
+	}
+	return a + b
 }
 
 // checkParams checks that r's parameters match its action.
@@ -317,37 +470,95 @@ func ManagedRulesets() ([]edgeconfig.ManagedRuleset, error) { return managed.Rul
 // ManagedRuleset returns the managed ruleset id.
 func ManagedRuleset(id string) (edgeconfig.ManagedRuleset, bool, error) { return managed.Get(id) }
 
+// FindingOverBudget: the enabled rules of a phase (with the implicit rule
+// the zone settings add) cost more than the tenant limits allow
+// (policy.MaxPhaseCost, or policy.MaxRuleCost for one rule), or one has a
+// regex over policy.MaxRegexInsts. Such rules were stored under earlier,
+// higher limits: the configuration still compiles and publishes, and the
+// edge evaluates them within its evaluation budget, which pays for them on
+// inputs up to a fraction of their fields' length bounds, the budget over
+// their cost (for 50 body signatures stored at about 20 times the limit,
+// about 830 of the 16,384 bytes of the body; the finding states the
+// fraction): a longer input can exhaust it, and a rule that can mitigate
+// the request then fails its phase closed (503 policy_limited); another is
+// skipped. Writes keep such rules as long as they are unchanged
+// (ValidateRulesUpdate); rules a write adds, changes or enables must fit
+// the limits.
+const FindingOverBudget = "over_budget"
+
+// overBudgetEffect is what a FindingOverBudget finding for rules costing
+// cost, whose costliest operation is d, means for traffic.
+func overBudgetEffect(cost int, d policy.CostDriver) string {
+	share := float64(policy.MaxPhaseCost) / float64(max(cost, 1))
+	covers := fmt.Sprintf("about %.1f%% of their worst case", 100*share)
+	if d.Field != "" && d.MaxLen > 0 {
+		covers = fmt.Sprintf("inputs up to about %d of the %d bytes of %s (%.1f%% of the fields' length bounds)",
+			int(float64(d.MaxLen)*share), d.MaxLen, d.Field, 100*share)
+	}
+	return fmt.Sprintf("The edge evaluates the phase within an evaluation budget of %d units per request, which pays for these rules on %s; "+
+		"a longer input can exhaust it: a block, challenge or rate_limit rule it stops answers 503 policy_limited, and other rules are skipped. "+
+		"A write of this phase may keep the rules stored over the limits unchanged if it does not raise the phase's cost or its other rules fit the phase limit; "+
+		"rules a write adds or changes must fit the limits.",
+		policy.MaxPhaseCost, covers)
+}
+
 // AnalyzePolicy runs policy.Analyze over a compiled policy (in pipeline
-// order) and returns the findings and the static cost of each phase as the
-// edge computes it: the phase's rules plus the managed rules its execute
-// rules run. lists maps list names to kinds, as for ValidateRules. A nil
-// policy has no findings.
+// order) and returns its findings, with FindingOverBudget findings for
+// each rule over policy.MaxRuleCost, each rule with a regex over
+// policy.MaxRegexInsts (stored rules compile with the bound of
+// policy.MaxStoredRegexInsts) and each phase over policy.MaxPhaseCost
+// (naming its costliest rule), and the static cost of each
+// phase as the edge budgets it for the zone: the phase's rules, implicit
+// rules included. The managed rules an execute rule runs are not counted:
+// they have their own limit and budget (ManagedPhaseCost). lists maps list
+// names to kinds, as for ValidateRules. A nil policy has no findings.
 func AnalyzePolicy(p *edgeconfig.Policy, lists map[string]string) ([]policy.Finding, map[string]int, error) {
 	costs := map[string]int{}
 	if p == nil {
 		return nil, costs, nil
 	}
 	var rules []policy.AnalyzedRule
+	var over []policy.Finding
 	for _, ph := range p.Phases {
 		progs := make([]*policy.Program, 0, len(ph.Rules))
-		executed := 0
-		for _, r := range ph.Rules {
-			prog, err := policy.Compile(r.Expression, policy.Options{Lists: lists})
+		costliest := -1
+		for i, r := range ph.Rules {
+			prog, err := policy.Compile(r.Expression, policy.Options{Lists: lists, Stored: true})
 			if err != nil {
 				return nil, nil, fmt.Errorf("compile: rule %s: %w", r.ID, err)
+			}
+			if _, err := executedCost(r.Params); err != nil {
+				return nil, nil, fmt.Errorf("compile: rule %s: %w", r.ID, err)
+			}
+			if c := prog.Cost(); c > policy.MaxRuleCost {
+				over = append(over, policy.Finding{Kind: FindingOverBudget, Phase: ph.Name, RuleID: r.ID, Message: fmt.Sprintf(
+					"rule %s costs %d, over the limit of %d per rule, which it was stored before. %s %s",
+					r.ID, c, policy.MaxRuleCost, overBudgetEffect(c, prog.CostDriver()), costAdvice(prog))})
+			}
+			if n := prog.RegexInsts(); n > policy.MaxRegexInsts {
+				over = append(over, policy.Finding{Kind: FindingOverBudget, Phase: ph.Name, RuleID: r.ID, Message: fmt.Sprintf(
+					"rule %s has a regular expression of %d instructions, over the limit of %d per regular expression, which it was stored before. "+
+						"It still publishes, and the edge evaluates it within its evaluation budget of %d units per request. "+
+						"Writes of this phase keep it while it is unchanged; a write that changes it must shorten the regex.",
+					r.ID, n, policy.MaxRegexInsts, policy.MaxPhaseCost)})
 			}
 			progs = append(progs, prog)
 			rules = append(rules, policy.AnalyzedRule{Phase: ph.Name, ID: r.ID, Action: r.Action, Simulate: r.Simulate, Program: prog})
-			c, err := executedCost(r.Params)
-			if err != nil {
-				return nil, nil, fmt.Errorf("compile: rule %s: %w", r.ID, err)
+			if costliest < 0 || prog.Cost() > progs[costliest].Cost() {
+				costliest = i
 			}
-			executed += c
 		}
-		cost, _ := policy.PhaseCost(progs...)
-		costs[ph.Name] = cost + executed
+		cost := policy.SumCost(progs...)
+		costs[ph.Name] = cost
+		if cost > policy.MaxPhaseCost {
+			r, prog := ph.Rules[costliest], progs[costliest]
+			over = append(over, policy.Finding{Kind: FindingOverBudget, Phase: ph.Name, RuleID: r.ID, Message: fmt.Sprintf(
+				"the phase's enabled rules (with the rules the zone settings add) cost %d, over the limit of %d per phase, which they were stored before. %s "+
+					"The costliest is rule %s (cost %d). %s",
+				cost, policy.MaxPhaseCost, overBudgetEffect(cost, prog.CostDriver()), r.ID, prog.Cost(), costAdvice(prog))})
+		}
 	}
-	return policy.Analyze(rules), costs, nil
+	return append(policy.Analyze(rules), over...), costs, nil
 }
 
 // executedCost is the static cost of the managed rules an execute rule
@@ -367,12 +578,13 @@ func executedCost(p *edgeconfig.ActionParams) (int, error) {
 	return cost, nil
 }
 
-// SettingsPhaseCost returns the static cost zone settings s add to phase:
-// the implicit rules (platform-waf in firewall_managed, platform-bot in
-// firewall) and the managed rules the WAF rule runs at the configured
-// paranoia level, counted as the edge counts them. The cost of a phase's
-// enabled user rules (CheckedRules.Cost) plus this must not exceed
-// policy.MaxPhaseCost. s need not be normalised.
+// SettingsPhaseCost returns the static cost zone settings s add to the
+// zone's own rules of phase: the expression of the implicit rule
+// (platform-waf's "true" in firewall_managed, platform-bot's in
+// firewall), which the edge evaluates within the phase's budget with the
+// zone's rules. The managed rules platform-waf executes are accounted
+// apart (ManagedPhaseCost): they never count against the zone's limits.
+// s need not be normalised.
 func SettingsPhaseCost(phase string, s model.ZoneSettings) (int, error) {
 	s.Normalize()
 	r, err := implicitRule(phase, s)
@@ -383,11 +595,46 @@ func SettingsPhaseCost(phase string, s model.ZoneSettings) (int, error) {
 	if err != nil {
 		return 0, fmt.Errorf("compile: implicit rule %s: %w", r.ID, err)
 	}
+	return prog.Cost(), nil
+}
+
+// ManagedPhaseCost returns the static cost of the managed rules zone
+// settings s make phase execute (the managed WAF at the configured
+// paranoia level, without its disabled rules; 0 for other phases or with
+// the WAF off): the edge's default managed budget for the phase, at most
+// policy.MaxManagedPhaseCost. s need not be normalised.
+func ManagedPhaseCost(phase string, s model.ZoneSettings) (int, error) {
+	s.Normalize()
+	r, err := implicitRule(phase, s)
+	if err != nil || r == nil {
+		return 0, err
+	}
 	executed, err := executedCost(r.Params)
 	if err != nil {
 		return 0, fmt.Errorf("compile: implicit rule %s: %w", r.ID, err)
 	}
-	return prog.Cost() + executed, nil
+	return executed, nil
+}
+
+// ReservedPhaseCost returns the cost the tenant limit of phase keeps for
+// the implicit rule zone settings may add to it (the bot rule in
+// firewall, the WAF's execute rule in firewall_managed; 0 elsewhere),
+// whether or not the settings add it now: a zone's rules are admitted
+// against policy.MaxPhaseCost less this, so that enabling a setting later
+// can never take the phase over the edge's evaluation budget.
+func ReservedPhaseCost(phase string) (int, error) {
+	s := model.DefaultZoneSettings()
+	s.Security.Bot.Mode = model.BotBlock
+	s.Security.WAF.Mode = model.WAFBlock
+	return SettingsPhaseCost(phase, s)
+}
+
+// implicitRuleName names the implicit rule zone settings may add to phase.
+func implicitRuleName(phase string) string {
+	if phase == policy.PhaseFirewallManaged {
+		return "the execute rule security.waf may add (" + RuleIDWAF + ")"
+	}
+	return "the rule security.bot may add (" + RuleIDBot + ")"
 }
 
 // compileFeatures adds the zone's policy, cache and access configuration
@@ -442,7 +689,11 @@ func (zc *zoneCompiler) compilePolicy(s model.ZoneSettings) (*edgeconfig.Policy,
 			if err := rs.Validate(); err != nil {
 				return nil, zc.errorf("ruleset %s (%s): %w", rs.ID, phase, err)
 			}
-			checked, err := ValidateRules(phase, rs.Rules, zc.features.ListKinds)
+			// Stored rules compile whatever their cost: the tenant cost
+			// limits apply to writes (ValidateRules), and rules stored
+			// under earlier, higher limits must keep publishing (the edge's
+			// evaluation budget bounds them; AnalyzePolicy reports them).
+			checked, err := checkRules(phase, rs.Rules, nil, zc.features.ListKinds, false)
 			if err != nil {
 				return nil, zc.errorf("ruleset %s (%s): %w", rs.ID, phase, err)
 			}
@@ -472,7 +723,7 @@ func (zc *zoneCompiler) compilePolicy(s model.ZoneSettings) (*edgeconfig.Policy,
 		if err != nil {
 			return nil, zc.errorf("%w", err)
 		}
-		executed := 0
+		executed := 0 // the static cost of the managed rules implicit executes
 		if implicit != nil {
 			prog, err := policy.Compile(implicit.Expression, policy.Options{})
 			if err != nil {
@@ -493,14 +744,12 @@ func (zc *zoneCompiler) compilePolicy(s model.ZoneSettings) (*edgeconfig.Policy,
 		if len(rules) == 0 {
 			continue
 		}
-		// The edge bounds the phase's cost with the managed rules the
-		// execute rule runs included (internal/edge/security buildPhase).
-		if cost, _ := policy.PhaseCost(progs...); cost+executed > policy.MaxPhaseCost {
-			if executed > 0 {
-				return nil, zc.errorf("phase %s: static cost %d (%d for the rules, %d for the managed rules %s runs at paranoia %d) exceeds the limit of %d",
-					phase, cost+executed, cost, executed, RuleIDWAF, s.Security.WAF.Paranoia, policy.MaxPhaseCost)
-			}
-			return nil, zc.errorf("phase %s: static cost %d exceeds the limit of %d", phase, cost, policy.MaxPhaseCost)
+		// The managed rules the execute rule runs are accounted apart from
+		// the zone's rules (the edge evaluates them within their own
+		// budget), within the managed ceiling the managed package keeps.
+		if executed > policy.MaxManagedPhaseCost {
+			return nil, zc.errorf("phase %s: the managed rules %s runs at paranoia %d cost %d, over the managed limit of %d",
+				phase, RuleIDWAF, s.Security.WAF.Paranoia, executed, policy.MaxManagedPhaseCost)
 		}
 		phases = append(phases, edgeconfig.Phase{Name: phase, Rules: rules})
 	}

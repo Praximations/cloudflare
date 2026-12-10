@@ -1,6 +1,10 @@
 package policy
 
 import (
+	"errors"
+	"fmt"
+	"math"
+	"regexp/syntax"
 	"slices"
 	"strings"
 	"testing"
@@ -132,8 +136,8 @@ func TestCostExact(t *testing.T) {
 		{`ssl or ssl or ssl`, 7},
 		{`bot.score > 10`, 1 + 6 + 1},
 		{`http.host == "a"`, 1 + hostRef + 1 + strCost(255+1)},
-		{`http.host contains "abc"`, 1 + hostRef + 1 + strCost(255+3)},
-		{`lower(http.host) == "a"`, 1 + (1 + hostRef + strCost(255)) + 1 + strCost(256)},
+		{`http.host contains "abc"`, 1 + hostRef + 1 + scanCost(255+3)},
+		{`lower(http.host) == "a"`, 1 + (1 + hostRef + scanCost(255)) + 1 + strCost(256)},
 		{`len(http.host) > 3`, 1 + (1 + hostRef) + 1},
 		{`known(bot.score)`, 1 + 6},
 		{`ip.src == 1.2.3.4`, 1 + 2 + 1},
@@ -142,8 +146,10 @@ func TestCostExact(t *testing.T) {
 		{`http.host in {"a" "b"}`, 2 + hostRef + strCost(255)},
 		{`ip.src in $bad_ips`, 2 + 2 + listIPCost},
 		{`http.host in $names`, 2 + hostRef + strCost(255)},
-		{`http.host matches "a"`, 2 + hostRef + regexWeight("a")*1},
-		{`http.request.body matches "a"`, 2 + 101 + regexWeight("a")*64},
+		// "a" compiles to 3 instructions (fail, rune, match); a match costs
+		// one unit per instruction per input position (MaxLen + 1).
+		{`http.host matches "a"`, 2 + hostRef + 3*256},
+		{`http.request.body matches "a"`, 2 + 101 + 3*16385},
 		{`http.request.headers["x"] == ""`, 1 + 3 + 1 + strCost(8192)},
 	}
 	for _, tc := range tests {
@@ -151,14 +157,190 @@ func TestCostExact(t *testing.T) {
 			t.Errorf("Cost(%q) = %d, want %d", tc.expr, got, tc.want)
 		}
 	}
-	if w := regexWeight("[a-z]{1000}"); w < 20+1000/4 {
-		t.Errorf("regexWeight should reflect program size, got %d", w)
+}
+
+// TestRegexInsts: a regex is priced by the size of the program Go's
+// regexp runs, which counted repetitions make much larger than the
+// pattern, and programs over MaxRegexInsts are refused.
+func TestRegexInsts(t *testing.T) {
+	for _, tc := range []struct {
+		pat      string
+		min, max int
+	}{
+		{"a", 3, 3},
+		{"abcd", 6, 6},
+		{"[a-z]{1000}", 1000, 1010},
+		{strings.Repeat("a", 400), 400, 410},
+		{"(.*a){30}x", 120, 200},
+	} {
+		n, _, err := regexInsts(tc.pat, MaxRegexInsts)
+		if err != nil || n < tc.min || n > tc.max {
+			t.Errorf("regexInsts(%.20q) = %d, %v; want %d..%d", tc.pat, n, err, tc.min, tc.max)
+		}
 	}
-	if w := regexWeight("abcd"); w < regexBaseCost+1 {
-		t.Errorf("regexWeight(abcd) = %d", w)
+	// Over the limit after compilation, and far over it before (refused
+	// from the parse tree without expanding a million instructions).
+	big := "(abcdefghijklmnopqrstuvwxyz0123){1000}" // ~32K instructions
+	for _, pat := range []string{"[a-z]{1000}[0-9]{1000}[A-Z]{100}", big} {
+		if _, _, err := regexInsts(pat, MaxRegexInsts); err == nil || !strings.Contains(err.Error(), "too large") {
+			t.Errorf("regexInsts(%q) = %v, want too large", pat, err)
+		}
+		_, err := Compile(`http.host matches "`+pat+`"`, Options{})
+		var pe *Error
+		if !errors.As(err, &pe) || pe.Pos != 18 || !strings.Contains(err.Error(), "too large") {
+			t.Errorf("Compile(%q) = %v, want a too-large error at the pattern", pat, err)
+		}
 	}
-	if w := regexWeight(strings.Repeat("a", 400)); w < regexBaseCost+400/4 {
-		t.Errorf("regexWeight should be at least 20 + len/4, got %d", w)
+	if est := estimateInsts(mustParseRegex(t, big)); est <= 4*MaxRegexInsts {
+		t.Errorf("estimate of %s = %d, want it refused before expansion", big, est)
+	}
+	// x{0} compiles to the empty match: its operand is not counted.
+	if est := estimateInsts(mustParseRegex(t, "a(?:(?:[a-z]{1000}){0}b){1000}")); est > 4*2001 {
+		t.Errorf("estimate with x{0} = %d, want about 2000", est)
+	}
+}
+
+// TestStoredRegexInsts: a rule stored before MaxRegexInsts existed (when
+// a regex over a field of at most 256 bytes could have about 39,900
+// instructions) still compiles with Options.Stored, priced by its size,
+// and reports its size; a write (no Stored) is refused at the pattern, and
+// Stored has a bound too.
+func TestStoredRegexInsts(t *testing.T) {
+	for _, tc := range []struct {
+		expr     string
+		min, max int // RegexInsts
+		stored   bool
+	}{
+		{`http.host matches "[a-z]{1000}[0-9]{1000}[A-Z]{100}"`, 2100, 2110, true},
+		{`http.host matches "(abcdefghijklmnopqrstuvwxyz0123){1000}"`, 32000, 33010, true},
+		{`http.host matches "a" and http.host matches "[a-z]{1000}[0-9]{1000}[A-Z]{1000}[a-f]{1000}"`, 4000, 4010, true},
+		{`http.host matches "(abcdefghijklmnopqrstuvwxyz0123456789ab){1000}"`, 0, 0, false}, // 40,002: over what earlier versions admitted too
+		{`http.host matches "(abcdefghij){1000}(abcdefghij){1000}(abcdefghij){1000}(abcdefghij){1000}(abcdefghij){1000}"`, 0, 0, false},
+	} {
+		if _, err := Compile(tc.expr, Options{}); err == nil || !strings.Contains(err.Error(), "too large") {
+			t.Errorf("Compile(%.60q) = %v, want too large without Stored", tc.expr, err)
+		}
+		p, err := Compile(tc.expr, Options{Stored: true})
+		if !tc.stored {
+			var pe *Error
+			if !errors.As(err, &pe) || !strings.Contains(err.Error(), fmt.Sprintf("the limit is %d", MaxStoredRegexInsts)) {
+				t.Errorf("Compile(%.60q, Stored) = %v, want too large", tc.expr, err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("Compile(%.60q, Stored) = %v", tc.expr, err)
+			continue
+		}
+		n := p.RegexInsts()
+		if n < tc.min || n > tc.max {
+			t.Errorf("%.60q: RegexInsts = %d, want %d..%d", tc.expr, n, tc.min, tc.max)
+		}
+		if want := regexCost(n, 255); p.Cost() < want || p.CostDriver().Insts != n || p.CostDriver().Weight < n || p.CostDriver().Field != "http.host" {
+			t.Errorf("%.60q: cost %d, driver %+v, want at least %d for %d instructions over http.host", tc.expr, p.Cost(), p.CostDriver(), want, n)
+		}
+		// Within budget on a short host, stopped by the budget on a long one.
+		short, long := StaticEnv{"http.host": StringValue("a.example")}, StaticEnv{"http.host": StringValue(strings.Repeat("a", 255))}
+		b := Budget{Steps: 750_000}
+		if _, err := p.Eval(short, nil, &b); err != nil {
+			t.Errorf("%.60q on a short host: %v", tc.expr, err)
+		}
+		b = Budget{Steps: 750_000}
+		if _, err := p.Eval(long, nil, &b); n*256 > 750_000 && !errors.Is(err, ErrBudget) {
+			t.Errorf("%.60q on a 255-byte host: %v, want ErrBudget", tc.expr, err)
+		}
+	}
+	if p := mustCompile(t, `http.host == "a"`); p.RegexInsts() != 0 {
+		t.Errorf("RegexInsts without a regex = %d", p.RegexInsts())
+	}
+}
+
+func mustParseRegex(t *testing.T, pat string) *syntax.Regexp {
+	t.Helper()
+	re, err := syntax.Parse(pat, syntax.Perl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return re
+}
+
+// TestRegexChargedBeforeMatch: the evaluator charges a match before it
+// runs it, so a budget too small for the input fails at once instead of
+// running a match it cannot pay for.
+func TestRegexChargedBeforeMatch(t *testing.T) {
+	p := mustCompile(t, `http.uri matches "(.*a){30}x"`)
+	insts, weight, err := regexInsts("(.*a){30}x", MaxRegexInsts)
+	if err != nil || weight != insts {
+		t.Fatal(insts, weight, err)
+	}
+	uri := strings.Repeat("a", 8000)
+	env := StaticEnv{"http.uri": StringValue(uri)}
+	need := 2 + 2 + insts*(len(uri)+1)
+	b := Budget{Steps: need - 1}
+	// The match is refused before it runs and its units are not taken: the
+	// budget keeps everything but the 4 units of the nodes evaluated.
+	if _, err := p.Eval(env, nil, &b); !errors.Is(err, ErrBudget) || b.Steps != need-1-4 {
+		t.Fatalf("Eval with %d of %d units = %v, %d left, want %d", need-1, need, err, b.Steps, need-1-4)
+	}
+	short := StaticEnv{"http.uri": StringValue("/a")}
+	b = Budget{Steps: need - 1}
+	if ok, err := p.Eval(short, nil, &b); ok || err != nil || need-1-b.Steps != 2+2+insts*3 {
+		t.Fatalf("short input: %v, %v, charged %d, want %d", ok, err, need-1-b.Steps, 2+2+insts*3)
+	}
+}
+
+func TestSaturatingCost(t *testing.T) {
+	if satAdd(math.MaxInt-1, 5) != math.MaxInt || satAdd(2, 3) != 5 {
+		t.Error("satAdd")
+	}
+	if satMul(math.MaxInt/2, 3) != math.MaxInt || satMul(0, math.MaxInt) != 0 || satMul(6, 7) != 42 {
+		t.Error("satMul")
+	}
+	if regexCost(MaxRegexInsts, math.MaxInt-1) != math.MaxInt {
+		t.Error("regexCost must saturate")
+	}
+}
+
+// TestRegexWeight is the regression test of review finding costfix-2:
+// every instruction was charged one unit per byte, but Go's matchers test
+// a rune against a character class by scanning its ranges (up to four) or
+// by a binary search (more), so with every thread live \pL{88}x took
+// 15-19 ns per charged unit against 5-7 for literals: a single admitted
+// rule took about 12 ms, three times the cost model's bound. A class now
+// weighs its lookup: 2 for two to four ranges, 3 for more (the
+// measurements are in BenchmarkCostModel).
+func TestRegexWeight(t *testing.T) {
+	for _, tc := range []struct {
+		pat           string
+		insts, weight int
+	}{
+		{`a{8}x`, 11, 11},                   // literals
+		{`(?i)a{8}x`, 11, 11},               // case-folded literals: one rune each
+		{`[a-z]{8}x`, 11, 11},               // one range
+		{`[^x]{8}x`, 11, 19},                // two ranges
+		{`\w{8}x`, 11, 19},                  // four ranges
+		{`[0-9A-Z_a-z\x{100}]{8}x`, 11, 27}, // five ranges: binary search
+		{`\pL{8}x`, 11, 27},
+		{`(?i)\pL{8}x`, 11, 27},
+		{`[\pL\pN]{8}x`, 11, 27},
+		{`(.*a){4}x`, 23, 23},
+	} {
+		insts, weight, err := regexInsts(tc.pat, MaxRegexInsts)
+		if err != nil || insts != tc.insts || weight != tc.weight {
+			t.Errorf("regexInsts(%q) = %d, %d, %v; want %d instructions of weight %d", tc.pat, insts, weight, err, tc.insts, tc.weight)
+		}
+	}
+	// The weight is what a match is charged, statically and at run time,
+	// and the cost driver names it.
+	p := mustCompile(t, `http.uri matches "\\pL{88}x"`)
+	d := p.CostDriver()
+	if d.Insts != 91 || d.Weight != 267 || d.Cost != regexCost(267, maxURILen) || !strings.Contains(d.String(), "a regex of 91 instructions weighing 267") {
+		t.Errorf("driver %+v (%s)", d, d)
+	}
+	uri := strings.Repeat("a", 1000)
+	b := Budget{Steps: p.Cost()}
+	if _, err := p.Eval(StaticEnv{"http.uri": StringValue(uri)}, nil, &b); err != nil || p.Cost()-b.Steps < regexCost(267, len(uri)) {
+		t.Errorf("charged %d for 1000 bytes (%v), want at least %d", p.Cost()-b.Steps, err, regexCost(267, len(uri)))
 	}
 }
 
@@ -207,5 +389,9 @@ func TestPhaseCost(t *testing.T) {
 	}
 	if total, err := PhaseCost(); total != 0 || err != nil {
 		t.Errorf("empty PhaseCost = %d, %v", total, err)
+	}
+	// SumCost applies no limit (managed rules are summed with it).
+	if total := SumCost(progs...); total != (n+1)*p.Cost() {
+		t.Errorf("SumCost = %d, want %d", total, (n+1)*p.Cost())
 	}
 }

@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/Praximations/cloudflare/internal/compile"
+	"github.com/Praximations/cloudflare/internal/configsync"
 	"github.com/Praximations/cloudflare/internal/model"
 	"github.com/Praximations/cloudflare/internal/policy"
 	"github.com/Praximations/cloudflare/internal/store"
@@ -295,20 +297,32 @@ func TestRulesetsPublish(t *testing.T) {
 	}
 }
 
-// TestRulesetPhaseCostCountsManagedRules: the edge bounds the
-// firewall_managed phase with the managed WAF rules included, so writes
-// that only fit without them fail at write time (422), PUT ruleset with a
-// positioned error, and the reported phase_cost is the edge's.
-func TestRulesetPhaseCostCountsManagedRules(t *testing.T) {
+// TestRulesetCostAccounting: the zone's rules and the managed WAF's are
+// accounted apart. A firewall_managed phase filled to the tenant limit
+// stays writable at every paranoia level, its phase_cost is the rules' own
+// cost (plus the implicit rule the WAF setting adds), changing the
+// paranoia level never fails because of the zone's rules, and a write over
+// the tenant limits fails with 422 naming the costliest rule and what
+// drives its cost.
+func TestRulesetCostAccounting(t *testing.T) {
 	ctx := context.Background()
 	e := newEnv(t)
 	z := e.zone(t, "example.com")
-	expr := `http.request.body matches "a.*b" or http.request.body matches "c.*d" or http.request.body matches "e.*f" or http.request.body matches "g.*h"`
+	const phase = policy.PhaseFirewallManaged
+	expr := `http.request.body matches "a.*b"`
 	prog, err := policy.Compile(expr, policy.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	c := prog.Cost()
+	reserved, err := compile.ReservedPhaseCost(phase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := (policy.MaxPhaseCost - reserved) / c
+	if n < 2 || c > policy.MaxRuleCost {
+		t.Fatalf("cannot build a near-limit ruleset: c=%d reserved=%d", c, reserved)
+	}
 	rules := func(n int) []model.Rule {
 		out := make([]model.Rule, n)
 		for i := range out {
@@ -321,46 +335,231 @@ func TestRulesetPhaseCostCountsManagedRules(t *testing.T) {
 		st.Security.WAF = model.WAFSettings{Mode: model.WAFBlock, Paranoia: paranoia}
 		return st
 	}
-	p1, err := compile.SettingsPhaseCost(policy.PhaseFirewallManaged, settings(1))
-	if err != nil {
-		t.Fatal(err)
-	}
-	p4, err := compile.SettingsPhaseCost(policy.PhaseFirewallManaged, settings(4))
-	if err != nil || p4 <= p1 {
-		t.Fatalf("paranoia 4 cost %d, paranoia 1 cost %d, %v", p4, p1, err)
-	}
-	// n rules fit with the paranoia-1 WAF but not with the paranoia-4 one.
-	n := (policy.MaxPhaseCost - p1) / c
-	if n*c+p4 <= policy.MaxPhaseCost {
-		t.Fatalf("cannot build a near-limit ruleset: c=%d p1=%d p4=%d", c, p1, p4)
-	}
+	// The costliest WAF first: its managed rules take no room from the
+	// zone's own.
 	if _, _, err := e.svc.UpdateZoneSettings(ctx, z.ID, settings(4), 0); err != nil {
 		t.Fatal(err)
 	}
-	rev := e.store.Rev()
-	_, err = e.svc.PutRuleset(ctx, z.ID, policy.PhaseFirewallManaged, rules(n), 0, false)
-	wantValidation(t, err, "rules: ")
-	wantValidation(t, err, "managed")
-	if e.store.Rev() != rev {
-		t.Error("a rejected ruleset changed the revision")
+	res, err := e.svc.PutRuleset(ctx, z.ID, phase, rules(n), 0, false)
+	if err != nil {
+		t.Fatalf("rules at the tenant limit with the paranoia-4 WAF: %v", err)
 	}
-	// With paranoia 1 the same rules fit, and phase_cost counts the
-	// managed rules as the edge does.
-	if _, _, err := e.svc.UpdateZoneSettings(ctx, z.ID, settings(1), 0); err != nil {
-		t.Fatal(err)
-	}
-	res, err := e.svc.PutRuleset(ctx, z.ID, policy.PhaseFirewallManaged, rules(n), 0, false)
+	implicit, err := compile.SettingsPhaseCost(phase, settings(4))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := n*c + p1; res.PhaseCost != want {
-		t.Errorf("phase_cost = %d, want %d (rules %d + WAF %d)", res.PhaseCost, want, n*c, p1)
+	if want := n*c + implicit; res.PhaseCost != want {
+		t.Errorf("phase_cost = %d, want %d (rules %d + the WAF's execute rule %d)", res.PhaseCost, want, n*c, implicit)
 	}
-	// Raising the paranoia level would break the phase at the edge.
-	rev = e.store.Rev()
-	_, _, err = e.svc.UpdateZoneSettings(ctx, z.ID, settings(4), 0)
-	wantValidation(t, err, "exceeds the limit")
+	for _, w := range res.Warnings {
+		if w.Kind == compile.FindingOverBudget {
+			t.Errorf("unexpected warning %+v", w)
+		}
+	}
+	// Lowering, raising and switching off the WAF all succeed.
+	for _, p := range []int{1, 4, 2} {
+		if _, _, err := e.svc.UpdateZoneSettings(ctx, z.ID, settings(p), 0); err != nil {
+			t.Errorf("paranoia %d with the phase at the tenant limit: %v", p, err)
+		}
+	}
+	off := z.Settings
+	off.Security.WAF = model.WAFSettings{Mode: model.WAFOff}
+	if _, _, err := e.svc.UpdateZoneSettings(ctx, z.ID, off, 0); err != nil {
+		t.Errorf("WAF off: %v", err)
+	}
+	if _, _, err := e.svc.UpdateZoneSettings(ctx, z.ID, settings(4), 0); err != nil {
+		t.Errorf("WAF back on at paranoia 4: %v", err)
+	}
+
+	// One rule more is over the phase limit: 422, nothing written.
+	rev := e.store.Rev()
+	_, err = e.svc.PutRuleset(ctx, z.ID, phase, rules(n+1), 0, false)
+	wantValidation(t, err, "rules: ")
+	wantValidation(t, err, fmt.Sprintf("over the phase cost limit of %d", policy.MaxPhaseCost))
+	wantValidation(t, err, "matches over http.request.body (up to 16384 bytes")
 	if e.store.Rev() != rev {
-		t.Error("rejected settings changed the revision")
+		t.Error("a rejected ruleset changed the revision")
+	}
+	// A rule over the per-rule limit is refused enabled. Disabled, it is
+	// not published and costs nothing at the edge: the limits apply when
+	// a write enables it (review finding costfix-3).
+	heavy := fwRule("heavy", `http.uri matches "(.*a){30}x"`, "log")
+	_, err = e.svc.PutRuleset(ctx, z.ID, phase, []model.Rule{heavy}, 0, true)
+	wantValidation(t, err, "rules[0].expression: rule heavy: expression cost")
+	wantValidation(t, err, "matches over http.uri (up to 8192 bytes")
+	heavy.Enabled = new(bool)
+	if _, err := e.svc.PutRuleset(ctx, z.ID, phase, []model.Rule{heavy}, 0, true); err != nil {
+		t.Errorf("disabled rule over the per-rule limit: %v", err)
+	}
+}
+
+// TestOverBudgetRulesSurviveRestart: rules stored before the tenant cost
+// limits and the regex size limit (written to the store directly here, as
+// an earlier control plane with higher limits did) keep compiling and
+// publishing, across a restart too, and the rule test evaluates them; GET
+// and writes of any phase report them as over_budget warnings; writes of
+// their phase may keep them unchanged (reorder them, disable them, add a
+// rule), while changing or enabling one is refused with 422 naming what
+// drives its cost; and a fix clears the warnings.
+func TestOverBudgetRulesSurviveRestart(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "state.json")
+	open := func() *testEnv {
+		t.Helper()
+		st, err := store.OpenFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hub := configsync.NewHub(configsync.HubOptions{Logger: quietLogger()})
+		svc, err := New(Options{Store: st, Hub: hub, Platform: testPlatform(), Logger: quietLogger()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &testEnv{svc: svc, store: st, hub: hub}
+	}
+	e := open()
+	z := e.zone(t, "example.com")
+	ok := fwRule("ok", `http.path contains "/admin"`, "block")
+	legacy := fwRule("legacy", `http.uri matches "(.*a){30}x"`, "block")
+	prog, err := policy.Compile(legacy.Expression, policy.Options{})
+	if err != nil || prog.Cost() <= policy.MaxRuleCost {
+		t.Fatalf("the legacy rule must compile over the tenant limit: %v", err)
+	}
+	// 32,002 instructions over http.host: admitted by earlier versions
+	// (cost 8,024 of 10,000 then), over policy.MaxRegexInsts now.
+	bigRegex := fwRule("bigre", `http.host matches "(abcdefghijklmnopqrstuvwxyz0123){1000}"`, "log")
+	if _, err := policy.Compile(bigRegex.Expression, policy.Options{}); err == nil {
+		t.Fatal("the large regex must be refused to a write")
+	}
+	if _, err := e.store.Update(ctx, func(tx store.Tx) error {
+		rs := &model.Ruleset{ZoneID: z.ID, Phase: policy.PhaseFirewall, Rules: []model.Rule{ok, legacy, bigRegex}}
+		rs.Normalize()
+		rs.Meta = model.Meta{ID: model.NewID(model.PrefixRuleset)}
+		if err := store.Create(tx, model.KindRuleset, rs); err != nil {
+			return err
+		}
+		cur, err := getZone(tx, z.ID)
+		if err != nil {
+			return err
+		}
+		return touchZone(tx, cur)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.store.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Restart: the stored configuration compiles and publishes as stored.
+	e = open()
+	t.Cleanup(func() { e.store.Close() })
+	e.run(t)
+	cfg := e.waitPublished(t, e.store.Rev())
+	var published []string
+	for _, zc := range cfg.Zones {
+		if zc.Name != "example.com" || zc.Policy == nil {
+			continue
+		}
+		for _, ph := range zc.Policy.Phases {
+			if ph.Name == policy.PhaseFirewall {
+				for _, r := range ph.Rules {
+					published = append(published, r.ID)
+				}
+			}
+		}
+	}
+	if strings.Join(published, ",") != "ok,legacy,bigre" {
+		t.Fatalf("published firewall rules = %v, want ok,legacy,bigre", published)
+	}
+	tr, err := e.svc.TestRules(ctx, z.ID, RuleTestRequest{URL: "https://example.com/"})
+	if err != nil {
+		t.Fatalf("rule test over the stored rules: %v", err)
+	}
+	for _, ph := range tr.Phases {
+		for _, o := range ph.Rules {
+			if o.Error != "" {
+				t.Errorf("rule test: %s: %s", o.RuleID, o.Error)
+			}
+		}
+	}
+
+	overBudget := func(what string, ws []RuleWarning) {
+		t.Helper()
+		var cost, insts bool
+		for _, w := range ws {
+			if w.Kind != compile.FindingOverBudget || w.Phase != policy.PhaseFirewall {
+				continue
+			}
+			switch {
+			case w.RuleID == "legacy" && strings.Contains(w.Message, "matches over http.uri (up to 8192 bytes"):
+				cost = true
+			case w.RuleID == "bigre" && strings.Contains(w.Message, fmt.Sprintf("32002 instructions, over the limit of %d", policy.MaxRegexInsts)):
+				insts = true
+			}
+		}
+		if !cost || !insts {
+			t.Errorf("%s: warnings %+v, want over_budget for rule legacy naming its cost driver and for rule bigre naming its regex size", what, ws)
+		}
+	}
+	got, err := e.svc.DescribeRuleset(ctx, z.ID, policy.PhaseFirewall)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Ruleset.Rules) != 3 || got.PhaseCost <= policy.MaxPhaseCost {
+		t.Errorf("GET: %d rules, phase_cost %d; want the stored rules and their cost", len(got.Ruleset.Rules), got.PhaseCost)
+	}
+	overBudget("GET", got.Warnings)
+	// Another phase stays writable and carries the warning.
+	res := e.putRules(t, z.ID, policy.PhaseFirewallManaged, fwRule("m", `http.host == "example.com"`, "log"))
+	overBudget("PUT firewall_managed", res.Warnings)
+	e.waitPublished(t, res.Rev)
+
+	// The phase itself stays writable while the rules stored over the
+	// limits are kept unchanged (review finding costfix-3: every write of
+	// it was refused, so the rule could not even be disabled): the rules
+	// written again, reordered, an emergency block added; each response
+	// reports them.
+	emergency := fwRule("emergency", `ip.src in {203.0.113.0/24}`, "block")
+	for _, w := range []struct {
+		name  string
+		rules []model.Rule
+	}{
+		{"unchanged", []model.Rule{ok, legacy, bigRegex}},
+		{"reordered", []model.Rule{bigRegex, legacy, ok}},
+		{"emergency block added", []model.Rule{emergency, bigRegex, legacy, ok}},
+	} {
+		res := e.putRules(t, z.ID, policy.PhaseFirewall, w.rules...)
+		overBudget("PUT firewall, "+w.name, res.Warnings)
+	}
+	// Disabled, the legacy rule is no longer published nor reported.
+	off := legacy
+	off.Enabled = new(bool)
+	res = e.putRules(t, z.ID, policy.PhaseFirewall, emergency, bigRegex, off, ok)
+	for _, w := range res.Warnings {
+		if w.Kind == compile.FindingOverBudget && w.RuleID == "legacy" {
+			t.Errorf("legacy disabled: warning %+v", w)
+		}
+	}
+	e.waitPublished(t, res.Rev)
+
+	// Changing (or enabling) a rule stored over the limits is a new
+	// write: 422 naming the cost driver.
+	rev := e.store.Rev()
+	_, err = e.svc.PutRuleset(ctx, z.ID, policy.PhaseFirewall, []model.Rule{ok, legacy, bigRegex}, 0, false)
+	wantValidation(t, err, "rules[1].expression: rule legacy: expression cost")
+	wantValidation(t, err, "matches over http.uri (up to 8192 bytes")
+	_, err = e.svc.PutRuleset(ctx, z.ID, policy.PhaseFirewall, []model.Rule{ok, off,
+		fwRule("bigre", `http.host matches "(abcdefghijklmnopqrstuvwxyz0124){1000}"`, "log")}, 0, false)
+	wantValidation(t, err, "rules[2].expression: rule bigre: regular expression too large")
+	wantValidation(t, err, fmt.Sprintf("the limit is %d", policy.MaxRegexInsts))
+	if e.store.Rev() != rev {
+		t.Error("a rejected ruleset changed the revision")
+	}
+	// A fix within the limits clears the warning.
+	res = e.putRules(t, z.ID, policy.PhaseFirewall, ok, fwRule("legacy", `http.path contains "aaax"`, "block"))
+	for _, w := range res.Warnings {
+		if w.Kind == compile.FindingOverBudget {
+			t.Errorf("after the fix: unexpected warning %+v", w)
+		}
 	}
 }

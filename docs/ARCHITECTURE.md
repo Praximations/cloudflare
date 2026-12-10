@@ -631,10 +631,17 @@ GET                  /managed_rulesets                          managed WAF rule
   (`managed/testdata/corpus.json`: attacks per rule and benign requests,
   including known false positives) runs against it in the compiler tests
   and through the edge in `internal/conformance`. The rules executed at
-  paranoia 1..4 cost about 82k, 110k, 120k and 123k (8-12% of the phase
-  limit); that cost counts towards `firewall_managed`'s limit, so a PATCH
-  that enables the WAF or raises the paranoia level is 422 when the
-  zone's `firewall_managed` rules would no longer fit.
+  paranoia 1..4 cost about 56.5M, 67.0M, 73.8M and 74.8M units (static
+  cost, which prices every regex at its worst case over its field's full
+  length; the CPU they take is far less). Managed rules are accounted
+  apart from the zone's: they have their own ceilings (12,000,000 units
+  per rule and 100,000,000 per phase, checked when the managed ruleset is
+  validated, with 15% headroom kept by its tests) and their own
+  evaluation budget at the edge (uncapped by default; a zone's aggregate
+  policy CPU, the WAF's included, is bounded by its policy CPU share, a
+  quarter of the edge by default). They never count against the zone's
+  cost limits, so enabling the WAF or raising the paranoia level never
+  fails because of the zone's own rules.
 - `cache` `{enabled, max_object_size: 1..1 GiB (32 MiB), query_string:
   include|sort|ignore, stale_while_revalidate: 0..24h, stale_if_error:
   0..7d}`. New zones get `enabled: true`; zones stored before caching existed
@@ -657,16 +664,61 @@ GET                  /managed_rulesets                          managed WAF rule
   phases}`; `rate_limit` `{characteristics: 1..5 field references, period:
   1s..1h, requests: 1..1,000,000, mitigation: block|challenge, timeout:
   0..24h}`; `cache` `{bypass | edge_ttl, browser_ttl: 0..1y, ignore_query}`.
-  The enabled rules plus the implicit rules the zone settings add
-  (`platform-bot`, and `platform-waf` with the managed rules it runs at the
-  configured paranoia level, counted as the edge counts them) must fit the
-  phase cost limit (1,000,000); otherwise the PUT is 422.
+  Rule cost (one unit is about one regex NFA step: a regex costs its
+  instructions per input byte, a character class of two to four ranges
+  counting as two and a larger one, such as `\pL`, as three; every string
+  is priced at its field's maximum length: 8 KiB for the URI, path, query,
+  arguments, headers and cookies, 16 KiB for the body): each enabled rule
+  must cost at most 750,000 units, and the enabled rules, with the room
+  reserved for the implicit rule the zone settings may add to the phase
+  (`platform-bot`, 21 units, in `firewall`; `platform-waf`, 1 unit, in
+  `firewall_managed`), at most 750,000 per phase; otherwise the PUT is 422
+  with a detail naming the costliest rule and what drives its cost (the
+  operation, its field and length bound, e.g. `matches over
+  http.request.body (up to 16384 bytes, a regex of 15 instructions, ...)`)
+  and how to make it cheaper. Disabled rules must compile but are not
+  costed (they are not published). The phase limit is the edge's default
+  evaluation budget, so whatever is admitted is evaluated whole for any
+  input: on the shared 4-vCPU reference machine when quiet, a phase at the
+  limit takes about 3.3-3.6 ms of CPU for most regex classes and up to
+  7.6 ms for the priciest, case-folded literals with every NFA thread live
+  (`(?i)a{88}x` over an 8 KiB URI), about 1.4 times that when the host is
+  busy (above the 5 ms target; the limit is the smallest round number
+  that admits, in one phase, three
+  case-insensitive body regexes (SQL injection, script tags, path
+  traversal), a path regex, twenty `contains` rules over 8 KiB fields and
+  an IP list lookup, and a zone's total is bounded by its policy CPU
+  share). The managed WAF's rules are not
+  counted (see `security.waf`). A regex compiles to at most 2,048
+  instructions (`[a-z]{1000}` is about a thousand). Rules stored under the
+  earlier, higher limits or priced by the earlier cost model (including
+  regexes of up to about 40,000 instructions over short fields such as
+  `http.host`) keep compiling, publishing and running. The edge's budget
+  pays for them on inputs up to the budget over their cost times each
+  field's length bound and stops them beyond (a mitigating rule then
+  fails its phase closed, 503 `policy_limited`): for a phase stored at
+  many times the limit that is an ordinary length (50 case-insensitive
+  body signatures stored under the earlier model cost about 20 times the
+  limit, and POST bodies over about 830 bytes are answered 503). A PUT of
+  any phase of the zone reports them as `over_budget` warnings (each rule
+  over the per-rule limit or with a regex over the size limit, and each
+  phase over the phase limit, naming its costliest rule, its cost driver
+  and the share of the input lengths the budget pays for), and each edge
+  lists such phases in its load warnings. A write of their phase may keep
+  them unchanged (same ID and expression, enabled): written again,
+  reordered, disabled, or with rules added in an emergency, as long as the
+  phase's other enabled rules fit the phase limit or the write does not
+  raise the phase's cost; rules the write adds, changes or enables must
+  fit the limits.
 - The zone is dry-run compiled. The response adds `warnings` (never
   blocking: `duplicate` and `shadowed` rules over the zone's whole compiled
   policy, `no_access` for an enabled rule reading `auth.*` while the zone
   has no Access configuration and `no_client_cas` for one reading
   `tls.client.*` without client CAs; such rules fail closed, as those
-  fields are known false at the edge) and `phase_cost` (the same total). `?dry_run=true` validates and compiles but commits nothing:
+  fields are known false at the edge; `over_budget` for rules and phases
+  stored over the cost or regex size limits) and `phase_cost` (the phase's own cost: its enabled rules
+  and the implicit rule the settings add, without the managed rules).
+  `?dry_run=true` validates and compiles but commits nothing:
   the response has `dry_run: true` and `X-Config-Revision` is the current,
   unchanged revision.
 - `POST .../rulesets/test` takes `{method, url, headers{}, client_ip, body?,
@@ -808,6 +860,8 @@ create/rotate responses — never in GET or list responses, and never in logs.
 | Record content | 4 KiB |
 | DNS UDP payload | 1232 bytes |
 | CNAME chase | 8 hops |
+| Rule cost (zone rules) | 750,000 units per rule and per phase (the edge's default evaluation budget); 2,048 instructions per regex |
+| Rule cost (managed rules) | 12,000,000 units per rule, 100,000,000 per phase executed |
 
 ---
 

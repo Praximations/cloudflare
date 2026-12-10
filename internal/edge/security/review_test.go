@@ -136,7 +136,9 @@ func TestManagedRulesReadingAuthFailClosed(t *testing.T) {
 	cfg.ManagedRulesets = []edgeconfig.ManagedRuleset{{ID: "m", Version: "1", Rules: []edgeconfig.ManagedRule{
 		{ID: "1", Expression: `http.path contains "/admin" and not auth.valid`, Action: "block"},
 	}}}
-	te := newTestEnv(t, Options{PhaseBudget: 3}, cfg)
+	// Managed rules are charged to their own budget (ManagedBudget), not
+	// to the zone's (PhaseBudget).
+	te := newTestEnv(t, Options{ManagedBudget: 3}, cfg)
 	if rec, _ := te.do(req("GET", "/", "")); rec.Code != http.StatusServiceUnavailable {
 		t.Errorf("managed auth rule over budget: status %d", rec.Code)
 	}
@@ -213,13 +215,17 @@ func TestBodyInspectionCannotBeSwitchedOff(t *testing.T) {
 
 // ---- managed phase cost -----------------------------------------------------------
 
+// TestManagedPhaseCostIsBounded: the managed rules a phase executes are
+// bounded by their own ceiling, policy.MaxManagedPhaseCost (not by the
+// zone's limit, which they never count against): one ruleset fits, the
+// same ruleset executed twice does not, and the phase is broken.
 func TestManagedPhaseCostIsBounded(t *testing.T) {
 	expr := `http.request.body contains "zz" or http.request.body matches "a.*b.*c"`
 	prog, err := policy.Compile(expr, policy.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	n := policy.MaxPhaseCost/2/prog.Cost() + 1 // one ruleset fits, two do not
+	n := policy.MaxManagedPhaseCost/2/prog.Cost() + 1 // one ruleset fits, two do not
 	rules := make([]edgeconfig.ManagedRule, n)
 	for i := range rules {
 		rules[i] = edgeconfig.ManagedRule{ID: fmt.Sprint(i), Expression: expr, Action: "block"}
@@ -230,11 +236,18 @@ func TestManagedPhaseCostIsBounded(t *testing.T) {
 	cfg := config(pol(phase("firewall_managed", exec("x1"), exec("x2"))))
 	cfg.ManagedRulesets = []edgeconfig.ManagedRuleset{{ID: "big", Version: "1", Rules: rules}}
 	te := newTestEnv(t, Options{}, cfg)
-	if !warningsContain(te.view, "phase firewall_managed broken") || !warningsContain(te.view, "phase cost") {
+	if !warningsContain(te.view, "phase firewall_managed broken") || !warningsContain(te.view, "managed phase limit") {
 		t.Errorf("warnings = %q", te.view.Warnings())
 	}
-	if pv := te.view.zones[testZoneID].phases[phFirewallManaged]; pv.budget > policy.MaxPhaseCost {
-		t.Errorf("phase budget %d exceeds MaxPhaseCost", pv.budget)
+	if pv := te.view.zones[testZoneID].phases[phFirewallManaged]; pv.broken == "" || pv.rules != nil {
+		t.Errorf("phase %+v; want it broken", pv)
+	}
+	// Executed once, the ruleset fits its ceiling, far above the zone's.
+	cfg = config(pol(phase("firewall_managed", exec("x1"))))
+	cfg.ManagedRulesets = []edgeconfig.ManagedRuleset{{ID: "big", Version: "1", Rules: rules}}
+	te = newTestEnv(t, Options{}, cfg)
+	if pv := te.view.zones[testZoneID].phases[phFirewallManaged]; pv.broken != "" || pv.managedBudget != n*prog.Cost() || pv.managedBudget <= policy.MaxPhaseCost {
+		t.Errorf("one execution: broken %q, managed budget %d; want %d", pv.broken, pv.managedBudget, n*prog.Cost())
 	}
 }
 

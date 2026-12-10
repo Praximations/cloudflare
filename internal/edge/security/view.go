@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -61,6 +62,7 @@ type zoneView struct {
 	hasPolicy  bool
 	failClosed bool
 	phases     [nPhases]*phaseView // nil: no rules
+	cpu        *zoneCPU            // policy CPU account (Options.ZoneCPUShare)
 
 	challenger *bot.Challenger
 	scorer     *bot.Scorer      // nil: bot scoring off (bot.score unknown)
@@ -74,10 +76,17 @@ type zoneView struct {
 }
 
 type phaseView struct {
-	idx    int
-	name   string
-	rules  []*ruleView
-	budget int // step budget per request
+	idx   int
+	name  string
+	rules []*ruleView
+	// budget and managedBudget are the cost units one request may spend
+	// on the zone's rules and on the managed rules its execute rules run
+	// (Options.PhaseBudget, Options.ManagedBudget).
+	budget, managedBudget int
+	// mitigates: a rule of the phase can mitigate a request (see
+	// ruleView.mitigates). A limit (the zone over its CPU share) that
+	// stops such a phase fails it closed whatever the zone's FailMode.
+	mitigates bool
 
 	broken     string // why the phase cannot be evaluated; "" = usable
 	brokenRule string // the rule responsible, if one
@@ -94,6 +103,10 @@ type ruleView struct {
 	simulate bool
 	prog     *policy.Program
 	budget   int // per-rule step budget
+	// mitigates: the rule can act against a request (block, challenge,
+	// rate_limit, or execute managed block rules in block mode) and is not
+	// simulated. A limit that stops it fails its phase closed.
+	mitigates bool
 
 	status int           // block
 	skip   [nPhases]bool // skip
@@ -170,9 +183,12 @@ func (rt *Runtime) Build(cfg *edgeconfig.Config) (*View, error) {
 		if _, dup := v.zones[z.ID]; dup {
 			return nil, fmt.Errorf("security: duplicate zone ID %q", z.ID)
 		}
-		v.zones[z.ID] = b.buildZone(z)
+		zv := b.buildZone(z)
+		zv.cpu = rt.cpu.account(z.ID, b.gen)
+		v.zones[z.ID] = zv
 	}
 	rt.limits.Prune(b.gen)
+	rt.cpu.prune(b.gen)
 	return v, nil
 }
 
@@ -278,14 +294,25 @@ func (b *builder) compileManaged(ms *managedSet, rs *edgeconfig.ManagedRuleset) 
 			budget:   ruleBudget(prog),
 		})
 	}
-	if _, err := policy.PhaseCost(progs...); err != nil {
-		return err
+	// The managed ceilings, as the control plane's managed validation
+	// applies them (internal/compile/managed); the zone's limits do not
+	// apply to the platform's rules.
+	for i, p := range progs {
+		if p.Cost() > policy.MaxManagedRuleCost {
+			return fmt.Errorf("rule %s: cost %d exceeds the managed rule limit of %d", rs.Rules[i].ID, p.Cost(), policy.MaxManagedRuleCost)
+		}
+	}
+	if c := policy.SumCost(progs...); c > policy.MaxManagedPhaseCost {
+		return fmt.Errorf("ruleset cost %d exceeds the managed phase limit of %d", c, policy.MaxManagedPhaseCost)
 	}
 	return nil
 }
 
+// ruleBudget is a rule's own step budget: a multiple of its static cost,
+// which a correct evaluation never exceeds (the pool it draws from, the
+// phase's budget, is the effective bound).
 func ruleBudget(p *policy.Program) int {
-	return min(p.Cost()*maxRuleBudgetMultiple, policy.MaxRuleCost*maxRuleBudgetMultiple)
+	return min(p.Cost(), math.MaxInt/maxRuleBudgetMultiple) * maxRuleBudgetMultiple
 }
 
 // ---- zones -------------------------------------------------------------------
@@ -399,8 +426,13 @@ func (b *builder) fallbackKey(zoneID string) []byte {
 
 // buildPhase compiles one phase. A rule that cannot be compiled breaks the
 // phase (the remaining rules are still compiled, for the warnings). The
-// phase's static cost, the managed rules it executes included, is bounded
-// by policy.MaxPhaseCost.
+// zone's rules and the managed rules its execute rules run are accounted
+// apart, as the control plane accounts them: the zone's rules get the
+// phase budget (Options.PhaseBudget, policy.MaxPhaseCost by default: what
+// the API admits evaluates within it), and rules stored over it are not a
+// fault (they compile; the budget stops them on inputs too long for it);
+// the managed rules get their own budget and must fit their ceiling
+// (policy.MaxManagedPhaseCost) or the phase is broken.
 func (b *builder) buildPhase(zv *zoneView, idx int, rules []edgeconfig.Rule) (pv *phaseView, usesChallenge bool) {
 	pv = &phaseView{idx: idx, name: phaseNames[idx]}
 	breakPhase := func(rule, why string) {
@@ -418,7 +450,7 @@ func (b *builder) buildPhase(zv *zoneView, idx int, rules []edgeconfig.Rule) (pv
 		return pv, false
 	}
 	seen := make(map[string]bool, len(rules))
-	var progs []*policy.Program
+	var progs, managed []*policy.Program
 	for i := range rules {
 		r := &rules[i]
 		if zv.authBroken && b.ruleRefs(r).access() {
@@ -439,23 +471,69 @@ func (b *builder) buildPhase(zv *zoneView, idx int, rules []edgeconfig.Rule) (pv
 		progs = append(progs, rv.prog)
 		if rv.exec != nil {
 			for _, m := range rv.exec.rules {
-				progs = append(progs, m.prog)
+				managed = append(managed, m.prog)
 			}
 		}
 		pv.rules = append(pv.rules, rv)
 	}
-	budget, err := policy.PhaseCost(progs...)
-	if err != nil {
-		breakPhase("", err.Error())
+	// Each pool's budget is its static cost (which a correct evaluation
+	// never exceeds) capped by its option.
+	own, ext := policy.SumCost(progs...), policy.SumCost(managed...)
+	if ext > policy.MaxManagedPhaseCost {
+		breakPhase("", fmt.Sprintf("the managed rules executed cost %d, over the managed phase limit of %d", ext, policy.MaxManagedPhaseCost))
 	}
-	if pb := b.v.rt.opts.PhaseBudget; pb > 0 {
-		budget = min(budget, pb)
+	opts := &b.v.rt.opts
+	// Only rules stored before the tenant limits cost more than the
+	// default budget. The budget pays for them on inputs up to a share of
+	// their fields' length bounds, which for a phase far over it is not
+	// much: reported, so that operators see the zones an upgrade to the
+	// limits degrades (the API reports them to the zone as over_budget).
+	if opts.PhaseBudget > 0 && own > opts.PhaseBudget && pv.broken == "" {
+		b.v.warnf("zone %s: phase %s: its rules cost %d, over the evaluation budget of %d, which pays for them on inputs up to about %.1f%% of their fields' length bounds; a longer input stops them (a mitigating rule fails the phase closed, 503 %s)",
+			zv.name, pv.name, own, opts.PhaseBudget, 100*float64(opts.PhaseBudget)/float64(own), ErrPolicyLimited)
 	}
-	pv.budget = min(budget, policy.MaxPhaseCost)
+	if opts.ManagedBudget > 0 && ext > opts.ManagedBudget && pv.broken == "" {
+		b.v.warnf("zone %s: phase %s: the managed rules it executes cost %d, over the managed budget of %d, which pays for them on inputs up to about %.1f%% of their fields' length bounds",
+			zv.name, pv.name, ext, opts.ManagedBudget, 100*float64(opts.ManagedBudget)/float64(ext))
+	}
+	if opts.PhaseBudget > 0 {
+		own = min(own, opts.PhaseBudget)
+	}
+	if opts.ManagedBudget > 0 {
+		ext = min(ext, opts.ManagedBudget)
+	}
+	pv.budget, pv.managedBudget = own, ext
 	if pv.broken != "" {
 		pv.rules = nil
 	}
+	for _, rv := range pv.rules {
+		rv.mitigates = rv.canMitigate()
+		pv.mitigates = pv.mitigates || rv.mitigates
+	}
 	return pv, usesChallenge
+}
+
+// canMitigate reports whether the rule can act against a request: block,
+// challenge or rate_limit, or execute in block mode with a managed block
+// rule. A simulated rule only records.
+func (rv *ruleView) canMitigate() bool {
+	if rv.simulate {
+		return false
+	}
+	switch rv.action {
+	case policy.ActionBlock, policy.ActionChallenge, policy.ActionRateLimit:
+		return true
+	case policy.ActionExecute:
+		if rv.exec == nil || rv.exec.logOnly {
+			return false
+		}
+		for _, m := range rv.exec.rules {
+			if m.action == policy.ActionBlock {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // warnAccessRefs warns about rules reading access signals the zone cannot
@@ -569,7 +647,10 @@ func (b *builder) buildRule(zv *zoneView, idx int, r *edgeconfig.Rule) (*ruleVie
 	if err := policy.ValidateAction(phase, r.Action); err != nil {
 		return nil, err
 	}
-	prog, err := policy.Compile(r.Expression, policy.Options{Lists: b.kinds})
+	// The control plane published the rule: compile it as a stored rule
+	// (rules stored under earlier limits may have regexes over
+	// policy.MaxRegexInsts; the evaluation budget bounds their CPU).
+	prog, err := policy.Compile(r.Expression, policy.Options{Lists: b.kinds, Stored: true})
 	if err != nil {
 		return nil, errors.New(policy.FormatError(r.Expression, err))
 	}

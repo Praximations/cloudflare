@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"runtime/debug"
 	"strconv"
+	"time"
 
 	"github.com/Praximations/cloudflare/internal/edge/reqctx"
 	"github.com/Praximations/cloudflare/internal/edge/security/access"
@@ -92,7 +93,7 @@ func (v *View) Security(next http.Handler) http.Handler {
 				st.trace("phase %s skipped", pv.name)
 				continue
 			}
-			switch res, f := v.runPhase(st, pv, w, r); res {
+			switch res, f := v.evalPhase(st, pv, w, r); res {
 			case resAllow:
 				allowed = true
 			case resDone:
@@ -167,8 +168,10 @@ func (v *View) CachePhase(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		if res, f := v.runPhase(st, pv, w, r); res == resFailed {
-			v.countPhaseFailure()
+		if res, f := v.evalPhase(st, pv, w, r); res == resFailed {
+			if f.limit == limitNone {
+				v.countPhaseFailure()
+			}
 			v.logFailure(st, pv, f, "cache bypassed")
 			st.trace("phase cache failed (%s): bypassing the cache", f.reason)
 			info.Cache = &reqctx.CacheDirective{RuleID: f.rule, Bypass: true}
@@ -191,6 +194,112 @@ const (
 type phaseFailure struct {
 	rule   string
 	reason string
+	limit  limitKind // a limit, not a fault, failed the phase
+	// closed makes the failure fail closed whatever the zone's FailMode: a
+	// limit stopped a rule (or a phase) that can mitigate the request.
+	// Failing open would let anyone who can reach the limit (by padding
+	// an input, or by loading the zone) past the zone's rules.
+	closed bool
+}
+
+// limitKind tells phase failures caused by a limit on the zone's own
+// rules (the cost budget, the zone's CPU share) from faults. Both are
+// handled by the FailMode, but only faults count as PhaseFailures and
+// FailClosed and are answered policy_unavailable: a limit is reached by
+// the zone's rules on the zone's traffic (an attacker can send long inputs
+// at will), and must not make the edge treat its configuration as faulty
+// (a fail-closed limit is answered ErrPolicyLimited).
+type limitKind uint8
+
+const (
+	limitNone   limitKind = iota
+	limitBudget           // Options.PhaseBudget or ManagedBudget exhausted
+	limitCPU              // the zone over Options.ZoneCPUShare
+)
+
+// limitOf classifies an evaluation error.
+func limitOf(err error) limitKind {
+	switch {
+	case errors.Is(err, policy.ErrBudget):
+		return limitBudget
+	case errors.Is(err, errSlotLost):
+		return limitCPU
+	}
+	return limitNone
+}
+
+// errSlotLost fails the rules a phase evaluates after it gave its
+// evaluation slot up (to read the body, or for Options.Country; see
+// env.outside) and could not get it back.
+var errSlotLost = errors.New(errZoneBusy)
+
+// evalPhase runs one phase within its zone's policy CPU share
+// (Options.ZoneCPUShare): a zone over its share, or whose evaluation slots
+// stay busy for ZoneCPUBurst, fails the phase without evaluating it (fail
+// closed if the phase can mitigate the request, see phaseView.mitigates),
+// and the time the phase spends evaluating (the time outside the zone's
+// rules, body reads, response writes and Country lookups, and the waits
+// for a slot excluded) is charged to the zone.
+func (v *View) evalPhase(st *reqState, pv *phaseView, w http.ResponseWriter, r *http.Request) (phaseResult, phaseFailure) {
+	acct, lim := st.zone.cpu, &v.rt.cpu
+	if acct == nil {
+		return v.runPhase(st, pv, w, r)
+	}
+	start := lim.clock()
+	if !lim.allow(acct, start) {
+		v.zoneThrottled(st, pv, acct, errZoneCPU, start)
+		return resFailed, phaseFailure{reason: errZoneCPU, limit: limitCPU, closed: pv.mitigates}
+	}
+	waited, ok := lim.acquire(acct)
+	if !ok {
+		v.zoneThrottled(st, pv, acct, errZoneBusy, start)
+		return resFailed, phaseFailure{reason: errZoneBusy, limit: limitCPU, closed: pv.mitigates}
+	}
+	if waited {
+		start = lim.clock()
+	}
+	e := st.env
+	e.slot, e.slotLost = acct, false
+	defer func() {
+		e.releaseSlot()
+		e.slotLost = false // later stages read the fields again
+	}()
+	io0 := e.io
+	res, f := v.runPhase(st, pv, w, r)
+	end := lim.clock()
+	lim.charge(acct, end, time.Duration(end-start)-(e.io-io0))
+	if e.slotLost {
+		// The phase gave its slot up (env.outside) and could not get it
+		// back: its rules failed from then on (errSlotLost).
+		v.zoneThrottled(st, pv, acct, errZoneBusy, end)
+	}
+	return res, f
+}
+
+// Failure reasons of a phase not evaluated because of its zone's policy
+// CPU share.
+const (
+	errZoneCPU  = "zone over its policy CPU share"
+	errZoneBusy = "zone's policy evaluation slots busy"
+)
+
+// zoneThrottled counts (and, rate-limited, logs) a phase failed at
+// limiter time now because its zone was over its share or its evaluation
+// slots stayed busy.
+func (v *View) zoneThrottled(st *reqState, pv *phaseView, acct *zoneCPU, why string, now int64) {
+	n := v.rt.stats.zoneThrottled.Add(1)
+	zn := acct.throttled.Add(1)
+	v.rt.cpu.throttledAt(acct, zn, now)
+	if logEvery(n) || zn == 1 {
+		mode := failModeName(st.zone, pv)
+		if pv.mitigates && mode == "open" {
+			mode = "closed"
+		}
+		v.rt.log.Warn("zone over its policy CPU share; its phases fail until it is back under the share",
+			"zone", st.zone.name, "zone_id", st.zone.id, "phase", pv.name, "reason", why, "mode", mode,
+			"share", v.rt.opts.ZoneCPUShare, "zone_cpu_used", time.Duration(acct.used.Load()),
+			"zone_throttled", zn, "throttled", n)
+	}
 }
 
 // runPhase evaluates one phase. It is the phase's fault boundary: a panic
@@ -200,7 +309,7 @@ func (v *View) runPhase(st *reqState, pv *phaseView, w http.ResponseWriter, r *h
 	if pv.broken != "" {
 		return resFailed, phaseFailure{rule: pv.brokenRule, reason: "broken: " + pv.broken}
 	}
-	ev := &evaluator{v: v, st: st, pv: pv, left: pv.budget}
+	ev := &evaluator{v: v, st: st, pv: pv, left: pv.budget, managedLeft: pv.managedBudget}
 	defer func() {
 		if p := recover(); p != nil {
 			n := v.countPanic()
@@ -220,23 +329,27 @@ func (v *View) runPhase(st *reqState, pv *phaseView, w http.ResponseWriter, r *h
 }
 
 type evaluator struct {
-	v       *View
-	st      *reqState
-	pv      *phaseView
-	left    int    // phase budget left
-	current string // rule being evaluated (failure attribution)
+	v           *View
+	st          *reqState
+	pv          *phaseView
+	left        int    // budget left for the zone's rules
+	managedLeft int    // budget left for managed rules
+	current     string // rule being evaluated (failure attribution)
 }
 
 // eval evaluates one expression with a fresh per-rule budget, bounded by
-// what is left of the phase budget.
-func (ev *evaluator) eval(id string, prog *policy.Program, ruleBudget int) (bool, error) {
+// what is left of its pool (ev.left or ev.managedLeft).
+func (ev *evaluator) eval(id string, prog *policy.Program, ruleBudget int, pool *int) (bool, error) {
 	ev.current = id
 	c := &ev.v.rt.stats
 	c.evaluations.Add(1)
-	steps := min(ruleBudget, ev.left)
+	steps := min(ruleBudget, *pool)
 	b := policy.Budget{Steps: steps}
 	ok, err := prog.Eval(ev.st.env, ev.v.sets, &b)
-	ev.left -= steps - b.Steps
+	*pool -= steps - b.Steps
+	if err == nil && ev.st.env.slotLost {
+		err = errSlotLost // its fields read unknown
+	}
 	if err != nil {
 		if errors.Is(err, policy.ErrBudget) {
 			c.budgetExceeded.Add(1)
@@ -249,12 +362,44 @@ func (ev *evaluator) eval(id string, prog *policy.Program, ruleBudget int) (bool
 	return ok, nil
 }
 
+// stopped handles an evaluation error of rule id. A fault fails the phase
+// through the zone's FailMode. A limit (the budget ran out) fails the
+// phase closed if the rule can mitigate the request (mitigates), so that
+// padding an input never lets a request past a rule that would block,
+// challenge or rate-limit it; a rule that cannot is skipped (as if it had
+// not matched) and the phase goes on with the budget left, so that one
+// expensive rule does not switch off the rules after it. A zone (or
+// phase) that fails closed fails closed on any limit, and the cache phase
+// bypasses the cache. It reports whether the phase stops, and the failure.
+func (ev *evaluator) stopped(id string, mitigates bool, err error) (phaseFailure, bool) {
+	f := phaseFailure{rule: id, reason: err.Error(), limit: limitOf(err)}
+	// The cache phase stops too (the request then bypasses the cache):
+	// skipping a cache rule would let a later one decide, and the first
+	// match may be the one that keeps a response out of the cache.
+	if f.limit == limitNone || ev.pv.idx == phCache || failModeName(ev.st.zone, ev.pv) == "closed" {
+		return f, true
+	}
+	if mitigates {
+		f.closed = true
+		return f, true
+	}
+	ev.v.logFailure(ev.st, ev.pv, f, "rule skipped")
+	ev.st.trace("%s: rule %s skipped: %s", ev.pv.name, id, f.reason)
+	return f, false
+}
+
 func (ev *evaluator) run(w http.ResponseWriter, r *http.Request) (phaseResult, phaseFailure) {
 	st, pv, c := ev.st, ev.pv, &ev.v.rt.stats
 	for _, rv := range pv.rules {
-		matched, err := ev.eval(rv.id, rv.prog, rv.budget)
+		matched, err := ev.eval(rv.id, rv.prog, rv.budget, &ev.left)
 		if err != nil {
-			return resFailed, phaseFailure{rule: rv.id, reason: err.Error()}
+			// A cleared visitor passes challenge rules: not evaluating
+			// one changes nothing for it.
+			mitigates := rv.mitigates && (rv.action != policy.ActionChallenge || !ev.isCleared())
+			if f, stop := ev.stopped(rv.id, mitigates, err); stop {
+				return resFailed, f
+			}
+			continue
 		}
 		ev.current = rv.id
 		if !matched {
@@ -370,9 +515,13 @@ func (ev *evaluator) rateLimit(rv *ruleView, w http.ResponseWriter, r *http.Requ
 func (ev *evaluator) execute(rv *ruleView, w http.ResponseWriter, r *http.Request) (phaseResult, phaseFailure) {
 	st, c := ev.st, &ev.v.rt.stats
 	for _, m := range rv.exec.rules {
-		matched, err := ev.eval(m.id, m.prog, m.budget)
+		matched, err := ev.eval(m.id, m.prog, m.budget, &ev.managedLeft)
 		if err != nil {
-			return resFailed, phaseFailure{rule: m.id, reason: err.Error()}
+			mitigates := m.action == policy.ActionBlock && !rv.exec.logOnly && !rv.simulate
+			if f, stop := ev.stopped(m.id, mitigates, err); stop {
+				return resFailed, f
+			}
+			continue
 		}
 		if !matched {
 			continue
@@ -404,25 +553,60 @@ func (ev *evaluator) execute(rv *ruleView, w http.ResponseWriter, r *http.Reques
 // phaseFailed applies the failure mode to a phase that could not be
 // evaluated. It reports whether the request was answered (fail closed).
 func (v *View) phaseFailed(st *reqState, pv *phaseView, w http.ResponseWriter, r *http.Request, f phaseFailure) bool {
-	v.countPhaseFailure()
+	if f.limit == limitNone {
+		v.countPhaseFailure()
+	}
 	mode := failModeName(st.zone, pv)
+	if f.closed {
+		mode = "closed"
+	}
 	v.logFailure(st, pv, f, mode)
 	st.trace("phase %s failed (fail %s): %s", pv.name, mode, f.reason)
 	if mode != "closed" {
 		return false
 	}
-	v.countFailClosed()
+	code := reqctx.ErrPolicyUnavailable
+	if f.limit == limitNone {
+		v.countFailClosed()
+	} else {
+		v.rt.stats.limitFailClosed.Add(1)
+		code = ErrPolicyLimited
+	}
 	st.record(pv.name, f.rule, ActionFailClosed, false)
-	v.writeEdgeError(st, w, r, http.StatusServiceUnavailable, reqctx.ErrPolicyUnavailable, f.rule)
+	v.writeEdgeError(st, w, r, http.StatusServiceUnavailable, code, f.rule)
 	return true
 }
 
+// ErrPolicyLimited is the edge error code (X-Edge-Error) of a request
+// answered 503 because a limit on the zone's own work stopped a phase that
+// fails closed or a rule (phase) that can mitigate the request: its cost
+// budget (Options.PhaseBudget, ManagedBudget) or its policy CPU share
+// (Options.ZoneCPUShare). Unlike
+// reqctx.ErrPolicyUnavailable it is not an edge fault: the zone's rules
+// and traffic reach these limits at will, so the edge's watchdog does not
+// count it against the configuration (the proxy counts only internal_error
+// and policy_unavailable as edge faults). The rollout gates count it as
+// any 5xx: they compare a candidate configuration's 5xx rate with the
+// control group's, so a candidate whose rules reach the limits more often
+// than the current configuration's is a regression they halt, while
+// traffic that reaches them under both configurations cancels out.
+const ErrPolicyLimited = "policy_limited"
+
 func (v *View) logFailure(st *reqState, pv *phaseView, f phaseFailure, mode string) {
-	n := v.rt.stats.phaseFailures.Load()
-	if logEvery(n) {
-		v.rt.log.Warn("policy phase could not be evaluated",
-			"zone", st.zone.name, "phase", pv.name, "mode", mode, "rule", f.rule, "reason", f.reason,
-			"request_id", st.info.ID, "rev", v.rev, "phase_failures", n)
+	switch f.limit {
+	case limitCPU: // logged by zoneThrottled
+	case limitBudget:
+		if n := v.rt.stats.budgetExceeded.Load(); logEvery(n) {
+			v.rt.log.Warn("policy phase over its cost budget; the zone's rules are too expensive for this request",
+				"zone", st.zone.name, "phase", pv.name, "mode", mode, "rule", f.rule, "reason", f.reason,
+				"request_id", st.info.ID, "rev", v.rev, "budget_exceeded", n)
+		}
+	default:
+		if n := v.rt.stats.phaseFailures.Load(); logEvery(n) {
+			v.rt.log.Warn("policy phase could not be evaluated",
+				"zone", st.zone.name, "phase", pv.name, "mode", mode, "rule", f.rule, "reason", f.reason,
+				"request_id", st.info.ID, "rev", v.rev, "phase_failures", n)
+		}
 	}
 }
 

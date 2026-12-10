@@ -97,10 +97,12 @@ func (t Tri) not() Tri {
 	return Unknown
 }
 
-// Budget is a runtime step budget, shared by every rule a phase evaluates
-// (typically starting at the phase's PhaseCost, or MaxPhaseCost). Eval
-// decrements Steps by the same unit costs the static cost model uses and
-// fails with ErrBudget when a step would take it below zero.
+// Budget is a runtime budget in cost units, shared by every rule a phase
+// evaluates (at the edge, the smaller of the phase's PhaseCost and the
+// per-request evaluation budget). Eval decrements Steps by the same unit
+// costs the static cost model uses, with actual lengths, and fails with
+// ErrBudget when a charge would take it below zero; that charge is not
+// taken, so Steps keeps what was left for the rules after it.
 type Budget struct {
 	Steps int
 }

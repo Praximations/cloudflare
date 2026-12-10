@@ -360,10 +360,12 @@ func TestBudget(t *testing.T) {
 		t.Fatalf("used %d steps of %d", used, p.Cost())
 	}
 
-	// One step fewer than actually used fails with ErrBudget and drains b.
+	// One step fewer than actually used fails with ErrBudget. The charge
+	// that failed is not taken: b keeps what was left before it (less
+	// than it started with, as earlier charges were taken).
 	b = &Budget{Steps: used - 1}
 	ok, err := p.Eval(baseEnv, sets, b)
-	if ok || !errors.Is(err, ErrBudget) || b.Steps != 0 {
+	if ok || !errors.Is(err, ErrBudget) || b.Steps < 0 || b.Steps >= used-1 {
 		t.Fatalf("short budget: %v, %v, steps %d", ok, err, b.Steps)
 	}
 	if tri, err := p.EvalTri(baseEnv, sets, &Budget{Steps: used - 1}); tri != Unknown || !errors.Is(err, ErrBudget) {

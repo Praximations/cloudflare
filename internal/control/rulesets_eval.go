@@ -258,9 +258,10 @@ func (ev *testEvaluator) cleared() bool {
 	return v.Known && v.Type == policy.TBool && v.Bool
 }
 
-// eval compiles and evaluates one expression.
+// eval compiles and evaluates one expression of the compiled policy (a
+// stored rule).
 func (ev *testEvaluator) eval(expr string) (policy.Tri, error) {
-	prog, err := policy.Compile(expr, policy.Options{Lists: ev.kinds})
+	prog, err := policy.Compile(expr, policy.Options{Lists: ev.kinds, Stored: true})
 	if err != nil {
 		return policy.Unknown, err
 	}
@@ -280,7 +281,7 @@ func policySets(tx store.Tx, pol *edgeconfig.Policy, kinds map[string]string) (p
 			if !strings.Contains(r.Expression, "$") {
 				continue
 			}
-			prog, err := policy.Compile(r.Expression, policy.Options{Lists: kinds})
+			prog, err := policy.Compile(r.Expression, policy.Options{Lists: kinds, Stored: true})
 			if err != nil {
 				return nil, compileError(err)
 			}

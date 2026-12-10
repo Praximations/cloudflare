@@ -186,34 +186,22 @@ func TestCompiledZonesBuildAtEdge(t *testing.T) {
 	waf := c.zone(t, "waf.example", &wst)
 
 	// A zone with the WAF at paranoia 4 and firewall_managed rules up to
-	// the phase cost limit, counted as the edge counts it.
+	// the tenant phase cost limit: the managed rules are accounted apart,
+	// so they take none of it.
 	nst := model.DefaultZoneSettings()
 	nst.Security.WAF = model.WAFSettings{Mode: model.WAFLog, Paranoia: 4}
 	near := c.zone(t, "near-limit.example", &nst)
-	// The costliest rule allowed, so the limit is reached within the rule
-	// count limit.
-	var expr string
-	var prog *policy.Program
-	for i := 0; ; i++ {
-		next := expr
-		if next != "" {
-			next += " or "
-		}
-		next += fmt.Sprintf(`http.request.body matches "a%d.*b"`, i)
-		p, err := policy.Compile(next, policy.Options{})
-		if err != nil {
-			break
-		}
-		expr, prog = next, p
-	}
-	if prog == nil || prog.Cost() < policy.MaxRuleCost/2 {
-		t.Fatalf("no costly rule: %v", prog)
-	}
-	extra, err := compile.SettingsPhaseCost(policy.PhaseFirewallManaged, near.Settings)
+	// Body regexes of about 100k cost units each.
+	expr := `http.request.body matches "a.*b.*c"`
+	prog, err := policy.Compile(expr, policy.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	n := (policy.MaxPhaseCost - extra) / prog.Cost()
+	reserved, err := compile.ReservedPhaseCost(policy.PhaseFirewallManaged)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := (policy.MaxPhaseCost - reserved) / prog.Cost()
 	heavy := func(n int) []model.Rule {
 		out := make([]model.Rule, n)
 		for i := range out {
@@ -228,7 +216,7 @@ func TestCompiledZonesBuildAtEdge(t *testing.T) {
 	if err != nil {
 		t.Fatalf("near-limit ruleset: %v", err)
 	}
-	if res.PhaseCost > policy.MaxPhaseCost || res.PhaseCost < policy.MaxPhaseCost-prog.Cost() {
+	if res.PhaseCost > policy.MaxPhaseCost || res.PhaseCost < policy.MaxPhaseCost-prog.Cost()-reserved {
 		t.Errorf("phase_cost = %d; want just under %d", res.PhaseCost, policy.MaxPhaseCost)
 	}
 
@@ -239,8 +227,10 @@ func TestCompiledZonesBuildAtEdge(t *testing.T) {
 		t.Fatalf("full.example is missing features: %+v", fz)
 	}
 
-	// The edge counts the phase exactly as the control plane does: one
-	// more heavy rule breaks it.
+	// The edge accounts the phase as the control plane does, but a rule
+	// over the tenant limit (as stored under earlier limits) does not
+	// break the phase: the edge builds it, and its budget stops such rules
+	// on inputs too long for it.
 	broken := *cfg
 	broken.Zones = append([]edgeconfig.Zone(nil), cfg.Zones...)
 	for i := range broken.Zones {
@@ -262,8 +252,11 @@ func TestCompiledZonesBuildAtEdge(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if w := strings.Join(bv.Warnings(), "\n"); !strings.Contains(w, "firewall_managed") || !strings.Contains(w, "exceeds") {
-		t.Errorf("one rule over the control plane's limit: edge warnings %q, want the phase broken", w)
+	// The phase is reported (review finding costfix-4), not broken: its
+	// rules keep running.
+	if w := bv.Warnings(); len(w) != 1 || !strings.HasPrefix(w[0], "zone near-limit.example: phase firewall_managed: its rules cost ") ||
+		!strings.Contains(w[0], fmt.Sprintf("over the evaluation budget of %d", policy.MaxPhaseCost)) {
+		t.Errorf("one rule over the control plane's limit: edge warnings %q, want one reporting the phase over the evaluation budget", w)
 	}
 
 	// full.example behaves as configured.

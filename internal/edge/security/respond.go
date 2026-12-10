@@ -55,9 +55,18 @@ func (v *View) writeResponse(st *reqState, w http.ResponseWriter, r *http.Reques
 	if extra != nil {
 		extra(h)
 	}
+	start := v.rt.cpu.clock()
+	if st.env != nil {
+		// The phase ends with this answer: its evaluation slot is not
+		// held while writing to the client.
+		st.env.releaseSlot()
+	}
 	w.WriteHeader(status)
 	if r.Method != http.MethodHead {
 		_, _ = w.Write(body)
+	}
+	if st.env != nil {
+		st.env.io += time.Duration(v.rt.cpu.clock() - start)
 	}
 }
 

@@ -134,7 +134,7 @@ func accessRefs(r *edgeconfig.Rule, lists map[string]string) (auth, cert bool) {
 			cert = true
 		}
 	}
-	if prog, err := policy.Compile(r.Expression, policy.Options{Lists: lists}); err == nil {
+	if prog, err := policy.Compile(r.Expression, policy.Options{Lists: lists, Stored: true}); err == nil {
 		for _, f := range prog.Fields() {
 			note(f)
 		}

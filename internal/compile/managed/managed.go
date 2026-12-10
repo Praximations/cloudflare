@@ -7,8 +7,14 @@
 // Every rule is a policy-language expression with an action of "block" or
 // "log" and a paranoia level: 1 for high-confidence rules, 2-4 for
 // progressively noisier ones. Load validates the embedded data (each rule
-// compiles, fits policy.MaxRuleCost, and the set fits policy.MaxPhaseCost);
-// tests keep it valid, so a load error means a broken build.
+// compiles and fits policy.MaxManagedRuleCost, and the set fits
+// policy.MaxManagedPhaseCost); tests keep it valid, so a load error means a
+// broken build.
+//
+// Managed rules are accounted apart from a zone's own rules: their cost
+// never counts against the zone's limits (policy.MaxRuleCost and
+// MaxPhaseCost), and the edge evaluates them within their own budget
+// (internal/edge/security Options.ManagedBudget).
 package managed
 
 import (
@@ -75,9 +81,9 @@ var load = sync.OnceValues(func() (*loaded, error) {
 // disabled rule IDs runs. Rules are selected as the edge selects them
 // (internal/edge/security, buildExecute): a rule's paranoia (at least 1) is
 // at most max(paranoia, 1) and its ID, or "<id>:<rule>", is not disabled.
-// The edge adds this cost to the phase cost it bounds by
-// policy.MaxPhaseCost, so the control plane must count it too. ok is false
-// for an unknown ruleset.
+// It is the edge's default managed budget for the phase, and at most
+// policy.MaxManagedPhaseCost (Validate); it does not count against the
+// zone's own limits. ok is false for an unknown ruleset.
 func ExecutedCost(id string, paranoia int, disabled []string) (cost int, ok bool, err error) {
 	l, err := load()
 	if err != nil {
@@ -117,9 +123,10 @@ func parse(doc []byte) (edgeconfig.ManagedRuleset, error) {
 }
 
 // Validate checks a managed ruleset: unique, well-formed rule IDs; every
-// expression compiles (without lists) within policy.MaxRuleCost; actions
-// are block or log; paranoia is 1..MaxParanoia; descriptions are present;
-// the total cost fits policy.MaxPhaseCost.
+// expression compiles (without lists) within policy.MaxManagedRuleCost;
+// actions are block or log; paranoia is 1..MaxParanoia; descriptions are
+// present; the total cost fits policy.MaxManagedPhaseCost (so the rules
+// any execute rule runs do too).
 func Validate(rs edgeconfig.ManagedRuleset) error {
 	if rs.ID == "" || rs.Version == "" {
 		return fmt.Errorf("id and version are required")
@@ -150,10 +157,13 @@ func Validate(rs edgeconfig.ManagedRuleset) error {
 		if err != nil {
 			return fmt.Errorf("rule %s: %s", r.ID, policy.FormatError(r.Expression, err))
 		}
+		if c := prog.Cost(); c > policy.MaxManagedRuleCost {
+			return fmt.Errorf("rule %s: cost %d exceeds the managed rule limit of %d (%s)", r.ID, c, policy.MaxManagedRuleCost, prog.CostDriver())
+		}
 		progs = append(progs, prog)
 	}
-	if _, err := policy.PhaseCost(progs...); err != nil {
-		return fmt.Errorf("ruleset cost: %w", err)
+	if c := policy.SumCost(progs...); c > policy.MaxManagedPhaseCost {
+		return fmt.Errorf("ruleset cost %d exceeds the managed phase limit of %d", c, policy.MaxManagedPhaseCost)
 	}
 	return nil
 }

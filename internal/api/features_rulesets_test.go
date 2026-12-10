@@ -1,6 +1,7 @@
 package api
 
 import (
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -8,6 +9,7 @@ import (
 	"github.com/Praximations/cloudflare/internal/control"
 	"github.com/Praximations/cloudflare/internal/edgeconfig"
 	"github.com/Praximations/cloudflare/internal/model"
+	"github.com/Praximations/cloudflare/internal/policy"
 )
 
 // errorBodyOf decodes an error response.
@@ -229,5 +231,65 @@ func TestSecuritySettingsAPI(t *testing.T) {
 	e.do(t, "PATCH", zp+"/settings", `{"security":{"waf":{"mode":"log","paranoia":3,"disabled":["sqli-body"]}}}`).write(t, 200).decode(t, &out)
 	if out.Settings.Security.WAF.Paranoia != 3 || out.Settings.Security.WAF.Disabled.Len() != 1 {
 		t.Errorf("waf = %+v", out.Settings.Security.WAF)
+	}
+}
+
+// TestRulesetCostAPI: the tenant cost limits over HTTP. A phase filled to
+// the limit is accepted next to the costliest managed WAF, which changing
+// the paranoia level cannot then break (the managed rules are accounted
+// apart); phase_cost is the rules' own; a write over a limit is a 422
+// whose detail names the costliest operation's field and length bound.
+func TestRulesetCostAPI(t *testing.T) {
+	e := newAPI(t)
+	z := e.createZone(t, "example.com")
+	zp := "/api/v1/zones/" + z.ID
+	e.do(t, "PATCH", zp+"/settings", `{"security":{"waf":{"mode":"block","paranoia":4}}}`).write(t, 200)
+
+	expr := `http.request.body matches "a.*b"`
+	prog, err := policy.Compile(expr, policy.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := (policy.MaxPhaseCost - 1) / prog.Cost() // 1: the WAF's execute rule
+	rules := func(n int) map[string]any {
+		out := make([]map[string]any, n)
+		for i := range out {
+			out[i] = map[string]any{"id": fmt.Sprintf("r%d", i), "expression": expr, "action": "log"}
+		}
+		return map[string]any{"rules": out}
+	}
+	var out struct {
+		PhaseCost int                   `json:"phase_cost"`
+		Warnings  []control.RuleWarning `json:"warnings"`
+	}
+	e.do(t, "PUT", zp+"/rulesets/firewall_managed", rules(n)).write(t, http.StatusCreated).decode(t, &out)
+	if want := n*prog.Cost() + 1; out.PhaseCost != want {
+		t.Errorf("phase_cost = %d, want %d", out.PhaseCost, want)
+	}
+	for _, w := range out.Warnings {
+		if w.Kind == "over_budget" {
+			t.Errorf("unexpected warning %+v", w)
+		}
+	}
+	for _, p := range []string{"1", "4"} {
+		e.do(t, "PATCH", zp+"/settings", `{"security":{"waf":{"paranoia":`+p+`}}}`).write(t, 200)
+	}
+
+	tests := []struct {
+		name, field, want string
+		body              any
+	}{
+		{"phase over the limit", "rules", "matches over http.request.body (up to 16384 bytes", rules(n + 1)},
+		{"rule over the limit", "rules[0].expression", "matches over http.uri (up to 8192 bytes",
+			map[string]any{"rules": []map[string]any{{"id": "heavy", "expression": `http.uri matches "(.*a){30}x"`, "action": "log"}}}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			eb := errorBodyOf(t, e.do(t, "PUT", zp+"/rulesets/firewall_managed", tc.body).want(t, 422))
+			if eb.Code != "validation_failed" || len(eb.Details) != 1 || eb.Details[0].Field != tc.field ||
+				!strings.Contains(eb.Details[0].Message, tc.want) || !strings.Contains(eb.Details[0].Message, fmt.Sprint(policy.MaxPhaseCost)) {
+				t.Errorf("details = %+v; want %s naming %q and the limit", eb.Details, tc.field, tc.want)
+			}
+		})
 	}
 }

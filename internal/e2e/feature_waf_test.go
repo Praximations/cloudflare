@@ -236,3 +236,42 @@ func TestFeatureWAFManagedRuleset(t *testing.T) {
 		t.Errorf("analytics decisions %v; want block %d, log >= 3", tot.Decisions, want)
 	}
 }
+
+// TestFeatureWAFCostLimits is the end-to-end reproduction of COSTFIX-1:
+// the API admitted a body SQL-injection regex and an IP block together,
+// and the edge, whose evaluation budget was smaller than the admission
+// limit, answered a 14 KiB benign POST 503 policy_limited. The tenant
+// limit is now the edge's budget: the pair is admitted next to the
+// costliest managed WAF, the benign POST reaches the origin, a padded
+// attack is blocked by the rule itself, raising the WAF's paranoia level
+// cannot fail because of the zone's rules, and a rule over the limit is
+// refused with 422 naming what drives its cost.
+func TestFeatureWAFCostLimits(t *testing.T) {
+	env := testenv.Start(t, testenv.Options{})
+	origin := env.Origin(text("origin"))
+	zone := webSite(t, env, "cost.test", map[string]any{"security": map[string]any{"waf": map[string]any{"mode": "block", "paranoia": 1}}}, origin)
+	rev := putRules(t, env, zone.ID, "firewall",
+		model.Rule{ID: "sqli-body", Expression: `http.request.body matches "(?i)union\\s+select"`, Action: "block"},
+		model.Rule{ID: "deny-b", Expression: `ip.src in {127.0.1.0/24}`, Action: "block"},
+	)
+	env.WaitApplied(rev)
+	patchSettings(t, env, zone.ID, map[string]any{"security": map[string]any{"waf": map[string]any{"paranoia": 4}}})
+
+	const url = "http://www.cost.test/login"
+	form := map[string]string{"Content-Type": "application/x-www-form-urlencoded"}
+	pad := "&pad=" + strings.Repeat("a", 14<<10)
+	a, b := env.HTTPClient(0), env.HTTPClientFrom(0, visitorB)
+	expectOrigin(t, "14 KiB benign POST", send(t, a, visit{method: "POST", url: url, header: form, body: "user=alice" + pad}), "origin")
+	expectBlocked(t, "padded attack", send(t, a, visit{method: "POST", url: url, header: form, body: "id=1 union select password" + pad}),
+		http.StatusForbidden, "sqli-body")
+	expectBlocked(t, "benign POST from a blocked address", send(t, b, visit{method: "POST", url: url, header: form, body: "user=bob" + pad}),
+		http.StatusForbidden, "deny-b")
+
+	r := env.Do("PUT", "/api/v1/zones/"+zone.ID+"/rulesets/firewall", map[string]any{"rules": []model.Rule{
+		{ID: "sqli-body", Expression: `http.request.body matches "(?i)union\\s+select"`, Action: "block"},
+		{ID: "heavy", Expression: `http.request.body matches "(?i)(union|select|insert|update|delete|drop)\\s+[a-z0-9_]{1,64}\\s+(from|into|where|table)"`, Action: "block"},
+	}})
+	if r.Status != http.StatusUnprocessableEntity || !strings.Contains(string(r.Body), "matches over http.request.body (up to 16384 bytes") {
+		t.Errorf("rule over the tenant limit: %d %s; want 422 naming its cost driver", r.Status, r.Body)
+	}
+}

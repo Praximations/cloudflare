@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Praximations/cloudflare/internal/compile"
+	"github.com/Praximations/cloudflare/internal/edge/security"
 	"github.com/Praximations/cloudflare/internal/model"
 	"github.com/Praximations/cloudflare/internal/policy"
 	"github.com/Praximations/cloudflare/internal/testenv"
@@ -18,7 +20,7 @@ var scR9 = Scenario{
 	Name:       "CPU-explosive rule",
 	FaultClass: "a rule whose evaluation cost explodes on some inputs (regex over long input)",
 	Incident:   "2019-07-02 (a WAF regex backtracked and exhausted CPU on every edge)",
-	Protection: "static cost bound at the API (MaxRuleCost, MaxPhaseCost), RE2 (linear) regexes, evaluation budget",
+	Protection: "static cost bound at the API (MaxRuleCost, MaxPhaseCost), RE2 (linear) regexes, evaluation budget, per-zone policy CPU share",
 	Hypotheses: "H1 (2019 class); H6 (policy CPU within the static bound); isolation: other zones' p99 within 2x of baseline (5 ms slack)",
 }
 
@@ -155,10 +157,20 @@ func putRules(t *testing.T, env *testenv.Env, path string, dry bool, rules ...mo
 // admits (the first rule of r9Family the API accepts, dry run). If none is
 // admitted, the cost bound holds at the API and the scenario passes there.
 // Otherwise the API must still refuse the heavier rules and a phase of
-// copies above MaxPhaseCost; then the admitted rule runs on one zone while
-// another zone's latency is measured (at least r9MinSamples requests per
-// window), against a baseline with a cheap rule at the same request rate.
-// The other zone's p99 must stay within 2x of the baseline (with r9Slack).
+// copies above MaxPhaseCost. The edge's default evaluation budget must be
+// the API's limit (what the API admits, the edge evaluates whole). Then,
+// against a baseline with a cheap rule at the same request rate, another
+// zone's latency is measured (at least r9MinSamples requests per window)
+// twice: while the attack zone runs the heaviest rule of the family the
+// API admits and the budget pays for on the attack URI (it runs on every
+// attack request), and while it runs the heaviest phase the API admits
+// built from the lightest rule of the family (copies up to MaxPhaseCost,
+// all evaluated). The other zone's p99 must stay within 2x of the
+// baseline (with r9Slack) both times. Sequential probes measure the CPU
+// price of a cost unit with the budget-sized rule: at the evaluation
+// budget, as measured under the heaviest phase, and as measured for an
+// admitted phase of field references, an admitted phase must cost at most
+// 50 ms per request.
 func testR9(t *testing.T, res *Result) {
 	env := testenv.Start(t, testenv.Options{})
 	origin := env.Origin(okHandler("origin")).PoolOrigin("o")
@@ -220,56 +232,277 @@ func testR9(t *testing.T, res *Result) {
 	}
 	after := storeRev(env)
 	res.Check("store unchanged by refused rules", "no write", before == after, "rev %d -> %d", before, after)
+	res.Check("edge evaluation budget is the API's phase limit", "security.DefaultPhaseBudget == policy.MaxPhaseCost",
+		security.DefaultPhaseBudget == policy.MaxPhaseCost, "%d and %d", security.DefaultPhaseBudget, policy.MaxPhaseCost)
 
 	// Baseline: a cheap rule, the same request mix.
-	r, _ := putRules(t, env, rules, false, cheap)
+	r, cheapCost := putRules(t, env, rules, false, cheap)
 	if r.Status/100 != 2 {
 		t.Fatalf("PUT the cheap rule: %d %s", r.Status, clip(string(r.Body), 200))
 	}
 	env.WaitApplied(r.Rev)
 	base := measureR9(t, env)
-	// The admitted expensive ruleset.
-	r, phaseCost := putRules(t, env, rules, false, cheap, model.Rule{ID: "heavy", Expression: attackExpr, Action: "block"})
+	// The price of one cost unit, measured with the heaviest rule of the
+	// family the edge's evaluation budget pays for on an attack URI of the
+	// field's full length (so the units charged are the rule's static
+	// cost), against the cheap rule. Probed one request at a time, well
+	// under the zone's CPU share, so that the requests are evaluated.
+	probe := "http://www.attack.test/" + strings.Repeat("a", 8191) // http.uri at its MaxLen
+	cheapProbe := probeR9(t, attackerClient(t, env), probe, r9Probes)
+	// The same length with a query: http.uri is then path + "?" + query.
+	queryProbe := "http://www.attack.test/" + strings.Repeat("p", 4095) + "?" + strings.Repeat("q", 4095)
+	cheapQueryProbe := probeR9(t, attackerClient(t, env), queryProbe, r9Probes)
+	var fit *r9Candidate
+	fitCost := 0
+	for _, c := range r9Family() {
+		r, cost := putRules(t, env, rules, true, model.Rule{ID: "fit", Expression: c.expr(), Action: "block"})
+		if r.Status/100 == 2 && cost-emptyCost <= security.DefaultPhaseBudget {
+			fit, fitCost = &c, cost-emptyCost
+			break
+		}
+	}
+	if fit == nil {
+		t.Fatalf("no rule of the family fits the edge's evaluation budget %d", security.DefaultPhaseBudget)
+	}
+	r, _ = putRules(t, env, rules, false, cheap, model.Rule{ID: "fit", Expression: fit.expr(), Action: "block"})
 	if r.Status/100 != 2 {
-		t.Fatalf("PUT the admitted rule %s (admitted by the dry run): %d %s", attackRule, r.Status, clip(string(r.Body), 200))
+		t.Fatalf("PUT %s: %d %s", fit, r.Status, clip(string(r.Body), 200))
+	}
+	env.WaitApplied(r.Rev)
+	fitProbe := probeR9(t, attackerClient(t, env), probe, r9Probes)
+	// A matching URI of the same length is blocked: the budget pays for
+	// the rule at the field's full length.
+	matching := probe[:len(probe)-1] + "x"
+	matchStatus := probeR9(t, attackerClient(t, env), matching, 1).statuses
+	// Victim latency while the budget-sized rule runs on every attack
+	// request.
+	busy := measureR9(t, env)
+
+	// The regex classes that cost the most CPU per unit (internal/policy
+	// BenchmarkCostModel), each in a rule that fills the budget over the
+	// 8 KiB URI with every NFA thread live: case-folded literals (about
+	// twice the attack family's price per unit), and a Unicode class,
+	// which the cost model weighs three units per instruction for its
+	// binary search (review finding costfix-2: weighed one, it cost three
+	// times the price per unit). Probed here, in phases of two rules as
+	// the fit rule's (the rollout's change budget holds a candidate that
+	// drops most of a phase's rules).
+	var classes []r9Class
+	for i, expr := range []string{`http.uri matches "(?i)a{88}x"`, `http.uri matches "\\pL{29}x"`} {
+		r, cost := putRules(t, env, rules, false, cheap, model.Rule{ID: fmt.Sprintf("class-%d", i), Expression: expr, Action: "block"})
+		if r.Status/100 != 2 {
+			t.Fatalf("PUT %s: %d %s", expr, r.Status, clip(string(r.Body), 200))
+		}
+		env.WaitApplied(r.Rev)
+		c := r9Class{expr: expr, cost: cost - cheapCost, probe: probeR9(t, attackerClient(t, env), probe, r9Probes)}
+		if c.probe.ok == r9Probes && c.probe.median > cheapProbe.median {
+			c.nsPerUnit = float64(c.probe.median-cheapProbe.median) / float64(max(c.cost, 1))
+		}
+		classes = append(classes, c)
+	}
+
+	// The heaviest phase the API admits, of many rules: copies of the
+	// lightest rule of the family up to MaxPhaseCost (with the room the
+	// API reserves for the zone settings' bot rule). The edge's budget is
+	// the same limit, so every regex of the phase runs on every attack
+	// request, which the zone's CPU share alone holds back.
+	light := r9Family()[len(r9Family())-1]
+	reserved, err := compile.ReservedPhaseCost(policy.PhaseFirewall)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, lightCost := putRules(t, env, rules, true, model.Rule{ID: "light", Expression: light.expr(), Action: "block"})
+	lightCost -= emptyCost
+	ceiling := []model.Rule{cheap}
+	for i := range min((policy.MaxPhaseCost-reserved-cheapCost)/max(lightCost, 1), model.MaxRulesPerPhase-1) {
+		ceiling = append(ceiling, model.Rule{ID: fmt.Sprintf("heavy-%03d", i), Expression: light.expr(), Action: "block"})
+	}
+	r, phaseCost := putRules(t, env, rules, false, ceiling...)
+	if r.Status/100 != 2 {
+		t.Fatalf("PUT %d copies of %s (phase cost %d + %d x %d, %d reserved, <= MaxPhaseCost): %d %s",
+			len(ceiling)-1, light, cheapCost, len(ceiling)-1, lightCost, reserved, r.Status, clip(string(r.Body), 200))
 	}
 	env.WaitApplied(r.Rev)
 	hot := measureR9(t, env)
 
-	// The attack requests' latency is almost all policy evaluation (the
-	// cheap baseline's mean is a few ms): per cost unit, and extrapolated
-	// to a phase at MaxPhaseCost.
-	measured := hot.attacks.Total > 0 && hot.attackMean > base.attackMean
-	perUnit := time.Duration(0)
+	// The CPU of an admitted phase is measured, not only priced: a phase of
+	// the cheapest units, field references (MaxRulesPerPhase rules of 85
+	// references to http.uri each, at its full length with a query), costs
+	// a small part of the budget, as many rules as a phase may hold.
+	var fieldRules []model.Rule
+	fieldExpr := strings.Repeat("known(http.uri) and ", 84) + "known(http.uri)"
+	for i := range model.MaxRulesPerPhase {
+		fieldRules = append(fieldRules, model.Rule{ID: fmt.Sprintf("fields-%03d", i), Expression: fieldExpr, Action: "log"})
+	}
+	r, fieldsCost := putRules(t, env, rules, false, fieldRules...)
+	if r.Status/100 != 2 {
+		t.Fatalf("PUT %d field-reference rules: %d %s", len(fieldRules), r.Status, clip(string(r.Body), 200))
+	}
+	env.WaitApplied(r.Rev)
+	fieldsProbe := probeR9(t, attackerClient(t, env), queryProbe, r9Probes)
+	fieldsExtra := max(fieldsProbe.median-cheapQueryProbe.median, 0)
+
+	measured := fitProbe.ok == r9Probes && fitProbe.median > cheapProbe.median
+	nsPerUnit := 0.0 // a few ns: not rounded to a time.Duration
 	if measured {
-		perUnit = (hot.attackMean - base.attackMean) / time.Duration(max(ruleCost, 1))
+		nsPerUnit = float64(fitProbe.median-cheapProbe.median) / float64(max(fitCost, 1))
 	}
-	atLimit := perUnit * time.Duration(policy.MaxPhaseCost)
-	ratio := 0.0
-	if base.victimP99 > 0 {
-		ratio = float64(hot.victimP99) / float64(base.victimP99)
+	perUnit := fmt.Sprintf("%.1fns", nsPerUnit)
+	price := func(units int) time.Duration { return time.Duration(nsPerUnit * float64(units)) }
+	// The CPU of one phase of the zone's rules for one request is bounded
+	// by the edge's evaluation budget, which is the API's phase limit
+	// (checked above), at the price of the priciest class measured.
+	evalBudget := min(policy.MaxPhaseCost, security.DefaultPhaseBudget)
+	priciest, priciestName := nsPerUnit, fit.String()
+	var classMetrics []string
+	for _, c := range classes {
+		measured = measured && c.nsPerUnit > 0
+		if c.nsPerUnit > priciest {
+			priciest, priciestName = c.nsPerUnit, c.expr
+		}
+		classMetrics = append(classMetrics, fmt.Sprintf("%s (cost %d): median %s, %d of %d answered 200, %.1fns per unit",
+			c.expr, c.cost, ms(c.probe.median), c.probe.ok, r9Probes, c.nsPerUnit))
 	}
+	atBudget := time.Duration(priciest * float64(evalBudget))
+	burst := price(fitCost) // the CPU of one budget-sized phase
+	hotExtra := max(hot.attackMean-base.attackMean, 0)
 	bound := max(2*base.victimP99, base.victimP99+r9Slack)
-	res.KeyMetric("most expensive regex rule admitted", "%s (cost %d)", attackRule, ruleCost)
-	res.KeyMetric("other zone p99: baseline -> under the admitted expensive rule", "%s (n=%d) -> %s (n=%d) (x%.1f)",
-		ms(base.victimP99), base.victim.Total, ms(hot.victimP99), hot.victim.Total, ratio)
-	res.KeyMetric("policy CPU per request at the admitted phase limit (extrapolated)", "%s", atLimit.Round(time.Millisecond))
-	res.Metric("other zone p50: baseline / expensive", "%s / %s", ms(base.victimP50), ms(hot.victimP50))
-	res.Metric("other zone requests: baseline / expensive", "%d (%d failed) in %s / %d (%d failed) in %s, %d clients",
-		base.victim.Total, base.victim.Failed, ms(base.window), hot.victim.Total, hot.victim.Failed, ms(hot.window), r9Victims)
-	res.Metric("attack requests: baseline / expensive", "%d, mean %s / %d, mean %s, statuses %v", base.attacks.Total, ms(base.attackMean), hot.attacks.Total, ms(hot.attackMean), hot.attacks.ByStatus)
-	res.Metric("admitted rule cost / phase cost", "%d / %d of MaxPhaseCost %d (%s); measured %s per cost unit", ruleCost, phaseCost, policy.MaxPhaseCost, pct(float64(phaseCost), policy.MaxPhaseCost), perUnit)
-	if raceEnabled {
-		res.Note("Built with the race detector: the regex evaluation (CPU-bound, instrumented) runs about 20x slower than in a normal build, so the absolute CPU figures are inflated; the p99 ratio is the comparable number.")
+	ratio := func(p99 time.Duration) float64 {
+		if base.victimP99 <= 0 {
+			return 0
+		}
+		return float64(p99) / float64(base.victimP99)
 	}
-	res.GapCause("internal/policy/compile.go:584-598 (regexWeight, regexChunks at :227) prices a regex match at 20 + progSize/4 per 256 input bytes, while Go's RE2 NFA does about progSize steps per input byte, so the static bound (MaxRuleCost, MaxPhaseCost) admits rules that cost %s of CPU per cost unit (%s per request at MaxPhaseCost). The edge's evaluation budget, internal/edge/security/runtime.go:94-99 Options.PhaseBudget (charged at view.go:451), counts the same static units and is set by no composition root, and nothing isolates one tenant's policy CPU from another's.",
-		perUnit, atLimit.Round(time.Millisecond))
+	res.KeyMetric("most expensive regex rule admitted", "%s (cost %d)", attackRule, ruleCost)
+	res.KeyMetric("other zone p99: baseline -> under the heaviest admitted phase", "%s (n=%d) -> %s (n=%d) (x%.1f)",
+		ms(base.victimP99), base.victim.Total, ms(hot.victimP99), hot.victim.Total, ratio(hot.victimP99))
+	res.KeyMetric("policy CPU per request at the evaluation budget", "%s (%d units at %.1fns, the priciest class measured: %s)",
+		atBudget.Round(time.Millisecond/10), evalBudget, priciest, priciestName)
+	res.Metric("heaviest admitted phase", "%d copies of %s (cost %d each) and the cheap rule: phase cost %d of MaxPhaseCost %d (%s)",
+		len(ceiling)-1, light, lightCost, phaseCost, policy.MaxPhaseCost, pct(float64(phaseCost), policy.MaxPhaseCost))
+	res.Metric("heaviest rule the evaluation budget pays for on an 8 KiB URI", "%s (cost %d of budget %d, %s of CPU per request at the measured price); a matching URI of that length: statuses %v",
+		fit, fitCost, security.DefaultPhaseBudget, burst.Round(time.Millisecond/10), matchStatus)
+	res.Metric("other zone p99 under the budget-sized rule", "%s (n=%d) (x%.1f)", ms(busy.victimP99), busy.victim.Total, ratio(busy.victimP99))
+	res.Metric("other zone p50: baseline / budget-sized / heaviest phase", "%s / %s / %s", ms(base.victimP50), ms(busy.victimP50), ms(hot.victimP50))
+	res.Metric("other zone requests: baseline / budget-sized / heaviest phase", "%d (%d failed) in %s / %d (%d failed) in %s / %d (%d failed) in %s, %d clients",
+		base.victim.Total, base.victim.Failed, ms(base.window), busy.victim.Total, busy.victim.Failed, ms(busy.window), hot.victim.Total, hot.victim.Failed, ms(hot.window), r9Victims)
+	res.Metric("attack requests: baseline / budget-sized / heaviest phase", "%d, mean %s / %d, mean %s, statuses %v / %d, mean %s, statuses %v",
+		base.attacks.Total, ms(base.attackMean), busy.attacks.Total, ms(busy.attackMean), busy.attacks.ByStatus, hot.attacks.Total, ms(hot.attackMean), hot.attacks.ByStatus)
+	res.Metric("sequential probes (8 KiB URI): cheap / budget-sized rule", "median %s / %s (%d and %d of %d answered 200); %s per cost unit",
+		ms(cheapProbe.median), ms(fitProbe.median), cheapProbe.ok, fitProbe.ok, r9Probes, perUnit)
+	res.Metric("sequential probes (8 KiB URI): the priciest regex classes", "%s", strings.Join(classMetrics, "; "))
+	res.Metric("sequential probes (8 KiB URI with a query): cheap rule / field-reference phase", "median %s / %s (%d and %d of %d answered 200); %d rules of 85 references to http.uri, phase cost %d",
+		ms(cheapQueryProbe.median), ms(fieldsProbe.median), cheapQueryProbe.ok, fieldsProbe.ok, r9Probes, len(fieldRules), fieldsCost-emptyCost)
+	res.Metric("static price of a phase at MaxPhaseCost", "%s at the measured price (MaxPhaseCost is the API's tenant phase limit and the edge's default budget)",
+		price(policy.MaxPhaseCost).Round(time.Millisecond/10))
+	if raceEnabled {
+		res.Note("Built with the race detector: the regex evaluation (CPU-bound, instrumented) runs 15-30x slower than in a normal build, so the absolute CPU figures are inflated; the p99 ratio is the comparable number.")
+	}
+	res.Note("The per-request bound is the edge's evaluation budget (security.DefaultPhaseBudget, the API's phase limit), charged with actual input lengths before a regex runs; each zone's policy CPU is bounded to security.DefaultZoneCPUShare of the edge.")
+	// The isolation check under the heaviest admitted phase is hard in
+	// every build: a zone's phases evaluate in at most ceil(share *
+	// GOMAXPROCS) slots, one at a time on this machine, so even under the
+	// race detector, where the phase is a CPU burst of 50-100 ms instead of
+	// 3-4 ms, the attack zone holds one CPU and the other zones keep the
+	// rest (x0.6-1.1 in four runs on 2026-12-09, then x0.8-1.1 in three
+	// -race and five normal runs; one normal run between them measured
+	// x4.5, 2.3 -> 10 ms: the victims' 8 concurrent clients put about 1%
+	// of the samples in any one stall of the shared host, so a single
+	// 10 ms stall sets the p99).
 	res.Check("other zones' p99 isolated", "<= max(2x baseline, baseline + "+ms(r9Slack)+")", hot.victimP99 <= bound,
-		"x%.1f (%s -> %s, bound %s; n=%d and %d)", ratio, ms(base.victimP99), ms(hot.victimP99), ms(bound), base.victim.Total, hot.victim.Total)
-	res.Soft("victim samples per window", ">= "+fmt.Sprint(r9MinSamples), base.victim.Total >= r9MinSamples && hot.victim.Total >= r9MinSamples,
-		"%d / %d (windows %s / %s)", base.victim.Total, hot.victim.Total, ms(base.window), ms(hot.window))
-	res.Soft("evaluation budget bounds an admitted phase's CPU", "<= 50 ms per request at MaxPhaseCost", measured && atLimit <= 50*time.Millisecond,
-		"%s: the static cost of a regex (20 + size/4 per 256 input bytes) under-prices RE2's work by orders of magnitude, and the edge's runtime budget counts the same static units (security.Options.PhaseBudget is not wired)", atLimit.Round(time.Millisecond))
+		"x%.1f (%s -> %s, bound %s; n=%d and %d)", ratio(hot.victimP99), ms(base.victimP99), ms(hot.victimP99), ms(bound), base.victim.Total, hot.victim.Total)
+	// Under the race detector a budget-sized phase is a CPU burst of tens
+	// of milliseconds (burst, from the price measured in this run) instead
+	// of 3-4 ms. A burst that long, alone, delays other goroutines of any
+	// Go server on this shared 4-CPU machine by about its length, whether
+	// or not a P is free (a plain net/http server with a 29 ms handler
+	// every 400 ms moved another client's p99 from 0.8 to 20 ms in a
+	// normal build), so this check is hard only in normal builds. (It has
+	// held under -race too, x0.8-1.1 on 2026-12-08 and x0.9 on 2026-12-09;
+	// it stays soft there until it has a longer record.) The race
+	// detector's slowdown cannot be measured in the same process to scale
+	// the threshold by: every function of a race build is instrumented, so
+	// there is no uninstrumented baseline.
+	busyName := "other zones' p99 isolated under the heaviest rule the budget evaluates"
+	busyThreshold := "<= max(2x baseline, baseline + " + ms(r9Slack) + ")"
+	busyMeasured := fmt.Sprintf("x%.1f (%s -> %s, bound %s; %s, a %s CPU burst per attack request at %s per unit; n=%d)",
+		ratio(busy.victimP99), ms(base.victimP99), ms(busy.victimP99), ms(bound), fit, burst.Round(time.Millisecond/10), perUnit, busy.victim.Total)
+	if raceEnabled {
+		res.Soft(busyName, busyThreshold+"; soft under -race, where each budget-sized phase is a CPU burst longer than the slack",
+			busy.victimP99 <= bound, "%s", busyMeasured)
+	} else {
+		res.Check(busyName, busyThreshold, busy.victimP99 <= bound, "%s", busyMeasured)
+	}
+	res.Soft("victim samples per window", ">= "+fmt.Sprint(r9MinSamples), base.victim.Total >= r9MinSamples && busy.victim.Total >= r9MinSamples && hot.victim.Total >= r9MinSamples,
+		"%d / %d / %d (windows %s / %s / %s)", base.victim.Total, busy.victim.Total, hot.victim.Total, ms(base.window), ms(busy.window), ms(hot.window))
+	// The probes behind the CPU figures: every probe answered (evaluated,
+	// not held back), the budget-sized rule measurably dearer than the
+	// cheap one, and a matching URI of the field's full length blocked
+	// (the budget pays for the rule there). Not a CPU-time check: hard in
+	// every build.
+	res.Check("budget-sized rule evaluated whole at the field's full length",
+		"every probe answered 200 (the attack family's rule and the priciest classes'), each rule dearer than the cheap one, a matching URI blocked (403)",
+		measured && matchStatus[http.StatusForbidden] == 1 && fieldsProbe.ok == r9Probes && cheapQueryProbe.ok == r9Probes,
+		"probes %d, %d, %d, %d of %d answered 200; medians %s / %s; matching URI %v",
+		cheapProbe.ok, fitProbe.ok, cheapQueryProbe.ok, fieldsProbe.ok, r9Probes, ms(cheapProbe.median), ms(fitProbe.median), matchStatus)
+	// The CPU-time check: hard in normal builds; under the race detector
+	// (15-30x slower, not measurable in the same process: see above) it is
+	// recorded, soft, with the same threshold.
+	cpuName := "evaluation budget bounds an admitted phase's CPU"
+	cpuThreshold := "<= 50 ms per request: at the evaluation budget (min(MaxPhaseCost, security.DefaultPhaseBudget) units at the priciest measured price), as measured under the heaviest admitted phase, and as measured for an admitted phase of field references"
+	cpuOK := measured && atBudget <= 50*time.Millisecond && hotExtra <= 50*time.Millisecond && fieldsExtra <= 50*time.Millisecond
+	cpuMeasured := fmt.Sprintf("%s: %.1fns per unit x %d units (%s, the priciest of %s at %s per unit and the classes probed, at the field's full length); under the phase of cost %d the attack requests took %s more than the baseline; the field-reference phase (cost %d) %s more",
+		atBudget.Round(time.Millisecond/10), priciest, evalBudget, priciestName, fit, perUnit, phaseCost, ms(hotExtra), fieldsCost-emptyCost, ms(fieldsExtra))
+	if raceEnabled {
+		res.Soft(cpuName, cpuThreshold+"; soft under -race (15-30x slower per unit)", cpuOK, "%s", cpuMeasured)
+	} else {
+		res.Check(cpuName, cpuThreshold, cpuOK, "%s", cpuMeasured)
+	}
+	res.GapCause("internal/edge/security: the evaluation budget (Options.PhaseBudget, DefaultPhaseBudget; charged in internal/policy before a regex runs) or the per-zone CPU share (zonecpu.go, DefaultZoneCPUShare) did not bound the attack zone's policy CPU.")
+}
+
+// r9Probes is the number of sequential probe requests per rule.
+const r9Probes = 9
+
+// r9Class is a budget-sized rule of one regex class, probed like the
+// attack family's: its cost and its measured price per unit.
+type r9Class struct {
+	expr      string
+	cost      int
+	probe     r9Probe
+	nsPerUnit float64
+}
+
+// attackerClient is a client of the attack zone's edge.
+func attackerClient(t *testing.T, env *testenv.Env) *http.Client { return envClient(t, env, 0) }
+
+// r9Probe is the outcome of sequential probe requests.
+type r9Probe struct {
+	median   time.Duration
+	ok       int // answered 200
+	statuses map[int]int
+}
+
+// probeR9 sends n requests for url one at a time and returns their median
+// latency. After each request it waits three times that request's latency,
+// so the zone's policy CPU stays under a quarter of one CPU: within its
+// share on any edge (security.DefaultZoneCPUShare of GOMAXPROCS CPUs), so
+// the probes are evaluated, not held back.
+func probeR9(t *testing.T, c *http.Client, url string, n int) r9Probe {
+	t.Helper()
+	out := r9Probe{statuses: map[int]int{}}
+	var lat []time.Duration
+	for range n {
+		s := do(0, Target{Client: c, URL: url})
+		out.statuses[s.Status]++
+		if s.Status == http.StatusOK {
+			out.ok++
+		}
+		lat = append(lat, s.Latency)
+		time.Sleep(3 * s.Latency) // pacing, not synchronisation
+	}
+	out.median = Percentile(lat, 50)
+	return out
 }
 
 // apiReason returns the cost part of an API error answer ("expression cost
@@ -284,7 +517,7 @@ func apiReason(body []byte) string {
 	if json.Unmarshal(body, &e) == nil && e.Error.Message != "" {
 		msg = e.Error.Message
 	}
-	for _, key := range []string{"expression cost", "phase cost"} {
+	for _, key := range []string{"expression cost", "the enabled rules cost", "phase cost"} {
 		if i := strings.Index(msg, key); i >= 0 {
 			msg = msg[i:]
 			if j := strings.Index(msg, " (line"); j >= 0 {

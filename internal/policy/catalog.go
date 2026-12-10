@@ -183,7 +183,13 @@ type Field struct {
 	MaxLen int
 }
 
-// String-length bounds used by the field schema.
+// String-length bounds used by the field schema. They match the edge's
+// request limits (internal/edge/proxy: 414 above 8 KiB of path and query,
+// 431 above 8 KiB for one header with its values joined; internal/edge/
+// security inspects at most 16 KiB of body), so no value the edge accepts
+// is truncated: a payload past MaxLen would be invisible to rules.
+// Header-derived fields (user agent, referer, cookies, content type) use the
+// header bound and query arguments the URI bound.
 const (
 	maxHostLen   = 255
 	maxURILen    = 8192
@@ -247,16 +253,16 @@ var fieldTable = []Field{
 	{Name: "http.path", Type: TString, Cost: 2, MaxLen: maxURILen},
 	{Name: "http.path.raw", Type: TString, Cost: 1, MaxLen: maxURILen},
 	{Name: "http.query", Type: TString, Cost: 1, MaxLen: maxURILen},
-	{Name: "http.referer", Type: TString, Cost: 1, MaxLen: 4096},
-	{Name: "http.request.args", Type: TString, Map: true, Cost: 4, MaxLen: 4096},
+	{Name: "http.referer", Type: TString, Cost: 1, MaxLen: maxHeaderLen},
+	{Name: "http.request.args", Type: TString, Map: true, Cost: 4, MaxLen: maxURILen},
 	{Name: "http.request.body", Type: TString, Signal: true, Cost: 100, MaxLen: maxBodyLen},
 	{Name: "http.request.content_length", Type: TInt, Cost: 1},
-	{Name: "http.request.content_type", Type: TString, Cost: 1, MaxLen: 1024},
-	{Name: "http.request.cookies", Type: TString, Map: true, Cost: 4, MaxLen: 4096},
+	{Name: "http.request.content_type", Type: TString, Cost: 1, MaxLen: maxHeaderLen},
+	{Name: "http.request.cookies", Type: TString, Map: true, Cost: 4, MaxLen: maxHeaderLen},
 	{Name: "http.request.headers", Type: TString, Map: true, Cost: 2, MaxLen: maxHeaderLen},
 	{Name: "http.scheme", Type: TString, Cost: 1, MaxLen: 5},
 	{Name: "http.uri", Type: TString, Cost: 1, MaxLen: maxURILen},
-	{Name: "http.user_agent", Type: TString, Cost: 1, MaxLen: 2048},
+	{Name: "http.user_agent", Type: TString, Cost: 1, MaxLen: maxHeaderLen},
 	{Name: "http.version", Type: TString, Cost: 1, MaxLen: 16},
 	{Name: "ip.src", Type: TIP, Cost: 1},
 	{Name: "ip.src.country", Type: TString, Signal: true, Cost: 2, MaxLen: 2},
@@ -292,19 +298,151 @@ func Fields() []Field { return slices.Clone(fieldTable) }
 
 // Limits. Compile rejects expressions exceeding any of them.
 const (
-	MaxExprLen    = 4096      // bytes of source
-	MaxNodes      = 256       // AST nodes (set items are bounded separately)
-	MaxDepth      = 32        // nesting depth
-	MaxRegexes    = 16        // matches operators per expression
-	MaxRegexLen   = 1024      // bytes per regex pattern
-	MaxSetItems   = 1024      // items per set literal
-	MaxRuleCost   = 10000     // static cost per rule
-	MaxPhaseCost  = 1_000_000 // summed static cost per phase
-	MaxListItems  = 100_000   // items per named list (NewIPSet, NewStringSet)
-	maxMapKeyLen  = 256       // bytes of a map index key
-	maxListName   = 128       // bytes of a $list name
-	listIPCost    = 18        // static lookup cost in an IP list (log2 of MaxListItems, +1)
-	regexBaseCost = 20
+	MaxExprLen   = 4096    // bytes of source
+	MaxNodes     = 256     // AST nodes (set items are bounded separately)
+	MaxDepth     = 32      // nesting depth
+	MaxRegexes   = 16      // matches operators per expression
+	MaxRegexLen  = 1024    // bytes per regex pattern
+	MaxSetItems  = 1024    // items per set literal
+	MaxListItems = 100_000 // items per named list (NewIPSet, NewStringSet)
+	maxMapKeyLen = 256     // bytes of a map index key
+	maxListName  = 128     // bytes of a $list name
+	listIPCost   = 18      // static lookup cost in an IP list (log2 of MaxListItems, +1)
+)
+
+// MaxRegexInsts bounds the compiled program of one regex. The cost model
+// prices a match by program size times input length, so without this bound
+// a huge program over a short field ((abcdefghij){1000} on ip.src.country)
+// would be cheap to run but expensive to hold: about 40 bytes per
+// instruction at the edge, per rule, per zone. The largest managed WAF
+// program has 651 instructions; 2048 leaves 3x headroom and holds a rule's
+// 16 regexes in about 1.3 MiB.
+const MaxRegexInsts = 2048
+
+// MaxStoredRegexInsts bounds the compiled program of one regex in a stored
+// rule (Options.Stored): one the control plane accepted before
+// MaxRegexInsts existed, when a regex was priced per 256 bytes of input
+// (20 + insts/4 units) within a per-rule limit of 10,000 units, which
+// admitted programs of up to about 39,900 instructions over fields of at
+// most 256 bytes such as http.host. Such rules keep compiling and
+// publishing (the edge's evaluation budget bounds their CPU, as for any
+// rule over the cost limits), and a write of their ruleset may keep them
+// unchanged; a write that adds or changes a regex must fit MaxRegexInsts. The old per-rule limit also bounded the instructions of
+// all of a stored rule's regexes together to about 40,000 (about 1.6 MiB).
+const MaxStoredRegexInsts = 40_000
+
+// Cost limits.
+//
+// One cost unit is about one step of Go's regex NFA: one program
+// instruction against one input byte, a few nanoseconds of CPU. A
+// character class of two to four ranges counts as two instructions and a
+// larger one (\pL, [\pL\pN], (?i)\pL) as three, for the lookup a match
+// does in it (regexWeight). The other operators are priced to take at
+// most about the same CPU per unit (BenchmarkCostModel in
+// cost_bench_test.go measures every class at its length bounds). Measured
+// on 2026-12-10 on the reference machine (Intel Xeon 2.3 GHz, 4 shared
+// vCPUs, Go 1.24.7, no race detector), in ns per charged unit, with the
+// range of earlier runs (2026-12-08 to 2026-12-10, quiet and busy hosts)
+// in brackets; before classes were weighed, a Unicode class cost 15-17 ns
+// per unit:
+//
+//	regex, every NFA thread live ((.*a){k}x on "aaa..."): 3.2-4.8 (3.1-9.0)
+//	regex, every thread live, literals, ., ranges, classes
+//	  and Unicode classes ({k}x on "aaa..."):             4.0-8.4
+//	  of which case-folded literals ((?i)a{88}x):          7.1-8.4 (7.3-9.8)
+//	regex, backtracker (short inputs):                    3.0-4.2 (2.9-7.0)
+//	regex, one-pass, literal prefix or few live threads:  0.01-3.6 (0.02-2.7)
+//	contains, lower, upper, url_decode at 8 KiB:          0.2-2.6 (0.2-4.2)
+//	==, starts_with, ends_with, string sets and lists:    0.4-1.8 (0.2-2.8)
+//	field references, logic, int and IP sets:             2.4-16 (2.2-17)
+//
+// The last class costs tens of nanoseconds per expression node and stays
+// small in absolute terms (a 256-node rule is a few microseconds). The
+// priciest class is case-folded literals with every thread live, about
+// 1.7 times the (.*a){k}x family (Go tests a folded rune outside the
+// inlined fast path); weighing it more would not lower the CPU a phase at
+// the limit can take (the usability rules below are case-insensitive, so
+// the limit would grow by as much). The machine is shared, so each figure
+// varies by up to 2x between runs. The race detector makes regex matching
+// 15-30x slower per unit.
+//
+// Two classes of rules are limited separately.
+//
+// Tenant rules (a zone's own rules, with the implicit rules its settings
+// add; internal/compile) are limited to what the edge evaluates for one
+// phase of one request: MaxPhaseCost is the edge's default evaluation
+// budget (internal/edge/security DefaultPhaseBudget is defined as
+// MaxPhaseCost), and the API admits a phase only if its enabled rules fit
+// it, MaxRuleCost each. Since the static cost prices every string at its
+// field's MaxLen and every regex at its worst case, whatever the API
+// admits evaluates within the default budget for any input (evaluation
+// truncates every string to its field's MaxLen; internal/conformance
+// TestAdmittedRulesFitTheEdgeBudget checks it through the edge). The limit
+// is sized from measurements, in this order:
+//
+//   - usability: one firewall phase must admit together three
+//     case-insensitive regexes over the body ((?i)union\s+select 262,263
+//     units, (?i)<script 147,568, (?i)\.\./ 82,028), a path regex
+//     (^/wp-(admin|login) 163,865), twenty contains rules over 8 KiB
+//     fields (about 4,100 each) and an IP $list lookup (22): 737,791
+//     units, and the 21 units reserved for the bot rule the zone settings
+//     may add. 750,000 is the smallest round number above that;
+//   - CPU: through the edge (internal/edge/security BenchmarkPolicyCPU,
+//     which charges the request's other policy work too), a rule that
+//     fills the budget over an 8 KiB URI took, on 2026-12-10 on a quiet
+//     host, 3.3-3.4 ms for (.*a){16}x (680,023 units, 4.8-5.0 ns per
+//     unit), 3.6 ms for \pL{29}x (737,374 units; weighed as one
+//     instruction per class, \pL{88}x cost 11-12.5 ms at 745,567 units)
+//     and 6.6-7.2 ms for (?i)a{88}x (745,567 units, 8.9-9.6 ns per unit);
+//     the R9 replay's probes measured 10.1 ns per unit for the latter,
+//     7.6 ms at the limit. So the 5 ms target holds for most classes and
+//     not for case-folded literals, and not on a busy host (an earlier
+//     run on 2026-12-09 measured the (.*a){k}x family 1.4 times slower
+//     than on a quiet one). Usability comes first and no smaller round
+//     limit admits its rule set, so the limit stays: the worst case
+//     measured is about 7.6 ms of CPU per phase on a quiet host (about
+//     10.6 ms scaled by 1.4 to a busy one), and a zone's aggregate is
+//     bounded by its policy CPU share (internal/edge/security
+//     Options.ZoneCPUShare). The figures are relative to this shared
+//     machine and need re-measuring on production hardware.
+//
+// Tenant rules stored before these limits (under higher ceilings, or
+// priced by the earlier model) are not refused when a configuration is
+// compiled; the API reports them (internal/compile FindingOverBudget,
+// which states the share of the input lengths the budget pays for) and
+// lets writes keep them unchanged, while rules a write adds, changes or
+// enables must fit the limits; the edge's budget stops them on inputs
+// longer than the budget over their cost times each field's length bound:
+// for a phase stored at many times the limit, inputs of ordinary length
+// (the edge reports such phases when it builds a configuration).
+//
+// Managed rules (internal/compile/managed: platform-reviewed, generated
+// artifacts) have their own ceilings, checked by the managed package's
+// validation, and are evaluated at the edge within their own budget
+// (Options.ManagedBudget, the static cost of the rules a phase executes by
+// default); they never count against a zone's limits. The managed WAF
+// costs 56.5M units at paranoia 1 and 74.8M at paranoia 4, its heaviest
+// rule 10.6M (a 447-instruction regex of weight 646 over 16 KiB of body);
+// the ceilings leave 34% (phase) and 13% (rule) headroom over that. What
+// the managed rules actually take is far less than their static cost but
+// not small (BenchmarkPolicyCPU: 20 us for a short GET, 0.6-0.8 ms for a
+// 2 KiB JSON body, up to 23 ms for an 8 KiB query at paranoia 4); the edge
+// bounds a zone's aggregate by its policy CPU share.
+//
+// Compile itself does not refuse an expression for its cost: the limit
+// depends on the class of the rule, which only the caller knows. The
+// other limits bound any program's cost anyway: at most MaxRegexes
+// regexes of MaxRegexInsts instructions, each weighing at most three
+// units, over the longest field (16 KiB), plus at most MaxNodes nodes of a
+// few thousand units each, about 1.6 billion units (more for a stored
+// rule's larger regexes, Options.Stored; costs saturate rather than
+// overflow).
+const (
+	MaxRuleCost  = 750_000 // static cost per tenant rule
+	MaxPhaseCost = 750_000 // summed static cost per tenant phase (the edge's default evaluation budget)
+
+	MaxManagedRuleCost  = 12_000_000  // static cost per managed rule
+	MaxManagedPhaseCost = 100_000_000 // summed static cost of the managed rules one phase executes
 )
 
 // List kinds (Options.Lists values).

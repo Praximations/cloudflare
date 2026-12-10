@@ -96,7 +96,7 @@ func TestCompileValid(t *testing.T) {
 		if p.Source() != expr {
 			t.Errorf("Source() = %q", p.Source())
 		}
-		if p.Cost() < 1 || p.Cost() > MaxRuleCost {
+		if p.Cost() < 1 || p.Cost() > maxProgramCost {
 			t.Errorf("%q: cost %d", expr, p.Cost())
 		}
 	}
@@ -226,14 +226,58 @@ func TestLimits(t *testing.T) {
 		wantError(t, "set", err, 14+2*MaxSetItems, "more than 1024 items")
 	})
 	t.Run("cost", func(t *testing.T) {
-		parts := make([]string, 10)
+		// Compile applies no cost limit (the caller applies its class's):
+		// MaxRegexes regexes of about 1.7M units each (103 instructions
+		// over 16 KiB of body) compile, at a cost far above any limit and
+		// within the bound the other limits give (about 540M).
+		parts := make([]string, MaxRegexes)
 		for i := range parts {
-			parts[i] = fmt.Sprintf(`http.request.body matches "x%d"`, i)
+			parts[i] = fmt.Sprintf(`http.request.body matches "[a-z]{100}x%d"`, i)
 		}
-		e := strings.Join(parts, " or ")
-		_, err := Compile(e, Options{})
-		wantError(t, "cost", err, 0, "exceeds the limit of 10000")
+		p := mustCompile(t, strings.Join(parts, " or "))
+		if p.Cost() <= MaxManagedRuleCost || p.Cost() > maxProgramCost {
+			t.Errorf("cost %d", p.Cost())
+		}
 	})
+}
+
+// maxProgramCost bounds the static cost of any program the other limits
+// admit: MaxRegexes regexes of MaxRegexInsts instructions (of weight 3 at
+// most each, regexWeight) over the longest field, and MaxNodes nodes of at
+// most a field reference (101) plus a scan of the longest field and the
+// longest literal.
+var maxProgramCost = MaxRegexes*regexCost(3*MaxRegexInsts, maxBodyLen) + MaxNodes*(101+scanCost(maxBodyLen+MaxExprLen))
+
+func TestCostDriver(t *testing.T) {
+	tests := []struct {
+		expr  string
+		op    string
+		field string
+		max   int
+		insts bool
+	}{
+		{`ssl and bot.score > 3`, "", "", 0, false},
+		{`http.request.body matches "(?i)union\\s+select"`, "matches", "http.request.body", maxBodyLen, true},
+		{`http.host == "a" or http.uri contains "/admin"`, "contains", "http.uri", maxURILen + len("/admin"), false},
+		{`lower(http.request.headers["X-A"]) == "b"`, "lower", `http.request.headers["x-a"]`, maxHeaderLen, false},
+		{`http.path matches "^/a" or lower(http.request.body) contains "x"`, "matches", "http.path", maxURILen, true},
+		{`url_decode(http.query) in {"a" "b"}`, "url_decode", "http.query", maxURILen, false},
+		{`"abc" contains "b"`, "contains", "", 4, false},
+	}
+	for _, tc := range tests {
+		p := mustCompile(t, tc.expr)
+		d := p.CostDriver()
+		if d.Op != tc.op || d.Field != tc.field || d.MaxLen != tc.max || (d.Insts > 0) != tc.insts {
+			t.Errorf("%s: driver %+v; want %s over %q (%d bytes)", tc.expr, d, tc.op, tc.field, tc.max)
+		}
+		if tc.op != "" && (d.Cost <= 0 || d.Cost > p.Cost() || !strings.Contains(d.String(), tc.op)) {
+			t.Errorf("%s: driver %+v (%s), program cost %d", tc.expr, d, d, p.Cost())
+		}
+	}
+	d := mustCompile(t, `http.request.body matches "(?i)union\\s+select"`).CostDriver()
+	if want := "matches over http.request.body (up to 16384 bytes, a regex of 15 instructions"; !strings.HasPrefix(d.String(), want) {
+		t.Errorf("String() = %q; want prefix %q", d.String(), want)
+	}
 }
 
 func TestFormatError(t *testing.T) {

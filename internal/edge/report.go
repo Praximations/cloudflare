@@ -10,13 +10,14 @@ import (
 	"unicode/utf8"
 
 	"github.com/Praximations/cloudflare/internal/configsync"
+	"github.com/Praximations/cloudflare/internal/edge/security"
 	"github.com/Praximations/cloudflare/internal/edge/telemetry"
 )
 
 const (
 	// maxAlarms bounds Status.Alarms (the hub's limit).
 	maxAlarms = configsync.MaxAlarms
-	// maxAlarmIDLen bounds the certificate ID inside an alarm.
+	// maxAlarmIDLen bounds the certificate or zone ID inside an alarm.
 	maxAlarmIDLen = 128
 	// maxTunnels bounds Status.Tunnels (the hub's limit).
 	maxTunnels = configsync.MaxTunnels
@@ -57,7 +58,27 @@ const (
 	// handshake serves this one, outside its validity window (expired, or
 	// not valid yet), as a last resort.
 	AlarmCertExpiredPrefix = "cert_expired:"
+	// AlarmZoneThrottledPrefix: the policy CPU share of the zone named
+	// (security.Options.ZoneCPUShare) has been failing its phases for
+	// ZoneThrottledAlarmAfter or longer, without a pause of
+	// security.ThrottleStreakGap: its traffic (an attack on it, or its own
+	// growth) costs more policy CPU than the share pays for, and its
+	// mitigating phases answer 503 policy_limited meanwhile. It clears
+	// once the zone goes ThrottleStreakGap without a throttled phase. At
+	// most maxZoneThrottledAlarms zones are named (by zone ID, sorted).
+	AlarmZoneThrottledPrefix = "zone_throttled:"
 )
+
+// ZoneThrottledAlarmAfter is how long a zone must be throttled before
+// AlarmZoneThrottledPrefix names it: far longer than the burst the share
+// allows (security.DefaultZoneCPUBurst, 250 ms) and than a short spike,
+// so that only a zone held back persistently is named, and short enough
+// to be reported within a report interval or two of it starting.
+const ZoneThrottledAlarmAfter = time.Minute
+
+// maxZoneThrottledAlarms bounds the zone alarms, so that the certificate
+// alarms keep room.
+const maxZoneThrottledAlarms = 16
 
 // Status returns what the edge would report now: identity, the applied and
 // last rejected revisions, gate counters since the applied revision was
@@ -217,11 +238,27 @@ func (e *Edge) alarmsLocked(now time.Time) []string {
 	if e.revertFailed {
 		out = append(out, AlarmRevertedWriteFailed)
 	}
+	if e.rts.sec != nil {
+		out = append(out, zoneThrottledAlarms(e.rts.sec.ThrottledZones(ZoneThrottledAlarmAfter), min(maxZoneThrottledAlarms, maxAlarms-len(out)))...)
+	}
 	if g != nil {
 		certs := certAlarms(g.certs, now, e.o.CertExpiryWarning, e.o.CertExpiryWarningFraction, e.o.CertExpiryWarningFractionMax)
 		out = append(out, certs[:min(len(certs), maxAlarms-len(out))]...)
 	}
 	slices.Sort(out)
+	return out
+}
+
+// zoneThrottledAlarms returns the AlarmZoneThrottledPrefix alarms of
+// zones (sorted by zone ID), at most room of them.
+func zoneThrottledAlarms(zones []security.ThrottledZone, room int) []string {
+	out := make([]string, 0, min(len(zones), max(room, 0)))
+	for _, z := range zones {
+		if len(out) >= room {
+			break
+		}
+		out = append(out, AlarmZoneThrottledPrefix+clip(z.ZoneID, maxAlarmIDLen))
+	}
 	return out
 }
 

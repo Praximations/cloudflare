@@ -3,6 +3,7 @@ package managed
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"strconv"
 	"strings"
@@ -262,8 +263,8 @@ func TestCoreLoads(t *testing.T) {
 		if err != nil {
 			t.Fatalf("rule %s: %v", r.ID, err)
 		}
-		if prog.Cost() > policy.MaxRuleCost {
-			t.Errorf("rule %s costs %d", r.ID, prog.Cost())
+		if prog.Cost() > policy.MaxManagedRuleCost {
+			t.Errorf("rule %s costs %d, over policy.MaxManagedRuleCost %d (%s)", r.ID, prog.Cost(), policy.MaxManagedRuleCost, prog.CostDriver())
 		}
 		if len(prog.Lists()) != 0 {
 			t.Errorf("rule %s references lists %v", r.ID, prog.Lists())
@@ -275,8 +276,8 @@ func TestCoreLoads(t *testing.T) {
 		}
 		progs = append(progs, prog)
 	}
-	if _, err := policy.PhaseCost(progs...); err != nil {
-		t.Error(err)
+	if c := policy.SumCost(progs...); c > policy.MaxManagedPhaseCost {
+		t.Errorf("the ruleset costs %d, over policy.MaxManagedPhaseCost %d", c, policy.MaxManagedPhaseCost)
 	}
 	if err := Validate(rs); err != nil {
 		t.Error(err)
@@ -393,10 +394,19 @@ func TestParanoiaLevels(t *testing.T) {
 	}
 }
 
-// maxManagedCost bounds what the managed rules may add to the
-// firewall_managed phase at the highest paranoia level, so that tenant
-// rules keep most of policy.MaxPhaseCost.
-const maxManagedCost = policy.MaxPhaseCost * 15 / 100
+// maxManagedCost bounds the managed rules executed at the highest paranoia
+// level: 85% of policy.MaxManagedPhaseCost (100M), so that the ceiling
+// keeps at least 15% headroom over what the rules cost. On 2026-12-10
+// they cost 74,802,466 units (75% of the ceiling), measured with the
+// calibrated cost model (one unit about one regex NFA step, a character
+// class weighing its lookup; 63,111,300 before classes were weighed, when
+// the ceiling was 80M). Raising the
+// ceiling, or the rules' cost past this bound, is a reviewed decision: at
+// the edge the managed rules are evaluated within their static cost
+// (Options.ManagedBudget, uncapped by default) and bounded in aggregate by
+// the zone's policy CPU share, not by the zone's own budget. The managed
+// cost never counts against a zone's own limits (policy.MaxPhaseCost).
+const maxManagedCost = policy.MaxManagedPhaseCost * 85 / 100
 
 func TestExecutedCost(t *testing.T) {
 	rs := core(t)
@@ -406,14 +416,14 @@ func TestExecutedCost(t *testing.T) {
 		if err != nil || !ok {
 			t.Fatalf("ExecutedCost(%d) = %v, %v", level, ok, err)
 		}
-		t.Logf("paranoia %d: executed cost %d (%.1f%% of the phase limit)", level, cost, 100*float64(cost)/policy.MaxPhaseCost)
+		t.Logf("paranoia %d: executed cost %d (%.1f%% of the managed ceiling)", level, cost, 100*float64(cost)/policy.MaxManagedPhaseCost)
 		if cost <= prev {
 			t.Errorf("paranoia %d costs %d, not more than paranoia %d (%d)", level, cost, level-1, prev)
 		}
 		prev = cost
 	}
 	if prev > maxManagedCost {
-		t.Errorf("the managed rules cost %d at paranoia %d; keep them under %d", prev, MaxParanoia, maxManagedCost)
+		t.Errorf("the managed rules cost %d at paranoia %d; keep them under %d (85%% of policy.MaxManagedPhaseCost %d)", prev, MaxParanoia, maxManagedCost, policy.MaxManagedPhaseCost)
 	}
 	if c, _, _ := ExecutedCost(CoreID, 0, nil); c == 0 {
 		t.Error("paranoia 0 must run the paranoia-1 rules")
@@ -451,6 +461,16 @@ func TestValidateRejects(t *testing.T) {
 		{"bad paranoia", func(rs *edgeconfig.ManagedRuleset) { rs.Rules[0].Paranoia = 5 }, "paranoia"},
 		{"bad expression", func(rs *edgeconfig.ManagedRuleset) { rs.Rules[0].Expression = "http.nope == 1" }, "unknown field"},
 		{"list reference", func(rs *edgeconfig.ManagedRuleset) { rs.Rules[0].Expression = "ip.src in $bad" }, "rule"},
+		// About 800 instructions over 16 KiB of body: about 13.2M units.
+		{"rule over the managed rule ceiling", func(rs *edgeconfig.ManagedRuleset) {
+			rs.Rules[0].Expression = `http.request.body matches "[a-z]{800}"`
+		}, "exceeds the managed rule limit"},
+		// Every rule at about 6.6M units: far over the phase ceiling.
+		{"set over the managed phase ceiling", func(rs *edgeconfig.ManagedRuleset) {
+			for i := range rs.Rules {
+				rs.Rules[i].Expression = fmt.Sprintf(`http.request.body matches "[a-z]{400}x%d"`, i)
+			}
+		}, "exceeds the managed phase limit"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
