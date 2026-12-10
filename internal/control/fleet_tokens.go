@@ -2,6 +2,7 @@ package control
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"maps"
 	"strings"
@@ -243,36 +244,117 @@ func orDefault(v, def string) string {
 }
 
 // RotateNodeToken replaces node nodeID's token, authenticated by the
-// current one (presented). The old token is invalid at once. Edges rotate
-// at half-life (configsync.Identity.RotateAfter). Refusals are a uniform
-// ErrUnauthorized; successful rotations are limited to 10 per minute per
+// current one (presented). The previous token keeps working until the new
+// one is first used, for at most Options.NodeTokenRotateGrace; presenting
+// it again meanwhile is a retry of a rotation whose answer was lost, and
+// answers the same identity (fleet_rotation.go). Edges rotate at
+// half-life (configsync.Identity.RotateAfter). Refusals are a uniform
+// ErrUnauthorized; rotations and retries are limited to 10 per minute per
 // node.
 func (s *Service) RotateNodeToken(ctx context.Context, nodeID, presented string) (*configsync.Identity, error) {
 	// The in-memory index answers wrong tokens without taking the store's
 	// write lock; the transaction below checks again against the store.
-	if !s.Authorize(presented, nodeID) {
+	if cur, prev, _ := s.tokenMatch(presented, nodeID); !cur && !prev {
 		return nil, errTokenDenied
 	}
+	f := s.fleet
 	now := s.now()
-	id, _, err := s.issueNodeToken(ctx, nodeID, now, func(n *model.Node) error {
-		if !secretMatches(n.TokenSHA256, presented) || n.State == model.NodeDisabled || !now.Before(n.TokenExpiresAt) {
+	seed, err := f.newSecret()
+	if err != nil {
+		return nil, err
+	}
+	f.writeMu.Lock()
+	defer f.writeMu.Unlock()
+	var (
+		out  *configsync.Identity
+		node *model.Node
+		rot  *tokenRotation
+	)
+	rev, err := s.store.Update(ctx, func(tx store.Tx) error {
+		n, err := store.Get[*model.Node](tx, model.KindNode, nodeID)
+		if err != nil {
+			return err
+		}
+		r, err := getRotation(tx, nodeID)
+		if err != nil {
+			return err
+		}
+		if n.State == model.NodeDisabled {
 			return errTokenDenied
 		}
-		if !s.fleet.rotateLimit.allow(n.ID, now) {
+		retry := r != nil && r.NewSHA256 == n.TokenSHA256 && now.Before(r.PrevUntil) && f.rotationOpen(nodeID, n.TokenSHA256)
+		switch {
+		case secretMatches(n.TokenSHA256, presented) && now.Before(n.TokenExpiresAt):
+			retry = false // the current token: a new rotation
+		case retry && secretMatches(r.PrevSHA256, presented):
+		default:
+			return errTokenDenied
+		}
+		if !f.rotateLimit.allow(n.ID, now) {
 			return ErrRateLimited
 		}
+		if retry { // the answer the node lost; nothing changes
+			out = &configsync.Identity{NodeID: n.ID, Token: rotatedToken(presented, n.ID, r.Seed), IssuedAt: r.IssuedAt, ExpiresAt: n.TokenExpiresAt}
+			return nil
+		}
+		token := rotatedToken(presented, n.ID, seed)
+		rot = &tokenRotation{
+			Meta:       model.Meta{ID: n.ID},
+			PrevSHA256: n.TokenSHA256,
+			PrevUntil:  now.Add(f.rotateGrace),
+			NewSHA256:  sha256Hex(token),
+			Seed:       seed,
+			IssuedAt:   now,
+		}
+		if n.TokenExpiresAt.Before(rot.PrevUntil) {
+			rot.PrevUntil = n.TokenExpiresAt // never past the previous token's own expiry
+		}
+		n.TokenSHA256 = rot.NewSHA256
+		n.TokenExpiresAt = now.Add(f.tokenTTL)
+		if err := store.Update(tx, model.KindNode, n); err != nil {
+			return err
+		}
+		if err := putRotation(tx, rot); err != nil {
+			return err
+		}
+		node = n
+		out = &configsync.Identity{NodeID: n.ID, Token: token, IssuedAt: now, ExpiresAt: n.TokenExpiresAt}
 		return nil
 	})
 	if errors.Is(err, store.ErrNotFound) {
 		return nil, errTokenDenied
 	}
-	return id, err
+	if err != nil {
+		return nil, err
+	}
+	if node == nil {
+		s.log.Info("node token rotation retried: answered the same token", "node_id", nodeID)
+		return out, nil
+	}
+	f.patchAuth(rev, node.ID, node, rot)
+	s.log.Info("node token rotated; the previous token works until the new one is used", "node_id", node.ID,
+		"expires_at", node.TokenExpiresAt, "previous_until", rot.PrevUntil)
+	return out, nil
+}
+
+// rotationOpen reports whether the index still has node id's rotation to
+// the token with digest newHex open: its new token was not used yet. An
+// index not loaded yet says open (the store's record decides).
+func (f *fleetState) rotationOpen(id, newHex string) bool {
+	f.authMu.RLock()
+	defer f.authMu.RUnlock()
+	if !f.authLoaded {
+		return true
+	}
+	e, ok := f.auth[id]
+	return ok && hex.EncodeToString(e.sum[:]) == newHex && !e.prevUntil.IsZero()
 }
 
 // RotateNodeTokenAdmin issues a new token for node id without the current
 // one, for re-provisioning (e.g. after the node was disabled or lost its
-// identity file). The old token is invalid at once. A disabled node stays
-// disabled: its new token works only once it is re-enabled.
+// identity file). The old token, and one an earlier rotation left open,
+// are invalid at once. A disabled node stays disabled: its new token
+// works only once it is re-enabled.
 func (s *Service) RotateNodeTokenAdmin(ctx context.Context, id string) (*configsync.Identity, model.Rev, error) {
 	return s.issueNodeToken(ctx, id, s.now(), func(*model.Node) error { return nil })
 }
@@ -298,6 +380,9 @@ func (s *Service) issueNodeToken(ctx context.Context, id string, now time.Time, 
 		n.TokenSHA256 = sha256Hex(token)
 		n.TokenExpiresAt = now.Add(f.tokenTTL)
 		if err := store.Update(tx, model.KindNode, n); err != nil {
+			return err
+		}
+		if err := deleteRotation(tx, n.ID); err != nil { // fleet_rotation.go
 			return err
 		}
 		node = n

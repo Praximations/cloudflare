@@ -50,8 +50,11 @@ import (
 //     halted. Configs are full state, so the next unrelated write still
 //     carries the halted change and must not roll it out again by itself.
 //     The notice goes once a later revision completes.
-//  5. The rollout loop feeds edge statuses to Observe every RolloutTick and
-//     wakes the Hub's long-polls when targets change: the live edges, plus
+//  5. The rollout loop feeds edge statuses to Observe every RolloutTick,
+//     and sooner when woken (after each publish; while a candidate rolls in
+//     the immediate lane, also when the Hub sees an edge report: see
+//     runRollout), and wakes the Hub's long-polls when targets change: the
+//     live edges, plus
 //     every edge that stopped reporting while the rolling candidate targets
 //     it, counted as not running it (observedLocked), so a candidate that
 //     kills the edges it reaches halts at the first one.
@@ -108,6 +111,9 @@ const (
 	defaultRolloutTick     = 2 * time.Second
 	defaultRolloutSeedWait = 30 * time.Second
 	maxRolloutSeedWait     = 10 * time.Minute
+	// rolloutWakeGap is the least time between two runs of the rollout
+	// loop (or RolloutTick, if shorter): wake-ups never make it spin.
+	rolloutWakeGap = 100 * time.Millisecond
 )
 
 // Values of RolloutState.Restored: how the stable revision was decided at
@@ -128,6 +134,11 @@ type rolloutManager struct {
 	seedWait time.Duration
 	file     string                           // "" disables persistence
 	write    func(string, *rolloutFile) error // writeRolloutFile; replaceable in tests
+
+	// wake (capacity 1) asks the rollout loop to run now: see poke.
+	wake chan struct{}
+	// runs counts the rollout loop's runs (rolloutTick), for tests.
+	runs atomic.Uint64
 
 	// view lists the revisions RolloutTarget may name: the stable one (when
 	// its config is published) and the rolling candidate. Read without
@@ -215,6 +226,7 @@ func newRolloutManager(o Options, clock func() time.Time) (*rolloutManager, erro
 		file:     o.RolloutStateFile,
 		write:    writeRolloutFile,
 		budget:   &rollout.Budget{},
+		wake:     make(chan struct{}, 1),
 	}
 	r.budgetWindow = r.limits.Effective().BudgetWindow
 	if r.tick == 0 {
@@ -337,7 +349,7 @@ func (s *Service) rolloutSeed() { s.seedRound(true) }
 // seedRound decides the stable revision once the report round is over (see
 // the restart notes above); rolloutTick calls it while that is pending.
 func (s *Service) seedRound(timer bool) {
-	edges := s.hub.Edges()
+	edges := s.hub.EdgesWithoutSummary()
 	r := s.rollout
 	r.mu.Lock()
 	defer s.rolloutEffects(r.unlockAfter)
@@ -579,7 +591,25 @@ func (s *Service) rolloutPublish(cfg *edgeconfig.Config) error {
 		s.proposeLocked(cfg)
 	}
 	s.syncRolloutLocked(nil)
+	r.poke()
 	return nil
+}
+
+// poke asks the rollout loop to run now. It never blocks: one pending
+// request covers any number of pokes.
+func (r *rolloutManager) poke() {
+	select {
+	case r.wake <- struct{}{}:
+	default:
+	}
+}
+
+// immediateRolling reports whether a candidate rolls in the immediate lane
+// (one stage of every edge, no bake): it completes as soon as the edges
+// report it, so the loop follows their reports instead of the tick.
+func (r *rolloutManager) immediateRolling() bool {
+	st := r.ctrl.State()
+	return st.Phase == rollout.PhaseRolling && st.Lane == rollout.LaneImmediate
 }
 
 // proposeLocked proposes next, or defers it while the candidate in flight
@@ -722,21 +752,53 @@ func withoutPurges(c *edgeconfig.Config) *edgeconfig.Config {
 
 // ---- rollout loop ---------------------------------------------------------------
 
-// runRollout feeds the edges' statuses to the controller every RolloutTick
-// until ctx ends.
+// runRollout feeds the edges' statuses to the controller (rolloutTick)
+// every RolloutTick, and sooner when woken, until ctx ends:
+//
+//   - every publish wakes it (rolloutPublish), and so does an operator's
+//     approval or abort (ApproveRollout, AbortRollout): an approved
+//     immediate-lane candidate is followed at once, and a revision the
+//     release train deferred behind an aborted one is proposed at once;
+//   - while a candidate rolls in the immediate lane, so does every change
+//     the Hub sees (an edge's report or poll): that candidate's one stage
+//     passes as soon as every edge reports it, so it completes, and the
+//     revision the release train deferred behind it is proposed and
+//     reaches the edges, without waiting for a tick.
+//
+// Runs are at least rolloutWakeGap apart (or RolloutTick, if shorter), so a
+// stream of publishes or reports cannot make the loop spin; the tick stays
+// the fallback for everything else (bakes, apply timeouts, seeding).
 func (s *Service) runRollout(ctx context.Context) {
-	if !s.hub.Targeted() && s.rollout.lane != rollout.LaneImmediate {
+	r := s.rollout
+	if !s.hub.Targeted() && r.lane != rollout.LaneImmediate {
 		s.log.Warn("rollout: the config hub has no Target hook; every edge receives the latest config and staged rollout is NOT enforced (wire HubOptions.Target to Service.RolloutTarget)")
 	}
-	tick := time.NewTicker(s.rollout.tick)
+	tick := time.NewTicker(r.tick)
 	defer tick.Stop()
+	gap := time.NewTimer(0)
+	defer gap.Stop()
+	var changed <-chan struct{} // the Hub's change channel, while an immediate candidate rolls
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-tick.C:
-			s.rolloutTick()
+		case <-r.wake:
+		case <-changed:
 		}
+		// The rate bound: wait out the rest of the gap since the last run.
+		select {
+		case <-ctx.Done():
+			return
+		case <-gap.C:
+		}
+		next := s.hub.Changed() // taken before the edges are read: no report is missed
+		s.rolloutTick()
+		changed = nil
+		if r.immediateRolling() {
+			changed = next
+		}
+		gap.Reset(min(rolloutWakeGap, r.tick))
 	}
 }
 
@@ -745,13 +807,14 @@ func (s *Service) runRollout(ctx context.Context) {
 // wakes the Hub's waiters if any target changed.
 func (s *Service) rolloutTick() {
 	r := s.rollout
+	r.runs.Add(1)
 	r.mu.Lock()
 	pending := r.seeding && r.roundEnded
 	r.mu.Unlock()
 	if pending {
 		s.seedRound(false)
 	}
-	edges := s.hub.Edges()
+	edges := s.hub.EdgesWithoutSummary()
 	r.mu.Lock()
 	defer s.rolloutEffects(r.unlockAfter)
 	obs := s.observedLocked(edges)
@@ -1156,7 +1219,7 @@ func (s *Service) RolloutStatus(ctx context.Context) (RolloutStatus, error) {
 	if err := ctx.Err(); err != nil {
 		return RolloutStatus{}, err
 	}
-	edges := s.hub.Edges()
+	edges := s.hub.EdgesWithoutSummary()
 	out := RolloutStatus{RolloutState: s.rolloutState(), Edges: make([]RolloutEdge, 0, len(edges))}
 	for _, e := range edges {
 		out.Edges = append(out.Edges, RolloutEdge{
@@ -1198,6 +1261,7 @@ func (s *Service) ApproveRollout(ctx context.Context, rev uint64) (RolloutState,
 	r.budget.Approve(rev) // once it is stable, the budget counts from it
 	s.log.Warn("rollout: held candidate approved", "rev", rev, "violations", len(st.Held))
 	s.syncRolloutLocked(nil)
+	r.poke() // the loop's last run saw it held: in the immediate lane it now follows the edges' reports
 	return s.rolloutStateLocked(), nil
 }
 
@@ -1224,6 +1288,7 @@ func (s *Service) approveSeedHoldLocked(rev uint64) (RolloutState, error) {
 	s.log.Warn("rollout: the latest revision was approved while the stable revision was unknown; every edge is sent it at once",
 		"rev", l.Rev, "hold", why)
 	s.syncRolloutLocked(nil)
+	r.poke()
 	return s.rolloutStateLocked(), nil
 }
 
@@ -1247,6 +1312,7 @@ func (s *Service) AbortRollout(ctx context.Context, rev uint64) (RolloutState, e
 	}
 	r.ctrl.Abort()
 	s.syncRolloutLocked(nil)
+	r.poke() // a revision the release train deferred behind it is proposed now, not a tick later
 	return s.rolloutStateLocked(), nil
 }
 

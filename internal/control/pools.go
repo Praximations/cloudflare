@@ -20,7 +20,9 @@ type OriginHealth struct {
 	UnhealthyOn []string `json:"unhealthy_on"`
 }
 
-// CreatePool creates pool p. Its Meta is ignored.
+// CreatePool creates pool p. Its Meta is ignored. An origin no edge will
+// ever dial is refused (origins.go); PoolWarnings lists those the edges
+// refuse by default.
 func (s *Service) CreatePool(ctx context.Context, p *model.Pool) (*model.Pool, model.Rev, error) {
 	if p == nil {
 		return nil, 0, model.Invalid("", "pool is required")
@@ -32,6 +34,9 @@ func (s *Service) CreatePool(ctx context.Context, p *model.Pool) (*model.Pool, m
 		pl.Meta = model.Meta{ID: id}
 		pl.Normalize()
 		if err := pl.Validate(); err != nil {
+			return err
+		}
+		if err := s.checkPoolOrigins(pl); err != nil { // origins.go
 			return err
 		}
 		if err := checkPoolTunnels(tx, pl); err != nil { // tunnels.go
@@ -91,6 +96,9 @@ func (s *Service) UpdatePool(ctx context.Context, p *model.Pool) (*model.Pool, m
 		pl.Meta = cur.Meta
 		pl.Normalize()
 		if err := pl.Validate(); err != nil {
+			return err
+		}
+		if err := s.checkPoolOrigins(pl); err != nil { // origins.go
 			return err
 		}
 		if err := checkPoolTunnels(tx, pl); err != nil { // tunnels.go
@@ -177,7 +185,7 @@ func (s *Service) PoolHealth(ctx context.Context, id string) ([]OriginHealth, er
 	if err != nil {
 		return nil, err
 	}
-	edges := s.hub.Edges()
+	edges := s.hub.EdgesWithoutSummary()
 	out := make([]OriginHealth, 0, len(p.Origins))
 	for _, o := range p.Origins {
 		h := OriginHealth{Name: o.Name, Key: p.ID + "/" + o.Name, UnhealthyOn: []string{}}

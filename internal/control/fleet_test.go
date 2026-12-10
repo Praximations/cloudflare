@@ -347,11 +347,16 @@ func TestRotateNodeToken(t *testing.T) {
 	if next.NodeID != id.NodeID || next.Token == id.Token || !next.ExpiresAt.Equal(clk.Now().Add(time.Hour)) {
 		t.Fatalf("rotated identity = %+v", next)
 	}
-	if e.svc.Authorize(id.Token, id.NodeID) {
-		t.Fatal("the old token still works after rotation")
+	// The old token works until the new one is first used (the answer
+	// might have been lost: TestRotateNodeTokenLostAnswer), then never again.
+	if !e.svc.Authorize(id.Token, id.NodeID) {
+		t.Fatal("the old token stopped working before the new one was used")
 	}
 	if !e.svc.Authorize(next.Token, id.NodeID) {
 		t.Fatal("the new token does not work")
+	}
+	if e.svc.Authorize(id.Token, id.NodeID) {
+		t.Fatal("the old token still works after the new one was used")
 	}
 	if _, err := e.svc.RotateNodeToken(ctx, id.NodeID, id.Token); !errors.Is(err, ErrUnauthorized) {
 		t.Fatalf("rotating with the old token = %v", err)
@@ -724,17 +729,17 @@ func TestAuthIndexOrdering(t *testing.T) {
 	if f.authLoaded || len(f.auth) != 0 {
 		t.Fatal("a patch before the first load must be ignored")
 	}
-	f.installAuth(10, []*model.Node{n("nd_a", sumA)}, false) // the publisher's snapshot: never the first load
+	f.installAuth(10, []*model.Node{n("nd_a", sumA)}, nil, false) // the publisher's snapshot: never the first load
 	if f.authLoaded {
 		t.Fatal("an unserialized snapshot loaded the index")
 	}
-	f.installAuth(10, []*model.Node{n("nd_a", sumA)}, true)
+	f.installAuth(10, []*model.Node{n("nd_a", sumA)}, nil, true)
 	f.patchAuth(9, "nd_a", nil) // covered by the load at 10
 	if _, ok := f.auth["nd_a"]; !ok {
 		t.Fatal("an older patch undid a newer load")
 	}
 	f.patchAuth(11, "nd_b", n("nd_b", sumA))
-	f.installAuth(10, nil, false) // older than the index: ignored
+	f.installAuth(10, nil, nil, false) // older than the index: ignored
 	if _, ok := f.auth["nd_b"]; !ok || f.authRev != 11 {
 		t.Fatal("an older full load replaced a newer index")
 	}

@@ -152,7 +152,7 @@ func (s *Service) ConfigStatus(ctx context.Context) (ConfigStatus, error) {
 	st := ConfigStatus{
 		Epoch:    s.store.Epoch(),
 		StoreRev: uint64(s.store.Rev()),
-		Edges:    s.hub.Edges(),
+		Edges:    s.hub.EdgesWithoutSummary(),
 	}
 	if cur := s.hub.Current(); cur != nil {
 		st.PublishedRev = cur.Rev

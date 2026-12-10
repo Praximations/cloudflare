@@ -107,7 +107,7 @@ func (s *Service) GetNodeView(ctx context.Context, id string) (NodeView, error) 
 // observed indexes the Hub's edges by ID and the current feed's down set.
 func (s *Service) observed() (map[string]configsync.EdgeState, map[string]bool) {
 	edges := make(map[string]configsync.EdgeState)
-	for _, e := range s.hub.Edges() {
+	for _, e := range s.hub.EdgesWithoutSummary() {
 		edges[e.EdgeID] = e
 	}
 	down := make(map[string]bool)
@@ -208,6 +208,9 @@ func (s *Service) DeleteNode(ctx context.Context, id string, version uint64) (mo
 		if err := checkVersion(version, n.Version); err != nil {
 			return err
 		}
+		if err := deleteRotation(tx, id); err != nil { // fleet_rotation.go
+			return err
+		}
 		return store.Delete(tx, model.KindNode, id, n.Version)
 	})
 	if err != nil {
@@ -237,7 +240,12 @@ func (s *Service) writeNode(ctx context.Context, id string, mod func(n *model.No
 		}
 		n.Normalize()
 		if n.State == model.NodeDisabled && !wasDisabled {
-			n.TokenSHA256 = "" // revoke: re-enabling needs a new token
+			// Revoke: re-enabling needs a new token, and a token the node
+			// rotated away from is gone for good (fleet_rotation.go).
+			n.TokenSHA256 = ""
+			if err := deleteRotation(tx, n.ID); err != nil {
+				return err
+			}
 		}
 		if err := n.Validate(); err != nil {
 			return err
@@ -335,7 +343,7 @@ func (s *Service) loadNodes(ctx context.Context) ([]*model.Node, error) {
 // addresses to compile: the static ones plus the fleet's (steeringAddrs).
 func (s *Service) fleetInputs(rev model.Rev, nodes []*model.Node) []edgeconfig.EdgeAddr {
 	f := s.fleet
-	f.installAuth(rev, nodes, false)
+	f.installAuth(rev, nodes, nil, false)
 	addrs, warning := steeringAddrs(s.platform.EdgeAddrs, nodes)
 	f.mu.Lock()
 	changed := f.steerWarning != warning

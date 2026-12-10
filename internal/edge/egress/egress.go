@@ -48,6 +48,10 @@
 // well-known prefix (64:ff9b::/96) are judged as the IPv4 address they
 // embed; AllowCIDRs are matched against that IPv4 address, DenyCIDRs
 // against both forms.
+//
+// The classification of addresses (always refused, loopback, private) is
+// internal/edgeconfig/originaddr, which the control plane shares to judge
+// pool origins at save time as the edges will judge them at connect time.
 package egress
 
 import (
@@ -59,6 +63,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
+
+	"github.com/Praximations/cloudflare/internal/edgeconfig/originaddr"
 )
 
 // MaxCIDRs bounds AllowCIDRs and DenyCIDRs together.
@@ -170,7 +176,7 @@ func (g *Guard) SetLocal(local []netip.Prefix) {
 			continue
 		}
 		if p.IsSingleIP() {
-			ls.addrs[judged(p.Addr())] = struct{}{}
+			ls.addrs[originaddr.Judged(p.Addr())] = struct{}{}
 			continue
 		}
 		if a := p.Addr(); a.Is4In6() && p.Bits() >= 96 {
@@ -300,53 +306,6 @@ func (g *Guard) DialFunc(d *net.Dialer) func(ctx context.Context, network, addre
 	}
 }
 
-// Well-known ranges the classes below do not cover with netip's helpers.
-var (
-	thisNetwork = netip.MustParsePrefix("0.0.0.0/8")
-	cgnat       = netip.MustParsePrefix("100.64.0.0/10")
-	nat64       = netip.MustParsePrefix("64:ff9b::/96")
-	broadcast   = netip.AddrFrom4([4]byte{255, 255, 255, 255})
-	// ipv4Compatible holds the deprecated IPv4-compatible IPv6 addresses
-	// (::a.b.c.d), which an automatic tunnel (sit) may carry to IPv4.
-	ipv4Compatible = netip.MustParsePrefix("::/96")
-	// localNAT64 is the local-use NAT64 prefix (RFC 8215): where it embeds
-	// the IPv4 address depends on the operator's translator, so the
-	// destination cannot be judged.
-	localNAT64 = netip.MustParsePrefix("64:ff9b:1::/48")
-	// metadata holds the cloud metadata and host-agent addresses outside
-	// link-local ranges. They are refused like link-local addresses: only
-	// AllowCIDRs open them, never AllowPrivate.
-	metadata = []netip.Prefix{
-		netip.MustParsePrefix("168.63.129.16/32"),       // Azure WireServer and HostGAPlugin
-		netip.MustParsePrefix("100.100.100.200/32"),     // Alibaba Cloud metadata
-		netip.MustParsePrefix("192.0.0.192/32"),         // Oracle Cloud metadata (legacy)
-		netip.MustParsePrefix("fd00:ec2::/32"),          // AWS: IPv6 metadata (::254), DNS (::253), time (::123)
-		netip.MustParsePrefix("fd20:ce::254/128"),       // Google Cloud IPv6 metadata
-		netip.MustParsePrefix("fd00:c1::a9fe:a9fe/128"), // Oracle Cloud IPv6 metadata
-	}
-	// nonGlobal holds special-purpose ranges that are not globally
-	// reachable and that netip's IsPrivate does not cover: treated as
-	// private.
-	nonGlobal = []netip.Prefix{
-		netip.MustParsePrefix("192.0.0.0/24"),  // IETF protocol assignments
-		netip.MustParsePrefix("198.18.0.0/15"), // benchmarking
-		netip.MustParsePrefix("240.0.0.0/4"),   // reserved (used for pods by some clusters)
-		netip.MustParsePrefix("fec0::/10"),     // deprecated site-local
-	}
-)
-
-// judged returns the address a is judged as: IPv4-mapped and NAT64
-// addresses as the IPv4 address they embed, others as they are (without
-// an IPv6 zone).
-func judged(a netip.Addr) netip.Addr {
-	a = a.Unmap().WithZone("")
-	if nat64.Contains(a) {
-		b := a.As16()
-		return netip.AddrFrom4([4]byte(b[12:]))
-	}
-	return a
-}
-
 // Check returns nil if the policy permits dialing ip, or a
 // *ForbiddenError saying why not.
 func (g *Guard) Check(ip netip.Addr) error {
@@ -357,7 +316,7 @@ func (g *Guard) Check(ip netip.Addr) error {
 		return &ForbiddenError{Addr: ip, Reason: "invalid address"}
 	}
 	orig := ip.Unmap().WithZone("")
-	a := judged(ip)
+	a := originaddr.Judged(ip)
 	for _, p := range g.deny {
 		if p.Contains(a) || p.Contains(orig) {
 			return &ForbiddenError{Addr: orig, Reason: "denied by the operator"}
@@ -374,49 +333,13 @@ func (g *Guard) Check(ip netip.Addr) error {
 	if ls := g.local.Load(); ls != nil && ls.contains(a, orig) {
 		return &ForbiddenError{Addr: orig, Reason: "an address of this edge"}
 	}
-	if reason := alwaysDenied(a); reason != "" {
+	switch class, reason := originaddr.Classify(a); class {
+	case originaddr.Forbidden, originaddr.Loopback: // loopback: AllowLoopback was checked above
 		return &ForbiddenError{Addr: orig, Reason: reason}
-	}
-	if !g.allowPrivate {
-		if a.IsPrivate() || cgnat.Contains(a) {
-			return &ForbiddenError{Addr: orig, Reason: "private address; reach private origins through a tunnel"}
-		}
-		if inAny(nonGlobal, a) {
-			return &ForbiddenError{Addr: orig, Reason: "non-global special-purpose address, treated as private; reach private origins through a tunnel"}
+	case originaddr.Private:
+		if !g.allowPrivate {
+			return &ForbiddenError{Addr: orig, Reason: reason}
 		}
 	}
 	return nil
-}
-
-// alwaysDenied returns why a belongs to a class that is refused unless
-// explicitly allowed, or "".
-func alwaysDenied(a netip.Addr) string {
-	switch {
-	case a.IsUnspecified() || thisNetwork.Contains(a):
-		return "unspecified address"
-	case a.IsLoopback():
-		return "loopback address"
-	case a.IsLinkLocalUnicast():
-		return "link-local address (cloud metadata services live there)"
-	case inAny(metadata, a):
-		return "cloud metadata or host-agent address"
-	case a.IsMulticast():
-		return "multicast address"
-	case a == broadcast:
-		return "broadcast address"
-	case ipv4Compatible.Contains(a):
-		return "deprecated IPv4-compatible address"
-	case localNAT64.Contains(a):
-		return "local-use NAT64 address (its IPv4 destination cannot be judged)"
-	}
-	return ""
-}
-
-func inAny(ps []netip.Prefix, a netip.Addr) bool {
-	for _, p := range ps {
-		if p.Contains(a) {
-			return true
-		}
-	}
-	return false
 }

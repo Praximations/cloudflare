@@ -41,6 +41,10 @@ type rule struct {
 var rules = []rule{
 	// Leaves and contracts.
 	{pkg: "internal/edgeconfig"},
+	// The origin address classes the edge's dial policy enforces and the
+	// control plane checks pools against at save time: a leaf both sides
+	// import (through their internal/edgeconfig allowance).
+	{pkg: "internal/edgeconfig/originaddr"},
 	{pkg: "internal/policy"},
 	{pkg: "internal/model"},
 	{pkg: "internal/certs"},

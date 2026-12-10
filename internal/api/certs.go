@@ -2,9 +2,32 @@ package api
 
 import (
 	"net/http"
+	"strconv"
 
 	"github.com/Praximations/cloudflare/internal/model"
 )
+
+// devCA answers GET /api/v1/dev_ca: the dev CA's certificate (PEM), for
+// clients that must trust certificates it issued (curl --cacert) when the
+// control plane runs with -dev-ca in its own process; 404 when the dev CA
+// is not enabled. The certificate is public; its key never leaves the
+// store. Admin authentication applies like everywhere under /api.
+func (s *server) devCA(w http.ResponseWriter, r *http.Request) {
+	pem := s.svc.DevCACertPEM()
+	if len(pem) == 0 {
+		writeError(w, http.StatusNotFound, "not_configured", "the dev CA is not enabled (platform control -dev-ca)", nil)
+		return
+	}
+	h := w.Header()
+	h.Set("Content-Type", "application/x-pem-file")
+	h.Set("Cache-Control", "no-store")
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("Content-Length", strconv.Itoa(len(pem)))
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(pem)
+	}
+}
 
 // Certificates are always returned through Redacted, so the private key
 // never leaves the control plane through the API.

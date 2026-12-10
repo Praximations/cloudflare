@@ -30,6 +30,7 @@ import (
 	"github.com/Praximations/cloudflare/internal/control"
 	"github.com/Praximations/cloudflare/internal/edge"
 	"github.com/Praximations/cloudflare/internal/edge/egress"
+	"github.com/Praximations/cloudflare/internal/edge/reqctx"
 	"github.com/Praximations/cloudflare/internal/edgeconfig"
 	"github.com/Praximations/cloudflare/internal/model"
 	"github.com/Praximations/cloudflare/internal/rollout"
@@ -299,7 +300,7 @@ func TestInProcessStack(t *testing.T) {
 	rec := httptest.NewRecorder()
 	r := httptest.NewRequest("GET", "http://www.example.test/", nil)
 	strict.Edge.Handler().ServeHTTP(rec, r)
-	if rec.Code != http.StatusBadGateway || rec.Header().Get("X-Edge-Error") != "origin_forbidden" {
+	if rec.Code != http.StatusBadGateway || rec.Header().Get("X-Edge-Error") != reqctx.ErrOriginForbidden {
 		t.Fatalf("strict edge: %d %q, want 502 origin_forbidden", rec.Code, rec.Header().Get("X-Edge-Error"))
 	}
 

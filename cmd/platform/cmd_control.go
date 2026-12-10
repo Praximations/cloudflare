@@ -13,6 +13,7 @@ import (
 	"io/fs"
 	"net"
 	"net/netip"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -55,11 +56,16 @@ type controlFlags struct {
 	proxiedTTL                         uint
 	delegationResolver                 string
 	nodeTokenTTL, feedInterval         time.Duration
+	nodeTokenRotateGrace               time.Duration
 	certLoopInterval, maxClockSkew     time.Duration
 	maxConfigBytes                     int64
 	analyticsInterval, analyticsWindow time.Duration
 	liveWindow                         time.Duration
 	fleetConfigFile                    string
+
+	// The edges' origin dial policy, mirrored to judge pool origins at save time.
+	originAllowPrivate, originAllowLoopback bool
+	originAllow, originDeny                 prefixList
 }
 
 func (f *controlFlags) define(fs *flag.FlagSet) {
@@ -73,7 +79,7 @@ func (f *controlFlags) define(fs *flag.FlagSet) {
 	fs.StringVar(&f.tlsKey, "tls-key-file", "", "PEM private key `file` for the API listener")
 	fs.BoolVar(&f.insecurePlaintext, "insecure-plaintext", false, "allow plain HTTP on a non-loopback -listen (tokens and private keys then travel in clear text)")
 
-	fs.BoolVar(&f.devCA, "dev-ca", false, "issue certificates from the dev CA kept in the store (development and private deployments; enables the devca issuer)")
+	fs.BoolVar(&f.devCA, "dev-ca", false, "issue certificates from the dev CA kept in the store (development and private deployments; enables the devca issuer; its certificate is written to "+devCAFile+" next to -store-file and served at GET /api/v1/dev_ca)")
 	fs.BoolVar(&f.devMode, "dev-mode", false, "development mode: immediate rollout lane unless -rollout-lane is set, and forced zone activation")
 	fs.StringVar(&f.acmeDirectory, "acme-directory", "", "ACME directory `URL` (e.g. Let's Encrypt); enables the acme issuer")
 	fs.StringVar(&f.acmeEmail, "acme-email", "", "ACME account contact `address`")
@@ -93,6 +99,7 @@ func (f *controlFlags) define(fs *flag.FlagSet) {
 	fs.StringVar(&f.delegationResolver, "delegation-resolver", "", "recursive resolver `host:port` used to check zone delegations (empty: no activation checks)")
 
 	fs.DurationVar(&f.nodeTokenTTL, "node-token-ttl", 0, "lifetime of node tokens (default 720h)")
+	fs.DurationVar(&f.nodeTokenRotateGrace, "node-token-rotate-grace", 0, "how long a node's previous token keeps working after it rotated, until the new one is first used, so a lost rotation answer can be retried (default 24h)")
 	fs.DurationVar(&f.feedInterval, "feed-interval", 0, "health feed interval (default 5s)")
 	fs.DurationVar(&f.certLoopInterval, "cert-loop-interval", 0, "certificate manager interval (default 30s)")
 	fs.DurationVar(&f.maxClockSkew, "max-clock-skew", 0, "how far edge clocks may run ahead, for cache purges (default 2s, at most "+maxClockSkew.String()+")")
@@ -101,6 +108,13 @@ func (f *controlFlags) define(fs *flag.FlagSet) {
 	fs.DurationVar(&f.analyticsWindow, "analytics-window", 0, "analytics window kept, whole minutes (default 60m, at most "+maxAnalyticsWindow.String()+")")
 	fs.DurationVar(&f.liveWindow, "live-window", 0, "how long after its last poll or report an edge counts as live (default 90s)")
 	fs.StringVar(&f.fleetConfigFile, "fleet-config-file", "", "JSON `file` of scaling providers, targets and guards (enables GET /api/v1/fleet/plan dry runs)")
+
+	// Mirrors of the edge flags of the same names: pool origins are judged
+	// at save time as edges run with these flags will judge them.
+	fs.BoolVar(&f.originAllowPrivate, "origin-allow-private", false, "the edges run with -origin-allow-private: pool origins on private addresses are saved without a warning")
+	fs.BoolVar(&f.originAllowLoopback, "origin-allow-loopback", false, "the edges run with -origin-allow-loopback: pool origins on loopback addresses are saved without a warning")
+	fs.Var(&f.originAllow, "origin-allow-cidr", "`CIDR` the edges' -origin-allow-cidr allows: pool origins it covers are neither refused nor warned about (repeatable)")
+	fs.Var(&f.originDeny, "origin-deny-cidr", "`CIDR` the edges' -origin-deny-cidr refuses: pool origins it covers are refused (repeatable)")
 }
 
 func setupControl(fs *flag.FlagSet, e *env) func(context.Context) int {
@@ -179,6 +193,13 @@ func runControl(ctx context.Context, e *env, f *controlFlags) int {
 		return e.fail(err) // already says where it comes from (assemble: or control:)
 	}
 	defer ctl.Close()
+	caFile := ""
+	if ctl.DevCA != nil {
+		if caFile, err = writeDevCAFile(f.storeFile, ctl.DevCA.CertPEM()); err != nil {
+			_ = ln.Close()
+			return e.fail(err)
+		}
+	}
 	scheme := "http"
 	if tlsConfig != nil {
 		scheme = "https"
@@ -192,6 +213,9 @@ func runControl(ctx context.Context, e *env, f *controlFlags) int {
 	if len(keyIDs) == 0 {
 		e.log.Warn("configs are published unsigned: give edges no trusted keys, or set -signing-key-file (platform keygen)")
 	}
+	if caFile != "" {
+		e.log.Info("dev CA certificate written (also served at GET /api/v1/dev_ca)", "file", caFile)
+	}
 	if !f.devCA && f.acmeDirectory == "" {
 		e.log.Warn("no certificate issuer: zones get no certificates, so HTTPS does not work; set -dev-ca or -acme-directory")
 	}
@@ -200,6 +224,20 @@ func runControl(ctx context.Context, e *env, f *controlFlags) int {
 	}
 	e.log.Info("control plane stopped")
 	return exitOK
+}
+
+// writeDevCAFile writes the dev CA certificate (PEM, never its key) as
+// devca.pem next to the store file, mode 0644, and returns its path, so
+// that clients of a `platform control -dev-ca` running in its own process
+// can trust the certificates it issues (curl --cacert). The dev CA lives in
+// the store and changes only with it (a new store file), so writing it at
+// every start keeps the file current; GET /api/v1/dev_ca serves the same.
+func writeDevCAFile(storeFile string, certPEM []byte) (string, error) {
+	path := filepath.Join(filepath.Dir(storeFile), devCAFile)
+	if err := writeFileAtomic(path, certPEM, 0o644); err != nil {
+		return "", fmt.Errorf("control: write the dev CA certificate: %w", err)
+	}
+	return path, nil
 }
 
 // check validates the flag values that control.New would refuse (and a
@@ -231,6 +269,7 @@ func (f *controlFlags) check() error {
 		{"rollout-seed-wait", f.rolloutSeedWait, maxRolloutSeedWait},
 		{"rollout-tick", f.rolloutTick, unbounded},
 		{"node-token-ttl", f.nodeTokenTTL, unbounded},
+		{"node-token-rotate-grace", f.nodeTokenRotateGrace, unbounded},
 		{"feed-interval", f.feedInterval, unbounded},
 		{"cert-loop-interval", f.certLoopInterval, unbounded},
 		{"max-clock-skew", f.maxClockSkew, maxClockSkew},
@@ -267,19 +306,26 @@ func (f *controlFlags) options() (control.Options, error) {
 // build builds control.Options from the flags without check.
 func (f *controlFlags) build() (control.Options, error) {
 	o := control.Options{
-		DevMode:           f.devMode,
-		DefaultIssuer:     f.defaultIssuer,
-		RolloutLane:       rollout.Lane(f.rolloutLane),
-		RolloutSeedWait:   f.rolloutSeedWait,
-		RolloutTick:       f.rolloutTick,
-		RolloutStateFile:  f.rolloutStateFile,
-		NodeTokenTTL:      f.nodeTokenTTL,
-		FeedInterval:      f.feedInterval,
-		CertLoopInterval:  f.certLoopInterval,
-		MaxClockSkew:      f.maxClockSkew,
-		MaxConfigBytes:    f.maxConfigBytes,
-		AnalyticsInterval: f.analyticsInterval,
-		AnalyticsWindow:   f.analyticsWindow,
+		DevMode:              f.devMode,
+		DefaultIssuer:        f.defaultIssuer,
+		RolloutLane:          rollout.Lane(f.rolloutLane),
+		RolloutSeedWait:      f.rolloutSeedWait,
+		RolloutTick:          f.rolloutTick,
+		RolloutStateFile:     f.rolloutStateFile,
+		NodeTokenTTL:         f.nodeTokenTTL,
+		NodeTokenRotateGrace: f.nodeTokenRotateGrace,
+		FeedInterval:         f.feedInterval,
+		CertLoopInterval:     f.certLoopInterval,
+		MaxClockSkew:         f.maxClockSkew,
+		MaxConfigBytes:       f.maxConfigBytes,
+		AnalyticsInterval:    f.analyticsInterval,
+		AnalyticsWindow:      f.analyticsWindow,
+		EdgeOrigins: control.EdgeOriginPolicy{
+			AllowLoopback: f.originAllowLoopback,
+			AllowPrivate:  f.originAllowPrivate,
+			AllowCIDRs:    f.originAllow,
+			DenyCIDRs:     f.originDeny,
+		},
 		Platform: compile.Platform{
 			Zone:         f.platformZone,
 			Hostmaster:   f.hostmaster,

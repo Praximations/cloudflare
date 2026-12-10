@@ -196,6 +196,9 @@ func Start(t testing.TB, o Options) *Env {
 		RolloutLane: o.Lane,
 		RolloutTick: RolloutTick,
 		SigningKeys: o.SigningKeys,
+		// The edges' origin policy (originPolicy), mirrored so pool saves
+		// are judged as these edges judge origins.
+		EdgeOrigins: control.EdgeOriginPolicy{AllowLoopback: originPolicy.AllowLoopback, AllowPrivate: originPolicy.AllowPrivate},
 	}
 	if env.staged() {
 		opts.RolloutSeedWait = seedWait
@@ -256,7 +259,7 @@ func (env *Env) waitLive() {
 	env.t.Helper()
 	env.Eventually("every edge reaches the control plane", func() error {
 		live := map[string]bool{}
-		for _, st := range env.Control.Hub.Edges() {
+		for _, st := range env.Control.Hub.EdgesWithoutSummary() {
 			live[st.EdgeID] = st.Live
 		}
 		for _, e := range env.edges {

@@ -53,7 +53,11 @@ func (s *server) edgeEnroll(w http.ResponseWriter, r *http.Request) {
 }
 
 // edgeRotate answers POST RotatePath with "Authorization: Bearer <current
-// node token>": 200 Identity with a new token.
+// node token>": 200 Identity with a new token. The previous token keeps
+// working until the new one is first used (bounded by the control plane's
+// rotate grace), and presenting it again meanwhile answers the same
+// identity, so an edge that lost the answer retries safely
+// (control.RotateNodeToken).
 func (s *server) edgeRotate(w http.ResponseWriter, r *http.Request) {
 	if !postOnly(w, r) {
 		return

@@ -21,6 +21,8 @@ import (
 
 	"github.com/Praximations/cloudflare/internal/assemble"
 	"github.com/Praximations/cloudflare/internal/configsync"
+	"github.com/Praximations/cloudflare/internal/control"
+	"github.com/Praximations/cloudflare/internal/edge/reqctx"
 	"github.com/Praximations/cloudflare/internal/edgeconfig"
 )
 
@@ -36,6 +38,12 @@ var (
 	reHTTP  = regexp.MustCompile(`edge HTTP +(\S+)`)
 	reReady = regexp.MustCompile(`Press Ctrl-C to stop`)
 )
+
+// poolWithWarnings decodes a POST /pools response.
+type poolWithWarnings struct {
+	ID       string                  `json:"id"`
+	Warnings []control.OriginWarning `json:"warnings"`
+}
 
 // devGet sends GET / for host through the edge's HTTP listener.
 func devGet(t *testing.T, edgeHTTP, host string) (int, string) {
@@ -83,7 +91,14 @@ func TestDev(t *testing.T) {
 	api := apiClient{t: t, base: m[1], token: mustRead(t, tokenPath)}
 	zoneID, _ := api.id("POST", "/api/v1/zones", map[string]any{"name": "example.test", "settings": map[string]any{"ssl_mode": "flexible"}})
 	api.do("POST", "/api/v1/zones/"+zoneID+"/dns_records", map[string]any{"name": "www", "type": "A", "content": "192.0.2.10", "proxied": true}, nil)
-	poolID, _ := api.id("POST", "/api/v1/pools", map[string]any{"name": "local", "origins": []map[string]any{{"name": "o1", "address": "127.0.0.1", "port": port}}})
+	// The README quick start: a pool on loopback is saved without a warning,
+	// since the dev edge allows loopback origins.
+	var pool poolWithWarnings
+	api.do("POST", "/api/v1/pools", map[string]any{"name": "local", "origins": []map[string]any{{"name": "o1", "address": "127.0.0.1", "port": port}}}, &pool)
+	if len(pool.Warnings) != 0 {
+		t.Errorf("platform dev warned about a loopback origin: %+v", pool.Warnings)
+	}
+	poolID := pool.ID
 	_, rev := api.id("POST", "/api/v1/zones/"+zoneID+"/routes", map[string]any{"host": "www.example.test", "pools": []string{poolID}})
 	api.do("GET", fmt.Sprintf("/api/v1/config/status?wait_rev=%d&timeout=10s", rev), nil, nil)
 
@@ -178,7 +193,13 @@ func TestControlAndEdge(t *testing.T) {
 	defer origin.Close()
 	_, oport, _ := net.SplitHostPort(origin.Listener.Addr().String())
 	port, _ := strconv.Atoi(oport)
-	poolID, _ := api.id("POST", "/api/v1/pools", map[string]any{"name": "lo", "origins": []map[string]any{{"name": "o1", "address": "127.0.0.1", "port": port}}})
+	// Saved, with a warning: this control plane mirrors no edge option.
+	var pool poolWithWarnings
+	api.do("POST", "/api/v1/pools", map[string]any{"name": "lo", "origins": []map[string]any{{"name": "o1", "address": "127.0.0.1", "port": port}}}, &pool)
+	if len(pool.Warnings) != 1 || pool.Warnings[0].EdgeOption != "-origin-allow-loopback" || pool.Warnings[0].Field != "origins[0].address" {
+		t.Errorf("loopback pool on a production control plane: warnings %+v, want one naming -origin-allow-loopback", pool.Warnings)
+	}
+	poolID := pool.ID
 	api.do("POST", "/api/v1/zones/"+zoneID+"/routes", map[string]any{"host": "app.cmd.test", "pools": []string{poolID}}, nil)
 	var jt struct {
 		Token string `json:"token"`
@@ -246,7 +267,7 @@ func TestControlAndEdge(t *testing.T) {
 	}
 	body, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusBadGateway || resp.Header.Get("X-Edge-Error") != "origin_forbidden" {
+	if resp.StatusCode != http.StatusBadGateway || resp.Header.Get("X-Edge-Error") != reqctx.ErrOriginForbidden {
 		t.Fatalf("GET app.cmd.test through the edge: %d %q %q, want 502 origin_forbidden", resp.StatusCode, resp.Header.Get("X-Edge-Error"), body)
 	}
 	if code := ed.stop(); code != exitOK {

@@ -3,6 +3,7 @@ package api
 import (
 	"net/http"
 
+	"github.com/Praximations/cloudflare/internal/control"
 	"github.com/Praximations/cloudflare/internal/model"
 )
 
@@ -86,6 +87,15 @@ func (s *server) listPools(w http.ResponseWriter, r *http.Request) {
 	writeList(w, pools)
 }
 
+// poolResponse is the POST /pools and PUT /pools/{pool_id} response: the
+// stored pool plus, when there are any, the origins the edges refuse to
+// dial unless an edge option allows them (control.PoolWarnings). An origin
+// no edge will ever dial is refused instead (422).
+type poolResponse struct {
+	*model.Pool
+	Warnings []control.OriginWarning `json:"warnings,omitempty"`
+}
+
 func (s *server) createPool(w http.ResponseWriter, r *http.Request) {
 	var p model.Pool
 	if err := decodeJSON(w, r, &p); err != nil {
@@ -97,7 +107,7 @@ func (s *server) createPool(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
-	created(w, r, out.ID, rev, out.Version, out)
+	created(w, r, out.ID, rev, out.Version, poolResponse{Pool: out, Warnings: s.svc.PoolWarnings(out)})
 }
 
 func (s *server) getPool(w http.ResponseWriter, r *http.Request) {
@@ -127,7 +137,7 @@ func (s *server) putPool(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	setRevision(w, rev)
-	writeObject(w, http.StatusOK, out.Version, out)
+	writeObject(w, http.StatusOK, out.Version, poolResponse{Pool: out, Warnings: s.svc.PoolWarnings(out)})
 }
 
 func (s *server) deletePool(w http.ResponseWriter, r *http.Request) {

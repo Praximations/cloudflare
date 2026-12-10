@@ -9,9 +9,11 @@ import (
 	"fmt"
 	"io/fs"
 	"maps"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/Praximations/cloudflare/internal/assemble"
 	"github.com/Praximations/cloudflare/internal/edge/egress"
@@ -156,10 +158,7 @@ func runEdge(ctx context.Context, e *env, f *edgeFlags) int {
 		if err != nil {
 			return e.fail(err)
 		}
-		cfg.HTTPClient = &http.Client{Transport: &http.Transport{
-			Proxy:           http.ProxyFromEnvironment,
-			TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: pool},
-		}}
+		cfg.HTTPClient = &http.Client{Transport: controlTransport(pool)}
 	}
 	if f.originCAFile != "" {
 		var pool *x509.CertPool
@@ -205,6 +204,31 @@ func runEdge(ctx context.Context, e *env, f *edgeFlags) int {
 		return e.fail(fmt.Errorf("edge: %w", err))
 	}
 	return exitOK
+}
+
+// controlTransport returns the transport of an edge's requests to the
+// control plane (polls, reports, feeds, enrollment, rotation) when
+// -control-ca-file names the CAs that verify it: a clone of
+// http.DefaultTransport, so it keeps the proxy from the environment, the
+// dial and TLS-handshake timeouts, the idle-connection bounds and HTTP/2,
+// with pool as its only root CAs.
+func controlTransport(pool *x509.CertPool) *http.Transport {
+	var t *http.Transport
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
+		t = dt.Clone()
+	} else { // replaced by someone: rebuild its documented settings
+		t = &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
+			DialContext:           (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          100,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ExpectContinueTimeout: time.Second,
+		}
+	}
+	t.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: pool}
+	return t
 }
 
 func sourceName(f *edgeFlags) string {

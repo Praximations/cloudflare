@@ -109,6 +109,9 @@ func runDev(ctx context.Context, e *env, f *devFlags) int {
 			// One local edge: feed its reports to the rollout often, so a
 			// change reaches it in a fraction of a second.
 			RolloutTick: devRolloutTick,
+			// The dev edge's origin policy (devEdgeConfig): pools on
+			// loopback and private addresses are saved without a warning.
+			EdgeOrigins: control.EdgeOriginPolicy{AllowLoopback: true, AllowPrivate: true},
 		},
 	})
 	if err != nil {

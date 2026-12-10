@@ -172,6 +172,11 @@ const (
 	ErrOriginTimeout     = "origin_timeout"
 	ErrOriginTLSInvalid  = "origin_tls_invalid"
 	ErrOriginUnreachable = "origin_unreachable"
+	// ErrOriginForbidden (502): the origin dial policy (internal/edge/egress)
+	// refused the origin's address, e.g. loopback on an edge without
+	// -origin-allow-loopback. The control plane refuses or warns about such
+	// pool origins at save time (internal/edgeconfig/originaddr).
+	ErrOriginForbidden   = "origin_forbidden"
 	ErrClientClosed      = "client_closed"
 	ErrInternal          = "internal_error"
 	ErrBlocked           = "blocked"

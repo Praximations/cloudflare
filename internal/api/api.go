@@ -123,6 +123,7 @@ func (s *server) routes(mux *http.ServeMux) {
 	s.handle(mux, zone+"/certificates", methods{"GET": s.listCerts, "POST": s.createCert})
 	s.handle(mux, zone+"/certificates/{cert_id}", methods{"GET": s.getCert, "DELETE": s.deleteCert})
 	s.handle(mux, zone+"/certificates/{cert_id}/renew", methods{"POST": s.renewCert})
+	s.handle(mux, "/api/v1/dev_ca", methods{"GET": s.devCA})
 
 	s.handle(mux, "/api/v1/config/status", methods{"GET": s.configStatus})
 

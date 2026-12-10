@@ -359,6 +359,8 @@ func TestControlFlagBoundsMatchControl(t *testing.T) {
 		{"seed wait negative", func(f *controlFlags) { f.rolloutSeedWait = -1 }, false},
 		{"tick negative", func(f *controlFlags) { f.rolloutTick = -1 }, false},
 		{"token TTL negative", func(f *controlFlags) { f.nodeTokenTTL = -1 }, false},
+		{"token rotate grace negative", func(f *controlFlags) { f.nodeTokenRotateGrace = -1 }, false},
+		{"token rotate grace", func(f *controlFlags) { f.nodeTokenRotateGrace = time.Hour }, true},
 		{"feed interval negative", func(f *controlFlags) { f.feedInterval = -1 }, false},
 		{"clock skew at max", func(f *controlFlags) { f.maxClockSkew = maxClockSkew }, true},
 		{"clock skew past max", func(f *controlFlags) { f.maxClockSkew = maxClockSkew + 1 }, false},

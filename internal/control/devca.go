@@ -44,6 +44,23 @@ func (s *Service) EnsureDevCA(ctx context.Context) (*certs.DevCA, error) {
 	return ca, nil
 }
 
+// DevCACertPEM returns the PEM certificate of the dev CA issuer that
+// EnsureDevCA registered, or nil when the dev CA is not enabled. The
+// certificate is public (clients that trust dev certificates need it, e.g.
+// curl --cacert); its key never leaves the store. GET /api/v1/dev_ca serves
+// it.
+func (s *Service) DevCACertPEM() []byte {
+	ca, ok := s.issuer(devCAIssuerName).(*certs.DevCA)
+	if !ok || ca == nil {
+		return nil
+	}
+	return ca.CertPEM()
+}
+
+// devCAIssuerName is the name the dev CA issuer registers under
+// (certs.DevCA.Name).
+const devCAIssuerName = "devca"
+
 // loadDevCA reads the stored dev CA; store.ErrNotFound if there is none.
 func (s *Service) loadDevCA(ctx context.Context) (devCAData, error) {
 	var data devCAData

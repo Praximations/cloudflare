@@ -354,10 +354,22 @@ func (h *Hub) makeRoomLocked(now time.Time) error {
 	return nil
 }
 
-// notifyLocked wakes WaitApplied callers so they re-evaluate.
+// notifyLocked wakes WaitApplied and Changed callers so they re-evaluate.
 func (h *Hub) notifyLocked() {
 	close(h.changed)
 	h.changed = make(chan struct{})
+}
+
+// Changed returns a channel that is closed at the next Publish, Report or
+// poll by a known edge, for callers that re-evaluate the edges' state when
+// it may have changed (the control plane's rollout loop) instead of only
+// on a timer. Each call returns the channel of the current generation; a
+// caller takes a new one after each wake-up. A burst of changes closes one
+// channel, so callers should still bound how often they re-evaluate.
+func (h *Hub) Changed() <-chan struct{} {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.changed
 }
 
 func (h *Hub) isLive(rec *edgeRecord, now time.Time) bool {
@@ -428,14 +440,30 @@ func (h *Hub) appliedLocked(rev uint64, now time.Time) (bool, error) {
 
 // Edges returns the state of every known edge, sorted by EdgeID. With
 // HubOptions.Cohort, Cohort is the registry's where it knows the edge.
-// Target is the revision the Hub serves each edge now.
-func (h *Hub) Edges() []EdgeState {
+// Target is the revision the Hub serves each edge now. Every edge's
+// telemetry summary (Status.Summary, up to MaxSummaryBytes) is copied:
+// callers that do not read summaries use EdgesWithoutSummary.
+func (h *Hub) Edges() []EdgeState { return h.edgeStates(true) }
+
+// EdgesWithoutSummary is Edges with Status.Summary left nil (the
+// summary-drop counter, SummaryDropped, is kept). It is for callers that
+// run often and never read summaries (the rollout and fleet loops, status
+// endpoints): copying up to 64 KiB per edge is most of the cost of Edges
+// on a large fleet (BenchmarkHubEdges).
+func (h *Hub) EdgesWithoutSummary() []EdgeState { return h.edgeStates(false) }
+
+// edgeStates is Edges, with the summaries copied only if summaries.
+func (h *Hub) edgeStates(summaries bool) []EdgeState {
 	h.mu.Lock()
 	now := h.now()
 	out := make([]EdgeState, 0, len(h.edges))
 	for _, rec := range h.edges {
+		st := rec.st
+		if !summaries {
+			st.Summary = nil // before the copy: cloneStatus clones it
+		}
 		out = append(out, EdgeState{
-			Status:   cloneStatus(rec.st),
+			Status:   cloneStatus(st),
 			LastSeen: rec.lastSeen,
 			Live:     h.isLive(rec, now),
 		})

@@ -84,7 +84,7 @@ func (s *Service) fleetTick(ctx context.Context) {
 			s.log.Error("fleet: loading the node auth index failed; will retry", "err", err)
 		}
 	}
-	in := feedInput{now: s.now(), epoch: s.store.Epoch(), edges: s.hub.Edges(), liveWindow: s.hub.LiveWindow()}
+	in := feedInput{now: s.now(), epoch: s.store.Epoch(), edges: s.hub.EdgesWithoutSummary(), liveWindow: s.hub.LiveWindow()}
 	err := s.store.View(ctx, func(tx store.Tx) error {
 		in.rev = tx.Rev()
 		var err error

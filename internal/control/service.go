@@ -73,6 +73,12 @@ type Options struct {
 	// NodeTokenTTL is the lifetime of node tokens issued at enrollment and
 	// rotation. Default 30 days.
 	NodeTokenTTL time.Duration
+	// NodeTokenRotateGrace is how long the token a node rotated away from
+	// keeps working, unless the new token is used first (which ends it at
+	// once), so that an edge that lost the rotation's answer can retry and
+	// get the same new token (fleet_rotation.go). Never past the previous
+	// token's own expiry. Default 24h.
+	NodeTokenRotateGrace time.Duration
 	// FeedInterval is how often the fleet loop recomputes the health feed.
 	// Default 5s.
 	FeedInterval time.Duration
@@ -182,6 +188,13 @@ type Options struct {
 	// AnalyticsWindow is how much of it is kept, in 1-minute buckets: whole
 	// minutes, default 60m, at most 3h.
 	AnalyticsWindow time.Duration
+
+	// EdgeOrigins mirrors the edges' origin dial policy, so that pool
+	// origins are judged at save time as the edges will judge them
+	// (origins.go): an IP literal no edge will ever dial is refused, one
+	// they refuse by default is saved with a warning (PoolWarnings). The
+	// zero value is the edges' production default.
+	EdgeOrigins EdgeOriginPolicy
 }
 
 // Defaults and limits.
@@ -226,6 +239,8 @@ type Service struct {
 	signer  signer          // config signing keys (signing.go)
 
 	analytics *analytics // rolling network analytics window (analytics.go)
+
+	origins originPolicy // the edges' origin dial policy, for pool saves (origins.go)
 }
 
 // New validates o and returns a Service.
@@ -282,6 +297,10 @@ func New(o Options) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
+	origins, err := newOriginPolicy(o.EdgeOrigins)
+	if err != nil {
+		return nil, err
+	}
 	return &Service{
 		store:           o.Store,
 		hub:             o.Hub,
@@ -302,6 +321,7 @@ func New(o Options) (*Service, error) {
 		rollout:         ro,
 		signer:          sign,
 		analytics:       an,
+		origins:         origins,
 	}, nil
 }
 

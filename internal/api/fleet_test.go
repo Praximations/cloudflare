@@ -289,7 +289,8 @@ func TestFleetEnrollmentEndToEnd(t *testing.T) {
 		t.Fatalf("observed = %+v", v.Observed)
 	}
 
-	// Rotation: the new token works, the old one is refused at once.
+	// Rotation: the new token works; the old one works until the new one
+	// is first used (the answer might have been lost), then never again.
 	next, err := configsync.Rotate(ctx, e.srv.Client(), e.srv.URL, *loaded)
 	if err != nil {
 		t.Fatalf("Rotate: %v", err)
@@ -297,11 +298,14 @@ func TestFleetEnrollmentEndToEnd(t *testing.T) {
 	if next.NodeID != id.NodeID || next.Token == id.Token {
 		t.Fatalf("rotated identity = %+v", next)
 	}
-	if got := e.poll(t, id.NodeID, id.Token); got != http.StatusUnauthorized {
-		t.Fatalf("poll with the old token = %d, want 401", got)
+	if got := e.poll(t, id.NodeID, id.Token); got != http.StatusOK {
+		t.Fatalf("poll with the old token before the new one was used = %d, want 200", got)
 	}
 	if got := e.poll(t, id.NodeID, next.Token); got != http.StatusOK {
 		t.Fatalf("poll with the new token = %d, want 200", got)
+	}
+	if got := e.poll(t, id.NodeID, id.Token); got != http.StatusUnauthorized {
+		t.Fatalf("poll with the old token after the new one was used = %d, want 401", got)
 	}
 	if _, err := configsync.Rotate(ctx, e.srv.Client(), e.srv.URL, *loaded); statusCode(err) != http.StatusUnauthorized {
 		t.Fatalf("rotating with the old token = %v, want 401", err)
@@ -503,7 +507,21 @@ func TestFleetRotateEndpoint(t *testing.T) {
 	if next.NodeID != id.NodeID || next.Token == id.Token {
 		t.Fatalf("identity = %+v", next)
 	}
+	// The answer may have been lost: until the new token is used, the
+	// previous one retries the rotation and gets the same identity.
+	var again configsync.Identity
+	e.doAuth(t, "Bearer "+id.Token, "POST", configsync.RotatePath, body).want(t, http.StatusOK).decode(t, &again)
+	if again.Token != next.Token || !again.IssuedAt.Equal(next.IssuedAt) || !again.ExpiresAt.Equal(next.ExpiresAt) {
+		t.Fatalf("retried rotation = %+v, want %+v", again, next)
+	}
+	e.waitConfig(t, 1) // a poll answers 204 until there is a config to serve
+	if got := e.poll(t, id.NodeID, next.Token); got != http.StatusOK {
+		t.Fatalf("poll with the new token = %d", got)
+	}
 	e.doAuth(t, "Bearer "+id.Token, "POST", configsync.RotatePath, body).want(t, http.StatusUnauthorized)
+	if got := e.poll(t, id.NodeID, id.Token); got != http.StatusUnauthorized {
+		t.Fatalf("poll with the previous token after the new one was used = %d", got)
+	}
 }
 
 func TestFleetJoinTokensAPI(t *testing.T) {

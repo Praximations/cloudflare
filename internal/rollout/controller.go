@@ -226,6 +226,23 @@ type Controller struct {
 	cohorts     map[string]string    // edges of the last Observe -> cohort
 	stageOf     map[string]int       // rolling only: first plan stage that targets the edge
 	memberSince map[string]time.Time // rolling only: when each targeted edge was first targeted
+
+	// rejections holds the rejection each edge of the last Observe reported
+	// (edges reporting none are absent). Status.Rejected is historical: an
+	// edge reports its last rejection until it restarts, whatever it loaded
+	// since.
+	rejections map[string]rejection
+	// rejectedBefore (rolling only) holds, for each targeted edge, the
+	// rejection it reported when the candidate was first offered to it
+	// (absent: none). A rejection that names no revision and differs from
+	// this baseline came after the offer: see gateFailureLocked.
+	rejectedBefore map[string]rejection
+}
+
+// rejection is what an edge reported about the last config it rejected.
+type rejection struct {
+	ver configsync.Version
+	err string
 }
 
 // New returns an idle controller.
@@ -274,7 +291,7 @@ func (c *Controller) Propose(epoch string, rev uint64, lane Lane, violations []V
 	c.stage, c.stageStarted, c.bakeStart = 0, now, time.Time{}
 	c.halt = ""
 	c.held = cloneViolations(violations)
-	c.stageOf, c.memberSince = nil, nil
+	c.stageOf, c.memberSince, c.rejectedBefore = nil, nil, nil
 	switch {
 	case len(c.held) > 0:
 		c.phase = PhaseHeld
@@ -319,10 +336,21 @@ func (c *Controller) Abort() {
 // advances the rollout:
 //
 //   - Any edge reporting Rejected == Candidate or Reverted from Candidate,
-//     any edge on Candidate with Panics > 0, a candidate 5xx ratio more than
-//     MaxErrorRateDelta above the control group's (once both groups have
-//     MinRequests), or a targeted edge not on Candidate ApplyTimeout after it
-//     was first targeted, halts the rollout.
+//     a targeted edge not on Candidate reporting a new rejection that names
+//     no revision (see below), any edge on Candidate with Panics > 0, a
+//     candidate 5xx ratio more than MaxErrorRateDelta above the control
+//     group's (once both groups have MinRequests), or a targeted edge not on
+//     Candidate ApplyTimeout after it was first targeted, halts the rollout.
+//   - Status.Rejected is historical (an edge reports its last rejection
+//     until it restarts), so a rejection never halts a later candidate by
+//     itself. A rejection that names no revision (Rev 0 or no epoch: the
+//     edge could not read the config it fetched, not even its envelope) is
+//     attributed to the candidate when the edge is targeted, does not run
+//     Candidate, and reports it differently (version or error text) from
+//     what it reported when the candidate was first offered to it: nothing
+//     else was offered to it since. An unchanged rejection (the same text
+//     again) cannot be told apart from the old one; the apply timeout
+//     catches that edge instead.
 //   - A stage passes once every edge it targets runs Candidate, has done so
 //     for the stage's Bake, and the gate holds. Passing the last stage
 //     completes the rollout: Stable = Candidate.
@@ -343,8 +371,12 @@ func (c *Controller) Observe(edges []configsync.Status, now time.Time) {
 	}()
 	obs := dedupe(edges)
 	c.cohorts = make(map[string]string, len(obs))
+	c.rejections = make(map[string]rejection)
 	for i := range obs {
 		c.cohorts[obs[i].EdgeID] = obs[i].Cohort
+		if r := obs[i].Rejected; r != nil {
+			c.rejections[obs[i].EdgeID] = rejection{ver: *r, err: obs[i].Error}
+		}
 	}
 	if c.phase != PhaseRolling {
 		return
@@ -425,6 +457,7 @@ func (c *Controller) startRollingLocked(now time.Time) {
 	c.phase = PhaseRolling
 	c.stage, c.stageStarted, c.bakeStart = 0, now, time.Time{}
 	c.memberSince = make(map[string]time.Time)
+	c.rejectedBefore = make(map[string]rejection)
 	c.recomputeOrderLocked()
 	c.refreshMembersLocked(now)
 }
@@ -436,14 +469,14 @@ func (c *Controller) completeLocked() {
 		c.stage = n - 1
 	}
 	c.bakeStart = time.Time{}
-	c.stageOf, c.memberSince = nil, nil
+	c.stageOf, c.memberSince, c.rejectedBefore = nil, nil, nil
 }
 
 func (c *Controller) haltLocked(reason string) {
 	c.phase = PhaseHalted
 	c.halt = truncate(reason, maxReason)
 	c.bakeStart = time.Time{}
-	c.stageOf, c.memberSince = nil, nil
+	c.stageOf, c.memberSince, c.rejectedBefore = nil, nil, nil
 }
 
 func (c *Controller) advanceLocked(now time.Time) {
@@ -463,20 +496,35 @@ func (c *Controller) recomputeOrderLocked() {
 
 // refreshMembersLocked starts the apply clock (at t) of edges the current
 // stage newly targets and forgets edges it no longer targets.
+//
+// It also records, for each newly targeted edge, the rejection it reported
+// in the last Observe: that report predates the offer of the candidate
+// (Target sent the edge Stable until now), so it is the baseline a later
+// rejection is compared with.
 func (c *Controller) refreshMembersLocked(t time.Time) {
 	if c.memberSince == nil {
 		c.memberSince = make(map[string]time.Time)
 	}
+	if c.rejectedBefore == nil {
+		c.rejectedBefore = make(map[string]rejection)
+	}
 	for id, s := range c.stageOf {
 		if s > c.stage {
 			delete(c.memberSince, id)
+			delete(c.rejectedBefore, id)
 		} else if _, ok := c.memberSince[id]; !ok {
 			c.memberSince[id] = t
+			if r, had := c.rejections[id]; had {
+				c.rejectedBefore[id] = r
+			} else {
+				delete(c.rejectedBefore, id)
+			}
 		}
 	}
 	for id := range c.memberSince {
 		if _, ok := c.stageOf[id]; !ok {
 			delete(c.memberSince, id)
+			delete(c.rejectedBefore, id)
 		}
 	}
 }
@@ -522,11 +570,36 @@ func (c *Controller) gateFailureLocked(obs []configsync.Status, now time.Time) s
 		if !c.targeted(st.EdgeID) || st.Applied == cand {
 			continue
 		}
+		if reason := c.unnamedRejectionLocked(st); reason != "" {
+			return reason
+		}
 		if since, ok := c.memberSince[st.EdgeID]; ok && now.Sub(since) > c.gate.ApplyTimeout {
 			return "apply timeout " + st.EdgeID
 		}
 	}
 	return ""
+}
+
+// unnamedRejectionLocked returns why st, a targeted edge not running the
+// candidate, must halt it: it reports a rejection that names no revision of
+// any epoch it could be checked against (an unreadable config) and that
+// differs from what it reported when the candidate was first offered to it,
+// so it rejected something after the offer, and the candidate is what it
+// was offered. "" otherwise (no rejection, a named one, which the
+// Rejected == Candidate rule judges, or the historical one).
+func (c *Controller) unnamedRejectionLocked(st *configsync.Status) string {
+	if st.Rejected == nil || (st.Rejected.Rev != 0 && st.Rejected.Epoch != "") {
+		return ""
+	}
+	if _, member := c.memberSince[st.EdgeID]; !member {
+		return ""
+	}
+	now := rejection{ver: *st.Rejected, err: st.Error}
+	if before, had := c.rejectedBefore[st.EdgeID]; had && before == now {
+		return ""
+	}
+	return withDetail(fmt.Sprintf("unnamed rejection by %s after it was offered candidate %d (a config it could not read; the rejection names no revision)",
+		st.EdgeID, c.candidate), st.Error)
 }
 
 // stagePassedLocked reports whether the current stage is done: it targets

@@ -96,6 +96,7 @@ const (
 // fleetState is the Service's in-memory fleet state.
 type fleetState struct {
 	tokenTTL     time.Duration
+	rotateGrace  time.Duration // how long a rotated-away token stays accepted (fleet_rotation.go)
 	feedInterval time.Duration
 	planner      *fleet.PlannerConfig
 	rand         io.Reader // token entropy; replaceable in tests
@@ -136,6 +137,11 @@ type authEntry struct {
 	expires time.Time
 	ok      bool // has a token and is not disabled
 	cohort  string
+	// prevSum is the token the node rotated away from, accepted before
+	// prevUntil (zero: no open rotation window) until sum is first used
+	// (fleet_rotation.go).
+	prevSum   [sha256.Size]byte
+	prevUntil time.Time
 }
 
 // authLoad is a load of the auth index that concurrent callers share.
@@ -145,8 +151,8 @@ type authLoad struct {
 }
 
 func newFleetState(o Options) (*fleetState, error) {
-	if o.NodeTokenTTL < 0 || o.FeedInterval < 0 {
-		return nil, errors.New("control: NodeTokenTTL and FeedInterval must not be negative")
+	if o.NodeTokenTTL < 0 || o.FeedInterval < 0 || o.NodeTokenRotateGrace < 0 {
+		return nil, errors.New("control: NodeTokenTTL, NodeTokenRotateGrace and FeedInterval must not be negative")
 	}
 	if o.Planner != nil {
 		if err := o.Planner.Validate(); err != nil {
@@ -155,6 +161,7 @@ func newFleetState(o Options) (*fleetState, error) {
 	}
 	f := &fleetState{
 		tokenTTL:      o.NodeTokenTTL,
+		rotateGrace:   o.NodeTokenRotateGrace,
 		feedInterval:  o.FeedInterval,
 		planner:       o.Planner,
 		rand:          rand.Reader,
@@ -168,6 +175,9 @@ func newFleetState(o Options) (*fleetState, error) {
 	if f.tokenTTL == 0 {
 		f.tokenTTL = defaultNodeTokenTTL
 	}
+	if f.rotateGrace == 0 {
+		f.rotateGrace = defaultNodeTokenRotateGrace
+	}
 	if f.feedInterval == 0 {
 		f.feedInterval = defaultFeedInterval
 	}
@@ -177,30 +187,18 @@ func newFleetState(o Options) (*fleetState, error) {
 // ---- node authentication ----------------------------------------------------
 
 // Authorize reports whether token is the current, unexpired token of node
-// edgeID and the node is not disabled. It is meant for
-// configsync.HubOptions.Authorize (see the wiring note above) and is safe
-// on a nil Service, which authorizes nothing. Tokens are compared as
+// edgeID, or the token it rotated away from while that rotation's window
+// is open (fleet_rotation.go), and the node is not disabled. The first
+// use of a rotated token ends the window of the previous one. It is meant
+// for configsync.HubOptions.Authorize (see the wiring note above) and is
+// safe on a nil Service, which authorizes nothing. Tokens are compared as
 // SHA-256 digests in constant time.
 func (s *Service) Authorize(token, edgeID string) bool {
-	if s == nil || token == "" || len(token) > configsync.MaxTokenLen {
-		return false
+	cur, prev, e := s.tokenMatch(token, edgeID)
+	if cur && !e.prevUntil.IsZero() {
+		s.finishRotation(edgeID, e.sum) // the new token's first use
 	}
-	f := s.fleet
-	if !f.authReady() {
-		ctx, cancel := context.WithTimeout(context.Background(), authLoadTimeout)
-		err := s.loadAuth(ctx)
-		cancel()
-		if err != nil {
-			s.log.Error("node auth index unavailable; refusing edge", "err", err)
-			return false
-		}
-	}
-	sum := sha256.Sum256([]byte(token))
-	f.authMu.RLock()
-	e, found := f.auth[edgeID]
-	f.authMu.RUnlock()
-	match := subtle.ConstantTimeCompare(sum[:], e.sum[:]) == 1
-	return found && match && e.ok && s.now().Before(e.expires)
+	return cur || prev
 }
 
 // NodeCohort returns the registry's rollout cohort of node edgeID, for
@@ -268,19 +266,23 @@ func (s *Service) refreshAuth(ctx context.Context) error {
 	f.writeMu.Lock()
 	defer f.writeMu.Unlock()
 	var (
-		nodes []*model.Node
-		rev   model.Rev
+		nodes     []*model.Node
+		rotations map[string]*tokenRotation
+		rev       model.Rev
 	)
 	err := s.store.View(ctx, func(tx store.Tx) error {
 		rev = tx.Rev()
 		var err error
-		nodes, err = store.List[*model.Node](tx, model.KindNode, "")
+		if nodes, err = store.List[*model.Node](tx, model.KindNode, ""); err != nil {
+			return err
+		}
+		rotations, err = listRotations(tx)
 		return err
 	})
 	if err != nil {
 		return err
 	}
-	f.installAuth(rev, nodes, true)
+	f.installAuth(rev, nodes, rotations, true)
 	return nil
 }
 
@@ -289,12 +291,14 @@ func (s *Service) refreshAuth(ctx context.Context) error {
 // (serialized) may load an index that is not loaded yet: a snapshot read
 // without it may predate a node write whose patch was skipped because the
 // index was not loaded. Once loaded, patches carry revisions, so any
-// snapshot is safe.
-func (f *fleetState) installAuth(rev model.Rev, nodes []*model.Node, serialized bool) {
+// snapshot is safe. rotations are the rotation records of the same
+// snapshot; nil (the publisher's snapshots) keeps each node's open
+// rotation window from the index while its token is unchanged.
+func (f *fleetState) installAuth(rev model.Rev, nodes []*model.Node, rotations map[string]*tokenRotation, serialized bool) {
 	idx := make(map[string]authEntry, len(nodes))
 	for _, n := range nodes {
 		if n != nil {
-			idx[n.ID] = authEntryOf(n)
+			idx[n.ID] = withRotation(authEntryOf(n), rotations[n.ID])
 		}
 	}
 	f.authMu.Lock()
@@ -302,25 +306,64 @@ func (f *fleetState) installAuth(rev model.Rev, nodes []*model.Node, serialized 
 	if f.authLoaded && rev < f.authRev || !f.authLoaded && !serialized {
 		return
 	}
+	if rotations == nil {
+		for id, e := range idx {
+			idx[id] = carryRotation(e, f.auth[id])
+		}
+	}
 	f.auth, f.authRev, f.authLoaded = idx, rev, true
 }
 
 // patchAuth applies one node write committed at rev (n nil: node id was
 // deleted). Callers hold writeMu, so patches arrive in commit order. A
 // patch already covered by a full rebuild at or after rev is skipped, as
-// is one before the first load (which will include it).
-func (f *fleetState) patchAuth(rev model.Rev, id string, n *model.Node) {
+// is one before the first load (which will include it). The node's open
+// rotation window is kept while its token is unchanged; r, if not nil, is
+// the rotation the write made (RotateNodeToken), whose window it opens.
+func (f *fleetState) patchAuth(rev model.Rev, id string, n *model.Node, r ...*tokenRotation) {
 	f.authMu.Lock()
 	defer f.authMu.Unlock()
-	if !f.authLoaded || rev <= f.authRev {
+	if !f.authLoaded {
 		return
 	}
-	if n == nil {
+	var rot *tokenRotation
+	if len(r) > 0 {
+		rot = r[0]
+	}
+	if rev <= f.authRev {
+		// A full install at or after rev came first. The publisher's
+		// (fleetInputs) does not take writeMu, so it can land between this
+		// write's commit and this patch; it carries no rotation records, so
+		// for a node whose token changed it installed the rotation's token
+		// without the window. Open the window on the installed entry if it
+		// still has the rotation's token: no use of that token can have
+		// closed it meanwhile (the caller holds writeMu, which
+		// finishRotation takes, and has not handed the token out yet).
+		// Otherwise the edge that lost the answer would be stranded, and the
+		// record, never deleted, would reopen the window after a restart.
+		if e, ok := f.auth[id]; ok && rot != nil {
+			f.auth[id] = withRotation(e, rot)
+		}
+		return
+	}
+	switch {
+	case n == nil:
 		delete(f.auth, id)
-	} else {
-		f.auth[id] = authEntryOf(n)
+	case rot != nil:
+		f.auth[id] = withRotation(authEntryOf(n), rot)
+	default:
+		f.auth[id] = carryRotation(authEntryOf(n), f.auth[id])
 	}
 	f.authRev = rev
+}
+
+// carryRotation returns e with the open rotation window of old, the
+// node's previous entry, if the node's token did not change.
+func carryRotation(e, old authEntry) authEntry {
+	if e.ok && old.ok && e.sum == old.sum {
+		e.prevSum, e.prevUntil = old.prevSum, old.prevUntil
+	}
+	return e
 }
 
 func authEntryOf(n *model.Node) authEntry {
