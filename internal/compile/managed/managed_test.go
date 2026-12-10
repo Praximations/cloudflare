@@ -397,10 +397,11 @@ func TestParanoiaLevels(t *testing.T) {
 // maxManagedCost bounds the managed rules executed at the highest paranoia
 // level: 85% of policy.MaxManagedPhaseCost (100M), so that the ceiling
 // keeps at least 15% headroom over what the rules cost. On 2026-12-10
-// they cost 74,802,466 units (75% of the ceiling), measured with the
+// they cost 74,884,422 units (75% of the ceiling), measured with the
 // calibrated cost model (one unit about one regex NFA step, a character
-// class weighing its lookup; 63,111,300 before classes were weighed, when
-// the ceiling was 80M). Raising the
+// class weighing its lookup, a regex's prefilter scan a unit per 6 bytes;
+// 74,802,466 before the scans were priced, 63,111,300 before classes were
+// weighed, when the ceiling was 80M). Raising the
 // ceiling, or the rules' cost past this bound, is a reviewed decision: at
 // the edge the managed rules are evaluated within their static cost
 // (Options.ManagedBudget, uncapped by default) and bounded in aggregate by

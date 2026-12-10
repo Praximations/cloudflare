@@ -243,15 +243,28 @@ func orDefault(v, def string) string {
 	return def
 }
 
-// RotateNodeToken replaces node nodeID's token, authenticated by the
-// current one (presented). The previous token keeps working until the new
-// one is first used, for at most Options.NodeTokenRotateGrace; presenting
-// it again meanwhile is a retry of a rotation whose answer was lost, and
-// answers the same identity (fleet_rotation.go). Edges rotate at
-// half-life (configsync.Identity.RotateAfter). Refusals are a uniform
-// ErrUnauthorized; rotations and retries are limited to 10 per minute per
-// node.
+// RotateNodeToken is RotateNodeTokenFor without a request ID, as an older
+// edge rotates.
 func (s *Service) RotateNodeToken(ctx context.Context, nodeID, presented string) (*configsync.Identity, error) {
+	return s.RotateNodeTokenFor(ctx, configsync.RotateRequest{EdgeID: nodeID}, presented)
+}
+
+// RotateNodeTokenFor replaces node req.EdgeID's token, authenticated by
+// the current one (presented). The previous token keeps working until the
+// new one is first used, for at most Options.NodeTokenRotateGrace;
+// presenting it again meanwhile is a retry of a rotation whose answer was
+// lost, and answers the same identity if it carries the rotation's request
+// ID (req.RequestID; fleet_rotation.go). A retry with a wrong or missing
+// request ID, when the rotation had one, is refused and changes nothing.
+// Edges rotate at half-life (configsync.Identity.RotateAfter). Refusals
+// are a uniform ErrUnauthorized; rotations and retries are limited to 10
+// per minute per node. A request ID longer than
+// configsync.MaxRequestIDLen is a validation error.
+func (s *Service) RotateNodeTokenFor(ctx context.Context, req configsync.RotateRequest, presented string) (*configsync.Identity, error) {
+	nodeID := req.EdgeID
+	if len(req.RequestID) > configsync.MaxRequestIDLen {
+		return nil, model.Invalid("request_id", "must be at most %d bytes", configsync.MaxRequestIDLen)
+	}
 	// The in-memory index answers wrong tokens without taking the store's
 	// write lock; the transaction below checks again against the store.
 	if cur, prev, _ := s.tokenMatch(presented, nodeID); !cur && !prev {
@@ -266,9 +279,11 @@ func (s *Service) RotateNodeToken(ctx context.Context, nodeID, presented string)
 	f.writeMu.Lock()
 	defer f.writeMu.Unlock()
 	var (
-		out  *configsync.Identity
-		node *model.Node
-		rot  *tokenRotation
+		out      *configsync.Identity
+		node     *model.Node
+		rot      *tokenRotation
+		mismatch bool // a retry whose request ID is not the rotation's
+		unbound  bool // a retry of a rotation sent without a request ID
 	)
 	rev, err := s.store.Update(ctx, func(tx store.Tx) error {
 		n, err := store.Get[*model.Node](tx, model.KindNode, nodeID)
@@ -287,6 +302,11 @@ func (s *Service) RotateNodeToken(ctx context.Context, nodeID, presented string)
 		case secretMatches(n.TokenSHA256, presented) && now.Before(n.TokenExpiresAt):
 			retry = false // the current token: a new rotation
 		case retry && secretMatches(r.PrevSHA256, presented):
+			// A retry must prove it comes from the rotation's sender.
+			if r.RequestSHA256 != "" && !secretMatches(r.RequestSHA256, req.RequestID) {
+				mismatch = true
+				return errTokenDenied
+			}
 		default:
 			return errTokenDenied
 		}
@@ -294,10 +314,14 @@ func (s *Service) RotateNodeToken(ctx context.Context, nodeID, presented string)
 			return ErrRateLimited
 		}
 		if retry { // the answer the node lost; nothing changes
-			out = &configsync.Identity{NodeID: n.ID, Token: rotatedToken(presented, n.ID, r.Seed), IssuedAt: r.IssuedAt, ExpiresAt: n.TokenExpiresAt}
+			requestID := req.RequestID
+			if r.RequestSHA256 == "" {
+				requestID, unbound = "", true // derived without one
+			}
+			out = &configsync.Identity{NodeID: n.ID, Token: rotatedToken(presented, n.ID, r.Seed, requestID), IssuedAt: r.IssuedAt, ExpiresAt: n.TokenExpiresAt}
 			return nil
 		}
-		token := rotatedToken(presented, n.ID, seed)
+		token := rotatedToken(presented, n.ID, seed, req.RequestID)
 		rot = &tokenRotation{
 			Meta:       model.Meta{ID: n.ID},
 			PrevSHA256: n.TokenSHA256,
@@ -305,6 +329,9 @@ func (s *Service) RotateNodeToken(ctx context.Context, nodeID, presented string)
 			NewSHA256:  sha256Hex(token),
 			Seed:       seed,
 			IssuedAt:   now,
+		}
+		if req.RequestID != "" {
+			rot.RequestSHA256 = sha256Hex(req.RequestID)
 		}
 		if n.TokenExpiresAt.Before(rot.PrevUntil) {
 			rot.PrevUntil = n.TokenExpiresAt // never past the previous token's own expiry
@@ -321,6 +348,10 @@ func (s *Service) RotateNodeToken(ctx context.Context, nodeID, presented string)
 		out = &configsync.Identity{NodeID: n.ID, Token: token, IssuedAt: now, ExpiresAt: n.TokenExpiresAt}
 		return nil
 	})
+	if mismatch {
+		s.log.Warn("node token rotation retry refused: it presents the previous token without the rotation's request ID "+
+			"(the previous token may have been stolen)", "node_id", nodeID, "request_id_sent", req.RequestID != "")
+	}
 	if errors.Is(err, store.ErrNotFound) {
 		return nil, errTokenDenied
 	}
@@ -328,12 +359,22 @@ func (s *Service) RotateNodeToken(ctx context.Context, nodeID, presented string)
 		return nil, err
 	}
 	if node == nil {
-		s.log.Info("node token rotation retried: answered the same token", "node_id", nodeID)
+		if unbound {
+			s.log.Warn("node token rotation retried without a request ID (an older edge): answered the same token, "+
+				"unbound to the original request", "node_id", nodeID)
+		} else {
+			s.log.Info("node token rotation retried: answered the same token", "node_id", nodeID)
+		}
 		return out, nil
 	}
 	f.patchAuth(rev, node.ID, node, rot)
-	s.log.Info("node token rotated; the previous token works until the new one is used", "node_id", node.ID,
-		"expires_at", node.TokenExpiresAt, "previous_until", rot.PrevUntil)
+	if rot.RequestSHA256 == "" {
+		s.log.Warn("node token rotated without a request ID (an older edge): a retry with the previous token cannot be "+
+			"bound to this rotation", "node_id", node.ID, "expires_at", node.TokenExpiresAt, "previous_until", rot.PrevUntil)
+	} else {
+		s.log.Info("node token rotated; the previous token works until the new one is used", "node_id", node.ID,
+			"expires_at", node.TokenExpiresAt, "previous_until", rot.PrevUntil)
+	}
 	return out, nil
 }
 

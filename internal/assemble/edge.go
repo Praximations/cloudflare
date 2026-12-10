@@ -160,6 +160,9 @@ type Edge struct {
 	// Bounds of the rotation retry backoff (rotateBackoffMin and
 	// rotateBackoffMax; replaceable in tests).
 	rotateMin, rotateMax time.Duration
+	// newRequestID draws rotation request IDs; nil means
+	// configsync.NewRotateRequestID (tests inject their own).
+	newRequestID func() (string, error)
 }
 
 // IdentityPath returns the file the node identity is kept in:
@@ -396,7 +399,8 @@ func rotationRefused(err error) bool {
 
 // Identity returns the current node identity (after rotations), or nil
 // when the edge is not an enrolled node. A rotated identity is reported
-// only after the attempt to save it. The result must not be modified.
+// only once it is saved; while a rotation is pending, the identity carries
+// its request ID (RotateRequestID). The result must not be modified.
 func (e *Edge) Identity() *configsync.Identity {
 	e.idMu.Lock()
 	defer e.idMu.Unlock()
@@ -478,6 +482,15 @@ func privateClient() *http.Client {
 // Every other failure is retried with jittered backoff (configsync.Backoff,
 // bounds 30s to 30m). The edge keeps serving either way (an expired
 // identity blocks only config fetch and reporting).
+//
+// Before it sends a rotation the loop saves the identity with a fresh
+// request ID (Identity.RotateRequestID, beginRotation), so that a retry,
+// after a lost answer or a restart, presents the same ID: the control
+// plane answers a retry with the previous token only with the rotation's
+// request ID. Until the new identity is saved the edge keeps using the
+// previous token, which works until the new one is first used (within the
+// control plane's rotate grace): an identity that cannot be saved is
+// retried with backoff, and the retry answers the same identity.
 func (e *Edge) rotateLoop(ctx context.Context) {
 	attempt := 0
 	for {
@@ -488,6 +501,13 @@ func (e *Edge) rotateLoop(ctx context.Context) {
 		}
 		if !sleepCtx(ctx, wait) {
 			return
+		}
+		cur, err := e.beginRotation(cur)
+		if err != nil {
+			attempt++
+			e.log.Error("node token rotation not sent: its request ID cannot be saved with the identity; retrying",
+				"node_id", cur.NodeID, "expires", cur.ExpiresAt, "file", e.idFile, "err", err)
+			continue
 		}
 		actx, cancel := context.WithTimeout(ctx, enrollAttemptTimeout)
 		next, err := configsync.Rotate(actx, e.client, e.baseURL, *cur, e.clientOpt...)
@@ -506,23 +526,51 @@ func (e *Edge) rotateLoop(ctx context.Context) {
 			e.log.Warn("node token rotation failed; retrying", "node_id", cur.NodeID, "expires", cur.ExpiresAt, "err", err)
 			continue
 		}
-		attempt = 0
 		// Save first, so that Identity() only ever reports what a restart
-		// would load. The old token is invalid now: use the new one in
-		// memory even if saving it fails, and say loudly what a restart
-		// would lose.
-		saveErr := configsync.SaveIdentity(e.idFile, next)
+		// would load. If saving fails, keep the previous token (it works
+		// until the new one is used) and its request ID, and retry: the
+		// retry answers this same identity.
+		if err := configsync.SaveIdentity(e.idFile, next); err != nil {
+			attempt++
+			e.log.Error("node token rotated but the new identity cannot be saved; keeping the previous token and retrying "+
+				"(it works until the control plane's rotate grace ends)", "node_id", next.NodeID, "file", e.idFile, "err", err)
+			continue
+		}
+		attempt = 0
 		e.HTTPSource.SetToken(next.Token)
 		e.idMu.Lock()
 		e.identity = next
 		e.idMu.Unlock()
-		if saveErr != nil {
-			e.log.Error("node token rotated but the identity cannot be saved; after a restart this edge cannot authenticate "+
-				"(re-provision with POST /api/v1/nodes/{id}/rotate_token)", "node_id", next.NodeID, "file", e.idFile, "err", saveErr)
-		} else {
-			e.log.Info("node token rotated", "node_id", next.NodeID, "expires", next.ExpiresAt)
-		}
+		e.log.Info("node token rotated", "node_id", next.NodeID, "expires", next.ExpiresAt)
 	}
+}
+
+// beginRotation returns cur with a rotation request ID, saved: cur itself
+// when it has one already (a rotation was sent, perhaps before a restart,
+// and its answer not saved), else cur with a fresh one, saved to the
+// identity file before anything is sent and then made current. On error
+// it returns cur unchanged and nothing must be sent.
+func (e *Edge) beginRotation(cur *configsync.Identity) (*configsync.Identity, error) {
+	if cur.RotateRequestID != "" {
+		return cur, nil
+	}
+	newID := e.newRequestID
+	if newID == nil {
+		newID = configsync.NewRotateRequestID
+	}
+	rid, err := newID()
+	if err != nil {
+		return cur, err
+	}
+	pending := *cur
+	pending.RotateRequestID = rid
+	if err := configsync.SaveIdentity(e.idFile, &pending); err != nil {
+		return cur, err
+	}
+	e.idMu.Lock()
+	e.identity = &pending
+	e.idMu.Unlock()
+	return &pending, nil
 }
 
 // rotateSpread is the share of an identity's time between RotateAfter
@@ -534,8 +582,14 @@ const rotateSpread = 10
 
 // rotateWait returns how long to wait before rotating id: until its
 // RotateAfter plus a random part of (ExpiresAt - RotateAfter)/rotateSpread,
-// or at once if RotateAfter has passed (no spread: the token is due).
+// or at once if RotateAfter has passed (no spread: the token is due) or a
+// rotation is pending (RotateRequestID: one was sent, perhaps before a
+// restart, and its answer was not saved; the previous token works only
+// for the control plane's rotate grace).
 func (e *Edge) rotateWait(id *configsync.Identity) time.Duration {
+	if id.RotateRequestID != "" {
+		return 0
+	}
 	at := id.RotateAfter()
 	wait := at.Sub(e.now())
 	if wait <= 0 {

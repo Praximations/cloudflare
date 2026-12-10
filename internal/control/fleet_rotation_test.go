@@ -172,9 +172,11 @@ func TestRotateNodeTokenGraceExpiry(t *testing.T) {
 }
 
 // TestRotateNodeTokenStolenPrevious: a stolen previous token cannot start
-// a rotation of its own (a "rotation" with it is a retry that returns the
-// node's new token and keeps the window as it is: whoever presents it
-// within the window gets the node's live identity, see fleet_rotation.go),
+// a rotation of its own (a "rotation" with it is a retry that keeps the
+// window as it is; for a rotation sent without a request ID, as here and
+// by older edges, it returns the node's new token: whoever presents it
+// within the window gets the node's live identity, see fleet_rotation.go
+// and TestRotateNodeTokenStolenPreviousWithRequestID for the bound case),
 // and once the window ends the stolen token is refused everywhere. An
 // admin rotation, disabling or deleting the node also end the window at
 // once.

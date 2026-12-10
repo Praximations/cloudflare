@@ -290,3 +290,52 @@ func TestIdentityRotateAfter(t *testing.T) {
 		t.Errorf("RotateAfter without IssuedAt = %v, want %v", got, want)
 	}
 }
+
+// TestRotateRequestID: Rotate sends the identity's pending request ID, so
+// that a retry (after a restart too) proves it comes from the rotation's
+// sender; the identity it returns has none pending. Request IDs are
+// random, bounded and survive SaveIdentity and LoadIdentity.
+func TestRotateRequestID(t *testing.T) {
+	rid, err := NewRotateRequestID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, _ := NewRotateRequestID()
+	if len(rid) != 43 || rid == other || strings.ContainsAny(rid, "+/=") {
+		t.Fatalf("request IDs %q, %q: want 43 distinct base64url characters", rid, other)
+	}
+
+	next := testIdentity
+	next.Token = "new-token"
+	next.RotateRequestID = "echoed by a confused server"
+	c, url := identityServer(t, http.StatusOK, "application/json", identityJSON(t, next))
+	pending := testIdentity
+	pending.RotateRequestID = rid
+	got, err := Rotate(context.Background(), nil, url, pending)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Token != "new-token" || got.RotateRequestID != "" {
+		t.Fatalf("rotated identity %+v: want the new token and no pending request ID", got)
+	}
+	_, _, _, body := c.get()
+	var req RotateRequest
+	if err := json.Unmarshal(body, &req); err != nil || req.RequestID != rid || req.EdgeID != testIdentity.NodeID {
+		t.Fatalf("request body %s (%v): want request_id %q", body, err, rid)
+	}
+
+	path := filepath.Join(t.TempDir(), "identity.json")
+	if err := SaveIdentity(path, &pending); err != nil {
+		t.Fatal(err)
+	}
+	if loaded, err := LoadIdentity(path); err != nil || loaded.RotateRequestID != rid {
+		t.Fatalf("loaded %+v, %v: the pending request ID was not kept", loaded, err)
+	}
+	pending.RotateRequestID = strings.Repeat("r", MaxRequestIDLen+1)
+	if err := SaveIdentity(path, &pending); err == nil {
+		t.Fatal("an oversized request ID was saved")
+	}
+	if _, err := Rotate(context.Background(), nil, url, pending); err == nil {
+		t.Fatal("Rotate sent an oversized request ID")
+	}
+}

@@ -309,12 +309,18 @@ func (e *Edge) reportLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
+			if ctx.Err() != nil {
+				return // shutdown: the final report follows
+			}
 			if !phased {
 				t.Reset(e.o.ReportInterval)
 				phased = true
 			}
 			e.reportOnce(ctx, reportTimeout)
 		case <-e.reportCh:
+			if ctx.Err() != nil {
+				return
+			}
 			e.reportState(ctx)
 		}
 	}
@@ -334,6 +340,31 @@ func (e *Edge) reportPhase() time.Duration {
 	}
 	j := min(max(e.jitter(int64(iv)), 0), int64(iv)-1)
 	return iv - time.Duration(j)
+}
+
+// reportContext bounds one Source.Report call by timeout. When ctx ends
+// (shutdown stops the report loop) the call is not aborted at once: it gets
+// grace more to finish, within timeout. Aborting it lost its telemetry
+// summary: the final report that follows at shutdown replaced the unsent
+// status (configsync.HTTPSource keeps only the newest status still to be
+// sent), so the summary of the next-to-last interval never reached the
+// control plane (TestEveryIntervalSummaryReachesTheHub failed so under
+// load). The final report is bounded by its own timeout as before.
+func reportContext(ctx context.Context, timeout, grace time.Duration) (context.Context, context.CancelFunc) {
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+	stop := context.AfterFunc(ctx, func() {
+		t := time.NewTimer(grace)
+		defer t.Stop()
+		select {
+		case <-rctx.Done():
+		case <-t.C:
+			cancel()
+		}
+	})
+	return rctx, func() {
+		stop()
+		cancel()
+	}
 }
 
 // reportOnce sends a periodic status report with the summary of the
@@ -379,7 +410,7 @@ func (e *Edge) report(ctx context.Context, timeout time.Duration, rotate bool) {
 		e.lastSummary = b
 	}
 	st.Summary = e.lastSummary
-	rctx, cancel := context.WithTimeout(ctx, timeout)
+	rctx, cancel := reportContext(ctx, timeout, e.finalReportTimeout)
 	defer cancel()
 	if err := e.o.Source.Report(rctx, st); err != nil {
 		e.reportErrors.Inc()

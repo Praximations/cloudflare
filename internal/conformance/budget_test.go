@@ -143,7 +143,11 @@ func TestAdmittedRulesFitTheEdgeBudget(t *testing.T) {
 
 	// Requests with every field at its bound (and past it, for the
 	// truncation), in three fills: a regex-busy one, attack words, and
-	// percent escapes for url_decode.
+	// percent escapes for url_decode. The attack words hold the sample's
+	// regex literals, in every field (no '&' in the URI, so that the
+	// query argument is as long as the query), so that the prefilters
+	// pass and the regexes run: without them the prefilter scan rules a
+	// regex out, and the request charges the scan only.
 	// fit repeats unit whole (escapes stay valid) and pads to n bytes.
 	fit := func(unit string, n int) string {
 		s := strings.Repeat(unit, n/len(unit))
@@ -152,7 +156,7 @@ func TestAdmittedRulesFitTheEdgeBudget(t *testing.T) {
 	type variant struct{ uri, text string }
 	variants := []variant{
 		{"a", "a"},
-		{"aab=1234&", "union select <script ../ aab=1234 "},
+		{"aab=1234+select+sqlmap/wp-admin/../<script+", "union select <script ../ aab=1234 sqlmap /wp-admin "},
 		{"%61", "%61%2e%2E/"},
 	}
 	requests := func(scale int) []*http.Request {
@@ -206,8 +210,9 @@ func TestAdmittedRulesFitTheEdgeBudget(t *testing.T) {
 		}
 	}
 	// Control: the requests charge close to the static cost, so half the
-	// budget does not pay for them.
-	if st := run(security.Options{ZoneCPUShare: -1, PhaseBudget: policy.MaxPhaseCost / 2}, 1, zones[0]); st.BudgetExceeded == 0 {
+	// budget does not pay for them. They do with every field at its bound
+	// (at 1x, the path and the query are half the URI's bound each).
+	if st := run(security.Options{ZoneCPUShare: -1, PhaseBudget: policy.MaxPhaseCost / 2}, 2, zones[0]); st.BudgetExceeded == 0 {
 		t.Errorf("half the budget: stats %+v; want the budget reached (the requests do not exercise the rules' cost)", st)
 	}
 }

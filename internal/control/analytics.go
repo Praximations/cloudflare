@@ -21,9 +21,11 @@ import (
 //
 // Every edge sends the telemetry summary of its last reporting interval
 // (about 15s) in configsync.Status.Summary; the Hub keeps each edge's latest
-// status. Every AnalyticsInterval a collector pass folds the summary of each
-// live edge whose report changed since the last pass into one-minute
-// buckets, keyed by the minute of the summary's End. The control plane keeps
+// status, and queues every summary it receives for analytics
+// (Hub.SummariesSince, bounded: configsync/summaries.go). Every
+// AnalyticsInterval a collector pass folds every summary the Hub received
+// since the previous pass into one-minute buckets, keyed by the minute of
+// the summary's End. The control plane keeps
 // AnalyticsWindow of buckets (a bounded rolling window, deliberately not a
 // time-series database) and answers queries over it (analytics_query.go).
 //
@@ -32,13 +34,13 @@ import (
 //     summary is never counted twice.
 //   - An edge starts each interval where the previous one ended, so a
 //     summary starting later than the edge's last End reveals summaries
-//     that never reached analytics: the Hub keeps only the latest status, so
-//     two summaries arriving between two passes lose the first, and an edge
-//     or its transport may drop one. The gap is counted (Gaps) and its
-//     minutes are partial. Passes run every 5s by default, a third of the
-//     edges' default report interval, so that delivery jitter does not make
-//     a pass miss a summary. (An edge restart also shows as a gap: the
-//     control plane cannot tell it from a lost summary.)
+//     that never reached analytics: an edge or its transport may drop one,
+//     and the Hub drops the oldest unread ones of an edge when its backlog
+//     bounds are reached (counted: HubEvicted). The gap is counted (Gaps)
+//     and its minutes are partial. (Before the Hub queued summaries, two
+//     arriving between two passes lost the first.) (An edge restart also
+//     shows as a gap: the control plane cannot tell it from a lost
+//     summary.)
 //   - A summary whose End lies before the window is dropped (Late), one more
 //     than analyticsFutureMinutes ahead of the control plane's clock too
 //     (Future); both are counted and make the current minute partial (the
@@ -65,11 +67,12 @@ import (
 // a decoded summary is at most a few tens of KB (analytics_wire.go), and
 // decoding a hostile 64 KiB one allocates at most a few MB before it is
 // rejected. A query keeps at most maxQueryZones zones and maxQueryItems
-// keys per top list (analytics_query.go). (The snapshot of the edges'
-// statuses a pass starts from, Hub.Edges, is the Hub's copy.)
+// keys per top list (analytics_query.go). (The summaries a pass reads,
+// Hub.SummariesSince, are the Hub's copies of those it received since the
+// previous pass.)
 //
 // Analytics is T3-like (D6): the collector runs on its own goroutine under
-// its own locks, never holds the Hub's lock (Hub.Edges returns copies), and
+// its own locks, never holds the Hub's lock (the Hub returns copies), and
 // a failure of any kind (an undecodable summary, a recovered panic) is
 // counted and never affects publishing, polling or the request path.
 // Decoding is bounded and panic-free by construction (analytics_wire.go);
@@ -77,10 +80,13 @@ import (
 
 // Defaults and limits of the analytics window.
 const (
-	// The Hub keeps only each edge's latest status, so a pass must look at
-	// every edge between two of its reports: the default is a third of the
-	// edges' default report interval (15s), the maximum that interval.
-	// Summaries missed anyway are detected (AnalyticsIngestion.Gaps).
+	// The Hub keeps the summaries a pass has not read, within bounds
+	// (configsync/summaries.go: four per edge besides its newest), so a
+	// pass need not look at every edge between two of its reports; the
+	// interval sets how soon a minute closes (analytics_query.go walk).
+	// The default is a third of the edges' default report interval (15s),
+	// the maximum that interval. Summaries missed anyway are detected
+	// (AnalyticsIngestion.Gaps).
 	defaultAnalyticsInterval = 5 * time.Second
 	maxAnalyticsInterval     = 15 * time.Second
 	defaultAnalyticsWindow   = 60 * time.Minute
@@ -134,9 +140,13 @@ type AnalyticsIngestion struct {
 	SketchErrors uint64 `json:"sketch_errors"`
 	// Gaps counts summaries that started later than their edge's previous
 	// one ended: the summaries in between never reached analytics (lost
-	// between two passes or in transport, rejected, or the edge restarted).
-	// The minutes of each gap are partial.
+	// in transport, dropped by the Hub (HubEvicted), rejected, or the edge
+	// restarted). The minutes of each gap are partial.
 	Gaps uint64 `json:"gaps"`
+	// HubEvicted counts the summaries the Hub received and dropped before
+	// a pass read them (an edge's backlog, or every edge's, was full:
+	// configsync.SummaryBatch.Evicted). Each also shows as a gap.
+	HubEvicted uint64 `json:"hub_evicted"`
 	// ZonesFolded counts zone entries folded into "__other__" because a
 	// bucket was full, or held as many zones added by the reporting edge as
 	// one edge may add.
@@ -169,10 +179,11 @@ type analytics struct {
 
 	faultLogged atomic.Bool
 
-	passMu  sync.Mutex // one pass at a time; guards edges, free and nextIdx
+	passMu  sync.Mutex // one pass at a time; guards edges, free, nextIdx and cursor
 	edges   map[string]*anEdge
 	free    []uint16 // released edge indices
 	nextIdx int
+	cursor  uint64 // Hub.SummariesSince cursor: the last summary read
 
 	mu      sync.RWMutex // guards buckets and stats
 	buckets map[int64]*anBucket
@@ -181,8 +192,7 @@ type analytics struct {
 
 // anEdge is the collector's state of one edge.
 type anEdge struct {
-	idx        uint16    // index in the buckets' edge sets
-	reported   time.Time // Status.Reported at the last pass that looked at it
+	idx        uint16 // index in the buckets' edge sets
 	recent     [analyticsDedupRing]sumKey
 	nRecent    int       // valid entries in recent
 	next       int       // ring slot written next
@@ -318,9 +328,8 @@ func (s *Service) runAnalytics(ctx context.Context) {
 	}
 }
 
-// CollectAnalytics runs one collector pass now: the telemetry summary of
-// every live edge whose report changed since the last pass is folded into
-// the analytics window. Run calls it every Options.AnalyticsInterval; tests
+// CollectAnalytics runs one collector pass now: every telemetry summary the
+// Hub received since the last pass is folded into the analytics window. Run calls it every Options.AnalyticsInterval; tests
 // and tools may call it directly (passes are serialised). It never fails
 // and never affects anything but analytics: rejected summaries and
 // recovered panics are counted (AnalyticsIngestion).
@@ -335,10 +344,21 @@ func (s *Service) collectAnalytics(ctx context.Context) {
 			a.recovered("collect", p, s.now())
 		}
 	}()
-	// The time of the pass is taken before the snapshot: every summary the
-	// Hub held then is in it (closing minutes relies on that).
+	a.passMu.Lock()
+	defer a.passMu.Unlock()
+	// The time of the pass is taken before the Hub is read: every summary
+	// the Hub had received then is in the batch (closing minutes relies on
+	// that).
 	now := s.now()
-	a.collect(ctx, s.hub.Edges(), now)
+	batch := s.hub.SummariesSince(a.cursor)
+	edges := s.hub.EdgesWithoutSummary()
+	live := make(map[string]bool, len(edges))
+	for i := range edges {
+		if edges[i].Live {
+			live[edges[i].EdgeID] = true
+		}
+	}
+	a.cursor = a.passLocked(ctx, live, batch, now, a.cursor)
 }
 
 // recovered counts a panic recovered outside a.mu and logs the first one.
@@ -359,51 +379,51 @@ func (a *analytics) fault(where string, p any) {
 
 // ingestJob is one summary a pass looks at.
 type ingestJob struct {
-	edgeID   string
-	reported time.Time
-	hash     uint64
-	dup      bool // its encoding matches a summary seen before
-	sd       *summaryData
-	fail     decodeFailure
+	edgeID string
+	hash   uint64
+	dup    bool // its encoding matches a summary seen before
+	sd     *summaryData
+	fail   decodeFailure
 }
 
-// collect runs one pass over edges (Hub.Edges) at now. Each summary is
-// decoded without a.mu held, so queries are not blocked by decoding, and
-// folded at once: a pass holds one decoded summary at a time. When ctx ends
-// the pass stops between two summaries; the edges it did not reach keep
-// their report for the next pass, and the pass does not count (LastPass).
-func (a *analytics) collect(ctx context.Context, edges []configsync.EdgeState, now time.Time) {
-	a.passMu.Lock()
-	defer a.passMu.Unlock()
+// passLocked runs one pass at now over batch (Hub.SummariesSince: every
+// summary received since the previous pass, in the order received); live
+// names the edges the Hub counts as live (edges that are not, and have no
+// data left in the window, are forgotten). Each summary is decoded without
+// a.mu held, so queries are not blocked by decoding, and folded at once: a
+// pass holds one decoded summary at a time. It returns the cursor to read
+// from next: batch.Cursor, or, when ctx ended and the pass stopped between
+// two summaries, the Seq of the last one it folded (cursor if none), so
+// that the next pass takes the rest; such a pass does not count
+// (LastPass). a.passMu held.
+func (a *analytics) passLocked(ctx context.Context, live map[string]bool, batch configsync.SummaryBatch, now time.Time, cursor uint64) uint64 {
 	cur := minuteOf(now)
-	a.locked(func() { a.evictBucketsLocked(cur) })
-	live := make(map[string]bool, len(edges))
-	for i := range edges {
-		e := &edges[i]
-		if !e.Live {
-			continue
-		}
-		live[e.EdgeID] = true
-		ent := a.edges[e.EdgeID]
-		if len(e.Summary) == 0 || (ent != nil && ent.reported.Equal(e.Reported)) {
-			continue
-		}
+	a.locked(func() {
+		a.evictBucketsLocked(cur)
+		a.stats.HubEvicted = max(a.stats.HubEvicted, batch.Evicted)
+	})
+	for i := range batch.Summaries {
+		sum := &batch.Summaries[i]
 		if ctx.Err() != nil {
-			return
+			return cursor
 		}
-		j := ingestJob{edgeID: e.EdgeID, reported: e.Reported, hash: hashBytes(e.Summary)}
-		if ent != nil && ent.seenHash(j.hash) {
-			j.dup = true
-		} else {
-			j.sd, j.fail = a.decode(e.Summary)
+		if len(sum.Summary) > 0 {
+			j := ingestJob{edgeID: sum.EdgeID, hash: hashBytes(sum.Summary)}
+			if ent := a.edges[sum.EdgeID]; ent != nil && ent.seenHash(j.hash) {
+				j.dup = true
+			} else {
+				j.sd, j.fail = a.decode(sum.Summary)
+			}
+			a.locked(func() { a.ingestLocked(&j, cur) })
 		}
-		a.locked(func() { a.ingestLocked(&j, cur) })
+		cursor = max(cursor, sum.Seq)
 	}
 	a.locked(func() {
 		a.evictEdgesLocked(live, cur)
 		a.stats.Passes++
 		a.stats.LastPass = now
 	})
+	return max(cursor, batch.Cursor)
 }
 
 // locked runs f with a.mu held (released even if f panics).
@@ -441,7 +461,6 @@ func (a *analytics) ingestLocked(j *ingestJob, cur int64) {
 			return
 		}
 	}
-	ent.reported = j.reported
 	if j.dup {
 		a.stats.Duplicates++
 		return

@@ -631,9 +631,16 @@ GET                  /managed_rulesets                          managed WAF rule
   (`managed/testdata/corpus.json`: attacks per rule and benign requests,
   including known false positives) runs against it in the compiler tests
   and through the edge in `internal/conformance`. The rules executed at
-  paranoia 1..4 cost about 56.5M, 67.0M, 73.8M and 74.8M units (static
+  paranoia 1..4 cost about 56.5M, 67.1M, 73.9M and 74.9M units (static
   cost, which prices every regex at its worst case over its field's full
-  length; the CPU they take is far less). Managed rules are accounted
+  length, and the scan of its prefilter). The CPU they take is far less:
+  a regex runs only when its input contains one of the literals every
+  match of it holds, so through the edge (`BenchmarkPolicyCPU`, reference
+  machine, 2026-12-10) a 2 KiB JSON body takes about 22 us at paranoia 1
+  and 29 us at paranoia 4, and an 8 KiB query 0.36 ms and 1.05 ms (385 us,
+  489 us, 6.0 ms and 10.0 ms before the prefilters); inputs full of the
+  literals of some regexes take more (3.5 ms for 16 KiB of `' or `).
+  Managed rules are accounted
   apart from the zone's: they have their own ceilings (12,000,000 units
   per rule and 100,000,000 per phase, checked when the managed ruleset is
   validated, with 15% headroom kept by its tests) and their own

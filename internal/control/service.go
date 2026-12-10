@@ -180,10 +180,12 @@ type Options struct {
 	// AnalyticsInterval is how often the analytics collector folds the
 	// edges' telemetry summaries into the rolling window. Default 5s, at
 	// most 15s; negative disables the collector (queries see an empty
-	// window). The Hub keeps only each edge's latest summary, so keep it
-	// well below the edges' report interval (edge Options.ReportInterval,
-	// default 15s): a summary replaced before a pass saw it is lost (counted
-	// in the ingestion's gaps; its minutes are partial).
+	// window). The Hub keeps the summaries a pass has not read, at most
+	// four per edge besides its newest and 32 MiB over all edges
+	// (configsync.Hub.SummariesSince), so keep it below four of the edges'
+	// report intervals (edge Options.ReportInterval, default 15s): a
+	// summary the Hub dropped before a pass read it is lost (counted in
+	// the ingestion's hub_evicted and gaps; its minutes are partial).
 	AnalyticsInterval time.Duration
 	// AnalyticsWindow is how much of it is kept, in 1-minute buckets: whole
 	// minutes, default 60m, at most 3h.

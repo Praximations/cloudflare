@@ -970,6 +970,11 @@ func TestPlansAndDefaults(t *testing.T) {
 	if p := DefaultPlan(LaneImmediate); len(p) != 1 || p[0].Percent != 100 {
 		t.Errorf("immediate plan = %+v", p)
 	}
+	// The challenge lane: the canary, then every edge, no bakes.
+	if p := DefaultPlan(LaneChallenge); len(p) != 2 || p[0].Name != "canary" || p[0].Percent != 0 || p[0].Bake != 0 ||
+		p[1].Percent != 100 || p[1].Bake != 0 || normalizeLane(LaneChallenge) != LaneChallenge {
+		t.Errorf("challenge plan = %+v", p)
+	}
 
 	custom := []Stage{{Percent: 0, Bake: time.Minute}, {Percent: 150, Bake: -time.Second}, {Percent: 30}}
 	c := New(Options{Plans: map[Lane][]Stage{LaneNormal: custom, LaneEmergency: {}}})

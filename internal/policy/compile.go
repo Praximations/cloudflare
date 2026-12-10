@@ -79,6 +79,10 @@ type CostDriver struct {
 	// its instructions, a character class counting 2 or 3 by the cost of
 	// its lookup (see regexWeight).
 	Weight int
+	// Scan is the part of Cost that scans the input for the regex's
+	// required literals before it runs (matches with a prefilter; 0
+	// otherwise).
+	Scan int
 	// Cost is the operation's static cost in units.
 	Cost int
 }
@@ -94,12 +98,16 @@ func (d CostDriver) String() string {
 	if d.Field != "" {
 		what += " over " + d.Field
 	}
+	scan := ""
+	if d.Scan > 0 {
+		scan = fmt.Sprintf(", and %d units to scan for its literals first", d.Scan)
+	}
 	switch {
 	case d.Insts > 0 && d.Weight > d.Insts:
-		return fmt.Sprintf("%s (up to %d bytes, a regex of %d instructions weighing %d with its character classes, charged per weight per byte): %d units",
-			what, d.MaxLen, d.Insts, d.Weight, d.Cost)
+		return fmt.Sprintf("%s (up to %d bytes, a regex of %d instructions weighing %d with its character classes, charged per weight per byte%s): %d units",
+			what, d.MaxLen, d.Insts, d.Weight, scan, d.Cost)
 	case d.Insts > 0:
-		return fmt.Sprintf("%s (up to %d bytes, a regex of %d instructions, charged per instruction per byte): %d units", what, d.MaxLen, d.Insts, d.Cost)
+		return fmt.Sprintf("%s (up to %d bytes, a regex of %d instructions, charged per instruction per byte%s): %d units", what, d.MaxLen, d.Insts, scan, d.Cost)
 	}
 	return fmt.Sprintf("%s (up to %d bytes): %d units", what, d.MaxLen, d.Cost)
 }
@@ -303,11 +311,11 @@ type compiler struct {
 }
 
 // note records an operation whose cost depends on the length of operand
-// src (maxLen bytes), keeping the costliest (the first of equals). insts
-// and weight describe a regex (0 for other operations).
-func (c *compiler) note(op, src string, maxLen, insts, weight, cost int) {
+// src (maxLen bytes), keeping the costliest (the first of equals). insts,
+// weight and scan describe a regex (0 for other operations).
+func (c *compiler) note(op, src string, maxLen, insts, weight, scan, cost int) {
 	if cost > c.driver.Cost {
-		c.driver = CostDriver{Op: op, Field: src, MaxLen: maxLen, Insts: insts, Weight: weight, Cost: cost}
+		c.driver = CostDriver{Op: op, Field: src, MaxLen: maxLen, Insts: insts, Weight: weight, Scan: scan, Cost: cost}
 	}
 }
 
@@ -617,7 +625,7 @@ func (c *compiler) cmp(n *node) (cexpr, error) {
 		case "ends_with":
 			f = strings.HasSuffix
 		}
-		c.note(op, longer(l, r), l.maxLen+r.maxLen, 0, 0, byteCost(l.maxLen+r.maxLen))
+		c.note(op, longer(l, r), l.maxLen+r.maxLen, 0, 0, 0, byteCost(l.maxLen+r.maxLen))
 		return boolExpr(func(s *state) Tri {
 			if !s.charge(1) {
 				return Unknown
@@ -717,7 +725,7 @@ func (c *compiler) matches(n *node, l cexpr) (cexpr, error) {
 	if c.opts.Stored {
 		limit = MaxStoredRegexInsts
 	}
-	insts, weight, err := regexInsts(pat, limit)
+	sre, insts, weight, err := parseRegex(pat, limit)
 	if err != nil {
 		var se *syntax.Error
 		if errors.As(err, &se) {
@@ -731,19 +739,40 @@ func (c *compiler) matches(n *node, l cexpr) (cexpr, error) {
 	}
 	ls := l.str
 	c.insts = max(c.insts, insts)
-	c.note("matches", l.src, l.maxLen, insts, weight, regexCost(weight, l.maxLen))
+	// The prefilter (prefilter.go) scans for literals every match
+	// contains; the regex runs only when one occurs. The static cost is
+	// the scan plus the regex at the field's length bound; an evaluation
+	// is charged the scan, and the regex only when it runs.
+	pf := regexPrefilter(sre)
+	scan := 0
+	if pf != nil {
+		scan = pf.cost(l.maxLen)
+	}
+	worst := satAdd(scan, regexCost(weight, l.maxLen))
+	c.note("matches", l.src, l.maxLen, insts, weight, scan, worst)
 	return boolExpr(func(s *state) Tri {
 		if !s.charge(2) {
 			return Unknown
 		}
-		// The match is charged before it runs, so a budget too small for
-		// it fails without spending the CPU.
+		// The scan and the match are each charged before they run, so a
+		// budget too small for one fails without spending its CPU.
 		a, ok := ls(s)
-		if !ok || !s.charge(regexCost(weight, len(a))) {
+		if !ok {
+			return Unknown
+		}
+		if pf != nil {
+			if !s.charge(pf.cost(len(a))) {
+				return Unknown
+			}
+			if !pf.pass(a) {
+				return False
+			}
+		}
+		if !s.charge(regexCost(weight, len(a))) {
 			return Unknown
 		}
 		return triOf(re.MatchString(a))
-	}, 2+l.cost+regexCost(weight, l.maxLen), l.dyn), nil
+	}, satAdd(2+l.cost, worst), l.dyn), nil
 }
 
 // regexInsts returns the size of the program Go's regexp compiles pat to
@@ -755,21 +784,29 @@ func (c *compiler) matches(n *node, l cexpr) (cexpr, error) {
 // thousand instructions), so the size is estimated from the parse tree
 // first and a pattern far over the limit is refused before it is expanded.
 func regexInsts(pat string, limit int) (insts, weight int, err error) {
+	_, insts, weight, err = parseRegex(pat, limit)
+	return insts, weight, err
+}
+
+// parseRegex is regexInsts that also returns the simplified syntax tree
+// (the input of the prefilter analysis).
+func parseRegex(pat string, limit int) (sre *syntax.Regexp, insts, weight int, err error) {
 	re, err := syntax.Parse(pat, syntax.Perl)
 	if err != nil {
-		return 0, 0, err
+		return nil, 0, 0, err
 	}
 	if est := estimateInsts(re); est > 4*limit {
-		return 0, 0, fmt.Errorf("regular expression too large: about %d instructions, the limit is %d", est, limit)
+		return nil, 0, 0, fmt.Errorf("regular expression too large: about %d instructions, the limit is %d", est, limit)
 	}
-	prog, err := syntax.Compile(re.Simplify())
+	sre = re.Simplify()
+	prog, err := syntax.Compile(sre)
 	if err != nil {
-		return 0, 0, err
+		return nil, 0, 0, err
 	}
 	if n := len(prog.Inst); n > limit {
-		return 0, 0, fmt.Errorf("regular expression too large: %d instructions, the limit is %d", n, limit)
+		return nil, 0, 0, fmt.Errorf("regular expression too large: %d instructions, the limit is %d", n, limit)
 	}
-	return len(prog.Inst), regexWeight(prog), nil
+	return sre, len(prog.Inst), regexWeight(prog), nil
 }
 
 // estimateInsts approximates the compiled size of re without expanding
@@ -816,7 +853,7 @@ func (c *compiler) in(n *node) (cexpr, error) {
 			items = append(items, it.lit.Str)
 		}
 		ss, ls := newStringSet(items), l.str
-		c.note("in", l.src, l.maxLen, 0, 0, strCost(l.maxLen))
+		c.note("in", l.src, l.maxLen, 0, 0, 0, strCost(l.maxLen))
 		return boolExpr(func(s *state) Tri {
 			if !s.charge(2) {
 				return Unknown
@@ -927,7 +964,7 @@ func (c *compiler) inList(n *node, l cexpr) (cexpr, error) {
 		}
 		c.lists[name] = true
 		ls := l.str
-		c.note("in", l.src, l.maxLen, 0, 0, strCost(l.maxLen))
+		c.note("in", l.src, l.maxLen, 0, 0, 0, strCost(l.maxLen))
 		return boolExpr(func(s *state) Tri {
 			if !s.charge(2) {
 				return Unknown
@@ -1001,7 +1038,7 @@ func (c *compiler) call(n *node) (cexpr, error) {
 	case "url_decode":
 		f = urlDecode
 	}
-	c.note(n.op, a.src, a.maxLen, 0, 0, scanCost(a.maxLen))
+	c.note(n.op, a.src, a.maxLen, 0, 0, 0, scanCost(a.maxLen))
 	return cexpr{typ: TString, cost: 1 + a.cost + scanCost(a.maxLen), maxLen: a.maxLen, src: a.src, dyn: a.dyn, str: func(s *state) (string, bool) {
 		if !s.charge(1) {
 			return "", false

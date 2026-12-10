@@ -37,11 +37,11 @@ func newHubService(t *testing.T, clk *fakeClock, mod func(*Options)) (*Service, 
 // setClock moves clk to base+d.
 func setClock(clk *fakeClock, d time.Duration) { clk.Advance(base.Add(d).Sub(clk.Now())) }
 
-// Two summaries reaching the Hub between two passes: the Hub keeps only the
-// latest, so the first is lost. Analytics must notice (the next summary
-// does not start where the edge's previous one ended) and report the
-// minute partial instead of silently low totals.
-func TestAnalyticsLostSummaryIsAGap(t *testing.T) {
+// Two summaries reaching the Hub between two passes both count: the Hub
+// queues every summary for analytics (Hub.SummariesSince), where it used
+// to keep only the latest, so the first was lost (the minute was then
+// reported partial, with a gap, and 40 of the 60 requests the edge served).
+func TestAnalyticsSummariesBetweenPassesAllCount(t *testing.T) {
 	clk := &fakeClock{t: base}
 	svc, hub := newHubService(t, clk, nil)
 	ctx := context.Background()
@@ -59,8 +59,10 @@ func TestAnalyticsLostSummaryIsAGap(t *testing.T) {
 	}
 	report(15*time.Second, 0, 10)
 	pass(15*time.Second + 10*time.Millisecond)
-	report(30*time.Second+20*time.Millisecond, 1, 20) // overwritten before the next pass
+	report(30*time.Second+20*time.Millisecond, 1, 20) // replaced at the Hub before the next pass
 	report(45*time.Second, 2, 30)
+	// A state report and a poll re-send the latest summary: still once.
+	report(45*time.Second+5*time.Millisecond, 2, 30)
 	pass(45*time.Second + 10*time.Millisecond)
 	pass(time.Minute + 50*time.Second) // the minute has closed
 
@@ -68,8 +70,60 @@ func TestAnalyticsLostSummaryIsAGap(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Totals.Requests != 40 || !res.Partial || !res.Series[0].Partial || res.Ingestion.Gaps != 1 || res.Ingestion.Summaries != 2 {
+	if res.Totals.Requests != 60 || res.Partial || res.Series[0].Partial || res.Ingestion.Gaps != 0 ||
+		res.Ingestion.Summaries != 3 || res.Ingestion.Duplicates != 0 || res.Ingestion.HubEvicted != 0 {
 		t.Fatalf("requests %d (edge served 60), partial %v, ingestion %+v", res.Totals.Requests, res.Partial, res.Ingestion)
+	}
+}
+
+// Summaries the Hub could not keep for analytics (more than its per-edge
+// backlog arrived between two passes) are counted and show as a gap: the
+// minutes they covered are partial, not silently low.
+func TestAnalyticsHubEvictionIsAGap(t *testing.T) {
+	clk := &fakeClock{t: base}
+	svc, hub := newHubService(t, clk, nil)
+	ctx := context.Background()
+	const n = 8            // summaries of 5s between two passes; the Hub keeps the newest 5
+	svc.CollectAnalytics() // the first pass: the Hub starts queueing
+	for i := range n {
+		setClock(clk, time.Duration(i+1)*5*time.Second)
+		s := sum(base.Add(time.Duration(i)*5*time.Second), base.Add(time.Duration(i+1)*5*time.Second), zn("z1", map[string]uint64{"2xx": 1}))
+		if err := hub.Report(ctx, configsync.Status{EdgeID: "e1", Reported: clk.Now(), Summary: encode(t, s)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setClock(clk, time.Duration(n)*5*time.Second+time.Millisecond)
+	svc.CollectAnalytics()
+	setClock(clk, time.Minute+50*time.Second) // the minute has closed
+	svc.CollectAnalytics()
+	res, err := svc.Analytics(ctx, AnalyticsQuery{Since: 2 * time.Minute, Until: time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	kept := uint64(n - 3)
+	if res.Ingestion.Summaries != kept || res.Ingestion.HubEvicted != 3 || res.Totals.Requests != kept {
+		t.Fatalf("requests %d, ingestion %+v; want %d summaries and 3 evicted", res.Totals.Requests, res.Ingestion, kept)
+	}
+	// The first kept summary does not start where analytics last saw the
+	// edge (it saw none): the evicted ones are only visible as a gap once
+	// the edge has a history. A later loss is a gap.
+	for i := n; i < n+7; i++ {
+		setClock(clk, 2*time.Minute+time.Duration(i-n+1)*time.Second)
+		s := sum(base.Add(time.Duration(i)*5*time.Second), base.Add(time.Duration(i+1)*5*time.Second), zn("z1", map[string]uint64{"2xx": 1}))
+		if err := hub.Report(ctx, configsync.Status{EdgeID: "e1", Reported: clk.Now(), Summary: encode(t, s)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setClock(clk, 3*time.Minute)
+	svc.CollectAnalytics()
+	setClock(clk, 5*time.Minute)
+	svc.CollectAnalytics()
+	res, err = svc.Analytics(ctx, AnalyticsQuery{Since: 5 * time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Ingestion.HubEvicted != 5 || res.Ingestion.Gaps != 1 || !res.Partial {
+		t.Fatalf("after a second overflow: partial %v, ingestion %+v; want 5 evicted, a gap and partial minutes", res.Partial, res.Ingestion)
 	}
 }
 

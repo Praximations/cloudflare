@@ -524,6 +524,34 @@ func TestFleetRotateEndpoint(t *testing.T) {
 	}
 }
 
+// TestFleetRotateRequestID: a rotation sent with a request_id is retried
+// with the previous token only with the same request_id; without it, or
+// with another, the retry is 401 and the node's own retry still works.
+// An oversized request_id is 422.
+func TestFleetRotateRequestID(t *testing.T) {
+	e := newFleetAPI(t)
+	id := e.enroll(t, "edge-1")
+	withID := fmt.Sprintf(`{"edge_id":%q,"request_id":"rid-of-the-node"}`, id.NodeID)
+	var next configsync.Identity
+	e.doAuth(t, "Bearer "+id.Token, "POST", configsync.RotatePath, withID).want(t, http.StatusOK).decode(t, &next)
+	for _, body := range []string{
+		fmt.Sprintf(`{"edge_id":%q}`, id.NodeID),
+		fmt.Sprintf(`{"edge_id":%q,"request_id":"another"}`, id.NodeID),
+	} {
+		r := e.doAuth(t, "Bearer "+id.Token, "POST", configsync.RotatePath, body).want(t, http.StatusUnauthorized)
+		if strings.Contains(string(r.body), next.Token) {
+			t.Fatalf("a refused retry leaks the new token: %s", r.body)
+		}
+	}
+	var again configsync.Identity
+	e.doAuth(t, "Bearer "+id.Token, "POST", configsync.RotatePath, withID).want(t, http.StatusOK).decode(t, &again)
+	if again.Token != next.Token || !again.ExpiresAt.Equal(next.ExpiresAt) {
+		t.Fatalf("retry with the request_id = %+v, want %+v", again, next)
+	}
+	long := fmt.Sprintf(`{"edge_id":%q,"request_id":%q}`, id.NodeID, strings.Repeat("r", configsync.MaxRequestIDLen+1))
+	e.doAuth(t, "Bearer "+next.Token, "POST", configsync.RotatePath, long).want(t, http.StatusUnprocessableEntity)
+}
+
 func TestFleetJoinTokensAPI(t *testing.T) {
 	e := newFleetAPI(t)
 	r := e.do(t, "POST", "/api/v1/join_tokens", map[string]any{"description": "a"}).write(t, http.StatusCreated)

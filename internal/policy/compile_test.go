@@ -239,8 +239,12 @@ func TestStoredRegexInsts(t *testing.T) {
 		if want := regexCost(n, 255); p.Cost() < want || p.CostDriver().Insts != n || p.CostDriver().Weight < n || p.CostDriver().Field != "http.host" {
 			t.Errorf("%.60q: cost %d, driver %+v, want at least %d for %d instructions over http.host", tc.expr, p.Cost(), p.CostDriver(), want, n)
 		}
-		// Within budget on a short host, stopped by the budget on a long one.
-		short, long := StaticEnv{"http.host": StringValue("a.example")}, StaticEnv{"http.host": StringValue(strings.Repeat("a", 255))}
+		// Within budget on a short host, stopped by the budget on a long
+		// one. The long host holds the regexes' literals, so that their
+		// prefilter passes and the regex runs (on a host without them only
+		// the literal scan would).
+		short := StaticEnv{"http.host": StringValue("a.example")}
+		long := StaticEnv{"http.host": StringValue(strings.Repeat("abcdefghijklmnopqrstuvwxyz0123", 9)[:255])}
 		b := Budget{Steps: 750_000}
 		if _, err := p.Eval(short, nil, &b); err != nil {
 			t.Errorf("%.60q on a short host: %v", tc.expr, err)

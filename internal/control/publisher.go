@@ -22,7 +22,10 @@ type ConfigStatus struct {
 	// the one it runs (Applied).
 	Edges []configsync.EdgeState `json:"edges"`
 	// Warnings are conditions worth attention that do not stop publishing,
-	// e.g. steering kept draining nodes because no active node is left.
+	// e.g. steering kept draining nodes because no active node is left, and
+	// managed certificates whose issuance keeps failing (CertWarnings: one
+	// line per certificate with its last error, at most maxCertWarnings
+	// and a line counting the rest).
 	Warnings []string `json:"warnings,omitempty"`
 	// Rollout is the staged rollout's state (rollout.go): phase, stable and
 	// candidate revisions, lane, stage, held violations, halt reason.
@@ -81,7 +84,7 @@ func (s *Service) publish(ctx context.Context) {
 		err = s.checkConfigSize(cfg) // purge.go
 	}
 	if err == nil {
-		err = s.rolloutPublish(cfg) // rollout.go: the Hub retains it, the controller targets it
+		err = s.rolloutPublish(cfg, in.Challenges) // rollout.go: the Hub retains it, the controller targets it
 	}
 	if err != nil {
 		s.setPublishErr(err)
@@ -162,6 +165,17 @@ func (s *Service) ConfigStatus(ctx context.Context) (ConfigStatus, error) {
 	st.LastError = s.publishErr
 	s.mu.Unlock()
 	st.Warnings = s.fleet.warnings()
+	// Certificates whose issuance keeps failing (certificates.go). If the
+	// store cannot be read the status still answers, saying so.
+	certWarnings, err := s.CertWarnings(ctx)
+	switch {
+	case ctx.Err() != nil:
+		return ConfigStatus{}, ctx.Err()
+	case err != nil:
+		st.Warnings = append(st.Warnings, truncate("certificate issuance status unavailable: "+err.Error(), maxLastErrorLen))
+	default:
+		st.Warnings = append(st.Warnings, certWarnings...)
+	}
 	ro := s.rolloutState()
 	st.Rollout = &ro
 	return st, nil

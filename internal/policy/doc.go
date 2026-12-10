@@ -53,7 +53,11 @@
 // insts * (maxLen + 1), where insts is the size of its compiled program
 // (at most MaxRegexInsts, or MaxStoredRegexInsts for a rule compiled with
 // Options.Stored: counted repetitions such as [a-z]{1000} are short to
-// write but large to run); a set lookup adds ceil(maxLen/64) (strings),
+// write but large to run), plus, for a regex with a prefilter (literals
+// every match contains, found by a scan before the regex runs; see
+// prefilter.go), passes * (floor(maxLen/6) + 1) for the scan, a pass being
+// one strings.Index search or one 64-bit word of a Shift-And automaton; a
+// set lookup adds ceil(maxLen/64) (strings),
 // 1 (integers) or log2(ranges)+1 (IPs), and an IP $list lookup adds 18
 // (log2 of MaxListItems, +1). Program.CostDriver names the costliest
 // length-dependent operation (its field and length bound), so that a
@@ -72,8 +76,10 @@
 // ErrBudget when the (phase-shared) budget runs out. A regex match is
 // charged before it runs: a budget that cannot pay for the match fails
 // without spending its CPU, and without taking the units, which stay in
-// the budget for the next rule. The edge's per-request budget is the CPU
-// bound.
+// the budget for the next rule. A regex with a prefilter is charged its
+// scan, and the match only when the scan finds one of its literals (else
+// the regex cannot match, and is not run); the scan, too, is charged
+// before it runs. The edge's per-request budget is the CPU bound.
 //
 // # Phases and actions
 //

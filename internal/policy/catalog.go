@@ -355,6 +355,8 @@ const MaxStoredRegexInsts = 40_000
 //	contains, lower, upper, url_decode at 8 KiB:          0.2-2.6 (0.2-4.2)
 //	==, starts_with, ends_with, string sets and lists:    0.4-1.8 (0.2-2.8)
 //	field references, logic, int and IP sets:             2.4-16 (2.2-17)
+//	regex prefilter scans at their worst case, a unit
+//	  being 6 bytes per pass (prefilter.go):              5.4-6.6 (5.2-6.8)
 //
 // The last class costs tens of nanoseconds per expression node and stays
 // small in absolute terms (a 256-node rule is a few microseconds). The
@@ -381,19 +383,23 @@ const MaxStoredRegexInsts = 40_000
 // is sized from measurements, in this order:
 //
 //   - usability: one firewall phase must admit together three
-//     case-insensitive regexes over the body ((?i)union\s+select 262,263
-//     units, (?i)<script 147,568, (?i)\.\./ 82,028), a path regex
-//     (^/wp-(admin|login) 163,865), twenty contains rules over 8 KiB
-//     fields (about 4,100 each) and an IP $list lookup (22): 737,791
+//     case-insensitive regexes over the body ((?i)union\s+select 264,994
+//     units, (?i)<script 150,299, (?i)\.\./ 84,759, each with the 2,731
+//     units of its prefilter scan), a path regex (^/wp-(admin|login)
+//     166,597, two scan passes of 1,366), twenty contains rules over 8 KiB
+//     fields (about 4,100 each) and an IP $list lookup (22): 748,716
 //     units, and the 21 units reserved for the bot rule the zone settings
-//     may add. 750,000 is the smallest round number above that;
+//     may add. 750,000 is the smallest round number above that (737,791
+//     before the prefilter scans were priced);
 //   - CPU: through the edge (internal/edge/security BenchmarkPolicyCPU,
 //     which charges the request's other policy work too), a rule that
 //     fills the budget over an 8 KiB URI took, on 2026-12-10 on a quiet
 //     host, 3.3-3.4 ms for (.*a){16}x (680,023 units, 4.8-5.0 ns per
 //     unit), 3.6 ms for \pL{29}x (737,374 units; weighed as one
 //     instruction per class, \pL{88}x cost 11-12.5 ms at 745,567 units)
-//     and 6.6-7.2 ms for (?i)a{88}x (745,567 units, 8.9-9.6 ns per unit);
+//     and 6.6-7.2 ms for (?i)a{88}x (745,567 units then, 746,933 with its
+//     prefilter scan, which finds the literal in "aaa..." and so runs the
+//     regex; 8.9-9.6 ns per unit);
 //     the R9 replay's probes measured 10.1 ns per unit for the latter,
 //     7.6 ms at the limit. So the 5 ms target holds for most classes and
 //     not for case-folded literals, and not on a busy host (an earlier
@@ -421,13 +427,35 @@ const MaxStoredRegexInsts = 40_000
 // validation, and are evaluated at the edge within their own budget
 // (Options.ManagedBudget, the static cost of the rules a phase executes by
 // default); they never count against a zone's limits. The managed WAF
-// costs 56.5M units at paranoia 1 and 74.8M at paranoia 4, its heaviest
-// rule 10.6M (a 447-instruction regex of weight 646 over 16 KiB of body);
-// the ceilings leave 34% (phase) and 13% (rule) headroom over that. What
-// the managed rules actually take is far less than their static cost but
-// not small (BenchmarkPolicyCPU: 20 us for a short GET, 0.6-0.8 ms for a
-// 2 KiB JSON body, up to 23 ms for an 8 KiB query at paranoia 4); the edge
-// bounds a zone's aggregate by its policy CPU share.
+// costs 56.5M units at paranoia 1 and 74.9M at paranoia 4, its heaviest
+// rule 10.6M (a 447-instruction regex of weight 646 over 16 KiB of body,
+// and its prefilter scan); the ceilings leave 34% (phase) and 13% (rule)
+// headroom over that. What the managed rules actually take is far less
+// than their static cost: the regex prefilters (prefilter.go) skip a regex
+// when the input holds none of the literals every match of it contains,
+// which is the case for most managed regexes on benign requests. Through
+// the edge
+// (internal/edge/security BenchmarkPolicyCPU, the zone CPU charged per
+// request, median of three runs of 20 requests, before and after the
+// prefilters, interleaved, on 2026-12-10 on the reference machine):
+//
+//	request                     paranoia 1          paranoia 4
+//	                         before    after     before    after
+//	GET, short                16 us     13 us     24 us     16 us
+//	POST, 2 KiB JSON         385 us     22 us    489 us     29 us   (17x)
+//	GET, 8 KiB query        5.96 ms   0.36 ms   10.0 ms   1.05 ms   (17x, 9.6x)
+//	POST 16 KiB "' or "     6.13 ms   3.62 ms   7.05 ms   3.53 ms
+//	POST 16 KiB "union/*"   3.03 ms   76 us     3.90 ms   110 us
+//	POST 16 KiB ";/usr/"    2.72 ms   83 us     4.30 ms   1.72 ms
+//	POST 16 KiB "<a b "     3.37 ms   1.25 ms   4.33 ms   1.40 ms
+//
+// (The 16 KiB bodies are adversarial: each holds the literals of the
+// regexes it keeps busy, which then run. An earlier run measured 23 ms for
+// the 8 KiB query at paranoia 4; these runs measured 10 ms before the
+// change.) The regexes with no selective literal still run on every
+// request: at paranoia 4, sqli-meta-chars (p4) and xss-javascript-uri (p1)
+// take about half of the 8 KiB query's time. The edge bounds a zone's
+// aggregate by its policy CPU share.
 //
 // Compile itself does not refuse an expression for its cost: the limit
 // depends on the class of the rule, which only the caller knows. The

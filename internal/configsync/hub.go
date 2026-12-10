@@ -135,6 +135,14 @@ type Hub struct {
 
 	feed     *publishedFeed // nil before the first PublishFeed
 	feedWake chan struct{}  // closed and replaced by every PublishFeed
+
+	// Telemetry summaries kept for the summary reader (summaries.go).
+	sumReader       bool   // SummariesSince was called: queue summaries
+	sumSeq          uint64 // Seq of the last summary queued
+	sumHanded       uint64 // Seq of the last summary SummariesSince handed out
+	backlogBytes    int    // bytes of the queued summaries that are not their edge's newest
+	maxBacklogBytes int    // bound of backlogBytes: maxSummaryBacklogBytes (replaceable in tests)
+	sumEvicted      uint64 // summaries dropped unread
 }
 
 // published is a config together with its wire encoding, computed once.
@@ -146,6 +154,10 @@ type published struct {
 type edgeRecord struct {
 	st       Status
 	lastSeen time.Time
+	// sums are the edge's summaries the reader has not read yet, oldest
+	// first (summaries.go); the newest shares its bytes with st.Summary
+	// until a status without a summary replaces st.
+	sums []queuedSummary
 }
 
 // EdgeState is what the Hub knows about one edge.
@@ -199,6 +211,8 @@ func NewHub(o HubOptions) *Hub {
 		changed:    make(chan struct{}),
 		edges:      make(map[string]*edgeRecord),
 		feedWake:   make(chan struct{}),
+
+		maxBacklogBytes: maxSummaryBacklogBytes,
 	}
 	if o.EdgeToken != "" && o.Authorize == nil {
 		sum := sha256.Sum256([]byte(o.EdgeToken))
@@ -295,7 +309,9 @@ func (h *Hub) next(ctx context.Context, have Version) (*published, error) {
 }
 
 // Report implements Source: it records st as the latest status of edge
-// st.EdgeID and marks the edge as seen now. A status that breaks the
+// st.EdgeID and marks the edge as seen now; a new telemetry summary is also
+// queued for the summary reader, once there is one (SummariesSince). A
+// status that breaks the
 // reporting limits (see MaxCohortLen and the constants around it) is
 // rejected with an error that names the limit; Error, Reverted.Reason and
 // Unhealthy are truncated instead.
@@ -319,6 +335,7 @@ func (h *Hub) Report(_ context.Context, st Status) error {
 		rec = &edgeRecord{}
 		h.edges[st.EdgeID] = rec
 	}
+	h.queueSummaryLocked(rec, &rec.st, &st)
 	rec.st = st
 	rec.lastSeen = now
 	h.notifyLocked()
@@ -345,6 +362,7 @@ func (h *Hub) makeRoomLocked(now time.Time) error {
 	}
 	for id, rec := range h.edges {
 		if !h.isLive(rec, now) {
+			h.forgetSummariesLocked(rec)
 			delete(h.edges, id)
 		}
 	}
@@ -442,7 +460,9 @@ func (h *Hub) appliedLocked(rev uint64, now time.Time) (bool, error) {
 // HubOptions.Cohort, Cohort is the registry's where it knows the edge.
 // Target is the revision the Hub serves each edge now. Every edge's
 // telemetry summary (Status.Summary, up to MaxSummaryBytes) is copied:
-// callers that do not read summaries use EdgesWithoutSummary.
+// callers that do not read summaries use EdgesWithoutSummary. It shows
+// each edge's latest summary only; SummariesSince hands a reader every
+// summary received.
 func (h *Hub) Edges() []EdgeState { return h.edgeStates(true) }
 
 // EdgesWithoutSummary is Edges with Status.Summary left nil (the

@@ -6,6 +6,7 @@ import (
 	"crypto"
 	"crypto/ed25519"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -48,6 +49,7 @@ type controlFlags struct {
 
 	devCA, devMode                     bool
 	acmeDirectory, acmeEmail, acmeKey  string
+	acmeCAFile                         string
 	defaultIssuer                      string
 	rolloutLane                        string
 	rolloutSeedWait, rolloutTick       time.Duration
@@ -84,6 +86,7 @@ func (f *controlFlags) define(fs *flag.FlagSet) {
 	fs.StringVar(&f.acmeDirectory, "acme-directory", "", "ACME directory `URL` (e.g. Let's Encrypt); enables the acme issuer")
 	fs.StringVar(&f.acmeEmail, "acme-email", "", "ACME account contact `address`")
 	fs.StringVar(&f.acmeKey, "acme-account-key-file", "", "ACME account key `file` (PEM, ECDSA or RSA; created on first start if missing)")
+	fs.StringVar(&f.acmeCAFile, "acme-ca-file", "", "PEM `file` of the CAs that alone verify the ACME directory's TLS certificate, for a private ACME CA such as step-ca or Pebble (default: the system pool)")
 	fs.StringVar(&f.defaultIssuer, "default-issuer", "", "certificate issuer of zones that name none: devca (needs -dev-ca) or acme (needs -acme-directory) (default: acme when only -acme-directory is set, else devca)")
 
 	fs.StringVar(&f.rolloutLane, "rollout-lane", "", "rollout lane of new revisions: normal, emergency or immediate (default normal; immediate with -dev-mode)")
@@ -136,6 +139,8 @@ func runControl(ctx context.Context, e *env, f *controlFlags) int {
 		return e.usageErr(cmd, "refusing plain HTTP on non-loopback address %q: set -tls-cert-file and -tls-key-file, or -insecure-plaintext", f.listen)
 	case f.acmeDirectory == "" && (f.acmeEmail != "" || f.acmeKey != ""):
 		return e.usageErr(cmd, "-acme-email and -acme-account-key-file need -acme-directory")
+	case f.acmeDirectory == "" && f.acmeCAFile != "":
+		return e.usageErr(cmd, "-acme-ca-file needs -acme-directory")
 	case f.acmeDirectory != "" && f.acmeKey == "":
 		return e.usageErr(cmd, "-acme-directory needs -acme-account-key-file")
 	case f.proxiedTTL > 1<<31-1:
@@ -165,11 +170,9 @@ func runControl(ctx context.Context, e *env, f *controlFlags) int {
 		return e.fail(err)
 	}
 	if f.acmeDirectory != "" {
-		key, err := loadOrCreateACMEKey(e, f.acmeKey)
-		if err != nil {
+		if cfg.ACME, err = f.acmeConfig(e); err != nil {
 			return e.fail(err)
 		}
-		cfg.ACME = &assemble.ACMEConfig{DirectoryURL: f.acmeDirectory, Email: f.acmeEmail, AccountKey: key}
 	}
 	if f.fleetConfigFile != "" {
 		if cfg.Options.Planner, err = loadFleetConfig(e, f.fleetConfigFile); err != nil {
@@ -368,6 +371,31 @@ func (f *controlFlags) build() (control.Options, error) {
 		o.CheckDelegation = control.NewDNSDelegationChecker(f.delegationResolver, 5*time.Second)
 	}
 	return o, nil
+}
+
+// acmeConfig configures the ACME issuer from the flags. Its HTTP client is
+// certs.NewACMEHTTPClient (bounded, TLS 1.2 or later): with -acme-ca-file it
+// verifies the CA against the certificates of that file alone, else against
+// the system pool. The CA file is read before the account key, so a bad one
+// creates no key file.
+func (f *controlFlags) acmeConfig(e *env) (*assemble.ACMEConfig, error) {
+	var roots *x509.CertPool
+	if f.acmeCAFile != "" {
+		var err error
+		if roots, err = loadCertPool("acme-ca-file", f.acmeCAFile); err != nil {
+			return nil, err
+		}
+	}
+	key, err := loadOrCreateACMEKey(e, f.acmeKey)
+	if err != nil {
+		return nil, err
+	}
+	return &assemble.ACMEConfig{
+		DirectoryURL: f.acmeDirectory,
+		Email:        f.acmeEmail,
+		AccountKey:   key,
+		HTTPClient:   certs.NewACMEHTTPClient(roots),
+	}, nil
 }
 
 // loadOrCreateACMEKey reads the ACME account key, creating a new ECDSA

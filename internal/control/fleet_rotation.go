@@ -28,30 +28,36 @@ import (
 //     authorized poll, report, feed fetch or rotation with the new token)
 //     ends the window at once, for good: the end is persisted.
 //   - A rotation presenting the previous token while the window is open is
-//     a retry: it answers the same identity (the same new token, issue and
-//     expiry times), commits nothing and does not extend the window. The
-//     new token is derived from the previous one and a random seed (HMAC),
-//     so it can be recomputed from the token the retry presents without
-//     the store ever holding a token, only digests and the seed.
+//     a retry: with the rotation's request ID (below) it answers the same
+//     identity (the same new token, issue and expiry times), commits
+//     nothing and does not extend the window. The new token is derived
+//     from the previous one, a random seed and the request ID (HMAC), so
+//     it can be recomputed from what the retry presents without the store
+//     ever holding a token or a request ID, only digests and the seed.
 //   - The window is persisted (kind tokenRotationKind, one record per node,
 //     deleted when it ends), so a restarted control plane honours it: the
 //     previous token still works and a retry still gets the same identity.
 //
-// A stolen previous token: on its own it authorizes only within the
-// window, and it cannot start a rotation of its own (only the current
-// token can). But a retry cannot tell the node from anyone else holding
-// the previous token, and it answers the current token: so presenting a
-// stolen previous token while the window is open yields the node's live
-// identity, which outlives the window (until its own expiry, and it can
-// rotate on), and the thief can then rotate first and lock the node out.
-// Within the window, theft of the previous token is as bad as theft of
-// the current one. The window normally lasts until the edge's next poll
-// (seconds), and up to the grace only while the answer stays lost.
-// Binding a retry to the requester (a random request ID the edge saves
-// with its identity before asking, sent in configsync.RotateRequest and
-// mixed into the derivation) would close this; it needs a protocol
-// change. An admin rotation (RotateNodeTokenAdmin), disabling the node or
-// deleting it ends the window at once, and revokes what a thief obtained.
+// Binding a retry to its sender: the edge draws a random request ID and
+// saves it with its identity before it sends the rotation
+// (configsync.RotateRequest.RequestID, Identity.RotateRequestID). The
+// record keeps only its SHA-256, and the new token is derived from it
+// too. A retry with the previous token is answered only with the same
+// request ID; with a wrong or missing one it is refused (ErrUnauthorized)
+// and changes nothing, the window included. So a stolen previous token,
+// on its own, authorizes polls only within the window, cannot start a
+// rotation of its own (only the current token can) and cannot fetch the
+// new token: that takes the request ID, which leaves the edge only inside
+// the rotation request itself.
+//
+// A rotation sent without a request ID (an older edge) is still answered,
+// and so are its retries, but such a retry cannot tell the node from
+// anyone else holding the previous token: whoever presents it while the
+// window is open gets the node's live identity. Both are logged. The
+// window normally lasts until the edge's next poll (seconds), and up to
+// the grace only while the answer stays lost. An admin rotation
+// (RotateNodeTokenAdmin), disabling the node or deleting it ends the
+// window at once, and revokes what a thief obtained.
 
 // Rotation defaults.
 const (
@@ -73,6 +79,10 @@ type tokenRotation struct {
 	NewSHA256  string    `json:"new_sha256"`  // hex SHA-256 of the token issued
 	Seed       string    `json:"seed"`        // derivation seed of the new token (not a secret by itself)
 	IssuedAt   time.Time `json:"issued_at"`   // issue time of the new token
+	// RequestSHA256 is the hex SHA-256 of the rotation's request ID
+	// (configsync.RotateRequest.RequestID), which a retry must present;
+	// "" for a rotation sent without one (an older edge).
+	RequestSHA256 string `json:"request_sha256,omitempty"`
 }
 
 func (r *tokenRotation) ScopeID() string { return "" }
@@ -89,13 +99,19 @@ func (r *tokenRotation) Validate() error {
 }
 
 // rotatedToken derives the token a rotation issues from the token it
-// rotates away from, the node and the rotation's seed.
-func rotatedToken(prev, nodeID, seed string) string {
+// rotates away from, the node, the rotation's seed and its request ID
+// ("" for none: the derivation of rotations without one is unchanged, so
+// records stored before request IDs existed still answer their retries).
+func rotatedToken(prev, nodeID, seed, requestID string) string {
 	m := hmac.New(sha256.New, []byte(prev))
 	m.Write([]byte(rotationLabel))
 	m.Write([]byte(nodeID))
 	m.Write([]byte{0})
 	m.Write([]byte(seed))
+	if requestID != "" {
+		m.Write([]byte{0})
+		m.Write([]byte(requestID))
+	}
 	return base64.RawURLEncoding.EncodeToString(m.Sum(nil))
 }
 

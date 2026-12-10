@@ -1,7 +1,9 @@
 package api
 
 import (
+	"errors"
 	"net/http"
+	"strings"
 
 	"github.com/Praximations/cloudflare/internal/control"
 	"github.com/Praximations/cloudflare/internal/model"
@@ -12,11 +14,13 @@ type rulesetRequest struct {
 	Rules *[]model.Rule `json:"rules"`
 }
 
-// rulesetResponse is a ruleset with the outcome of its write.
+// rulesetResponse is a ruleset with the analysis of the zone's policy: the
+// outcome of a write (PUT), or of the rules as stored (GET).
 type rulesetResponse struct {
 	*model.Ruleset
 	// Warnings are analyzer findings over the zone's compiled policy
-	// (duplicate and shadowed rules); they never block a write.
+	// (duplicate and shadowed rules, over_budget for stored rules over
+	// today's cost limits); they never block a write.
 	Warnings  []control.RuleWarning `json:"warnings"`
 	PhaseCost int                   `json:"phase_cost"`
 	DryRun    bool                  `json:"dry_run,omitempty"`
@@ -31,13 +35,41 @@ func (s *server) listRulesets(w http.ResponseWriter, r *http.Request) {
 	writeList(w, out)
 }
 
+// warningNotCompiled is the kind of the one warning GET answers when the
+// zone's stored configuration does not compile.
+const warningNotCompiled = "not_compiled"
+
+// getRuleset answers a phase's ruleset with the warnings over the zone's
+// compiled policy and the phase's cost, as a write reports them
+// (control.DescribeRuleset): rules stored over today's cost limits show
+// their over_budget warnings without a write. If the zone's stored
+// configuration does not compile (any part of it: a rule naming a list
+// that is gone, a record, a pool), the ruleset is still answered, with its
+// version, phase_cost 0 and one not_compiled warning carrying the
+// compiler's message: that state stops every publish, and reading the
+// rules is how an operator finds and fixes them.
 func (s *server) getRuleset(w http.ResponseWriter, r *http.Request) {
-	rs, err := s.svc.GetRuleset(r.Context(), r.PathValue("zone_id"), r.PathValue("phase"))
+	zoneID, phase := r.PathValue("zone_id"), r.PathValue("phase")
+	res, err := s.svc.DescribeRuleset(r.Context(), zoneID, phase)
+	var ve *model.ValidationError
+	if errors.As(err, &ve) {
+		rs, gerr := s.svc.GetRuleset(r.Context(), zoneID, phase)
+		if gerr != nil {
+			s.fail(w, r, gerr)
+			return
+		}
+		writeObject(w, http.StatusOK, rs.Version, rulesetResponse{Ruleset: rs, Warnings: []control.RuleWarning{{
+			Kind: warningNotCompiled, Phase: rs.Phase, Message: strings.TrimPrefix(ve.Error(), "validation failed: "),
+		}}})
+		return
+	}
 	if err != nil {
 		s.fail(w, r, err)
 		return
 	}
-	writeObject(w, http.StatusOK, rs.Version, rs)
+	writeObject(w, http.StatusOK, res.Ruleset.Version, rulesetResponse{
+		Ruleset: res.Ruleset, Warnings: res.Warnings, PhaseCost: res.PhaseCost,
+	})
 }
 
 // putRuleset replaces a phase's rules. ?dry_run=true validates and

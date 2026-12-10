@@ -42,11 +42,20 @@ const (
 	LaneEmergency Lane = "emergency"
 	// LaneImmediate: one 100% stage (dev and tests).
 	LaneImmediate Lane = "immediate"
+	// LaneChallenge: the canary, then every edge, without bakes. Never a
+	// configured lane: the control plane picks it for a revision whose
+	// only difference from the stable one is its own ACME challenge
+	// material (inert: the TXT records of its dns-01 challenges and
+	// http-01 tokens no visitor asks for; not TXT records a tenant wrote
+	// under _acme-challenge names), which a certificate authority must see on
+	// every edge before it validates. The canary must still apply it, with
+	// the gate holding, before any other edge gets it.
+	LaneChallenge Lane = "challenge"
 )
 
 func normalizeLane(l Lane) Lane {
 	switch l {
-	case LaneEmergency, LaneImmediate:
+	case LaneEmergency, LaneImmediate, LaneChallenge:
 		return l
 	}
 	return LaneNormal // unknown lanes take the slowest plan
@@ -70,6 +79,8 @@ func DefaultPlan(l Lane) []Stage {
 	switch normalizeLane(l) {
 	case LaneImmediate:
 		return []Stage{{Name: "100%", Percent: 100}}
+	case LaneChallenge:
+		return []Stage{{Name: "canary", Percent: 0}, {Name: "100%", Percent: 100}}
 	case LaneEmergency:
 		return stagedPlan(30 * time.Second)
 	default:
@@ -251,7 +262,7 @@ func New(o Options) *Controller {
 	if c.now == nil {
 		c.now = time.Now
 	}
-	for _, l := range []Lane{LaneNormal, LaneEmergency, LaneImmediate} {
+	for _, l := range []Lane{LaneNormal, LaneEmergency, LaneImmediate, LaneChallenge} {
 		p := normalizePlan(o.Plans[l])
 		if p == nil {
 			p = DefaultPlan(l)

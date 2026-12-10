@@ -153,12 +153,20 @@ func (s *Service) checkZone(ctx context.Context, id string) (*model.Zone, error)
 	certID := model.NewID(model.PrefixCertificate)
 	var out *model.Zone
 	var certCreated bool
+	var rescheduled int
 	_, err = s.store.Update(ctx, func(tx store.Tx) error {
 		cur, err := getZone(tx, id)
 		if err != nil {
 			return err
 		}
+		wasActive := cur.Status == model.ZoneActive
 		changed := applyCheck(cur, lookupErr == nil, match, text, now)
+		rescheduled = 0
+		if !wasActive && cur.Status == model.ZoneActive {
+			if rescheduled, err = s.rescheduleOnActivation(tx, cur, now); err != nil {
+				return err
+			}
+		}
 		created, err := s.ensureAutoCert(tx, cur, certID)
 		if err != nil {
 			return err
@@ -176,10 +184,54 @@ func (s *Service) checkZone(ctx context.Context, id string) (*model.Zone, error)
 	if err != nil {
 		return nil, err
 	}
-	if certCreated {
+	if certCreated || rescheduled > 0 {
 		s.nudgeCerts()
 	}
 	return out, nil
+}
+
+// rescheduleOnActivation makes the managed ACME certificates of zone z,
+// which has just become active, that want issuance due at once with their
+// attempt count reset, in tx (the activation's transaction): failures
+// before the delegation (http-01 for a name not yet pointed at the edges)
+// say nothing about dns-01, which can pass now. A certificate that waited
+// for the delegation (delegationWait) loses that note. Certificates being
+// issued are left alone: recordFailure does the same for an attempt in
+// flight at the activation (activatedDuring). It returns how many
+// certificates changed.
+//
+// The certificate manager also notices activations (certSchedule), but
+// only by comparing zones between its rounds, in memory: before this ran
+// in the activation's transaction, a control-plane restart between an
+// activation and the manager's next round lost the reset, and the
+// certificate kept its backoff (up to retryMax) although dns-01 would now
+// pass.
+func (s *Service) rescheduleOnActivation(tx store.Tx, z *model.Zone, now time.Time) (int, error) {
+	list, err := store.List[*model.Certificate](tx, model.KindCertificate, z.ID)
+	if err != nil {
+		return 0, err
+	}
+	n := 0
+	for _, c := range list {
+		if c.ZoneID != z.ID || c.Source != model.CertManaged || c.Issuer != acmeIssuerName ||
+			!wantsIssuance(c, z.Status, now) || s.isInFlight(c.ID) {
+			continue
+		}
+		if c.Attempts == 0 && !c.NextTry.After(now) && c.LastError != delegationWait {
+			continue // already due
+		}
+		c.Attempts = 0
+		c.NextTry = now
+		if c.LastError == delegationWait {
+			c.LastError = ""
+		}
+		// Scheduling fields are not compiled, so the zone is not touched.
+		if err := store.Update(tx, model.KindCertificate, c); err != nil {
+			return 0, err
+		}
+		n++
+	}
+	return n, nil
 }
 
 // applyCheck applies a delegation check result to z and reports whether z
@@ -227,18 +279,23 @@ func (s *Service) ForceActivate(ctx context.Context, id string) (*model.Zone, mo
 	certID := model.NewID(model.PrefixCertificate)
 	var out *model.Zone
 	var certCreated bool
+	var rescheduled int
 	rev, err := s.store.Update(ctx, func(tx store.Tx) error {
 		z, err := getZone(tx, id)
 		if err != nil {
 			return err
 		}
 		changed := z.Status != model.ZoneActive
+		rescheduled = 0
 		if changed {
 			now := s.now()
 			z.Status = model.ZoneActive
 			z.ActivatedAt = &now
 			z.LastCheck = "activated without a delegation check (dev mode)"
 			z.LastCheckAt = &now
+			if rescheduled, err = s.rescheduleOnActivation(tx, z, now); err != nil {
+				return err
+			}
 		}
 		created, err := s.ensureAutoCert(tx, z, certID)
 		if err != nil {
@@ -256,7 +313,7 @@ func (s *Service) ForceActivate(ctx context.Context, id string) (*model.Zone, mo
 	if err != nil {
 		return nil, 0, err
 	}
-	if certCreated {
+	if certCreated || rescheduled > 0 {
 		s.nudgeCerts()
 	}
 	return out, rev, nil

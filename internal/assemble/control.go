@@ -110,7 +110,10 @@ type ACMEConfig struct {
 	Email string
 	// AccountKey is the ACME account key (ECDSA or RSA). Required.
 	AccountKey crypto.Signer
-	// HTTPClient talks to the CA; nil means http.DefaultClient.
+	// HTTPClient talks to the CA; nil means certs.NewACMEHTTPClient(nil)
+	// (bounded, verified against the system roots). To trust a private
+	// ACME CA, pass certs.NewACMEHTTPClient with that CA's roots (as
+	// `platform control -acme-ca-file` does).
 	HTTPClient *http.Client
 }
 

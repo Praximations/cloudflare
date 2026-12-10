@@ -3,6 +3,8 @@ package configsync
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,6 +26,18 @@ import (
 // control plane; this package only holds the wire protocol so that edges
 // never import control-plane packages.
 //
+// A rotation's answer can be lost (a timeout, a crash before the edge saved
+// it). The previous token therefore keeps working until the new one is
+// first used, for at most the control plane's rotate grace, and a retry
+// with it answers the same identity. The retry must carry the request ID
+// the rotation was sent with (RotateRequest.RequestID): the edge draws it
+// (NewRotateRequestID) and saves it with its identity
+// (Identity.RotateRequestID) before it sends the rotation, so that it can
+// retry with it after a restart too, and the control plane keeps only its
+// SHA-256. Whoever holds the previous token without the request ID gets
+// nothing. Rotations without a request ID (older edges) are still
+// answered, and so are their retries, unbound to the original request.
+//
 // An expired or revoked identity blocks config fetch and status reporting,
 // never serving: the edge keeps serving its last-known-good config.
 const (
@@ -32,12 +46,18 @@ const (
 	EnrollPath = "/edge/v1/enroll"
 	// RotatePath is the URL path of the token rotation endpoint:
 	// POST RotateRequest with "Authorization: Bearer <current token>" ->
-	// 200 Identity with a new token. The old token is invalid at once.
+	// 200 Identity with a new token. The previous token keeps working
+	// until the new one is first used (bounded by the control plane's
+	// rotate grace); presenting it again meanwhile, with the same
+	// RotateRequest.RequestID, is a retry and answers the same identity.
 	RotatePath = "/edge/v1/rotate"
 	// MaxEnrollBody bounds enrollment and rotation request bodies.
 	MaxEnrollBody = 64 << 10
 	// MaxTokenLen bounds join and node tokens.
 	MaxTokenLen = 512
+	// MaxRequestIDLen bounds RotateRequest.RequestID and
+	// Identity.RotateRequestID, in bytes.
+	MaxRequestIDLen = 128
 
 	maxIdentityBody   = 64 << 10
 	defaultEnrollWait = 30 * time.Second
@@ -60,6 +80,12 @@ type EnrollRequest struct {
 // RotateRequest is the body of POST RotatePath.
 type RotateRequest struct {
 	EdgeID string `json:"edge_id"`
+	// RequestID binds the rotation to its sender: a random value
+	// (NewRotateRequestID, at most MaxRequestIDLen bytes) that the edge
+	// saved before sending. A retry with the previous token is answered
+	// only if it carries the same RequestID as the rotation it retries.
+	// Empty for older edges, whose retries are answered unbound.
+	RequestID string `json:"request_id,omitempty"`
 }
 
 // Identity is what an edge persists after enrolling: its node ID (also its
@@ -69,6 +95,22 @@ type Identity struct {
 	Token     string    `json:"token"`
 	IssuedAt  time.Time `json:"issued_at,omitzero"`
 	ExpiresAt time.Time `json:"expires_at"`
+	// RotateRequestID is set, by the edge only, while a rotation of Token
+	// may have been sent without its answer being saved: the request ID
+	// it was (or is about to be) sent with, which Rotate sends again. It
+	// is saved before the rotation is sent, so a restart retries with it.
+	// The control plane never sets it.
+	RotateRequestID string `json:"rotate_request_id,omitempty"`
+}
+
+// NewRotateRequestID returns a fresh random request ID for a rotation (32
+// random bytes, base64url without padding).
+func NewRotateRequestID() (string, error) {
+	var b [32]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("configsync: rotation request ID: %w", err)
+	}
+	return base64.RawURLEncoding.EncodeToString(b[:]), nil
 }
 
 // RotateAfter returns when the edge should rotate its token: at half-life,
@@ -91,6 +133,9 @@ func (id *Identity) check() error {
 	}
 	if id.ExpiresAt.IsZero() {
 		return errors.New("configsync: identity: expires_at is required")
+	}
+	if len(id.RotateRequestID) > MaxRequestIDLen {
+		return fmt.Errorf("configsync: identity: rotate_request_id must be at most %d bytes", MaxRequestIDLen)
 	}
 	return nil
 }
@@ -131,19 +176,29 @@ func Enroll(ctx context.Context, client *http.Client, baseURL string, req Enroll
 	return postIdentity(ctx, client, baseURL, EnrollPath, "enroll", "", req, opts)
 }
 
-// Rotate exchanges the current identity's token for a new one; the old
-// token stops working at once. client may be nil.
+// Rotate exchanges the current identity's token for a new one, sending
+// id.RotateRequestID as the request ID. client may be nil. The previous
+// token keeps working until the new one is first used (within the control
+// plane's rotate grace), and calling Rotate again with the same id (token
+// and RotateRequestID) meanwhile answers the same new identity. A caller
+// that may lose the answer (a crash, a timeout) sets id.RotateRequestID to
+// a NewRotateRequestID and saves the identity before calling Rotate, so it
+// can retry after a restart: without the request ID the control plane
+// refuses a retry of a rotation that was sent with one. The identity
+// returned has no RotateRequestID.
 func Rotate(ctx context.Context, client *http.Client, baseURL string, id Identity, opts ...ClientOption) (*Identity, error) {
 	if err := id.check(); err != nil {
 		return nil, err
 	}
-	out, err := postIdentity(ctx, client, baseURL, RotatePath, "rotate", id.Token, RotateRequest{EdgeID: id.NodeID}, opts)
+	req := RotateRequest{EdgeID: id.NodeID, RequestID: id.RotateRequestID}
+	out, err := postIdentity(ctx, client, baseURL, RotatePath, "rotate", id.Token, req, opts)
 	if err != nil {
 		return nil, err
 	}
 	if out.NodeID != id.NodeID {
 		return nil, fmt.Errorf("configsync: rotate: server returned an identity for node %q, not %q", out.NodeID, id.NodeID)
 	}
+	out.RotateRequestID = "" // the new token has no rotation pending
 	return out, nil
 }
 

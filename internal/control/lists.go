@@ -327,8 +327,14 @@ func checkListBytes(tx store.Tx) error {
 
 // listUses returns the rules of every zone that reference list name,
 // ordered by zone, phase and rule position. kinds are the kinds of all
-// lists. A stored rule that no longer compiles counts as a use, so a list
-// is never deleted from under a rule.
+// lists. Rules compile as stored (policy.Options.Stored, as the publisher
+// compiles them): a rule an earlier version admitted over today's write
+// limits is a use only if it references the list. (Compiled with the write
+// limits, such a rule failed and counted as a use of every list whose
+// "$name" it merely contains, e.g. in a string, so those lists could not
+// be renamed, change kind or be deleted.) A stored rule that does not
+// compile even so counts as a use, so a list is never deleted from under a
+// rule.
 func listUses(tx store.Tx, name string, kinds map[string]string) ([]ListUse, error) {
 	all, err := store.List[*model.Ruleset](tx, model.KindRuleset, "")
 	if err != nil {
@@ -346,7 +352,7 @@ func listUses(tx store.Tx, name string, kinds map[string]string) ([]ListUse, err
 			if !strings.Contains(r.Expression, "$"+name) {
 				continue
 			}
-			prog, err := policy.Compile(r.Expression, policy.Options{Lists: kinds})
+			prog, err := policy.Compile(r.Expression, policy.Options{Lists: kinds, Stored: true})
 			if err == nil && !slices.Contains(prog.Lists(), name) {
 				continue
 			}

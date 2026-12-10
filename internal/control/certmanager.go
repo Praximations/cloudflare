@@ -272,7 +272,10 @@ type activations struct {
 //     attempt count reset: failures before the delegation (http-01 for a
 //     name not yet pointed at the edges) say nothing about dns-01, which
 //     can pass now. An attempt in flight at the activation is handled by
-//     recordFailure.
+//     recordFailure. The activations of checkZone and ForceActivate
+//     already did this in their own transaction (rescheduleOnActivation),
+//     which survives a restart; this catches a zone that became active
+//     any other way while the manager runs.
 //
 // The first round after start only records the zones.
 func (s *Service) certSchedule(ctx context.Context, now time.Time, seen *activations) error {

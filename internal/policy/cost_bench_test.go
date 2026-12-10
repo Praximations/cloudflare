@@ -124,14 +124,43 @@ func costCases(tb testing.TB) []costCase {
 		{name: "regex/unicode-not-k29-8k", expr: `http.uri matches "\\PL{29}x"`, env: costEnv{"http.uri": StringValue(repeatTo("1", maxURILen))}},
 		{name: "regex/unicode-fold-k29-8k", expr: `http.uri matches "(?i)\\pL{29}x"`, env: uriEnv},
 		{name: "regex/unicode-union-k29-8k", expr: `http.uri matches "[\\pL\\pN]{29}x"`, env: uriEnv},
-		{name: "regex/class-8k", expr: `http.uri matches "[<>]"`, env: uriEnv},
-		{name: "regex/prefix-8k", expr: `http.uri matches "<script[\\s>/]"`, env: costEnv{"http.uri": StringValue(repeatTo("<scrip", maxURILen))}},
+		// The regexes below have a prefilter (prefilter.go): each input
+		// holds a required literal at its end, so that the scan passes and
+		// the regex runs over the whole input (the prefilter cases below
+		// measure the scan alone).
+		{name: "regex/class-8k", expr: `http.uri matches "[<>]"`, env: costEnv{"http.uri": StringValue(uriA[:maxURILen-1] + ">")}},
+		{name: "regex/prefix-8k", expr: `http.uri matches "<script[\\s>/]"`, env: costEnv{"http.uri": StringValue(repeatTo("<scrip", maxURILen-7) + "<script")}},
 		{name: "regex/anchored-8k", expr: `http.uri matches "^/a+x$"`, env: costEnv{"http.uri": StringValue("/" + uriA[1:])}},
-		{name: "regex/keywords-8k", expr: `http.uri matches "(\\b(and|or|xor|select|if|then|else|when|case|where)\\b|[=(,'\"|&;]|^)\\s*(sleep\\s*\\(\\s*\\d+(\\.\\d+)?\\s*\\)|benchmark\\s*\\(\\s*\\d+\\s*,)"`, env: costEnv{"http.uri": StringValue(repeatTo("a=1&", maxURILen))}},
+		{name: "regex/keywords-8k", expr: `http.uri matches "(\\b(and|or|xor|select|if|then|else|when|case|where)\\b|[=(,'\"|&;]|^)\\s*(sleep\\s*\\(\\s*\\d+(\\.\\d+)?\\s*\\)|benchmark\\s*\\(\\s*\\d+\\s*,)"`, env: costEnv{"http.uri": StringValue(repeatTo("a=1&", maxURILen-5) + "sleep")}},
 		{name: "regex/empty-input", expr: or(4, `http.uri matches "(.*a){4}x"`), env: costEnv{"http.uri": StringValue("")}},
 		{name: "regex/body-k4-16k", expr: `http.request.body matches "(.*a){4}x"`, env: costEnv{"http.request.body": StringValue(bodyA)}},
+		// Prefilter scans alone (the input holds none of the literals, so
+		// the regex is not run), on each scan's worst input: for
+		// strings.Index, a needle whose first byte recurs every eight bytes
+		// (about 0.9 ns per byte, whatever its length up to 32); for the
+		// Shift-And automaton any input (one pass per 64-bit word).
+		{name: "prefilter/index-1-8k", expr: `http.uri matches "aaab"`, env: costEnv{"http.uri": StringValue(repeatTo("axxxxxxx", maxURILen))}},
+		{name: "prefilter/index-3-8k", expr: `http.uri matches "aaab|aaac|aaad"`, env: costEnv{"http.uri": StringValue(repeatTo("axxxxxxx", maxURILen))}},
+		{name: "prefilter/index-16-8k", expr: `http.uri matches "aaaaaaaaaaaaaaab"`, env: costEnv{"http.uri": StringValue(repeatTo("axxxxxxx", maxURILen))}},
+		{name: "prefilter/index-1-16k", expr: `http.request.body matches "aaab"`, env: costEnv{"http.request.body": StringValue(repeatTo("axxxxxxx", maxBodyLen))}},
+		{name: "prefilter/shiftand-1-8k", expr: `http.uri matches "(?i)union\\s+select"`, env: uriEnv},
+		{name: "prefilter/shiftand-1-16k", expr: `http.request.body matches "(?i)union\\s+select"`, env: costEnv{"http.request.body": StringValue(bodyA)}},
+		{name: "prefilter/shiftand-4-8k", expr: `http.uri matches "` + saWords(4) + `"`, env: uriEnv},
 	}
 	return cases
+}
+
+// saWords returns an alternation of 16-byte case-insensitive literals
+// whose prefilter takes n Shift-And words (n <= 4): each starts with its
+// own letter, none is 'a' (the input's), 'k' or 's' (whose fold orbits
+// add a literal).
+func saWords(n int) string {
+	const letters = "bcdefghijlmnopqr"
+	alts := make([]string, 4*n)
+	for i := range alts {
+		alts[i] = fmt.Sprintf("(?i)%c%015d", letters[i], i)
+	}
+	return strings.Join(alts, "|")
 }
 
 // chargedUnits evaluates p once and returns the cost units it charged.

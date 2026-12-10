@@ -171,9 +171,15 @@ func TestStoredLargeRegexIsBudgeted(t *testing.T) {
 	if rec, _ := te.do(req("GET", "/", "")); rec.Code != http.StatusOK {
 		t.Errorf("GET: status %d, want 200", rec.Code)
 	}
-	// A 32-byte method costs more than the budget: the block rule is
-	// stopped, and fails its phase closed.
-	rec, info := te.do(req(strings.Repeat("A", 32), "/", ""))
+	// A 32-byte method without the regex's literals ("PURGE" and the
+	// group's first bytes) is ruled out by the prefilter scan, so the
+	// regex is not run, nor charged.
+	if rec, _ := te.do(req(strings.Repeat("A", 32), "/", "")); rec.Code != http.StatusOK || te.rt.Stats().BudgetExceeded != 0 {
+		t.Errorf("32-byte method without the literals: status %d, stats %+v; want 200", rec.Code, te.rt.Stats())
+	}
+	// One that holds "PURGE" must run the regex, which costs more than
+	// the budget: the block rule is stopped, and fails its phase closed.
+	rec, info := te.do(req("PURGE"+strings.Repeat("A", 27), "/", ""))
 	st := te.rt.Stats()
 	if rec.Code != http.StatusServiceUnavailable || info.EdgeError != ErrPolicyLimited || st.BudgetExceeded != 1 || st.LimitFailClosed != 1 ||
 		st.PhaseFailures != 0 || te.view.Stats() != (ViewStats{}) {
@@ -185,7 +191,9 @@ func TestStoredLargeRegexIsBudgeted(t *testing.T) {
 // costfix-4: a phase stored under the earlier model's limits can cost many
 // times the budget, and the budget then stops it on inputs of ordinary
 // length (here 50 body signatures, 1,703 units each under the old model
-// and 295,033 now: benign POSTs of about 830 bytes and more answer 503).
+// and 297,764 now: POSTs of about 830 bytes and more that hold the
+// signatures' literals answer 503; the regex prefilter rules the others
+// out with a scan the budget pays for at any length).
 // That stays the semantics (decision D3: the budget bounds the CPU, and a
 // mitigating rule is never skipped), but it is no longer silent: Build
 // reports the phase with the share of the inputs the budget pays for, so
@@ -212,17 +220,27 @@ func TestOverBudgetPhaseIsReported(t *testing.T) {
 	}
 	cutoff := int(float64(DefaultMaxBodyInspect) * share / 100)
 	t.Logf("phase cost %d: the budget pays for %.1f%% of the inputs, about %d bytes of body", cost, share, cutoff)
-	post := func(n int) int {
-		r := req("POST", "/form", strings.Repeat("a", n))
+	// The body holds every signature's literal ("select00" to
+	// "select49", without the "union" before it), so that every
+	// prefilter passes and every regex runs, without a match.
+	var lits strings.Builder
+	for i := range sigs {
+		fmt.Fprintf(&lits, "select%02d ", i)
+	}
+	post := func(body string, n int) int {
+		r := req("POST", "/form", body+strings.Repeat("a", n-len(body)))
 		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		rec, _ := te.do(r)
 		return rec.Code
 	}
-	if got := post(cutoff - 64); got != http.StatusOK {
+	if got := post(lits.String(), cutoff-64); got != http.StatusOK {
 		t.Errorf("POST of %d bytes: %d, want 200", cutoff-64, got)
 	}
-	if got := post(cutoff + 64); got != http.StatusServiceUnavailable {
+	if got := post(lits.String(), cutoff+64); got != http.StatusServiceUnavailable {
 		t.Errorf("POST of %d bytes: %d, want 503 (the budget stops the block rules)", cutoff+64, got)
+	}
+	if got := post("", DefaultMaxBodyInspect); got != http.StatusOK {
+		t.Errorf("POST of %d bytes without the literals: %d, want 200 (the prefilters rule the regexes out)", DefaultMaxBodyInspect, got)
 	}
 
 	// A phase within the budget is not reported, and neither is one the
@@ -254,7 +272,12 @@ func TestLimitsNeverSkipMitigations(t *testing.T) {
 	sqli := `http.request.body matches "(?i)union\\s+select"`
 	ipBlock := rule("ip-block", `ip.src in {198.51.100.0/24}`, "block")
 	attack := "id=1 union select password from users"
-	pad := "&pad=" + strings.Repeat("a", 14<<10) // past what the budget pays for
+	// Past what the budget pays for, and holding the regex's literal
+	// ("select") so that its prefilter passes and the regex must run.
+	pad := "&pad=" + strings.Repeat("select+", 2<<10)
+	// Without the literal the prefilter scan rules the regex out: the
+	// rule is evaluated, within the budget, at any length.
+	plain := "&pad=" + strings.Repeat("a", 14<<10)
 	const blocked, other = "198.51.100.7:4000", "203.0.113.9:4000"
 	post := func(body, from string) *http.Request {
 		r := req("POST", "/login", body)
@@ -272,6 +295,8 @@ func TestLimitsNeverSkipMitigations(t *testing.T) {
 		{"padded attack", "block", post(attack+pad, other), http.StatusServiceUnavailable},
 		{"padded benign body from a blocked address", "block", post("a=1"+pad, blocked), http.StatusServiceUnavailable},
 		{"short benign body", "block", post("a=1", other), http.StatusOK},
+		{"padded body without the literal from a blocked address", "block", post("a=1"+plain, blocked), http.StatusForbidden},
+		{"padded body without the literal", "block", post("a=1"+plain, other), http.StatusOK},
 		// A log rule the budget stops is skipped; the IP block after it
 		// still applies, and other requests pass.
 		{"padded body from a blocked address, log rule", "log", post("a=1"+pad, blocked), http.StatusForbidden},
@@ -281,6 +306,9 @@ func TestLimitsNeverSkipMitigations(t *testing.T) {
 		rec, info := te.do(tc.r)
 		if rec.Code != tc.want || (tc.want == http.StatusOK) != (te.origin.count() == 1) {
 			t.Errorf("%s: status %d (origin calls %d, decisions %+v, stats %+v), want %d", tc.name, rec.Code, te.origin.count(), decisions(info), te.rt.Stats(), tc.want)
+		}
+		if strings.Contains(tc.name, "without the literal") && te.rt.Stats().BudgetExceeded != 0 {
+			t.Errorf("%s: stats %+v; want the rule evaluated within the budget", tc.name, te.rt.Stats())
 		}
 		if tc.want == http.StatusServiceUnavailable && (info.EdgeError != ErrPolicyLimited || rec.Header().Get(HeaderRuleID) != "sqli") {
 			t.Errorf("%s: edge error %q, rule %q", tc.name, info.EdgeError, rec.Header().Get(HeaderRuleID))

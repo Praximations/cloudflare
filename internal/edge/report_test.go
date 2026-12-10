@@ -373,3 +373,90 @@ func TestZoneThrottledAlarmsAreBounded(t *testing.T) {
 		t.Errorf("long zone ID: %q", got)
 	}
 }
+
+// heldSource is a Source whose Report blocks until released or until its
+// context ends; it records how each call ended.
+type heldSource struct {
+	fakeSource
+	started  chan struct{} // receives once per Report call
+	release  chan struct{} // closed to let Report calls return
+	finished chan error    // the outcome of each Report call
+}
+
+func (s *heldSource) Report(ctx context.Context, st configsync.Status) error {
+	s.started <- struct{}{}
+	var err error
+	select {
+	case <-s.release:
+		err = s.fakeSource.Report(ctx, st)
+	case <-ctx.Done():
+		err = ctx.Err()
+	}
+	s.finished <- err
+	return err
+}
+
+// A periodic report in flight when the report loop stops (shutdown) is not
+// aborted at once: it may finish within the final report's timeout. Before,
+// it was cancelled with the loop, and the final report then replaced its
+// unsent status in configsync.HTTPSource, losing the summary of that
+// interval (TestEveryIntervalSummaryReachesTheHub failed so under load).
+func TestReportInFlightSurvivesShutdown(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		release bool // the control plane answers within the grace
+	}{
+		{"answered within the grace", true},
+		{"cut off after the grace", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := &heldSource{started: make(chan struct{}, 16), release: make(chan struct{}), finished: make(chan error, 16)}
+			e := newTestEdge(t, Options{Source: src, ReportInterval: 10 * time.Millisecond})
+			const grace = 300 * time.Millisecond
+			e.finalReportTimeout = grace
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan struct{})
+			go func() { e.reportLoop(ctx); close(done) }()
+			defer func() { cancel(); <-done }()
+
+			select {
+			case <-src.started:
+			case <-time.After(5 * time.Second):
+				t.Fatal("no periodic report")
+			}
+			stopped := time.Now()
+			cancel() // shutdown stops the loops
+			select {
+			case err := <-src.finished:
+				t.Fatalf("the report in flight ended %v after the loop stopped (%v): aborted, its summary lost", time.Since(stopped), err)
+			case <-time.After(grace / 3):
+			}
+			if tc.release {
+				close(src.release)
+				if err := <-src.finished; err != nil {
+					t.Fatalf("the released report failed: %v", err)
+				}
+				if src.nReports() != 1 {
+					t.Fatalf("%d reports delivered, want the one in flight", src.nReports())
+				}
+			} else {
+				err := <-src.finished
+				if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("the held report ended with %v, want its context cut off", err)
+				}
+				if d := time.Since(stopped); d < grace*9/10 || d > grace+2*time.Second {
+					t.Fatalf("the held report was cut off %v after the loop stopped, want about %v", d, grace)
+				}
+			}
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the report loop did not return")
+			}
+			// Once stopped, the loop starts no other report.
+			if n := len(src.started); n != 0 {
+				t.Errorf("%d reports started after the loop stopped", n)
+			}
+		})
+	}
+}

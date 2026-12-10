@@ -12,9 +12,12 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/miekg/dns"
+
 	"github.com/Praximations/cloudflare/internal/compile"
 	"github.com/Praximations/cloudflare/internal/configsync"
 	"github.com/Praximations/cloudflare/internal/edgeconfig"
+	"github.com/Praximations/cloudflare/internal/model"
 	"github.com/Praximations/cloudflare/internal/rollout"
 )
 
@@ -31,9 +34,23 @@ import (
 //     approval, in every lane.
 //  2. The lane: Options.RolloutLane; a change of cache purges only (and the
 //     SOA serials they bump) takes the emergency lane (shorter bakes, the
-//     same stages); content identical to the stable revision's (a write
-//     that changes nothing compiled, or one that reverts the change in
-//     flight) completes in one immediate stage.
+//     same stages); a change of the control plane's own ACME challenge
+//     material only (http-01 tokens, the TXT records of its dns-01
+//     challenges, and the SOA serials they bump), compared with the stable
+//     revision, takes the challenge lane (the canary, then every edge,
+//     without bakes), and neither the guard, the change budget nor a
+//     sticky halt holds it: it carries nothing else, and a certificate
+//     authority validates only once every edge serves it. Which TXT lines
+//     are challenges is known from the store's challenges when a revision
+//     is compiled (challengeMaterialOf), so TXT records a tenant writes
+//     under _acme-challenge names take the normal lane; content
+//     identical to the stable revision's (a write that changes nothing
+//     compiled, or one that reverts the change in flight) completes in one
+//     immediate stage. The configured immediate lane stays immediate. A
+//     revision with challenge material AND any other change takes its
+//     normal lane, and the release train (3) holds a challenge revision
+//     like any other while a candidate rolls: configs are full state, so
+//     it carries the candidate's change too (ARCHITECTURE.md §6d).
 //  3. Release train: while a candidate rolls, newer revisions wait (the
 //     latest is kept as Deferred) and are proposed once it completes or
 //     halts; configs are full state, so the deferred revision carries every
@@ -164,6 +181,9 @@ type rolloutManager struct {
 	candidate *edgeconfig.Config // config of the controller's Candidate
 	deferred  *edgeconfig.Config // latest config, waiting for the candidate in flight
 	halt      *rolloutHalt       // sticky halt: the last halted candidate, until a later revision completes
+	// materials is the challenge material (challengeMaterialOf) of the
+	// configs above, kept by noteMaterialLocked: at most five entries.
+	materials map[*edgeconfig.Config]challengeMaterial
 	keysSince configsync.Version // first revision this process compiled and signed with every current key
 
 	// Change budget (budget.go): the stable revisions of the window,
@@ -206,7 +226,7 @@ func newRolloutManager(o Options, clock func() time.Time) (*rolloutManager, erro
 	}
 	for l := range o.RolloutPlans {
 		switch l {
-		case rollout.LaneNormal, rollout.LaneEmergency, rollout.LaneImmediate:
+		case rollout.LaneNormal, rollout.LaneEmergency, rollout.LaneImmediate, rollout.LaneChallenge:
 		default:
 			return nil, fmt.Errorf("control: RolloutPlans has a plan for unknown lane %q", l)
 		}
@@ -570,8 +590,9 @@ func revCounts(revs map[uint64]int) string {
 
 // rolloutPublish hands cfg (compiled, signed and size-checked) to the Hub,
 // which retains it, and proposes it to the controller. The Hub serves it to
-// no edge until the controller targets it (with RolloutTarget wired).
-func (s *Service) rolloutPublish(cfg *edgeconfig.Config) error {
+// no edge until the controller targets it (with RolloutTarget wired). chs
+// are the challenges cfg was compiled from (its challenge material).
+func (s *Service) rolloutPublish(cfg *edgeconfig.Config, chs []*model.Challenge) error {
 	r := s.rollout
 	r.mu.Lock()
 	defer s.rolloutEffects(r.unlockAfter)
@@ -584,6 +605,7 @@ func (s *Service) rolloutPublish(cfg *edgeconfig.Config) error {
 		return fmt.Errorf("control: the config hub did not accept revision %d", cfg.Rev)
 	}
 	r.latest = cfg
+	r.noteMaterialLocked(cfg, chs)
 	if r.keysSince.Epoch != cfg.Epoch || r.keysSince.Rev == 0 {
 		r.keysSince = configsync.Of(cfg)
 	}
@@ -595,6 +617,27 @@ func (s *Service) rolloutPublish(cfg *edgeconfig.Config) error {
 	return nil
 }
 
+// noteMaterialLocked records the challenge material of cfg, compiled from
+// chs, and keeps that of the configs cfg may be compared with (stable,
+// candidate, deferred, the state file's stable), forgetting the others. A
+// config without material yet (restored at a start, not compiled by this
+// process) gets it from chs: a line of a challenge removed since does not
+// count, so a revision that withdraws it takes its normal lane.
+func (r *rolloutManager) noteMaterialLocked(cfg *edgeconfig.Config, chs []*model.Challenge) {
+	keep := map[*edgeconfig.Config]challengeMaterial{cfg: challengeMaterialOf(cfg, chs)}
+	for _, c := range []*edgeconfig.Config{r.stable, r.candidate, r.deferred, r.fileStable} {
+		if c == nil || keep[c] != nil {
+			continue
+		}
+		if m, ok := r.materials[c]; ok {
+			keep[c] = m
+		} else {
+			keep[c] = challengeMaterialOf(c, chs)
+		}
+	}
+	r.materials = keep
+}
+
 // poke asks the rollout loop to run now. It never blocks: one pending
 // request covers any number of pokes.
 func (r *rolloutManager) poke() {
@@ -604,12 +647,13 @@ func (r *rolloutManager) poke() {
 	}
 }
 
-// immediateRolling reports whether a candidate rolls in the immediate lane
-// (one stage of every edge, no bake): it completes as soon as the edges
-// report it, so the loop follows their reports instead of the tick.
-func (r *rolloutManager) immediateRolling() bool {
+// fastRolling reports whether a candidate rolls in a lane without bakes
+// (immediate: one stage of every edge; challenge: the canary, then every
+// edge): its stages pass as soon as the edges report it, so the loop
+// follows their reports instead of the tick.
+func (r *rolloutManager) fastRolling() bool {
 	st := r.ctrl.State()
-	return st.Phase == rollout.PhaseRolling && st.Lane == rollout.LaneImmediate
+	return st.Phase == rollout.PhaseRolling && (st.Lane == rollout.LaneImmediate || st.Lane == rollout.LaneChallenge)
 }
 
 // proposeLocked proposes next, or defers it while the candidate in flight
@@ -627,7 +671,7 @@ func (s *Service) proposeLocked(next *edgeconfig.Config) {
 		s.restoreHaltLocked(next, h)
 		return
 	}
-	a := s.assessLocked(next)
+	a := s.assessLocked(next, r.materials[next])
 	r.candidate, r.deferred = next, nil
 	r.addViewLocked(next.Rev) // servable before the controller can target it
 	r.ctrl.Propose(next.Epoch, next.Rev, a.Lane, a.Violations)
@@ -681,8 +725,9 @@ type rolloutAssessment struct {
 
 // assessLocked computes the lane and the violations that hold next: the
 // guard's, against the stable revision's config, and a notice while that
-// config is unknown or a halt is sticky.
-func (s *Service) assessLocked(next *edgeconfig.Config) rolloutAssessment {
+// config is unknown or a halt is sticky. mat is next's challenge material
+// (nil if unknown: then it is not challenge-only).
+func (s *Service) assessLocked(next *edgeconfig.Config, mat challengeMaterial) rolloutAssessment {
 	r := s.rollout
 	st := r.ctrl.State()
 	a := rolloutAssessment{Lane: r.lane}
@@ -704,6 +749,14 @@ func (s *Service) assessLocked(next *edgeconfig.Config) rolloutAssessment {
 		a.Lane, a.Identical = rollout.LaneImmediate, true
 		return a
 	}
+	if challengeOnly(r.stable, next, r.materials[r.stable], mat) {
+		// Nothing but challenge material: no guard, budget or halt holds
+		// it (it carries no change they could be about).
+		if r.lane != rollout.LaneImmediate {
+			a.Lane = rollout.LaneChallenge
+		}
+		return a
+	}
 	if h := r.halt; h != nil {
 		a.Violations = append(a.Violations, rollout.Violation{Section: "total", Rule: rollout.RuleInternal, Message: truncate(fmt.Sprintf(
 			"candidate %d was halted (%s); this revision still carries its changes unless they were reverted: approve to roll it out in stages, or revert the change",
@@ -719,33 +772,134 @@ func (s *Service) assessLocked(next *edgeconfig.Config) rolloutAssessment {
 // purgeOnly reports whether a and b differ only in cache purges (and the
 // SOA serials a purge bumps).
 func purgeOnly(a, b *edgeconfig.Config) bool {
+	return differOnlyIn(a, b, materialPurges, nil, nil)
+}
+
+// challengeOnly reports whether a and b differ only in the control plane's
+// own ACME challenge material: http-01 tokens (Config.HTTPChallenges, which
+// only challenges fill), the record lines of its dns-01 challenges (ma and
+// mb: a's and b's challengeMaterial) and the SOA serials a challenge bumps.
+// A TXT record a tenant wrote, even under an _acme-challenge name, is not
+// challenge material: a change of it takes the normal lane, guarded. False
+// when either material is unknown (nil).
+func challengeOnly(a, b *edgeconfig.Config, ma, mb challengeMaterial) bool {
+	return ma != nil && mb != nil && differOnlyIn(a, b, materialChallenges, ma, mb)
+}
+
+// challengeMaterial is the record lines a config's dns-01 challenges
+// became, by zone ID (lines of the zone's Records). Non-nil once known,
+// even if empty.
+type challengeMaterial map[string]map[string]bool
+
+// challengeMaterialOf returns the record lines of c that are dns-01
+// challenges of chs: TXT lines under an _acme-challenge name whose zone,
+// owner name and value are those of a challenge (the compiler renders each
+// live challenge as one such line). A tenant's TXT record is in it only if
+// it has the zone, name and value of a challenge, which is then the same
+// material. Never nil.
+func challengeMaterialOf(c *edgeconfig.Config, chs []*model.Challenge) challengeMaterial {
+	type key struct{ name, value string }
+	byZone := make(map[string]map[key]bool)
+	for _, ch := range chs {
+		if ch == nil || ch.Type != "dns-01" {
+			continue
+		}
+		if byZone[ch.ZoneID] == nil {
+			byZone[ch.ZoneID] = make(map[key]bool)
+		}
+		byZone[ch.ZoneID][key{strings.ToLower(ch.Name), ch.Value}] = true
+	}
+	out := make(challengeMaterial)
+	if c == nil {
+		return out
+	}
+	for _, z := range c.Zones {
+		keys := byZone[z.ID]
+		if len(keys) == 0 {
+			continue
+		}
+		for _, line := range z.Records {
+			if !acmeTXTLine(line) {
+				continue
+			}
+			rr, err := dns.NewRR(line)
+			txt, ok := rr.(*dns.TXT)
+			if err != nil || !ok {
+				continue
+			}
+			if keys[key{strings.ToLower(strings.TrimSuffix(txt.Hdr.Name, ".")), strings.Join(txt.Txt, "")}] {
+				if out[z.ID] == nil {
+					out[z.ID] = make(map[string]bool)
+				}
+				out[z.ID][line] = true
+			}
+		}
+	}
+	return out
+}
+
+// acmeChallengeLabel starts the owner name of an ACME dns-01 challenge
+// (RFC 8555 section 8.4).
+const acmeChallengeLabel = "_acme-challenge."
+
+// acmeTXTLine reports whether a record line ("<owner> <ttl> IN <type>
+// <rdata...>") is a TXT record under an _acme-challenge name.
+func acmeTXTLine(line string) bool {
+	f := strings.Fields(line)
+	return len(f) >= 4 && strings.EqualFold(f[3], "TXT") &&
+		len(f[0]) > len(acmeChallengeLabel) && strings.EqualFold(f[0][:len(acmeChallengeLabel)], acmeChallengeLabel)
+}
+
+// material selects what differOnlyIn ignores.
+type material int
+
+const (
+	materialPurges material = iota
+	materialChallenges
+)
+
+// differOnlyIn reports whether a and b differ, but not once m (and every
+// zone's SOA serial) is taken out of both; ma and mb are their challenge
+// material (materialChallenges only).
+func differOnlyIn(a, b *edgeconfig.Config, m material, ma, mb challengeMaterial) bool {
 	if a.Digest == b.Digest {
 		return false
 	}
-	da, db := edgeconfig.ComputeDigest(withoutPurges(a)), edgeconfig.ComputeDigest(withoutPurges(b))
+	da, db := edgeconfig.ComputeDigest(without(a, m, ma)), edgeconfig.ComputeDigest(without(b, m, mb))
 	return da != "" && da == db
 }
 
-// withoutPurges returns a copy of c with every zone's purge data zeroed and
-// its SOA serial set to 0. c is not modified.
-func withoutPurges(c *edgeconfig.Config) *edgeconfig.Config {
+// without returns a copy of c without m (purges: every zone's purge data
+// zeroed; challenges: the http-01 tokens and the record lines of mat, c's
+// challenge material) and with every SOA serial set to 0. c is not
+// modified.
+func without(c *edgeconfig.Config, m material, mat challengeMaterial) *edgeconfig.Config {
 	cp := *c
+	if m == materialChallenges {
+		cp.HTTPChallenges = nil
+	}
 	cp.Zones = slices.Clone(c.Zones)
 	for i := range cp.Zones {
 		z := &cp.Zones[i]
-		if z.Cache != nil {
+		if m == materialPurges && z.Cache != nil {
 			cc := *z.Cache
 			cc.PurgedBefore, cc.Purges = time.Time{}, nil
 			z.Cache = &cc
 		}
-		z.Records = slices.Clone(z.Records)
-		for j, line := range z.Records {
+		challenges := mat[z.ID] // nil unless materialChallenges
+		recs := make([]string, 0, len(z.Records))
+		for _, line := range z.Records {
+			if m == materialChallenges && challenges[line] {
+				continue
+			}
 			// "<owner> <ttl> IN SOA <mname> <rname> <serial> <timers...>"
 			if f := strings.Fields(line); len(f) >= 7 && f[3] == "SOA" {
 				f[6] = "0"
-				z.Records[j] = strings.Join(f, " ")
+				line = strings.Join(f, " ")
 			}
+			recs = append(recs, line)
 		}
+		z.Records = recs
 	}
 	return &cp
 }
@@ -759,11 +913,11 @@ func withoutPurges(c *edgeconfig.Config) *edgeconfig.Config {
 //     approval or abort (ApproveRollout, AbortRollout): an approved
 //     immediate-lane candidate is followed at once, and a revision the
 //     release train deferred behind an aborted one is proposed at once;
-//   - while a candidate rolls in the immediate lane, so does every change
-//     the Hub sees (an edge's report or poll): that candidate's one stage
-//     passes as soon as every edge reports it, so it completes, and the
-//     revision the release train deferred behind it is proposed and
-//     reaches the edges, without waiting for a tick.
+//   - while a candidate rolls in a lane without bakes (immediate, or the
+//     challenge lane), so does every change the Hub sees (an edge's report
+//     or poll): each of its stages passes as soon as its edges report it,
+//     so it completes, and the revision the release train deferred behind
+//     it is proposed and reaches the edges, without waiting for a tick.
 //
 // Runs are at least rolloutWakeGap apart (or RolloutTick, if shorter), so a
 // stream of publishes or reports cannot make the loop spin; the tick stays
@@ -777,7 +931,7 @@ func (s *Service) runRollout(ctx context.Context) {
 	defer tick.Stop()
 	gap := time.NewTimer(0)
 	defer gap.Stop()
-	var changed <-chan struct{} // the Hub's change channel, while an immediate candidate rolls
+	var changed <-chan struct{} // the Hub's change channel, while a candidate rolls without bakes
 	for {
 		select {
 		case <-ctx.Done():
@@ -795,7 +949,7 @@ func (s *Service) runRollout(ctx context.Context) {
 		next := s.hub.Changed() // taken before the edges are read: no report is missed
 		s.rolloutTick()
 		changed = nil
-		if r.immediateRolling() {
+		if r.fastRolling() {
 			changed = next
 		}
 		gap.Reset(min(rolloutWakeGap, r.tick))
@@ -1360,7 +1514,7 @@ func (s *Service) PreviewRollout(ctx context.Context) (*RolloutPreview, error) {
 	}
 	r := s.rollout
 	r.mu.Lock()
-	a := s.assessLocked(cfg)
+	a := s.assessLocked(cfg, challengeMaterialOf(cfg, in.Challenges))
 	st := r.ctrl.State()
 	out.Budget = s.budgetViewLocked()
 	r.mu.Unlock()

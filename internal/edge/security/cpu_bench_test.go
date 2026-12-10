@@ -19,7 +19,9 @@ import (
 // Options.ManagedBudget). BenchmarkPolicyCPU runs the managed WAF
 // (platform-core, log mode so that every rule runs) and a budget-sized
 // zone rule over benign and adversarial requests, and reports the time the
-// runtime charged to the zone per request ("policy-ns/op"). Run it with
+// runtime charged to the zone per request ("policy-ns/op"; the figures
+// before and after the regex prefilters are next to
+// internal/policy.MaxRuleCost). Run it with
 //
 //	go test -run '^$' -bench PolicyCPU -benchtime 20x ./internal/edge/security/
 
@@ -81,8 +83,10 @@ func BenchmarkPolicyCPU(b *testing.B) {
 		{"budget-sized", 0, `http.uri matches "(.*a){16}x"`},
 		// The priciest classes per unit (internal/policy
 		// BenchmarkCostModel): case-folded literals with every thread
-		// live (745,567 units), and a Unicode class, which weighs three
-		// units per instruction for its binary search (737,374 units).
+		// live (746,933 units, of which 1,366 for the prefilter scan,
+		// which finds the literal in "aaa..." so that the regex runs), and
+		// a Unicode class, which weighs three units per instruction for
+		// its binary search (737,374 units).
 		{"budget-sized-fold", 0, `http.uri matches "(?i)a{88}x"`},
 		{"budget-sized-unicode", 0, `http.uri matches "\\pL{29}x"`},
 		// Field references through the edge's own Env (the policy
