@@ -6,13 +6,16 @@ import (
 	"crypto/ecdsa"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/tls"
 	"crypto/x509"
 	"errors"
 	"fmt"
 	"log/slog"
 	mathrand "math/rand/v2"
+	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -38,6 +41,16 @@ const (
 	maxRetryDelay  = 5 * time.Second
 	// userAgent identifies this client to the CA.
 	userAgent = "platform-certs"
+
+	// Bounds of the HTTP client NewACMEHTTPClient returns (also the
+	// issuer's default). acmeRequestTimeout bounds one request to the CA,
+	// body included; the issuance as a whole is bounded by its context.
+	acmeRequestTimeout    = 30 * time.Second
+	acmeDialTimeout       = 10 * time.Second
+	acmeTLSTimeout        = 10 * time.Second
+	acmeIdleConns         = 4
+	acmeIdleConnTimeout   = 90 * time.Second
+	acmeMaxResponseHeader = 64 << 10
 )
 
 // ACMEOptions configures an ACMEIssuer.
@@ -50,7 +63,9 @@ type ACMEOptions struct {
 	// Email is an optional account contact address.
 	Email string
 	// HTTPClient is used for every request to the CA; nil means
-	// http.DefaultClient.
+	// NewACMEHTTPClient(nil) (the system roots). To trust a private ACME
+	// CA (Pebble, an internal CA) without touching the process-wide trust
+	// store, pass NewACMEHTTPClient with that CA's roots.
 	HTTPClient *http.Client
 	// Solvers answer challenges; at most one per type ("http-01", "dns-01").
 	// Their order is the default preference when an IssueRequest names no
@@ -116,10 +131,14 @@ func NewACMEIssuer(o ACMEOptions) (*ACMEIssuer, error) {
 	if log == nil {
 		log = slog.Default()
 	}
+	hc := o.HTTPClient
+	if hc == nil {
+		hc = NewACMEHTTPClient(nil)
+	}
 	return &ACMEIssuer{
 		client: &acme.Client{
 			Key:          o.AccountKey,
-			HTTPClient:   o.HTTPClient,
+			HTTPClient:   hc,
 			DirectoryURL: o.DirectoryURL,
 			RetryBackoff: retryBackoff,
 			UserAgent:    userAgent,
@@ -130,6 +149,30 @@ func NewACMEIssuer(o ACMEOptions) (*ACMEIssuer, error) {
 		log:          log.With("issuer", "acme"),
 		regSem:       make(chan struct{}, 1),
 	}, nil
+}
+
+// NewACMEHTTPClient returns an HTTP client for an ACME CA: TLS 1.2 or
+// later verified against roots (nil means the system roots), the proxy
+// from the environment (never for loopback addresses), and bounds on
+// dialing, the TLS handshake, response headers and every request
+// (acmeRequestTimeout). Pass roots to trust a private ACME CA, such as
+// Pebble in tests or an internal step-ca, for the issuer alone.
+func NewACMEHTTPClient(roots *x509.CertPool) *http.Client {
+	return &http.Client{
+		Timeout: acmeRequestTimeout,
+		Transport: &http.Transport{
+			Proxy:                  http.ProxyFromEnvironment,
+			DialContext:            (&net.Dialer{Timeout: acmeDialTimeout, KeepAlive: 30 * time.Second}).DialContext,
+			TLSClientConfig:        &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12},
+			TLSHandshakeTimeout:    acmeTLSTimeout,
+			ResponseHeaderTimeout:  acmeRequestTimeout,
+			MaxIdleConns:           acmeIdleConns,
+			MaxIdleConnsPerHost:    acmeIdleConns,
+			IdleConnTimeout:        acmeIdleConnTimeout,
+			MaxResponseHeaderBytes: acmeMaxResponseHeader,
+			ForceAttemptHTTP2:      true,
+		},
+	}
 }
 
 func checkDirectoryURL(s string) error {
@@ -188,10 +231,34 @@ func (a *ACMEIssuer) Issue(ctx context.Context, req IssueRequest) (*Issued, erro
 		return nil, err
 	}
 	iss, err := a.issue(ctx, req)
+	if err != nil && accountGone(err) && ctx.Err() == nil {
+		// The CA no longer knows the account this issuer registered (a CA
+		// reset, as Pebble's on restart or a staging wipe, or an account
+		// deleted by its operator): register the key again and retry once,
+		// rather than failing every issuance until the process restarts.
+		a.log.Warn("acme: the CA no longer knows the account; registering it again", "err", err)
+		a.forgetAccount()
+		iss, err = a.issue(ctx, req)
+	}
 	if err != nil {
 		return nil, asRetryAfter(err)
 	}
 	return iss, nil
+}
+
+// accountGone reports whether err says the CA does not know the account.
+func accountGone(err error) bool {
+	var ae *acme.Error
+	return errors.Is(err, acme.ErrNoAccount) ||
+		(errors.As(err, &ae) && ae.ProblemType == "urn:ietf:params:acme:error:accountDoesNotExist")
+}
+
+// forgetAccount makes the next ensureAccount register the key again, which
+// also replaces the account URL (key ID) the client signs with.
+func (a *ACMEIssuer) forgetAccount() {
+	a.regSem <- struct{}{}
+	defer func() { <-a.regSem }()
+	a.registered = false
 }
 
 func (a *ACMEIssuer) issue(ctx context.Context, req IssueRequest) (*Issued, error) {
@@ -202,20 +269,34 @@ func (a *ACMEIssuer) issue(ctx context.Context, req IssueRequest) (*Issued, erro
 	if err != nil {
 		return nil, fmt.Errorf("certs: create ACME order: %w", err)
 	}
+	// The order URL is only in the Location header of this response
+	// (RFC 8555 section 7.4); the order objects fetched later lack it.
+	orderURL := order.URI
+	if orderURL == "" {
+		return nil, errors.New("certs: the CA created an ACME order without a Location")
+	}
 	prefs := req.Challenges
 	if len(prefs) == 0 {
 		prefs = a.defaultPrefs
 	}
+	var todo []pendingAuthz
 	for _, u := range order.AuthzURLs {
-		if err := a.authorize(ctx, u, prefs); err != nil {
+		p, err := a.pending(ctx, u, prefs)
+		if err != nil {
 			return nil, err
 		}
+		if p != nil {
+			todo = append(todo, *p)
+		}
 	}
-	order, err = a.client.WaitOrder(ctx, order.URI)
+	if err := a.solve(ctx, todo); err != nil {
+		return nil, err
+	}
+	order, err = a.client.WaitOrder(ctx, orderURL)
 	if err != nil {
 		return nil, fmt.Errorf("certs: wait for ACME order: %w", err)
 	}
-	return a.finalize(ctx, order.FinalizeURL, req)
+	return a.finalize(ctx, orderURL, order.FinalizeURL, req)
 }
 
 // ensureAccount registers the account key with the CA once per issuer. A
@@ -247,56 +328,108 @@ func (a *ACMEIssuer) ensureAccount(ctx context.Context) error {
 	return nil
 }
 
-// authorize satisfies the authorization at authzURL unless it is already valid.
-func (a *ACMEIssuer) authorize(ctx context.Context, authzURL string, prefs []string) error {
+// pendingAuthz is an authorization to satisfy and the challenge chosen
+// for it.
+type pendingAuthz struct {
+	authz *acme.Authorization
+	chal  *acme.Challenge
+	ch    Challenge // the material to publish
+}
+
+// pending fetches the authorization at authzURL and chooses its challenge.
+// It returns nil for an authorization that is already valid.
+func (a *ACMEIssuer) pending(ctx context.Context, authzURL string, prefs []string) (*pendingAuthz, error) {
 	authz, err := a.client.GetAuthorization(ctx, authzURL)
 	if err != nil {
-		return fmt.Errorf("certs: get ACME authorization: %w", err)
+		return nil, fmt.Errorf("certs: get ACME authorization: %w", err)
 	}
 	switch authz.Status {
 	case acme.StatusValid:
-		return nil
+		return nil, nil
 	case acme.StatusPending:
 	default:
-		return fmt.Errorf("certs: ACME authorization for %s is %s", authzName(authz), authz.Status)
+		return nil, fmt.Errorf("certs: ACME authorization for %s is %s", authzName(authz), authz.Status)
+	}
+	if authz.URI == "" {
+		authz.URI = authzURL
 	}
 	chal, err := chooseChallenge(authz, prefs, a.solvers)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return a.solve(ctx, authz, chal)
-}
-
-// solve publishes chal through its solver, asks the CA to validate it and
-// waits for the authorization to become valid. The material is always
-// withdrawn afterwards, even if ctx has been cancelled.
-func (a *ACMEIssuer) solve(ctx context.Context, authz *acme.Authorization, chal *acme.Challenge) error {
 	value, err := a.challengeValue(chal)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	ch := Challenge{
+	return &pendingAuthz{authz: authz, chal: chal, ch: Challenge{
 		Type:   chal.Type,
 		Domain: authzDomain(authz),
 		Token:  chal.Token,
 		Value:  value,
-	}
-	solver := a.solvers[chal.Type]
-	log := a.log.With("domain", ch.Domain, "challenge", ch.Type)
-	defer cleanUp(ctx, solver, ch, log)
+	}}, nil
+}
 
-	log.Info("acme: presenting challenge")
-	if err := solver.Present(ctx, ch); err != nil {
-		return fmt.Errorf("certs: present %s challenge for %s: %w", ch.Type, authzName(authz), err)
+// solve satisfies the authorizations in todo: it publishes the material of
+// every challenge, by type, then asks the CA to validate each and waits
+// until every authorization is valid. Publishing comes first and together
+// because it is the slow part (the control plane's solvers wait until
+// every live edge serves the material, through the rollout lane); a
+// BatchSolver publishes all of its type in one step. The material is
+// always withdrawn afterwards, even if ctx has been cancelled.
+func (a *ACMEIssuer) solve(ctx context.Context, todo []pendingAuthz) error {
+	var presented []Challenge // attempted, so withdrawn
+	defer func() { a.cleanUp(ctx, presented) }()
+	for _, typ := range typesOf(todo) {
+		var (
+			chs   []Challenge
+			names []string
+		)
+		for _, p := range todo {
+			if p.ch.Type == typ {
+				chs = append(chs, p.ch)
+				names = append(names, authzName(p.authz))
+				a.log.Info("acme: presenting challenge", "domain", p.ch.Domain, "challenge", typ)
+			}
+		}
+		var err error
+		if bs, ok := a.solvers[typ].(BatchSolver); ok {
+			presented = append(presented, chs...)
+			err = bs.PresentAll(ctx, chs)
+		} else {
+			for _, ch := range chs {
+				presented = append(presented, ch)
+				if err = a.solvers[typ].Present(ctx, ch); err != nil {
+					break
+				}
+			}
+		}
+		if err != nil {
+			return fmt.Errorf("certs: present %s challenge for %s: %w", typ, strings.Join(names, ", "), err)
+		}
 	}
-	if _, err := a.client.Accept(ctx, chal); err != nil {
-		return fmt.Errorf("certs: accept %s challenge for %s: %w", ch.Type, authzName(authz), err)
+	for _, p := range todo {
+		if _, err := a.client.Accept(ctx, p.chal); err != nil {
+			return fmt.Errorf("certs: accept %s challenge for %s: %w", p.ch.Type, authzName(p.authz), err)
+		}
 	}
-	if _, err := a.client.WaitAuthorization(ctx, authz.URI); err != nil {
-		return fmt.Errorf("certs: validate %s challenge for %s: %w", ch.Type, authzName(authz), err)
+	for _, p := range todo {
+		if _, err := a.client.WaitAuthorization(ctx, p.authz.URI); err != nil {
+			return fmt.Errorf("certs: validate %s challenge for %s: %w", p.ch.Type, authzName(p.authz), err)
+		}
+		a.log.Info("acme: authorization valid", "domain", p.ch.Domain, "challenge", p.ch.Type)
 	}
-	log.Info("acme: authorization valid")
 	return nil
+}
+
+// typesOf returns the challenge types in todo, in order of first use.
+func typesOf(todo []pendingAuthz) []string {
+	var types []string
+	for _, p := range todo {
+		if !slices.Contains(types, p.ch.Type) {
+			types = append(types, p.ch.Type)
+		}
+	}
+	return types
 }
 
 func (a *ACMEIssuer) challengeValue(chal *acme.Challenge) (string, error) {
@@ -318,24 +451,51 @@ func (a *ACMEIssuer) challengeValue(chal *acme.Challenge) (string, error) {
 	return v, nil
 }
 
-// cleanUp withdraws challenge material on a fresh context with its own
-// timeout, so that it runs even when the issuance context is done.
-func cleanUp(ctx context.Context, s Solver, ch Challenge, log *slog.Logger) {
+// cleanUp withdraws challenge material, by type (in one step for a
+// BatchSolver), on a fresh context with its own timeout, so that it runs
+// even when the issuance context is done.
+func (a *ACMEIssuer) cleanUp(ctx context.Context, chs []Challenge) {
+	if len(chs) == 0 {
+		return
+	}
 	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
 	defer cancel()
-	if err := s.CleanUp(cctx, ch); err != nil {
-		log.Warn("acme: challenge cleanup failed", "err", err)
+	byType := map[string][]Challenge{}
+	var types []string
+	for _, ch := range chs {
+		if _, ok := byType[ch.Type]; !ok {
+			types = append(types, ch.Type)
+		}
+		byType[ch.Type] = append(byType[ch.Type], ch)
+	}
+	for _, typ := range types {
+		s := a.solvers[typ]
+		if bs, ok := s.(BatchSolver); ok {
+			if err := bs.CleanUpAll(cctx, byType[typ]); err != nil {
+				a.log.Warn("acme: challenge cleanup failed", "challenge", typ, "count", len(byType[typ]), "err", err)
+			}
+			continue
+		}
+		for _, ch := range byType[typ] {
+			if err := s.CleanUp(cctx, ch); err != nil {
+				a.log.Warn("acme: challenge cleanup failed", "domain", ch.Domain, "challenge", typ, "err", err)
+			}
+		}
 	}
 }
 
-// finalize submits a CSR for req and returns the issued chain.
-func (a *ACMEIssuer) finalize(ctx context.Context, finalizeURL string, req IssueRequest) (*Issued, error) {
+// finalize submits a CSR for req to the ready order at orderURL and
+// returns the issued chain.
+func (a *ACMEIssuer) finalize(ctx context.Context, orderURL, finalizeURL string, req IssueRequest) (*Issued, error) {
 	tmpl := &x509.CertificateRequest{DNSNames: req.Hostnames}
 	csr, err := x509.CreateCertificateRequest(rand.Reader, tmpl, req.Key)
 	if err != nil {
 		return nil, fmt.Errorf("certs: create CSR: %w", err)
 	}
 	der, _, err := a.client.CreateOrderCert(ctx, finalizeURL, csr, true)
+	if err != nil {
+		der, err = a.recoverFinalize(ctx, orderURL, err)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("certs: finalize ACME order: %w", err)
 	}
@@ -350,6 +510,34 @@ func (a *ACMEIssuer) finalize(ctx context.Context, finalizeURL string, req Issue
 		return nil, errors.New("certs: CA issued a certificate for a different key")
 	}
 	return &Issued{ChainDER: der, NotBefore: leaf.NotBefore, NotAfter: leaf.NotAfter}, nil
+}
+
+// recoverFinalize is called when finalizing the order at orderURL failed
+// with cause, although the CA may have accepted the CSR. x/crypto/acme
+// waits for an order that is still "processing" after finalization at the
+// finalize response's Location header, which RFC 8555 does not require:
+// CAs that finalize asynchronously and send none (Pebble does) make it
+// fail on an empty URL. A response lost on the way back has the same
+// effect. So the order is polled at the URL we know: once it is valid,
+// its certificate is downloaded; if it is not (still ready, or invalid),
+// cause stands.
+func (a *ACMEIssuer) recoverFinalize(ctx context.Context, orderURL string, cause error) ([][]byte, error) {
+	if ctx.Err() != nil {
+		return nil, cause
+	}
+	o, err := a.client.WaitOrder(ctx, orderURL)
+	if err != nil {
+		return nil, fmt.Errorf("%w (then polling the order: %v)", cause, err)
+	}
+	if o.Status != acme.StatusValid || o.CertURL == "" {
+		return nil, cause
+	}
+	der, err := a.client.FetchCert(ctx, o.CertURL, true)
+	if err != nil {
+		return nil, fmt.Errorf("download certificate: %w", err)
+	}
+	a.log.Debug("acme: certificate downloaded after polling the finalized order", "after", cause)
+	return der, nil
 }
 
 // chooseChallenge picks the challenge to fulfil for authz: the first type in

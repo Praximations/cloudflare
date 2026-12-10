@@ -50,3 +50,17 @@ type Solver interface {
 	Present(ctx context.Context, ch Challenge) error
 	CleanUp(ctx context.Context, ch Challenge) error
 }
+
+// BatchSolver is a Solver that can publish and withdraw several challenges
+// (of its type) in one step. ACMEIssuer uses it for all the challenges of
+// an order: when publishing is slow (every edge must serve the material,
+// and a staged rollout bakes each change), one step per order instead of
+// one per authorization is what keeps an issuance within its bounds.
+type BatchSolver interface {
+	Solver
+	// PresentAll returns only once every challenge is live on every live
+	// edge. On error, some may have been published: CleanUpAll follows.
+	PresentAll(ctx context.Context, chs []Challenge) error
+	// CleanUpAll withdraws chs; material already gone is not an error.
+	CleanUpAll(ctx context.Context, chs []Challenge) error
+}

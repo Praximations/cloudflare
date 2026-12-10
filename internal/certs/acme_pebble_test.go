@@ -24,8 +24,10 @@ import (
 //	PLATFORM_TEST_ACME_CA=test/certs/pebble.minica.pem \
 //	go test -race -run Pebble ./internal/certs/
 //
-// PLATFORM_TEST_ACME_CA is the PEM root for Pebble's HTTPS listener; when it
-// is unset, the listener's certificate is not verified.
+// PLATFORM_TEST_ACME_CA is the PEM root for Pebble's HTTPS listener
+// (trusted through NewACMEHTTPClient); when it is unset, the listener's
+// certificate is not verified. The end-to-end test with Pebble validating
+// against real edges is internal/e2e/acme_pebble_test.go.
 func TestACMEPebble(t *testing.T) {
 	dir := os.Getenv("PLATFORM_TEST_ACME_DIR")
 	if dir == "" {
@@ -80,22 +82,21 @@ func TestACMEPebble(t *testing.T) {
 }
 
 func pebbleHTTPClient(caFile string) (*http.Client, error) {
-	tr := http.DefaultTransport.(*http.Transport).Clone()
 	if caFile == "" {
 		// Test only: Pebble serves its API with a throwaway certificate.
+		tr := http.DefaultTransport.(*http.Transport).Clone()
 		tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
-	} else {
-		b, err := os.ReadFile(caFile)
-		if err != nil {
-			return nil, err
-		}
-		pool := x509.NewCertPool()
-		if !pool.AppendCertsFromPEM(b) {
-			return nil, errors.New("PLATFORM_TEST_ACME_CA holds no PEM certificates")
-		}
-		tr.TLSClientConfig = &tls.Config{RootCAs: pool}
+		return &http.Client{Transport: tr, Timeout: 30 * time.Second}, nil
 	}
-	return &http.Client{Transport: tr, Timeout: 30 * time.Second}, nil
+	b, err := os.ReadFile(caFile)
+	if err != nil {
+		return nil, err
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(b) {
+		return nil, errors.New("PLATFORM_TEST_ACME_CA holds no PEM certificates")
+	}
+	return NewACMEHTTPClient(pool), nil
 }
 
 func mustParse(t *testing.T, der []byte) *x509.Certificate {

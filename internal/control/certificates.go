@@ -3,6 +3,8 @@ package control
 import (
 	"context"
 	"fmt"
+	"strings"
+	"time"
 
 	"github.com/Praximations/cloudflare/internal/certs"
 	"github.com/Praximations/cloudflare/internal/model"
@@ -15,7 +17,8 @@ import (
 // CreateManagedCert creates a pending managed certificate for hostnames in
 // zone zoneID, to be issued by the certificate manager. Each hostname must
 // be the apex or lie below it (wildcards allowed). issuer "" means the
-// zone's issuer; it must be registered.
+// zone's issuer; it must be registered. An ACME certificate with a
+// wildcard name waits until the zone is active (its LastError says so).
 func (s *Service) CreateManagedCert(ctx context.Context, zoneID string, hostnames []string, issuer string) (*model.Certificate, model.Rev, error) {
 	id := model.NewID(model.PrefixCertificate)
 	var out *model.Certificate
@@ -43,6 +46,9 @@ func (s *Service) CreateManagedCert(ctx context.Context, zoneID string, hostname
 			Issuer:    iss,
 			Status:    model.CertPending,
 			NextTry:   s.now(),
+		}
+		if awaitingDelegation(c, z.Status) {
+			c.LastError = delegationWait
 		}
 		if err := c.Validate(); err != nil {
 			return err
@@ -188,7 +194,9 @@ func (s *Service) DeleteCert(ctx context.Context, zoneID, id string, version uin
 // RenewCert schedules managed certificate id of zone zoneID for issuance
 // now: a pending or failed certificate is retried at once with its attempt
 // count reset, an active or expired one is renewed. Uploaded certificates
-// are never renewed (a validation error).
+// are never renewed (a validation error). An issuance already in flight
+// counts as the renewal: its result is kept. An ACME certificate with a
+// wildcard name still waits for the zone's delegation.
 func (s *Service) RenewCert(ctx context.Context, zoneID, id string) (*model.Certificate, model.Rev, error) {
 	var out *model.Certificate
 	rev, err := s.store.Update(ctx, func(tx store.Tx) error {
@@ -209,6 +217,13 @@ func (s *Service) RenewCert(ctx context.Context, zoneID, id string) (*model.Cert
 		c.NextTry = now
 		c.Attempts = 0
 		c.LastError = ""
+		z, err := getZone(tx, zoneID)
+		if err != nil {
+			return err
+		}
+		if awaitingDelegation(c, z.Status) {
+			c.LastError = delegationWait
+		}
 		// Scheduling fields are not compiled, so the zone is not touched.
 		if err := store.Update(tx, model.KindCertificate, c); err != nil {
 			return err
@@ -221,6 +236,53 @@ func (s *Service) RenewCert(ctx context.Context, zoneID, id string) (*model.Cert
 	}
 	s.nudgeCerts()
 	return out.Redacted(), rev, nil
+}
+
+// maxCertWarnings bounds the lines CertWarnings returns.
+const maxCertWarnings = 20
+
+// CertWarnings describes the managed certificates whose issuance keeps
+// failing (warnAttempts or more failed attempts in a row), for the control
+// plane's status: one line per certificate in ID order, at most
+// maxCertWarnings, then a line counting the rest. Each line names the
+// certificate, its hostnames and zone, the attempts, the next try and the
+// last error. A certificate that only waits for its zone's delegation
+// counts no attempts and is not listed.
+func (s *Service) CertWarnings(ctx context.Context) ([]string, error) {
+	var out []string
+	err := s.store.View(ctx, func(tx store.Tx) error {
+		out = nil
+		zones, err := store.List[*model.Zone](tx, model.KindZone, "")
+		if err != nil {
+			return err
+		}
+		names := make(map[string]string, len(zones))
+		for _, z := range zones {
+			names[z.ID] = z.Name
+		}
+		list, err := store.List[*model.Certificate](tx, model.KindCertificate, "")
+		if err != nil {
+			return err
+		}
+		more := 0
+		for _, c := range list {
+			if c.Source != model.CertManaged || c.Attempts < warnAttempts {
+				continue
+			}
+			if len(out) == maxCertWarnings {
+				more++
+				continue
+			}
+			out = append(out, truncate(fmt.Sprintf("certificate %s (%s) of zone %s: issuance failed %d times in a row, next try at %s: %s",
+				c.ID, strings.Join(c.Hostnames, ", "), names[c.ZoneID], c.Attempts,
+				c.NextTry.UTC().Format(time.RFC3339), c.LastError), maxLastErrorLen))
+		}
+		if more > 0 {
+			out = append(out, fmt.Sprintf("and %d more certificates whose issuance keeps failing", more))
+		}
+		return nil
+	})
+	return out, err
 }
 
 // getCert loads certificate id and checks that it belongs to zone zoneID.

@@ -5,13 +5,17 @@ import (
 	"crypto"
 	"crypto/x509"
 	"errors"
+	"fmt"
+	"log/slog"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/Praximations/cloudflare/internal/certs"
 	"github.com/Praximations/cloudflare/internal/model"
+	"github.com/Praximations/cloudflare/internal/rollout"
 	"github.com/Praximations/cloudflare/internal/store"
 )
 
@@ -27,6 +31,7 @@ type fakeIssuer struct {
 	calls    int
 	inFlight int
 	maxSeen  int
+	prefs    [][]string // IssueRequest.Challenges of each call
 }
 
 func (f *fakeIssuer) Name() string { return f.name }
@@ -34,6 +39,7 @@ func (f *fakeIssuer) Name() string { return f.name }
 func (f *fakeIssuer) Issue(ctx context.Context, req certs.IssueRequest) (*certs.Issued, error) {
 	f.mu.Lock()
 	f.calls++
+	f.prefs = append(f.prefs, slices.Clone(req.Challenges))
 	f.inFlight++
 	f.maxSeen = max(f.maxSeen, f.inFlight)
 	err, ca, block := f.err, f.ca, f.block
@@ -392,6 +398,77 @@ func TestCertManagerBackoff(t *testing.T) {
 	}
 }
 
+// TestCertManagerChallengePrefs checks the ACME challenge preference the
+// manager asks for: dns-01 first only in a zone delegated to the platform
+// (active). In a pending or moved zone a public CA cannot see the
+// platform's DNS records, so http-01 comes first (found against Pebble:
+// a certificate for a host of a pending zone was attempted with dns-01).
+func TestCertManagerChallengePrefs(t *testing.T) {
+	tests := []struct {
+		status model.ZoneStatus
+		want   []string
+	}{
+		{model.ZoneActive, []string{"dns-01", "http-01"}},
+		{model.ZonePending, []string{"http-01", "dns-01"}},
+		{model.ZoneMoved, []string{"http-01", "dns-01"}},
+	}
+	for _, tc := range tests {
+		t.Run(string(tc.status), func(t *testing.T) {
+			if got := challengePrefs(tc.status); !slices.Equal(got, tc.want) {
+				t.Errorf("challengePrefs(%s) = %v, want %v", tc.status, got, tc.want)
+			}
+			ctx := context.Background()
+			e := newEnv(t, func(o *Options) { o.CertLoopInterval = 20 * time.Millisecond })
+			fi := &fakeIssuer{name: "acme", ca: testCA(t)}
+			e.svc.RegisterIssuer(fi)
+			z := e.zone(t, "example.com")
+			_, err := e.store.Update(ctx, func(tx store.Tx) error {
+				cur, err := getZone(tx, z.ID)
+				if err != nil {
+					return err
+				}
+				cur.Status = tc.status
+				return store.Update(tx, model.KindZone, cur)
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			c, _, err := e.svc.CreateManagedCert(ctx, z.ID, []string{"www.example.com"}, "acme")
+			if err != nil {
+				t.Fatal(err)
+			}
+			e.run(t)
+			waitFor(t, 5*time.Second, "issuance", func() bool {
+				got, err := e.svc.GetCert(ctx, z.ID, c.ID)
+				return err == nil && got.Status == model.CertActive
+			})
+			fi.mu.Lock()
+			defer fi.mu.Unlock()
+			if len(fi.prefs) != 1 || !slices.Equal(fi.prefs[0], tc.want) {
+				t.Errorf("issuer asked with challenge preferences %v, want [%v]", fi.prefs, tc.want)
+			}
+		})
+	}
+}
+
+// TestIssueTimeoutCoversStagedRollouts: an ACME issuance waits until every
+// live edge serves its challenges, which on a staged lane is one rollout
+// of the challenge revision, possibly queued behind one in flight. The
+// bound on one issuance must leave room for both plus the CA's validation
+// (found against Pebble: the former 10 minutes expired first).
+func TestIssueTimeoutCoversStagedRollouts(t *testing.T) {
+	const caMargin = 5 * time.Minute
+	for _, lane := range []rollout.Lane{rollout.LaneNormal, rollout.LaneEmergency} {
+		var bake time.Duration
+		for _, st := range rollout.DefaultPlan(lane) {
+			bake += st.Bake
+		}
+		if need := 2*bake + caMargin; issueTimeout < need {
+			t.Errorf("issueTimeout %s < %s: two %s rollouts (%s of bakes each) and the CA", issueTimeout, need, lane, bake)
+		}
+	}
+}
+
 func TestCertManagerConcurrencyLimit(t *testing.T) {
 	ctx := context.Background()
 	e := newEnv(t, func(o *Options) { o.CertLoopInterval = 10 * time.Millisecond })
@@ -399,14 +476,14 @@ func TestCertManagerConcurrencyLimit(t *testing.T) {
 	fi := &fakeIssuer{name: "devca", ca: testCA(t), block: block}
 	e.svc.RegisterIssuer(fi)
 	z := e.zone(t, "example.com")
-	const n = 5
+	const n = maxConcurrentIssuances + 3
 	for range n {
 		if _, _, err := e.svc.CreateManagedCert(ctx, z.ID, []string{"www.example.com"}, ""); err != nil {
 			t.Fatal(err)
 		}
 	}
 	e.run(t)
-	waitFor(t, 5*time.Second, "two issuances in flight", func() bool {
+	waitFor(t, 5*time.Second, "the most issuances in flight", func() bool {
 		calls, _ := fi.stats()
 		return calls == maxConcurrentIssuances
 	})
@@ -570,5 +647,301 @@ func TestRenewCert(t *testing.T) {
 	}
 	if _, _, err := e.svc.RenewCert(ctx, z.ID, "ct_missing"); !errors.Is(err, store.ErrNotFound) {
 		t.Errorf("missing: %v", err)
+	}
+}
+
+// activateZone makes zone id active through the delegation check, as the
+// activation checker does once the parent delegates to the platform.
+func activateZone(t *testing.T, e *testEnv, fd *fakeDelegation, id string) {
+	t.Helper()
+	z, err := e.svc.GetZone(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fd.set(z.Nameservers, nil)
+	if z, err = e.svc.CheckActivation(context.Background(), id); err != nil || z.Status != model.ZoneActive {
+		t.Fatalf("CheckActivation = %+v, %v; want an active zone", z, err)
+	}
+}
+
+// TestCertManagerACMEWaitsForDelegation: in a zone not delegated to the
+// platform, an ACME certificate with a wildcard name is not attempted (a
+// wildcard needs dns-01, which a CA cannot see before delegation), and
+// says why. Once the zone becomes active, every ACME certificate of the
+// zone is tried at once, whatever its backoff: before, the wildcard was
+// attempted and failed at the CA on every retry, and a certificate that
+// had failed with http-01 before delegation waited out its backoff (up to
+// 24h) although dns-01 would now pass.
+func TestCertManagerACMEWaitsForDelegation(t *testing.T) {
+	ctx := context.Background()
+	clock := newFakeClock() // never advanced: no backoff ever runs out
+	fd := &fakeDelegation{}
+	e := newEnv(t, func(o *Options) {
+		o.Now = clock.Now
+		o.CertLoopInterval = 5 * time.Millisecond
+		o.CheckDelegation = fd.check
+	})
+	fi := &fakeIssuer{name: "acme", err: errors.New("acme: authorization for www.example.com failed: unauthorized")}
+	e.svc.RegisterIssuer(fi)
+	z := e.zone(t, "example.com")
+	if z.Status != model.ZonePending {
+		t.Fatalf("new zone is %s, want pending", z.Status)
+	}
+	wild, _, err := e.svc.CreateManagedCert(ctx, z.ID, []string{"example.com", "*.example.com"}, "acme")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wild.LastError != delegationWait {
+		t.Errorf("new wildcard certificate of a pending zone: last error %q, want the delegation note", wild.LastError)
+	}
+	www, _, err := e.svc.CreateManagedCert(ctx, z.ID, []string{"www.example.com"}, "acme")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.run(t)
+	waitFor(t, 5*time.Second, "the failed http-01 attempt", func() bool {
+		got, err := e.svc.GetCert(ctx, z.ID, www.ID)
+		return err == nil && got.Attempts == 1
+	})
+	renewed, _, err := e.svc.RenewCert(ctx, z.ID, wild.ID)
+	if err != nil || renewed.LastError != delegationWait {
+		t.Errorf("RenewCert of the waiting wildcard certificate = %+v, %v; want the delegation note kept", renewed, err)
+	}
+	time.Sleep(100 * time.Millisecond) // many rounds
+	if calls, _ := fi.stats(); calls != 1 {
+		t.Fatalf("issuer called %d times while the zone is pending, want 1 (www only, never the wildcard)", calls)
+	}
+	got, err := e.svc.GetCert(ctx, z.ID, wild.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != model.CertPending || got.Attempts != 0 || !strings.Contains(got.LastError, "delegat") {
+		t.Errorf("wildcard certificate of a pending zone = status %s, attempts %d, last error %q; want pending, 0 and a delegation note",
+			got.Status, got.Attempts, got.LastError)
+	}
+
+	fi.set(nil, testCA(t))
+	activateZone(t, e, fd, z.ID)
+	waitFor(t, 5*time.Second, "both certificates issued after activation, without waiting for the backoff", func() bool {
+		a, err1 := e.svc.GetCert(ctx, z.ID, wild.ID)
+		b, err2 := e.svc.GetCert(ctx, z.ID, www.ID)
+		return err1 == nil && err2 == nil && a.Status == model.CertActive && b.Status == model.CertActive
+	})
+	fi.mu.Lock()
+	defer fi.mu.Unlock()
+	if len(fi.prefs) != 3 {
+		t.Fatalf("issuer called %d times, want 3", len(fi.prefs))
+	}
+	for _, p := range fi.prefs[1:] {
+		if p[0] != "dns-01" {
+			t.Errorf("after activation the issuer was asked with %v, want dns-01 first", p)
+		}
+	}
+}
+
+// TestCertManagerACMEActivationDuringAttempt: an attempt that began before
+// the zone was delegated and fails after its activation is retried at
+// once, not after a backoff.
+func TestCertManagerACMEActivationDuringAttempt(t *testing.T) {
+	ctx := context.Background()
+	clock := newFakeClock()
+	fd := &fakeDelegation{}
+	e := newEnv(t, func(o *Options) {
+		o.Now = clock.Now
+		o.CertLoopInterval = 5 * time.Millisecond
+		o.CheckDelegation = fd.check
+	})
+	block := make(chan struct{})
+	fi := &fakeIssuer{name: "acme", err: errors.New("acme: http-01 for www.example.com failed: connection refused"), block: block}
+	e.svc.RegisterIssuer(fi)
+	z := e.zone(t, "example.com")
+	c, _, err := e.svc.CreateManagedCert(ctx, z.ID, []string{"www.example.com"}, "acme")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.run(t)
+	waitFor(t, 5*time.Second, "the attempt in a pending zone", func() bool {
+		calls, _ := fi.stats()
+		return calls == 1
+	})
+	activateZone(t, e, fd, z.ID)
+	time.Sleep(50 * time.Millisecond) // rounds that see the activation while the attempt runs
+	fi.set(nil, testCA(t))            // the next call succeeds; the running one fails
+	close(block)
+	waitFor(t, 5*time.Second, "issuance right after the failed pre-delegation attempt", func() bool {
+		got, err := e.svc.GetCert(ctx, z.ID, c.ID)
+		return err == nil && got.Status == model.CertActive
+	})
+	if calls, _ := fi.stats(); calls != 2 {
+		t.Errorf("issuer called %d times, want 2", calls)
+	}
+}
+
+// TestRenewCertDuringIssuance: RenewCert on a certificate whose issuance is
+// in flight must not make the manager discard the certificate that
+// issuance obtains (and order another one, which counts against the CA's
+// duplicate-certificate limit).
+func TestRenewCertDuringIssuance(t *testing.T) {
+	ctx := context.Background()
+	e := newEnv(t, func(o *Options) { o.CertLoopInterval = 5 * time.Millisecond })
+	block := make(chan struct{})
+	fi := &fakeIssuer{name: "devca", ca: testCA(t), block: block}
+	e.svc.RegisterIssuer(fi)
+	z := e.zone(t, "example.com")
+	c, _, err := e.svc.CreateManagedCert(ctx, z.ID, []string{"www.example.com"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.run(t)
+	waitFor(t, 5*time.Second, "the issuance in flight", func() bool {
+		calls, _ := fi.stats()
+		return calls == 1
+	})
+	if _, _, err := e.svc.RenewCert(ctx, z.ID, c.ID); err != nil {
+		t.Fatalf("RenewCert: %v", err)
+	}
+	close(block)
+	var got *model.Certificate
+	waitFor(t, 5*time.Second, "the certificate issued", func() bool {
+		got, err = e.svc.GetCert(ctx, z.ID, c.ID)
+		return err == nil && got.Status == model.CertActive
+	})
+	if calls, _ := fi.stats(); calls != 1 {
+		t.Errorf("the CA was asked for %d certificates for one renew during issuance, want 1 (the first was discarded)", calls)
+	}
+	lifetime := got.NotAfter.Sub(got.NotBefore)
+	if want := got.NotAfter.Add(-lifetime / 3); !got.RenewAfter.Equal(want) || got.Attempts != 0 || !got.NextTry.IsZero() {
+		t.Errorf("cert = renew_after %v (want %v), attempts %d, next_try %v", got.RenewAfter, want, got.Attempts, got.NextTry)
+	}
+}
+
+// TestCertManagerWaitingIssuancesRunTogether: an ACME issuance mostly
+// waits (for a staged rollout of its challenges, then for the CA), so a
+// dozen zones onboarded together must not queue behind two issuance
+// slots, one rollout per pair.
+func TestCertManagerWaitingIssuancesRunTogether(t *testing.T) {
+	ctx := context.Background()
+	e := newEnv(t, func(o *Options) { o.CertLoopInterval = 5 * time.Millisecond })
+	block := make(chan struct{})
+	fi := &fakeIssuer{name: "acme", ca: testCA(t), block: block}
+	e.svc.RegisterIssuer(fi)
+	const n = 12
+	for i := range n {
+		z := e.zone(t, fmt.Sprintf("example%d.com", i))
+		if _, _, err := e.svc.CreateManagedCert(ctx, z.ID, []string{"www." + z.Name}, "acme"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e.run(t)
+	waitFor(t, 5*time.Second, fmt.Sprintf("%d issuances in flight together", n), func() bool {
+		_, maxSeen := fi.stats()
+		return maxSeen == n
+	})
+	close(block)
+}
+
+// levelRecorder is a slog.Handler that keeps the level of every record
+// with message msg.
+type levelRecorder struct {
+	msg    string
+	mu     sync.Mutex
+	levels []slog.Level
+}
+
+func (h *levelRecorder) Enabled(context.Context, slog.Level) bool { return true }
+func (h *levelRecorder) WithAttrs([]slog.Attr) slog.Handler       { return h }
+func (h *levelRecorder) WithGroup(string) slog.Handler            { return h }
+func (h *levelRecorder) Handle(_ context.Context, r slog.Record) error {
+	if r.Message == h.msg {
+		h.mu.Lock()
+		h.levels = append(h.levels, r.Level)
+		h.mu.Unlock()
+	}
+	return nil
+}
+
+func (h *levelRecorder) get() []slog.Level {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return slices.Clone(h.levels)
+}
+
+// TestCertIssuanceFailureSignals: an issuance that keeps failing is
+// reported to the operator, not only stored on the certificate: from the
+// warnAttempts-th failure in a row the log says so at ERROR, and
+// CertWarnings lists the certificate with its last error.
+func TestCertIssuanceFailureSignals(t *testing.T) {
+	ctx := context.Background()
+	clock := newFakeClock()
+	rec := &levelRecorder{msg: "certificate issuance failed"}
+	e := newEnv(t, func(o *Options) {
+		o.Now = clock.Now
+		o.CertLoopInterval = time.Hour // only nudges drive the loop
+		o.Logger = slog.New(rec)
+	})
+	fi := &fakeIssuer{name: "devca", err: errors.New("urn:ietf:params:acme:error:connection: port 80 refused")}
+	e.svc.RegisterIssuer(fi)
+	e.run(t)
+	z := e.zone(t, "example.com")
+	c, _, err := e.svc.CreateManagedCert(ctx, z.ID, []string{"www.example.com"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for n := 1; n <= warnAttempts; n++ {
+		if n > 1 {
+			clock.Advance(retryMax + time.Hour)
+			e.svc.nudgeCerts()
+		}
+		waitFor(t, 5*time.Second, fmt.Sprintf("failed attempt %d", n), func() bool {
+			got, err := e.svc.GetCert(ctx, z.ID, c.ID)
+			return err == nil && got.Attempts == n
+		})
+		ws, err := e.svc.CertWarnings(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n < warnAttempts && len(ws) != 0 {
+			t.Errorf("after %d failures: warnings %q, want none yet", n, ws)
+		}
+		if n == warnAttempts && (len(ws) != 1 || !strings.Contains(ws[0], c.ID) || !strings.Contains(ws[0], "www.example.com") ||
+			!strings.Contains(ws[0], "port 80 refused") || !strings.Contains(ws[0], fmt.Sprintf("failed %d times", n))) {
+			t.Errorf("after %d failures: warnings %q, want one line naming the certificate, its names and its last error", n, ws)
+		}
+	}
+	waitFor(t, 5*time.Second, "the log records", func() bool { return len(rec.get()) == warnAttempts })
+	want := []slog.Level{slog.LevelWarn, slog.LevelWarn, slog.LevelError}
+	if got := rec.get(); !slices.Equal(got, want) {
+		t.Errorf("log levels of the failures = %v, want %v", got, want)
+	}
+}
+
+func TestCertWarningsBounded(t *testing.T) {
+	ctx := context.Background()
+	e := newEnv(t)
+	e.svc.RegisterIssuer(&fakeIssuer{name: "devca"})
+	z := e.zone(t, "example.com")
+	for i := range maxCertWarnings + 3 {
+		c, _, err := e.svc.CreateManagedCert(ctx, z.ID, []string{fmt.Sprintf("h%d.example.com", i)}, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = e.store.Update(ctx, func(tx store.Tx) error {
+			cur, err := store.Get[*model.Certificate](tx, model.KindCertificate, c.ID)
+			if err != nil {
+				return err
+			}
+			cur.Attempts, cur.LastError = warnAttempts+i, "boom"
+			return store.Update(tx, model.KindCertificate, cur)
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	ws, err := e.svc.CertWarnings(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ws) != maxCertWarnings+1 || ws[maxCertWarnings] != "and 3 more certificates whose issuance keeps failing" {
+		t.Errorf("%d warnings, last %q", len(ws), ws[len(ws)-1])
 	}
 }

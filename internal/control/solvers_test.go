@@ -2,6 +2,7 @@ package control
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -170,4 +171,98 @@ func hasHTTPChallenge(cfg *edgeconfig.Config, host, token, keyAuth string) bool 
 		}
 	}
 	return false
+}
+
+// TestSolverPresentAll checks that the challenges of one ACME order reach
+// the edges in one revision (one staged rollout, not one per
+// authorization), across zones and with two values at one name (the apex
+// and its wildcard), and are withdrawn in one revision too.
+func TestSolverPresentAll(t *testing.T) {
+	ctx := context.Background()
+	e := newEnv(t)
+	e.run(t)
+	com := e.zone(t, "example.com")
+	net := e.zone(t, "example.net")
+	edge := startFakeEdge(t, e.hub, e.store.Epoch(), 10*time.Millisecond)
+	v, ok := solverOf(t, e.svc, "dns-01").(certs.BatchSolver)
+	if !ok {
+		t.Fatal("the dns-01 solver is not a certs.BatchSolver")
+	}
+	chs := []certs.Challenge{
+		{Type: "dns-01", Domain: "example.com", Value: "apex"},
+		{Type: "dns-01", Domain: "*.example.com", Value: "wildcard"},
+		{Type: "dns-01", Domain: "www.example.net", Value: "www"},
+	}
+	if err := v.PresentAll(ctx, chs); err != nil {
+		t.Fatalf("PresentAll: %v", err)
+	}
+	list := challenges(t, e)
+	if len(list) != 3 {
+		t.Fatalf("%d challenges stored, want 3", len(list))
+	}
+	rev := list[0].ModRev
+	for _, c := range list {
+		if c.ModRev != rev {
+			t.Errorf("challenge %s stored at rev %d, others at %d: not one revision", c.Name, c.ModRev, rev)
+		}
+	}
+	if got := edge.applied.Load(); got < uint64(rev) {
+		t.Fatalf("PresentAll returned before the edge applied rev %d (edge at %d)", rev, got)
+	}
+	cfg := e.hub.Current()
+	for _, want := range [][2]string{
+		{"_acme-challenge.example.com.", `"apex"`},
+		{"_acme-challenge.example.com.", `"wildcard"`},
+		{"_acme-challenge.www.example.net.", `"www"`},
+	} {
+		if !hasRecordLine(cfg, want[0], want[1]) {
+			t.Errorf("%s TXT %s is not in the published config", want[0], want[1])
+		}
+	}
+	for _, z := range []*model.Zone{com, net} {
+		if cr := e.zoneContentRev(t, z.ID); cr != rev {
+			t.Errorf("zone %s content_rev = %d, want %d", z.Name, cr, rev)
+		}
+	}
+
+	before := e.store.Rev()
+	if err := v.CleanUpAll(ctx, chs); err != nil {
+		t.Fatalf("CleanUpAll: %v", err)
+	}
+	if n := len(challenges(t, e)); n != 0 {
+		t.Fatalf("%d challenges after CleanUpAll", n)
+	}
+	if got := e.store.Rev(); got != before+1 {
+		t.Errorf("CleanUpAll wrote %d revisions, want 1", got-before)
+	}
+	if err := v.CleanUpAll(ctx, chs); err != nil {
+		t.Errorf("second CleanUpAll: %v", err)
+	}
+	if got := e.store.Rev(); got != before+1 {
+		t.Errorf("a CleanUpAll with nothing to withdraw wrote %d revisions, want none", got-before-1)
+	}
+
+	// Bounds and types.
+	many := make([]certs.Challenge, maxChallengesPerCall+1)
+	for i := range many {
+		many[i] = certs.Challenge{Type: "dns-01", Domain: fmt.Sprintf("h%d.example.com", i), Value: "v"}
+	}
+	if err := v.PresentAll(ctx, many); err == nil || !strings.Contains(err.Error(), "limit") {
+		t.Errorf("PresentAll of %d challenges: %v, want the limit", len(many), err)
+	}
+	mixed := []certs.Challenge{chs[0], {Type: "http-01", Domain: "www.example.com", Token: "t", Value: "x"}}
+	if err := v.PresentAll(ctx, mixed); err == nil {
+		t.Error("the dns-01 solver accepted an http-01 challenge in a batch")
+	}
+	if n := len(challenges(t, e)); n != 0 {
+		t.Errorf("%d challenges stored by refused batches", n)
+	}
+	// A batch with one challenge outside every zone stores none of them.
+	bad := []certs.Challenge{chs[0], {Type: "dns-01", Domain: "www.unknown.org", Value: "x"}}
+	if err := v.PresentAll(ctx, bad); err == nil {
+		t.Error("PresentAll with a domain outside every zone succeeded")
+	}
+	if n := len(challenges(t, e)); n != 0 {
+		t.Errorf("%d challenges stored by a failed batch, want 0 (one transaction)", n)
+	}
 }

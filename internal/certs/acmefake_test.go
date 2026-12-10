@@ -1,11 +1,13 @@
 package certs
 
 import (
+	"bytes"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -33,11 +35,21 @@ type fakeACME struct {
 	holdValidation bool              // accepted challenges stay "processing"
 	authzStatus    map[string]string // identifier ("*.x" for wildcards) -> initial authz status; default pending
 	signOtherKey   bool              // finalize certifies a key other than the CSR's
+	// asyncFinalize makes finalize answer "processing" without a Location
+	// header, as Pebble does; the order is valid when next polled.
+	asyncFinalize bool
+	// rejectFinalize makes finalize answer badCSR; the order stays ready.
+	rejectFinalize bool
+	// rejectNonces is how many of the next JWS requests are answered
+	// badNonce, whatever their nonce.
+	rejectNonces int
 
 	// Observations.
 	accountRequests int
 	contacts        [][]string
 	accepted        []string // "type:identifier"
+	badNonces       int      // requests answered badNonce
+	unknownKIDs     int      // requests signed by an account the CA does not know
 
 	nonce    int
 	seq      int
@@ -89,7 +101,7 @@ func newFakeACME(t *testing.T) *fakeACME {
 	mux.HandleFunc("POST /chal/{id}", f.handleChallenge)
 	mux.HandleFunc("POST /finalize/{id}", f.handleFinalize)
 	mux.HandleFunc("POST /cert/{id}", f.handleCert)
-	f.srv = httptest.NewServer(f.withNonce(mux))
+	f.srv = httptest.NewServer(f.withNonce(f.checkJWS(mux)))
 	t.Cleanup(f.srv.Close)
 	return f
 }
@@ -114,6 +126,59 @@ func (f *fakeACME) withNonce(next http.Handler) http.Handler {
 		w.Header().Set("Cache-Control", "no-store")
 		next.ServeHTTP(w, r)
 	})
+}
+
+// checkJWS answers requests the way a CA does before routing them: a
+// share of nonces is rejected (rejectNonces), and a request signed with a
+// key ID (account URL) the CA does not know gets accountDoesNotExist.
+func (f *fakeACME) checkJWS(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			next.ServeHTTP(w, r)
+			return
+		}
+		body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+		if err != nil {
+			problem(w, http.StatusBadRequest, "malformed", err.Error(), "")
+			return
+		}
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		var msg struct {
+			Protected string `json:"protected"`
+		}
+		var hdr struct {
+			KID string `json:"kid"`
+		}
+		if json.Unmarshal(body, &msg) == nil {
+			if raw, err := base64.RawURLEncoding.DecodeString(msg.Protected); err == nil {
+				_ = json.Unmarshal(raw, &hdr)
+			}
+		}
+		f.mu.Lock()
+		reject := f.rejectNonces > 0
+		if reject {
+			f.rejectNonces--
+			f.badNonces++
+		}
+		unknown := !reject && hdr.KID != "" && !slices.Contains(slices.Collect(maps.Values(f.accounts)), hdr.KID)
+		if unknown {
+			f.unknownKIDs++
+		}
+		f.mu.Unlock()
+		switch {
+		case reject:
+			problem(w, http.StatusBadRequest, "badNonce", "JWS has an invalid anti-replay nonce", "")
+		case unknown:
+			problem(w, http.StatusBadRequest, "accountDoesNotExist", "Account "+hdr.KID+" not found.", "")
+		default:
+			next.ServeHTTP(w, r)
+		}
+	})
+}
+
+// forgetAccounts drops every account, as a CA reset does.
+func (f *fakeACME) forgetAccounts() {
+	f.locked(func(f *fakeACME) { clear(f.accounts) })
 }
 
 func (f *fakeACME) handleDirectory(w http.ResponseWriter, _ *http.Request) {
@@ -224,9 +289,13 @@ func (f *fakeACME) handleOrder(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, f.url("/order/"+o.id), f.orderJSON(o))
 }
 
-// refreshOrder moves a pending order to ready once every authz is valid.
-// Callers hold f.mu.
+// refreshOrder moves a pending order to ready once every authz is valid,
+// and a processing (finalized) order to valid. Callers hold f.mu.
 func (f *fakeACME) refreshOrder(o *fakeOrder) {
+	if o.status == "processing" {
+		o.status = "valid"
+		return
+	}
 	if o.status != "pending" {
 		return
 	}
@@ -323,6 +392,10 @@ func (f *fakeACME) handleFinalize(w http.ResponseWriter, r *http.Request) {
 		problem(w, http.StatusForbidden, "orderNotReady", "order is not ready", "")
 		return
 	}
+	if f.rejectFinalize {
+		problem(w, http.StatusBadRequest, "badCSR", "CSR refused", "")
+		return
+	}
 	if !sameSet(csr.DNSNames, o.identifiers) {
 		problem(w, http.StatusBadRequest, "badCSR", fmt.Sprintf("CSR names %v != order %v", csr.DNSNames, o.identifiers), "")
 		return
@@ -342,6 +415,11 @@ func (f *fakeACME) handleFinalize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	o.chainPEM = EncodeChainPEM(iss.ChainDER)
+	if f.asyncFinalize {
+		o.status = "processing" // valid at the next poll (refreshOrder)
+		writeJSON(w, http.StatusOK, "", f.orderJSON(o))
+		return
+	}
 	o.status = "valid"
 	writeJSON(w, http.StatusOK, f.url("/order/"+o.id), f.orderJSON(o))
 }

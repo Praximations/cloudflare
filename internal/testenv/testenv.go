@@ -123,6 +123,12 @@ type Options struct {
 	// Logger receives the platform's logs. By default they are kept in
 	// memory (the most recent ones) and printed if the test fails.
 	Logger *slog.Logger
+	// ACME, if set, also registers the ACME issuer ("acme"), as
+	// `platform control -acme-directory` does: it answers challenges with
+	// the platform's own solvers (dns-01 from the edges' DNS, http-01 from
+	// their proxy). The dev CA stays the default issuer unless Control
+	// sets DefaultIssuer; zones pick "acme" with the cert_issuer setting.
+	ACME *assemble.ACMEConfig
 }
 
 // Env is a running platform. Create it with Start.
@@ -212,6 +218,7 @@ func Start(t testing.TB, o Options) *Env {
 		Hub:         configsync.HubOptions{LiveWindow: o.LiveWindow},
 		AdminTokens: []string{token},
 		DevCA:       true,
+		ACME:        o.ACME,
 		Logger:      env.log,
 	})
 	if err != nil {
