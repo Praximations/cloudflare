@@ -290,14 +290,14 @@ func TestACMEPebbleCARestart(t *testing.T) {
 
 // TestACMEPebbleStagedRollout issues the automatic [apex, *.apex]
 // certificate on the normal (staged) rollout lane, scaled down to stageBake
-// per stage, with two edges: challenge material rolls out in stages like
-// any other change, and the solvers wait until every live edge serves it.
-// Both challenges are published in one revision (certs.BatchSolver). It
-// logs the time from activation until every edge serves the certificate,
-// in rollouts: the activation's, the challenges' (queued behind it) and
-// the certificate's. At the production default (2m per stage, three baked
-// stages) each is at least 6 minutes; the challenges alone took longer
-// than the certificate manager's former 10-minute bound on one issuance.
+// per stage, with two edges; the solvers wait until every live edge serves
+// the challenge material. Both challenges are published in one revision
+// (certs.BatchSolver). That revision differs from the stable one only in
+// challenge material, so it takes the challenge lane (the canary, then
+// every edge, no bakes) instead of the staged stages. The test logs the
+// time from activation until every edge serves the certificate, in staged
+// rollouts: about one (the activation's) plus the canary, where it was two
+// to three before the challenge lane.
 func TestACMEPebbleStagedRollout(t *testing.T) {
 	const stageBake = time.Second
 	p := newPebble(t, 0)

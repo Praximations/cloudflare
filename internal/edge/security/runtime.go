@@ -182,13 +182,16 @@ type Options struct {
 	// ceiling (policy.MaxManagedPhaseCost: a phase executing more is
 	// broken, as the control plane refuses to compile it). A regex is
 	// charged its worst case at the input's length (program size times
-	// length), which for the managed WAF is about 20 times the CPU it
-	// actually takes, so any cap low enough to bound CPU fails the WAF
-	// (closed, in block mode) for every long input. The managed rulesets
-	// are platform-reviewed, their CPU per request is measured
-	// (BenchmarkPolicyCPU: 20 us for a short GET, 0.6-0.8 ms for a 2 KiB
-	// JSON body, up to 23 ms for an 8 KiB query at paranoia 4 on the
-	// reference machine), and it counts against ZoneCPUShare.
+	// length), and a prefiltered regex that does not run is charged only
+	// its scan, so for the managed WAF the static cost is hundreds of
+	// times the CPU it actually takes, and any cap low enough to bound CPU
+	// fails the WAF (closed, in block mode) for every long input. The
+	// managed rulesets are platform-reviewed, their CPU per request is
+	// measured (BenchmarkPolicyCPU at paranoia 4 on the reference machine:
+	// 11 us for a short GET; 29 us for a 2 KiB JSON body without the
+	// managed regexes' literals, 0.1-0.27 ms for one of English prose;
+	// 1.0 ms and 2.2-2.3 ms for such 8 KiB queries; up to about 3.6 ms for
+	// adversarial 16 KiB bodies), and it counts against ZoneCPUShare.
 	ManagedBudget int
 	// ZoneCPUShare bounds the policy CPU of each zone, so that one zone's
 	// rules cannot starve the others (defence in depth behind PhaseBudget):
@@ -262,9 +265,11 @@ const DefaultPhaseBudget = policy.MaxPhaseCost
 // one tenant get a quarter each. A smaller share would isolate more, but
 // a zone over its share has its mitigating phases answered 503 (and the
 // others skipped), so the share must stay above legitimate peaks, and the
-// managed WAF is not cheap (BenchmarkPolicyCPU: 20 us for a short GET,
-// 0.6-0.8 ms for a 2 KiB JSON body): a quarter of a 4-CPU edge pays for
-// about 1,250 such POSTs or 50,000 such GETs per second of one zone. The
+// managed WAF is not free (BenchmarkPolicyCPU at paranoia 4: 11 us for a
+// short GET, 0.1-0.27 ms for a 2 KiB JSON body of English prose): a
+// quarter of a 4-CPU edge pays for about 3,800-9,900 such POSTs (34,000
+// without the managed regexes' literals) or 90,000 such GETs per second
+// of one zone. The
 // burst lets a zone run ahead of its share by 250 ms (a quarter of a
 // second of one CPU on a 4-CPU edge, about 180 budget-sized phases)
 // before it is held back, and bounds how long a phase waits for a slot.

@@ -421,6 +421,17 @@ const MaxStoredRegexInsts = 40_000
 // longer than the budget over their cost times each field's length bound:
 // for a phase stored at many times the limit, inputs of ordinary length
 // (the edge reports such phases when it builds a configuration).
+// Pricing the regex prefilters' scans (2026-12) raised the static cost of
+// each regex with a prefilter by its scan (1,366 units a pass over an
+// 8 KiB field, 2,731 over a 16 KiB body), so a phase stored within the
+// sum of its scans of MaxPhaseCost is over it since: the usability set
+// above with 22 contains rules instead of 20 cost 745,997 units before
+// and costs 756,922. Such a phase is reported and kept, and a write that
+// raises its cost is refused. At the edge, a request can run it out of
+// its budget only if it comes near its fields' length bounds and holds
+// literals of its regexes without being blocked by them (a regex that
+// runs is charged whether or not it matches); in that set, (?i)<script
+// and (?i)\.\./ run only when they match.
 //
 // Managed rules (internal/compile/managed: platform-reviewed, generated
 // artifacts) have their own ceilings, checked by the managed package's
@@ -432,30 +443,47 @@ const MaxStoredRegexInsts = 40_000
 // and its prefilter scan); the ceilings leave 34% (phase) and 13% (rule)
 // headroom over that. What the managed rules actually take is far less
 // than their static cost: the regex prefilters (prefilter.go) skip a regex
-// when the input holds none of the literals every match of it contains,
-// which is the case for most managed regexes on benign requests. Through
-// the edge
+// when the input holds none of the literals every match of it contains.
+// How much that saves depends on the text. Through the edge
 // (internal/edge/security BenchmarkPolicyCPU, the zone CPU charged per
-// request, median of three runs of 20 requests, before and after the
-// prefilters, interleaved, on 2026-12-10 on the reference machine):
+// request, median of five runs of 40 requests, with the prefilters
+// disabled (before, an -overlay of compile.go) and enabled (after),
+// interleaved, on 2026-12-13 on the reference machine):
 //
-//	request                     paranoia 1          paranoia 4
-//	                         before    after     before    after
-//	GET, short                16 us     13 us     24 us     16 us
-//	POST, 2 KiB JSON         385 us     22 us    489 us     29 us   (17x)
-//	GET, 8 KiB query        5.96 ms   0.36 ms   10.0 ms   1.05 ms   (17x, 9.6x)
-//	POST 16 KiB "' or "     6.13 ms   3.62 ms   7.05 ms   3.53 ms
-//	POST 16 KiB "union/*"   3.03 ms   76 us     3.90 ms   110 us
-//	POST 16 KiB ";/usr/"    2.72 ms   83 us     4.30 ms   1.72 ms
-//	POST 16 KiB "<a b "     3.37 ms   1.25 ms   4.33 ms   1.40 ms
+//	request                           paranoia 1           paranoia 4
+//	                               before    after      before    after
+//	GET, short                      18 us      8 us      19 us     11 us
+//	POST, 2 KiB JSON, literal-free 364 us     20 us     486 us     29 us
+//	GET, 8 KiB query, literal-free 5.19 ms   0.37 ms   9.71 ms   1.00 ms
+//	POST, 2 KiB JSON, reviews      331 us     87 us     471 us    101 us
+//	POST, 2 KiB JSON, notes        339 us    265 us     429 us    265 us
+//	GET, 8 KiB query, words        4.17 ms   1.13 ms   7.42 ms   2.23 ms
+//	GET, 8 KiB query, comments     4.16 ms   1.41 ms   7.56 ms   2.34 ms
+//	POST 16 KiB "' or "            6.05 ms   3.47 ms   6.97 ms   3.64 ms
+//	POST 16 KiB "union/*"          3.00 ms   74 us     3.89 ms   130 us
+//	POST 16 KiB ";/usr/"           2.60 ms   72 us     4.17 ms   1.65 ms
+//	POST 16 KiB "<a b "            3.36 ms   1.26 ms   4.13 ms   1.32 ms
 //
-// (The 16 KiB bodies are adversarial: each holds the literals of the
-// regexes it keeps busy, which then run. An earlier run measured 23 ms for
-// the 8 KiB query at paranoia 4; these runs measured 10 ms before the
-// change.) The regexes with no selective literal still run on every
-// request: at paranoia 4, sqli-meta-chars (p4) and xss-javascript-uri (p1)
-// take about half of the 8 KiB query's time. The edge bounds a zone's
-// aggregate by its policy CPU share.
+// The literal-free requests hold none of the managed regexes' literals
+// (nor anything for url_decode to decode): the prefilters' best case,
+// about 10 to 18 times. Ordinary English text holds some of them (an
+// apostrophe, "and", "or", "on", the "select" of "selection"), and the
+// regexes they guard then run: on product reviews and meeting notes in a
+// JSON body and on search terms and form-encoded comments in a query,
+// which are closer to real traffic, the prefilters save 1.3 to 4.6
+// times. At paranoia 4 the 8 KiB queries of text take 2.2-2.3 ms; by rule,
+// each measured alone: sqli-meta-chars (p4, no selective literal; it
+// stops at the first quote) 0.33 ms on the search terms, sqli-tautology
+// (p1: "and", "or") 0.29-0.30 ms, sqli-tautology-loose (p2: "and", "or")
+// 0.27 ms, xss-javascript-uri (p1, no selective literal) 0.22-0.26 ms,
+// xss-attribute-injection (p1: "on") 0.16-0.25 ms, on the comments
+// sqli-comment-termination (p1: the apostrophe) 0.17 ms, and up to 45 us
+// for each other query or URI rule, mostly to lower and url_decode the
+// query for it (url_decode takes 23% of the CPU profile). The
+// 16 KiB bodies are adversarial: each holds the literals of the regexes
+// it keeps busy, which then run. (A run before the prefilters measured
+// 23 ms for the literal-free 8 KiB query at paranoia 4; these measured
+// 9.7 ms.) The edge bounds a zone's aggregate by its policy CPU share.
 //
 // Compile itself does not refuse an expression for its cost: the limit
 // depends on the class of the rule, which only the caller knows. The

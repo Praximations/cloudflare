@@ -84,8 +84,12 @@ type Platform struct {
 	CDNLoopToken string `json:"cdn_loop_token"`
 }
 
-// EdgeAddr is one address that proxied names may resolve to. NodeID/Region
-// are informational now and become steering inputs once the fleet exists.
+// EdgeAddr is one address that proxied names may resolve to. NodeID is a
+// steering input: the edge's DNS withholds the address while a fresh
+// health feed lists that node as down (within the answer floors of
+// dnsserver.SteeringOptions); an address without a NodeID is never
+// withheld. Region and Weight are informational: the edge does not use
+// them yet.
 type EdgeAddr struct {
 	IP     string `json:"ip"`
 	NodeID string `json:"node_id,omitempty"`

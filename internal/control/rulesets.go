@@ -33,7 +33,9 @@ type RuleWarning struct {
 	// costing more than the per-rule limit or with a regex over the size
 	// limit, or a phase costing more than the phase limit; the warning
 	// names the rule, for a phase its costliest, and what drives its
-	// cost).
+	// cost). GET /api/v1/zones/{zone}/rulesets/{phase} can also answer
+	// "not_compiled" (set by the API when the zone's stored config does
+	// not compile; phase_cost is then 0).
 	Kind    string `json:"kind"`
 	Phase   string `json:"phase"`
 	RuleID  string `json:"rule_id"`
