@@ -18,22 +18,47 @@ Early and in active development: not production-ready. What exists and is
 tested:
 
 - zones with delegation checks, authoritative DNS (UDP and TCP; A, AAAA,
-  CNAME, TXT, MX, NS, SRV, CAA; proxied names answer with edge addresses);
+  CNAME, TXT, MX, NS, SRV, CAA; proxied names answer with edge addresses,
+  steered away from edges that stop reporting, within answer-set floors);
 - an HTTP and HTTPS reverse proxy with SNI certificate selection, routes by
   host and path, pools with four load-balancing strategies, active health
-  checks, passive outlier ejection and pool failover;
-- certificates from a built-in dev CA or ACME (dns-01 from the platform's
-  own DNS, http-01 from the edges);
-- an edge HTTP cache, security rule phases (WAF, rate limiting, bot
-  signals, access control), secure tunnels with an outbound-only connector;
+  checks, passive outlier ejection and pool failover, and an origin dial
+  policy that refuses loopback, private and cloud metadata addresses unless
+  allowed;
+- certificates from a built-in dev CA or from an ACME CA (dns-01 from the
+  platform's own DNS, http-01 from the edges). The ACME path is tested end
+  to end against Pebble, a test CA, not yet against Let's Encrypt itself;
+- an edge HTTP cache, security rule phases (a managed WAF, rate limiting,
+  bot signals, access control) whose cost is bounded when rules are
+  written and again at the edge, with a CPU share per zone; secure tunnels
+  with an outbound-only connector;
 - config distribution by HTTP long-poll, node enrollment with join tokens
-  and per-node tokens, staged rollouts with health gates and change-size
-  guards, config signatures, fail static and last-known-good restarts, and
-  traffic analytics.
+  and per-node tokens that rotate safely, staged rollouts with health
+  gates, change-size guards and a change budget over time, config
+  signatures, fail static and last-known-good restarts, and traffic
+  analytics;
+- an incident replay suite (`make replay`) that replays the fault classes
+  behind past large outages against an in-process fleet: all 16 scenarios
+  pass under the race detector at this revision
+  ([docs/research/replay-results.md](docs/research/replay-results.md)).
 
 The control plane is a single process with an in-memory store saved to a
 JSON file; high availability and other storage engines are on the roadmap
 ([docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §5, §8 and §11).
+
+### What the platform is not (yet)
+
+- Highly available: there is one control-plane process and its store is a
+  JSON file. Edges keep serving while it is down, but nothing can change.
+- A global network: there is no anycast. Proxied names resolve to the edge
+  addresses you configure; you provide the edges and their networking.
+- DDoS protection: beyond rate-limit rules and per-zone CPU shares, there is
+  no attack absorption.
+- A large WAF: the managed ruleset has 51 rules.
+- Edge compute, storage or queues: these are research notes only.
+- Security-audited: no third party has reviewed the code.
+- Proven against Let's Encrypt: the ACME client has been run against Pebble
+  only (see [Certificates from Let's Encrypt](#certificates-from-lets-encrypt)).
 
 ## Quick start
 
@@ -125,10 +150,10 @@ and the rollout endpoints.
 ## Control plane and edges as separate processes
 
 Production runs `platform control` once and `platform edge` on every edge
-host. Edges enroll with a single-use join token, then authenticate with
-their own node token, which they rotate; configs are signed and edges
-verify them. Everything below runs on one machine on the same loopback
-ports as `platform dev`, so stop that first:
+host. Edges enroll with a join token (single use by default), then
+authenticate with their own node token, which they rotate; configs are
+signed and edges verify them. Everything below runs on one machine on the
+same loopback ports as `platform dev`, so stop that first:
 
 ```sh
 PLATFORM=$PWD/bin/platform
@@ -143,18 +168,26 @@ $PLATFORM keygen -out signing-key
 
 mkdir cp
 $PLATFORM control -store-file cp/store.json -admin-token-file admin-token \
-  -signing-key-file signing-key -dev-ca \
+  -signing-key-file signing-key -dev-ca -origin-allow-loopback \
   -edge-addr 127.0.0.1 -platform-zone platform.test \
   -nameserver ns1.platform.test=127.0.0.1 -nameserver ns2.platform.test=127.0.0.1 &
 CONTROL=$!
 ```
 
+`-dev-ca` issues certificates from a development CA and writes its
+certificate to `cp/devca.pem`, next to the store (also served at
+`GET /api/v1/dev_ca`). `-origin-allow-loopback` lets you save pools with
+127.0.0.1 origins without a warning: the control plane mirrors the edges'
+origin dial policy, and edges refuse loopback origins unless they run with
+the same flag.
+
 Create a join token and start an edge with it. The edge saves its node
 identity in its state directory and reuses it at the next start (the
 join token is single-use: once the identity is saved, `-join-token-file`
-is no longer read and the file may be deleted). The `-admin` listener
-serves `/status` and `/debug/*`; on a non-loopback address the edge
-refuses to start without `-admin-token-file`:
+is no longer read and the file may be deleted). The edge is then known by
+its node ID (`nd_...`); `-edge-id` becomes the node's name. The `-admin`
+listener serves `/status` and `/debug/*`; on a non-loopback address the
+edge refuses to start without `-admin-token-file`:
 
 ```sh
 API=http://127.0.0.1:8000/api/v1
@@ -169,15 +202,15 @@ EDGE=$!
 ```
 
 **Seed hold.** Revisions roll out in stages (the `normal` lane: a canary,
-then 10%, 50% and 100% of the edges, baking 2 minutes at each stage; see
-`-rollout-lane`). At a first start, or at a restart without the saved
-rollout state (`-rollout-state-file`, by default next to the store), the
-control plane waits one report round (`-rollout-seed-wait`, 30s) to learn
-which revision the edges run. When they run none of this store's
-revisions, as here, it cannot tell which revision is safe, so it holds
-every edge on what it runs (nothing, for a new edge) and logs
-`rollout: SEED HOLD`. An operator approves the latest revision once; it
-then reaches every edge at once:
+then 10%, 50% and 100% of the edges, baking 2 minutes after each stage
+but the last; see `-rollout-lane`). At a first start, or at a restart
+without the saved rollout state (`-rollout-state-file`, by default next
+to the store), the control plane waits one report round
+(`-rollout-seed-wait`, 30s) to learn which revision the edges run. When
+they run none of this store's revisions, as here, it cannot tell which
+revision is safe, so it holds every edge on what it runs (nothing, for a
+new edge) and logs `rollout: SEED HOLD`. An operator approves the latest
+revision once; it then reaches every edge at once:
 
 ```sh
 curl -s -H "Authorization: Bearer $(cat admin-token)" $API/config/rollout \
@@ -193,14 +226,127 @@ size guards waits for `POST /api/v1/config/rollout/approve`. The canary
 (here the only edge) gets a revision at once, but the rollout completes
 only after three 2-minute bakes, and newer revisions wait until it has
 (one API call can make several revisions: a new zone's certificate is
-one). To try changes without waiting, add `-rollout-lane immediate` to the
-`platform control` command: every revision then reaches every edge within
-seconds, there is no seed hold, and the quick start's API calls, `dig`
-and plain-HTTP `curl` work unchanged against these two processes.
+one). To try changes without waiting, restart the control plane with
+`-rollout-lane immediate`: every revision then reaches every edge within
+seconds and there is no seed hold. The rollout state saved in `cp/` keeps
+the approved revision:
+
+```sh
+kill $CONTROL; wait $CONTROL
+$PLATFORM control -store-file cp/store.json -admin-token-file admin-token \
+  -signing-key-file signing-key -dev-ca -origin-allow-loopback -rollout-lane immediate \
+  -edge-addr 127.0.0.1 -platform-zone platform.test \
+  -nameserver ns1.platform.test=127.0.0.1 -nameserver ns2.platform.test=127.0.0.1 &
+CONTROL=$!
+```
+
+The quick start's API calls (with `TOKEN=$(cat admin-token)`), `dig` and
+plain-HTTP `curl` then work unchanged against these two processes; the
+edges in `config/status` are listed by node ID. For HTTPS, trust the dev
+CA written next to the store:
+
+```sh
+curl --resolve www.example.test:8443:127.0.0.1 --cacert cp/devca.pem \
+  https://www.example.test:8443/
+```
 
 Stop both processes with `kill $EDGE $CONTROL`. The control plane's state
 stays in `cp/`, the edge's (its node identity and, once a revision has run
 for a minute without faults, its last-known-good config) in `edge-a/`.
+
+## Certificates from Let's Encrypt
+
+Without `-dev-ca`, the control plane issues certificates from an ACME CA
+such as Let's Encrypt. It needs:
+
+- **The ACME flags** on `platform control`: `-acme-directory URL`,
+  `-acme-account-key-file FILE` (created, mode 0600, on first start if
+  missing; keep one per directory) and optionally `-acme-email`. With only
+  `-acme-directory`, ACME is the default issuer (`-default-issuer`); a zone
+  can also choose with its `cert_issuer` setting (`devca` or `acme`).
+- **Zones delegated to the platform.** Each zone lists the nameservers it
+  must be delegated to (`nameservers` on `GET /api/v1/zones/{id}`), chosen
+  from `-nameserver host=IP` (repeatable). Those host names must resolve on
+  the internet to edges' DNS listeners; when they lie in `-platform-zone`
+  the edges answer for them, so delegate the platform zone to them, with
+  glue, at its registrar. Set `-delegation-resolver host:port` (a
+  recursive resolver): without it no zone ever becomes active.
+- **Edges reachable on the standard ports**: DNS on 53 (UDP and TCP, for
+  dns-01 and delegation), HTTP on 80 (http-01) and HTTPS on 443. These are
+  the `platform edge` defaults (`-dns :53 -http :80 -https :443`).
+
+Start with the staging directory, whose certificates browsers do not
+trust but whose rate limits are generous, and switch to production once
+issuance works:
+
+```sh
+$PLATFORM control -store-file cp/store.json -admin-token-file admin-token \
+  -signing-key-file signing-key \
+  -listen 0.0.0.0:8443 -tls-cert-file cp/api.pem -tls-key-file cp/api-key.pem \
+  -acme-directory https://acme-staging-v02.api.letsencrypt.org/directory \
+  -acme-account-key-file cp/acme-staging.pem -acme-email ops@example.com \
+  -delegation-resolver RESOLVER:53 -platform-zone example.net \
+  -nameserver ns1.example.net=EDGE_IP -nameserver ns2.example.net=EDGE_IP2 &
+```
+
+(production: `https://acme-v02.api.letsencrypt.org/directory`, with its own
+account key file).
+
+The edges run on other hosts, so the API listens on a public address,
+with TLS (`cp/api.pem` and `cp/api-key.pem`: a certificate for the
+control plane's host name, from any CA). Start each edge with `-control
+https://CP_HOST:8443` (and `-control-ca-file` if that CA is private) and
+`-addr` set to its public IP (EDGE_IP, EDGE_IP2): enrolled edges add
+their addresses, and proxied names resolve to them. `-edge-addr IP` on
+`platform control` adds a static address instead, which the health feed
+never withholds.
+
+How issuance proceeds:
+
+- A new zone is `pending` until the delegation check sees it delegated
+  (after 1, 5 and 15 minutes, then hourly; `POST
+  /api/v1/zones/{id}/activation_check` checks now). Its automatic `[apex,
+  *.apex]` certificate is created when it becomes active and is validated
+  with dns-01, answered by the edges' DNS.
+- Before that, certificates for single names can be issued with http-01,
+  answered by the edges on port 80: `POST /api/v1/zones/{id}/certificates
+  {"type":"managed","hostnames":["www.example.com"]}`. The CA resolves the
+  names through the zone's current public DNS (at its present provider),
+  not through the platform's, so they must resolve there to an edge
+  address. The edges serve the challenge whether or not the platform has
+  a record for the name; serving the name afterwards needs a proxied
+  record. A wildcard waits for the delegation.
+- Challenges reach every edge through a fast rollout lane (the canary,
+  then every edge, without bakes), after any change already rolling out;
+  the CA is told to validate only once every live edge serves them.
+- Certificates renew when two thirds of their lifetime has passed.
+
+How to watch it:
+
+- `GET /api/v1/zones/{id}/certificates`: each certificate's `status`
+  (`pending`, `active`, `failed`, `expired`), `attempts`, `next_try` and
+  `last_error` (the CA's reason, or `waiting for the zone to be delegated
+  to the platform's nameservers: ...` for a wildcard in a pending zone).
+- Failed attempts are retried from 1 minute, doubling, up to 24 hours (or
+  when the CA's `Retry-After` says). From the third failure in a row, the
+  control plane logs `certificate issuance failed` at ERROR and lists the
+  certificate in the `warnings` of `GET /api/v1/config/status`. When the
+  zone becomes active, its ACME certificates are retried at once.
+- Edges raise the `cert_expiring:<id>` alarm before a served certificate
+  expires (7 days ahead, or a quarter of its lifetime ahead if that is
+  longer, the quarter capped at 30 days) and `cert_expired:<id>` if one is
+  served expired.
+
+For a private ACME CA (step-ca, or Pebble for tests), add `-acme-ca-file
+FILE`: the CAs in that PEM file alone verify the directory's TLS
+certificate (default: the system roots). A file without a PEM certificate
+stops the control plane before any account key is created.
+
+This flow was run with the `platform` binaries against Pebble (http-01 for
+a name in a pending zone; dns-01 for the automatic and wildcard
+certificates after activation) and is covered by
+`internal/e2e/acme_pebble_test.go` (set `PLATFORM_PEBBLE` to a Pebble
+binary). It has not yet been run against Let's Encrypt itself.
 
 ## Commands
 
@@ -211,7 +357,7 @@ for a minute without faults, its last-known-good config) in `edge-a/`.
 | Command | What it does |
 |---------|--------------|
 | `platform dev` | the control plane and one edge in one process, for local use (state in `.platform-dev/`) |
-| `platform control` | the control plane: REST API, config distribution, enrollment, certificates, rollouts |
+| `platform control` | the control plane: REST API, config distribution, enrollment, certificates, rollouts, analytics |
 | `platform edge` | an edge: authoritative DNS, HTTP and HTTPS proxy, tunnels; from a control plane (`-control`) or a static file (`-config-file`) |
 | `platform connector` | a tunnel connector next to a private service; dials out to edges (`-edge`, repeatable) |
 | `platform keygen` | writes an ed25519 config signing key (`-out FILE`, never overwritten) and `FILE.pub` |
@@ -235,6 +381,7 @@ Every target uses the local Go toolchain (`GOTOOLCHAIN=local`):
 | `make vet` / `make fmt` | `go vet`; fail if a file needs `gofmt` |
 | `make archtest` | the import rules and the data plane's no-panic rule |
 | `make e2e` | the end-to-end tests (`internal/e2e`) |
+| `make replay` | the incident replays under the race detector; report in `bin/replay-report.md` |
 | `make cover` | a coverage profile in `bin/cover.out` and the total |
 | `make dev` | `go run ./cmd/platform dev` |
 | `make clean` | removes `bin/` (not `.platform-dev/`) |
@@ -273,6 +420,7 @@ internal/
   testenv/             an in-process platform for end-to-end tests
   e2e/                 end-to-end tests
   conformance/         cross-component tests (control plane and edge agree)
+  replay/              incident replays against an in-process fleet (tests only)
   archtest/            the architecture's import rules, as tests
 docs/                  architecture, decisions, research
 ```
@@ -281,6 +429,9 @@ docs/                  architecture, decisions, research
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): how it works: the planes,
   packages and their import rules, the data model, flows, the API, limits.
-- [docs/DECISIONS.md](docs/DECISIONS.md): the decision log (D1-D10).
-- [docs/research/](docs/research/): the capability map with its contracts,
-  opportunities and research notes behind the roadmap.
+- [docs/DECISIONS.md](docs/DECISIONS.md): the decision log (D1-D18).
+- [docs/research/](docs/research/): the capability map with its contracts
+  (and what was built against each), opportunities and research notes
+  behind the roadmap.
+- [docs/research/replay-results.md](docs/research/replay-results.md): the
+  incident replay results.

@@ -1,42 +1,49 @@
 # Incident replay results (O0)
 
-The O0 harness (`internal/replay`) replays the fault classes behind the verified incidents against an in-process fleet. The fleet runs real listeners, the real long-poll sync path, the real control API and the real rollout gates. Each scenario is a subtest of `TestReplay`. It asserts the hypothesis threshold and passes only if the protection held. If a protection fails, the result is a **finding**: the report records FAIL with the measured numbers, and the subtest ends with `t.Skip("GAP: ... Root cause: ...")`, naming the product code, so the suite stays green. Product fixes come in a separate package. This harness does not change product code.
+The O0 harness (`internal/replay`) replays the fault classes behind the verified incidents against an in-process fleet. The fleet runs real listeners, the real long-poll sync path, the real control API and the real rollout gates. Each scenario is a subtest of `TestReplay`. It asserts the hypothesis threshold and passes only if the protection held. If a protection fails, the result is a **finding**: the report records FAIL with the measured numbers, and the subtest ends with `t.Skip("GAP: ... Root cause: ...")`, naming the product code, so the suite stays green. Product fixes come in separate packages. This harness does not change product code.
 
 Run it with `make replay`. The report goes to `bin/replay-report.md`. Alternatively, run `REPLAY_REPORT=<file> go test -race -count=1 -v -run TestReplay ./internal/replay/...`. The suite is skipped under `-short`.
 
+**Version measured.** This document describes the tree at `bbf3c74` (the W2 changes: the WAF regex prefilter, the ACME challenge lane, the rotation request ID, the ACME CA flag and status warnings, the analytics summary queue), with uncommitted edits to code comments, a benchmark file and documentation only (no other code change). The previous version of this document described `8e7dc82`, where 11 of 16 scenarios passed and five were findings (F1, F2, F3, F4 and F8). The commits in between fixed all eight findings; the [Findings](#findings) section says what changed, where and in which commit.
+
 ## Summary
 
-| ID | Fault class (incident) | Protection under test | Result (4 of 4 runs) |
-|----|------------------------|-----------------------|----------------------|
-| R1 | panic path in a rarely used action (2025-12-05) | canary first, edge watchdog revert to LKG, rollout halt | **PASS** (soft: H1's 1% not testable on this harness's raw traffic) |
-| R1b | the same fault answering HTTP 500, invisible to the watchdog (2025-12-05) | the control plane's 5xx gate alone | **PASS** (same soft note) |
-| R2 | generated artifact grows past the guard (2025-11-18) | diff guard holds, approval starts a staged rollout | **PASS** |
-| R2b | a generated list *doubles*, alone in its section (2025-11-18) | diff guard with default limits | **FAIL** (finding F2) |
-| R2c | one generated list doubles next to a larger one (2025-11-18) | diff guard, per section | **FAIL** (finding F8) |
-| R3a | empty selector / bulk delete at the API (2026-02-20) | API refuses empty selectors; no collection-wide delete | **PASS** |
-| R3b | mass delete one by one, fast (2026-02-20) | diff guard shrink rule | **PASS** |
-| R3c | mass delete one by one, paced (2026-02-20) | change budget over time (O9) | **FAIL** (finding F3) |
-| R4 | newer input cannot be parsed (2023-10-04) | edge rejects the unknown schema, keeps serving, alarms `stale` | **PASS** (2 soft findings, F5 and F6) |
-| R4b | old signed data ages out (2023-10-04) | `cert_expiring` before expiry; `cert_expired` whenever an expired cert is served | **PASS** (soft finding F7: H3 as written) |
-| R5 | topology shrinks to one location (2025-07-14) | DNS answer-set floors; stale feed ignored | **PASS** |
-| R6 | loss of the control plane (2023-11-02, 2025-06-12) | fail static, `stale` alarm, reconvergence | **PASS** |
-| R7 | reconnect herd after a CP restart (2025-09-12) | jittered reconnect backoff | **FAIL** (finding F1) |
-| R8a | break-before-make key rotation (2025-03-21) | edges refuse configs not signed by a trusted key; rollout halts | **PASS** |
-| R8b | make-before-break key rotation | every rotation step applies cleanly | **PASS** |
-| R9 | CPU-explosive rule (2019-07-02) | API cost bound, RE2, evaluation budget, isolation | **FAIL** (finding F4) |
+| ID | Fault class (incident) | Protection under test | Result (4 of 4 runs) | At `8e7dc82` |
+|----|------------------------|-----------------------|----------------------|--------------|
+| R1 | panic path in a rarely used action (2025-12-05) | canary first, edge watchdog revert to LKG, rollout halt | **PASS** (soft: H1's 1% not testable on this harness's raw traffic) | PASS |
+| R1b | the same fault answering HTTP 500, invisible to the watchdog (2025-12-05) | the control plane's 5xx gate alone | **PASS** (same soft note) | PASS |
+| R2 | generated artifact grows past the guard (2025-11-18) | diff guard holds, approval starts a staged rollout | **PASS** | PASS |
+| R2b | a generated list *doubles*, alone in its section (2025-11-18) | diff guard with default limits | **PASS** | FAIL (F2) |
+| R2c | one generated list doubles next to a larger one (2025-11-18) | diff guard, per artifact | **PASS** | FAIL (F8) |
+| R3a | empty selector / bulk delete at the API (2026-02-20) | API refuses empty selectors; no collection-wide delete | **PASS** | PASS |
+| R3b | mass delete one by one, fast (2026-02-20) | diff guard shrink rule | **PASS** | PASS |
+| R3c | mass delete one by one, paced (2026-02-20) | change budget over time (O9) | **PASS** | FAIL (F3) |
+| R4 | newer input cannot be parsed (2023-10-04) | edge rejects the unknown schema, keeps serving, alarms `stale`, reports why | **PASS** | PASS (soft F5, F6) |
+| R4b | old signed data ages out (2023-10-04) | `cert_expiring` before expiry; `cert_expired` whenever an expired cert is served | **PASS** (H3 as written, with the share of validity set to 0.5) | PASS (soft F7) |
+| R5 | topology shrinks to one location (2025-07-14) | DNS answer-set floors; stale feed ignored | **PASS** | PASS |
+| R6 | loss of the control plane (2023-11-02, 2025-06-12) | fail static, `stale` alarm, reconvergence | **PASS** | PASS |
+| R7 | reconnect herd after a CP restart (2025-09-12) | jittered reconnect backoff | **PASS** | FAIL (F1) |
+| R8a | break-before-make key rotation (2025-03-21) | edges refuse configs not signed by a trusted key; rollout halts | **PASS** (see N1: the halt came from a non-canary edge in 1 of 4 runs, 4 of 19 with the flake runs) | PASS |
+| R8b | make-before-break key rotation | every rotation step applies cleanly | **PASS** | PASS |
+| R9 | CPU-explosive rule (2019-07-02) | API cost bound, RE2, evaluation budget, per-zone CPU share | **PASS** (soft under `-race`: the CPU-time check) | FAIL (F4) |
 
-11 of 16 scenarios pass. 5 are findings: R2b, R2c, R3c, R7 and R9. Every outcome was the same in all four measured runs on 2026-12-08 (three `go test -race -count=1 -p 2 ./internal/replay/...` runs and one normal-build run) and in a fifth `-race` confirmation run after the last edit (a comment change). The ranges below come from the four measured runs; the fifth run's numbers differ from their edges by less than 10% (for example R9's under-race p99 80 ms, x15.6, and R8a's halt 49 ms after the change). That is 0 flakes in 80 scenario runs of this version. By the rule of three, the 95% upper bound on the flake rate is about 3.8%, so O0's "at most 1%" is not yet shown; it needs about 300 scenario runs without a flake.
+**16 of 16 scenarios pass.** Every outcome was the same in the four measured runs on 2026-12-13 (three `go test -race -count=1 -p 2 -v ./internal/replay/...` runs and one normal-build run) and in 15 further `-race` runs of the same tree made only to count flakes (their numbers are not used in the ranges below). That is **0 flakes in 304 scenario runs** of this version (19 runs of 16 scenarios). By the rule of three, the 95% upper bound on the flake rate is 3/304, about **0.99%**: O0's "at most 1%" is now shown, with no margin. A bound of 0.5% would need about 600 flake-free scenario runs.
+
+The soft checks that read FAIL (soft) were: the unweighted H1 share in R1 and R1b in every run; under `-race`, R9's CPU-time check in every run; and once in the 15 flake runs, R9's isolation check under the budget-sized rule, which is soft under `-race` (x2.5, 4.28 -> 10 ms against a bound of 9.28 ms). Two new observations are not scenario failures: **N1**, in R8a a non-canary edge was offered the candidate first, in 4 of the 19 runs, because the rollout proposed it on a stale view of the edges; and **N2**, three report lines of the harness that say less than they seem to (see [New observations](#new-observations)).
 
 Runtime per run:
 
-| Run | Wall time (`go test`) | Slowest scenario |
-|-----|-----------------------|------------------|
-| `-race` | 64.1-68.5 s | 7.2-8.6 s (R6 or R9) |
-| normal build | 54.4 s | 6.5 s (R6) |
+| Run | Wall time (`go test`, with compile) | `TestReplay` | Slowest scenario |
+|-----|-------------------------------------|--------------|------------------|
+| `-race` (3 measured runs) | 79.2-81.2 s | 70.8-73.7 s | R9, 17.9-20.2 s |
+| `-race` (15 flake runs) | 76.1-83.0 s | 69.7-75.2 s | R9, 17.7-18.8 s |
+| normal build | 60.9 s | 54.8 s | R6, 8.2 s (R9 7.1 s) |
 
-The brief's limits are 20 s per scenario and 3 min per suite; O0's own budget is 15 min.
+The brief's limits are 20 s per scenario and 3 min per suite; O0's own budget is 15 min. The suite meets both suite limits. **R9 under `-race` is at the per-scenario limit**: 17.7-20.2 s over the 18 `-race` runs, over 20 s once (20.19 s, in the third measured run). In the normal build it takes 7.1 s.
 
-**Test machine:** 4 shared CPUs, with other engineers' tests running at times. Every edge, the control plane and the clients run in one process on loopback. All timings below come from that setup. Read them as orders of magnitude, not production latencies.
+The package also holds `TestChallengeLaneUnderNormalBakes` (the W2 challenge lane, outside `TestReplay`) and four unit tests of the harness. They passed in every run; see [Outside TestReplay](#outside-testreplay).
+
+**Test machine:** 4 shared CPUs (2.3 GHz Xeon), Go 1.24.7. Other engineers' tests may run on the same host at the same time; none were running when the measured runs started, but the host was not watched during them. Every edge, the control plane and the clients run in one process on loopback. All timings below come from that setup. Read them as orders of magnitude, not production latencies.
 
 ## How the harness works
 
@@ -50,10 +57,10 @@ These are the building blocks under `internal/replay`:
 - **`Feed`** (`feed.go`): a scripted C4 fleet feed for the DNS steering floors.
 - **`Report`** (`report.go`): checks and metrics for each scenario.
   - A hard check that fails makes the scenario FAIL with a GAP skip. `Result.GapCause` adds the product code responsible to the skip message and the report.
-  - A soft check is recorded as `FAIL (soft)` and does not fail the scenario.
+  - A soft check is recorded as `FAIL (soft)` and does not fail the scenario. R9 makes its two CPU-time checks soft under `-race` only (see R9).
   - A missing hook marks the scenario SKIPPED.
   - The markdown table goes to `t.Log` and to `$REPLAY_REPORT`.
-- Unit tests of the harness itself (`harness_test.go`) cover the GAP message, the H1 share helper, the halt attribution and the restore of the `log` package after a scenario swaps `slog`'s default logger (R4).
+- Unit tests of the harness itself (`harness_test.go`) cover the GAP message, the H1 share helper, the halt attribution and `withDefaultLogger`, which restores the `log` package after swapping `slog`'s default logger. R4 no longer uses that helper: the file source now takes a logger (F6).
 
 Nothing asserts an exact revision. Scenarios wait for `>= rev` and compare what each edge applied at a point in time.
 
@@ -72,19 +79,19 @@ Where a value is a range, it spans the three `-race` runs and the normal run. If
 
 **How H1's share is measured.** H1's metric is the share of requests on the bad revision before the halt. The harness counts it over the **exposure**: from the change until every edge is back on the stable revision. Every edge gets the same traffic here, so the canary carries 20% of the requests, while O1 sizes the canary cohort at "at most 1% of traffic". The share is therefore reported twice:
 - **raw**: bad-revision answers over all requests in the exposure (a soft check: H1's 1% bound is not testable with a 20% canary);
-- **cohort-weighted** (the hard check): each edge's own share of bad-revision answers, weighted by its cohort's traffic under O1 (canary 1%, the other edges 99% between them). This equals 1% times the canary's own share whenever only the canary built the revision, so it holds exactly when the blast radius stays in the canary cohort. If the bad revision reaches other edges, it rises with them; in the mutation run below without the 5xx gate it was 96%.
+- **cohort-weighted** (the hard check): each edge's own share of bad-revision answers, weighted by its cohort's traffic under O1 (canary 1%, the other edges 99% between them). This equals 1% times the canary's own share whenever only the canary built the revision, so it holds exactly when the blast radius stays in the canary cohort. If the bad revision reaches other edges, it rises with them; in the mutation run of R1b below, without the 5xx gate, it was 96.1%.
 
 **Measured:**
 - Edges that built the bad revision: **1 of 5 (20%)**, always the canary. Non-canary edges targeted: 0.
-- Exposure: **39-156 ms**, with 20-80 requests in it. The bad revision answered **2** of them in every run: the panicking request (502) and one request for the other zone.
-  - Raw share: **2.5-10%** (2 of 20 to 2 of 80). The canary's own share: 12.5-50%.
-  - Cohort-weighted share: **0.12-0.50%**.
-- First panic until every edge was back on stable: **26-68 ms**.
-- Change until the rollout halted: 38-142 ms. In all 4 runs the halt came from the canary's own report, for example `rejected by edge-0: watchdog: 1 recovered panic(s) within 4ms of applying revision 13 (limit 1)`: the watchdog reverts on the first recovered panic (`MaxPanics` 1) and reports it before the control plane's panic gate sees the counter.
+- Exposure: **40-168 ms**, with 20-90 requests in it. The bad revision answered **1-2** of them: the panicking request (502) in every run, and in 2 of the 4 runs one more request for the other zone.
+  - Raw share: **1.1-5.0%** (1 of 90 to 1 of 20). The canary's own share: 5.6-25%.
+  - Cohort-weighted share: **0.06-0.25%**.
+- First panic until every edge was back on stable: **16-44 ms**.
+- Change until the rollout halted: 39-147 ms. In all 4 runs the halt came from the canary's own report, for example `rejected by edge-0: watchdog: 1 recovered panic(s) within 8ms of applying revision 13 (limit 1)` (5-13 ms in the four runs): the watchdog reverts on the first recovered panic (`MaxPanics` 1) and reports it before the control plane's panic gate sees the counter.
 - The canary's `Status.Reverted` was 13 -> 12. After the rest of the plan's bakes plus 1 s of observation, nobody else received revision 13.
-- **The control-plane gate is exercised.** With the watchdog's revert disabled by a temporary build overlay (`VerdictRevert` turned into `VerdictInconclusive` in `internal/edge/edge.go`, no tree change), R1 still halted at the canary, on `panics on edge-0: 1` from the control plane's panic gate, and failed only its "canary reverted by its watchdog" check.
+- **The control-plane gate is exercised.** With the watchdog's revert disabled by a temporary build overlay (a `VerdictRevert` from the watchdog turned into `VerdictInconclusive` in `Edge.checkWatchdog`, `internal/edge/edge.go`; no tree change), R1 still halted at the canary, 137 ms after the change, on `panics on edge-0: 3` from the control plane's panic gate. It failed only its "canary reverted by its watchdog" check. The bad revision answered 8 of 80 requests (10% raw, 0.50% weighted), and every edge was on stable 92 ms after the first panic.
 
-**Verdict.** "Only the canary, back on LKG within 120 s" holds (at most 68 ms). H1's 1% bound holds only with the canary cohort weighted to O1's 1% of traffic. On this harness's raw traffic the exposure share was 2.5-10%, so the bound itself is **not testable here**: it depends on cohort sizing, which a fleet of 5 equal edges cannot show.
+**Verdict.** "Only the canary, back on LKG within 120 s" holds (at most 44 ms). H1's 1% bound holds only with the canary cohort weighted to O1's 1% of traffic. On this harness's raw traffic the exposure share was 1.1-5.0%, so the bound itself is **not testable here**: it depends on cohort sizing, which a fleet of 5 equal edges cannot show.
 
 ### R1b: the same fault, invisible to the watchdog
 
@@ -92,12 +99,12 @@ Where a value is a range, it spans the three `-race` runs and the normal run. If
 
 **Measured:**
 - Edges that built the bad revision: **1 of 5**, always the canary. Non-canary edges targeted: 0.
-- Halt reason in all 4 runs: `5xx ratio 0.50-0.52 on candidate vs 0.0000 on control (delta ... > 0.0200)`. The canary's watchdog did not act.
-- Change until halted: **253-355 ms**. First 500 until every edge was back on stable: **236-313 ms**. The halt retargets the canary to the stable revision.
-- Exposure: 254-385 ms with 120-190 requests. The bad revision answered 24-29 of them, 12-15 of which were the injected 500s.
-  - Raw share: **14.7-20%**. The canary's own share: 74-100%.
-  - Cohort-weighted share: **0.74-1.00%**. The bound is met exactly (1.00%) in the run where every canary request in the exposure was on the bad revision.
-- With the 5xx comparison disabled by a temporary build overlay (`internal/rollout/controller.go` line 513), the bad revision reached **5 of 5 edges** and R1b reported FAIL. So R1b is what covers the control plane's 5xx gate.
+- Halt reason in all 4 runs: `5xx ratio 0.48-0.50 on candidate vs 0.0000 on control (delta ... > 0.0200)`. The canary's watchdog did not act.
+- Change until halted: **239-345 ms**. First 500 until every edge was back on stable: **231-281 ms**. The halt retargets the canary to the stable revision.
+- Exposure: 240-372 ms with 120-190 requests. The bad revision answered 24-28 of them, 12-14 of which were the injected 500s.
+  - Raw share: **14.7-20.0%**. The canary's own share: 74-100%.
+  - Cohort-weighted share: **0.74-1.00%**. The bound is met exactly (1.00%) in the normal-build run, where every canary request in the exposure was on the bad revision.
+- With the 5xx comparison disabled by a temporary build overlay (the `cr-kr > MaxErrorRateDelta` test in `gateFailureLocked`, `internal/rollout/controller.go:574`), the bad revision reached **5 of 5 edges** and never left them, it answered 15,212 of 15,710 requests (96.8% raw, 96.1% weighted), and R1b reported FAIL. So R1b is what covers the control plane's 5xx gate.
 
 **Verdict.** The control-plane gate alone contains a fault the watchdog cannot see, at the canary stage. The same H1 caveat as R1 applies.
 
@@ -106,20 +113,20 @@ Where a value is a range, it spans the three `-race` runs and the normal run. If
 **Setup.** 5 edges, normal lane. A firewall rule reads a list of 500 items of about 600 bytes each. The list is replaced by 2,000 such items, so the `lists` section grows from 294.5 KiB to 1.2 MiB (x4.00).
 
 **Measured:**
-- Held by the guard: `lists x4.00; list_items x4.00; total 297.0 KiB -> 1.2 MiB (x3.97)`. Change until held: 82 ms in the normal build, 0.72-1.07 s under race.
+- Held by the guard: `lists x4.00; list_items x4.00; total 297.0 KiB -> 1.2 MiB (x3.97); list bot_features 293.0 KiB -> 1.1 MiB (x4.00), 500 -> 2000 items (x4.00)`. The last part is the new per-artifact measure (F8). Change until held: 57 ms in the normal build, 0.66-0.89 s under race.
 - Edges that built or were targeted with the held revision before approval: **0 of 5**, observed for 1 s.
 - After approval the rollout was staged, with each edge's first build:
 
   | Edge | Stage | First build after approval |
   |------|-------|----------------------------|
-  | edge-0 | canary | +13-193 ms |
-  | edge-3 | 10% | +373-780 ms |
-  | edge-2 | 50% | +727-1,296 ms |
-  | edge-1, edge-4 | 100% | +1.08-2.08 s |
+  | edge-0 | canary | +11-177 ms |
+  | edge-3 | 10% | +367-734 ms |
+  | edge-2 | 50% | +718-1,205 ms |
+  | edge-1, edge-4 | 100% | +1.07-1.90 s |
 
-  Every edge had it within **1.1-2.1 s** of the approval.
+  Every edge had it within **1.08-1.90 s** of the approval.
 
-**Verdict.** Supported for growth past the guard's limits. This is not H2's doubling, which R2b and R2c replay.
+**Verdict.** Supported for growth past the guard's limits. H2's doubling is replayed by R2b and R2c.
 
 ### R2b: a generated list doubles (default guard limits)
 
@@ -127,29 +134,26 @@ Where a value is a range, it spans the three `-race` runs and the normal run. If
 - a small list going from 60 to 120 rows of 64 B (3,840 to 7,680 B of items);
 - a large list going from 1,000 to 2,000 rows of 600 B (600,000 to 1,200,000 B).
 
-For each case the harness also runs `rollout.Check` on the same two configs with strict limits (any growth above x1.5, no byte floor), to attribute the outcome.
+Each case must be held, and held by the grow rule on the list itself. The harness also runs `rollout.Check` on the same two configs with strict limits (any growth above x1.5, no byte floor), for comparison.
 
 **Measured (all 4 runs).**
-- Neither doubling was held. **5 of 5 edges** applied each one without approval.
-- The guard measured the small list as `lists x1.989, list_items x2.000` and the large one as `lists x2.000, list_items x2.000`.
-- With strict limits, the guard **holds both**. So the measurement sees the doubling; the default limits let it through.
+- **Both doublings were held.**
+  - The small list was held on its own measure: `list bot_small: 60 -> 120 items (x2.00)`. Its sections, `lists` 4,066 -> 8,086 B (x1.989) and `list_items` 3,840 -> 7,680 B (x2.000), are under the sections' 1 MiB floor, so the section rule alone would not have held it.
+  - The large list was held twice: `list_items: 585.9 KiB -> 1.1 MiB (x2.00)` (section) and `list bot_large: 585.9 KiB -> 1.1 MiB (x2.00), 1000 -> 2000 items (x2.00)` (artifact).
+- Strict limits hold both as well.
+- Edges that received a doubling before approval: 0 of 5. This number follows from the hold (a held candidate is offered to no edge); R2b does not observe it separately as R2 does, and after it approves, all 5 edges apply the revision (see N2).
 
-**Why.** The grow rule (`internal/rollout/guard.go:283`, `checkSection`) holds a section only if its new size is above `MinGrowBytes` (1 MiB) **and** more than `MaxGrowFactor` (3.0) times its old size, with a strict `>`. A doubling is under the factor whatever its size, and the small list is also under the byte floor. Lowering the factor to 2.0 would not help with the same strict comparison: an exact doubling measures x1.99-x2.00.
-
-**Verdict.** This is **FAIL (finding F2)**. H2 ("100% of size doublings held") is falsified with the default limits.
+**Verdict.** **PASS; F2 is fixed.** H2 ("100% of size doublings held") is supported for a list doubling alone, small or large.
 
 ### R2c: one generated list doubles next to another
 
 **Setup.** One platform, one zone with two generated lists: 60 rows of 64 B and 1,000 rows of 600 B. The small list doubles to 120 rows.
 
 **Measured (all 4 runs).**
-- Not held; **5 of 5 edges** applied it without approval.
-- The guard measured `lists 607,112 -> 611,132 B (x1.007)` and `list_items 603,840 -> 607,680 B (x1.006), 1,060 -> 1,120 items`.
-- With strict limits (x1.5, no byte floor) it is **still not held**.
+- **Held**, on the list's own measure: `list bot_small: 60 -> 120 items (x2.00)`.
+- The sections that sum every list hardly moved: `lists 607,112 -> 611,132 B (x1.007)` and `list_items 603,840 -> 607,680 B (x1.006), 1,060 -> 1,120 items`. Before F8 was fixed, these totals were all the guard measured, and no limit setting held the change.
 
-**Why.** `rollout.Stats` (`internal/rollout/guard.go:74-121`) adds every list of the platform into one `lists` section and every list item into one `list_items` section, and `checkSection` compares only those totals. One artifact that doubles among others is invisible to the grow rule at any limit setting. This is a separate root cause from F2: changing the limits cannot fix it.
-
-**Verdict.** This is **FAIL (finding F8)**. It is the more realistic Nov 18 shape: one feature file among many generated artifacts.
+**Verdict.** **PASS; F8 is fixed.** This is the more realistic Nov 18 shape: one feature file among many generated artifacts.
 
 ### R3a: empty selectors and bulk deletes at the API (Feb 20 2026 class)
 
@@ -165,16 +169,16 @@ For each case the harness also runs `rollout.Check` on the same two configs with
 **Measured.**
 - **25 of 25** were refused with a 4xx.
 - The store revision was unchanged, 8 -> 8.
-- A `PUT` of a list with `items: []` returns 200. That is an explicit full replace, not a selector. R3a runs on the immediate lane, so it measures nothing about the guard. From the guard's code and R2c: if the list holds the only list items, the `list_items` section is emptied and the "emptied" rule holds it whatever its size; next to other lists it is held only if its items are more than 20% of all list items (the shrink rule, for a `list_items` section of at least 10 items).
+- A `PUT` of a list with `items: []` returns 200. That is an explicit full replace, not a selector. R3a runs on the immediate lane, so it measures nothing about the guard. From the guard's code (not replayed): on a guarded lane, a list that had items and is replaced by an empty one is held by the per-artifact "emptied" rule whatever its size (`judge`, `internal/rollout/guard.go:610`, applied to each list since F8's fix), and a list of at least 10 rows that loses more than 20% of them by the per-artifact shrink rule.
 
 **Verdict.** H9 (Feb 2026 class) and H2 are supported for the empty selector.
 
 ### R3b: mass deletion one by one, fast
 
-**Setup.** 3 edges, 20 tenant zones. A script deletes 15 zones through single-object `DELETE` calls with no pause between them. The calls took 3.5-17 ms in total.
+**Setup.** 3 edges, 20 tenant zones. A script deletes 15 zones through single-object `DELETE` calls with no pause between them. The calls took 2.0-18 ms in total.
 
 **Measured:**
-- Held, against stable: `zones 20 -> 6 (-70%)`, with records, proxied hosts, routes, pools and origins all down 67-73%. The last deletion was held after 389-486 ms.
+- Held, against stable: `zones 20 -> 6 (-70%)`, with proxied hosts, hosts, routes, pools and origins all down 73%. The last deletion was held after 388-435 ms.
 - Edges that built the held snapshot: **0 of 3**.
 - Zones an edge lost before the hold: **1 of 20 (5%)**. The first deletion was published on its own before the rest arrived, and it is within the guard's 20% budget.
 
@@ -182,49 +186,46 @@ For each case the harness also runs `rollout.Check` on the same two configs with
 
 ### R3c: mass deletion one by one, paced
 
-**Setup.** The same kind of deletion: 2 edges, 20 zones. Each deletion waits until the previous revision is stable on every edge, which takes about 200 ms per step with a 100 ms bake.
+**Setup.** The same kind of deletion: 2 edges, 20 zones. Each deletion waits until the previous revision is stable on every edge, which takes about 200 ms per step with a 100 ms bake. The scenario plans up to 12 deletions and stops at the first hold. It must be held before more than 20% of the zones are gone, by the change budget (`budget_shrink` on `zones`).
 
-**Measured.**
-- **Never held.**
-- **12 of 20 zones (60%)** were removed from every edge in 2.56-2.90 s.
+**Measured (all 4 runs).**
+- **Held at the 5th deletion**, 0.81-0.84 s after the first.
+- **4 of 20 zones (20%)** were removed from every edge before the hold: exactly the budget.
+- The hold names the change budget: `zones: 21 -> 16 within 1h (-23%, change budget 20%; the most it had since revision 2)`, with proxied hosts, hosts, routes, pools and origins at `20 -> 15 within 1h (-25%)`. The 21 zones include the platform's own zone. Records no longer appear in the hold: the synthesised SOA, NS and dns-01 records do not count toward a shrink.
 
-**Why.** The only guard call, `rollout.Check(r.stable, next, r.limits)` at `internal/control/rollout.go:667`, compares each candidate with the last *stable* revision. A sequence of small changes never trips the 20% shrink rule, and nothing in `internal/control` or `internal/rollout` budgets change over a time window.
-
-**Verdict.** This is **FAIL (finding F3)**, a gap against O9's approach ("change budgets cap the rate") and C12's promise of change budgets. A paced mass delete is not one of H9's three classes, so it does not decide H9.
+**Verdict.** **PASS; F3 is fixed.** O9's approach ("change budgets cap the rate") holds for a paced mass delete. A paced mass delete is not one of H9's three classes, so it does not decide H9.
 
 ### R4: newer input cannot be parsed (Oct 4 2023 class)
 
 **Setup.**
 - A standalone sync hub and an edge on `HTTPSource`, with the edge's MaxStale set to 1 s.
 - The hub publishes a config with schema version 2, which this edge does not know. That replays version skew between a newer control plane and an older edge.
-- A second part replays the same skew through `FileSource`: a newer file the edge cannot parse. `FileSource` takes no logger, so R4 builds it with its own logger as `slog`'s default and then restores both `slog`'s default and the standard `log` package's output and flags (`slog.SetDefault` also redirects the `log` package, and restoring the previous default does not undo that).
+- A second part replays the same skew through `FileSource`: a newer file the edge cannot parse. The file source is built with `configsync.NewFileSourceWith` and the scenario's logger.
 
-**Measured.**
-- Requests answered during the skew: **45-50 of 45-50 (100%)**. The edge stayed on revision 7 and refused the schema-2 revision 8.
-- The `stale` alarm fired on the edge at **896-913 ms** and reached the control plane at **902-1,012 ms**.
+**Measured (all 4 runs).**
+- Requests answered during the skew: **45-49 of 45-49 (100%)**. The edge stayed on revision 7 and refused the schema-2 revision 8.
+- The `stale` alarm fired on the edge at **907-915 ms** and reached the control plane at **913-980 ms**.
+- **The control plane learns why** (was soft finding F5): the edge's `Status.Rejected` is revision 8, with `Status.Error` `configsync: poll: edgeconfig: unsupported schema 2 (this build supports 1..1)`, and the control plane's record of the edge shows the same rejection.
+- **The file source is no longer silent** (was soft finding F6): the file-source edge raised `stale` and reported `Rejected` revision 8 with `configsync: read file .../config.json: edgeconfig: unsupported schema 2 (this build supports 1..1)`, and logged the skipped file. It kept serving revision 7 (200).
 
-**Soft findings:**
-- **F5:** the control plane never learns *why*. `HTTPSource` returns the decode error to the sync loop, which backs off without calling `Load`, so `Status.Rejected` stays nil. Operators see `stale`, not "schema 2 unsupported".
-- **F6:** the file source is silent. An unreadable newer file is skipped with one log line on `slog.Default`. There is no alarm, no `Rejected`, and `stale` never fires because `FileSource` has no `ContactReporter`.
-
-**Verdict.** H7 (fail static) is supported, and so is O3's `max_stale` alarm. R4 sets up H3's replay class; H3's own clauses (alarm lead time, silent expired serving) are measured in R4b.
+**Verdict.** H7 (fail static) is supported, and so is O3's `max_stale` alarm. F5 and F6 are fixed; both checks are now hard. R4 sets up H3's replay class; H3's own clauses are measured in R4b.
 
 ### R4b: old signed data ages out (Oct 4 2023 class)
 
 **Setup.**
-- An edge with a fake clock serves a certificate valid for 3 h, from T0-1h to T0+2h, with `CertExpiryWarning` of 1 h.
+- An edge with a fake clock serves a certificate valid for 3 h, from T0-1h to T0+2h, with `CertExpiryWarning` of 1 h and `CertExpiryWarningFraction` of 0.5 (H3's "half the validity window"; the product's default share is 0.25).
 - No new config arrives.
 - The clock advances in 151 one-minute steps, with a TLS handshake at every step.
 
 **Measured (all 4 runs):**
-- `cert_expiring` fired **59 min** before expiry, against a warning of 1 h. That is 98% of the warning; the threshold was at least 50%.
+- `cert_expiring` fired **1 h 30 min** before expiry: half the 3 h validity, and more than the 1 h warning.
 - **0 of 30** handshakes past expiry were served without a `cert_expired` alarm.
 - The expired certificate is still served as a last resort; 0 handshakes failed.
 - The control plane received `cert_expired`.
 
-**Soft finding F7.** H3 *as written* ("alarm at least half the validity window before expiry") fails: 59 min is less than the 1.5 h required. The warning is a fixed duration. Its default is 7 days, which is 7.8% of a 90-day certificate.
+**F7 is fixed.** The lead is now `max(CertExpiryWarning, min(fraction x validity, CertExpiryWarningFractionMax))`. H3 as written ("alarm at least half the validity window before expiry") is a hard check and passes, **with the share set to 0.5**. With the defaults (0.25, capped at 30 days) a 90-day certificate alarms 22.5 days ahead, a quarter of its validity, not half. The edge's documentation gives the reason: managed certificates are renewed with a third of their lifetime left, so a half would alarm on every healthy certificate. The `platform edge` binary has no flag for these options, so it always runs the defaults.
 
-**Verdict.** "Never silently serves past expiry" is supported. "Alarm at 50% of validity" is falsified for the product as built. The scenario passes on the brief's threshold, at least 50% of the configured warning.
+**Verdict.** "Never silently serves past expiry" is supported. "Alarm at 50% of validity" is supported when configured; the defaults deliberately alarm at 25%.
 
 ### R5: topology shrinks to one location (Jul 14 2025 class)
 
@@ -245,7 +246,7 @@ For each case the harness also runs `rollout.Check` on the same two configs with
 | healthy | **5** |
 | 4 of 5 down | **3** on both edges (the floor: remove at most 50%, keep at least 2) |
 | all down | **5** (fail open) |
-| stale | back to 5 after **1,028-1,032 ms** |
+| stale | back to 5 after **1,030-1,032 ms** |
 
 - The fewest A records in any answer was **3**.
 - Empty answers: **0 of 224**, with 0 transport errors.
@@ -262,12 +263,12 @@ For each case the harness also runs `rollout.Check` on the same two configs with
 - After the restart, a change is made.
 
 **Measured:**
-- Requests answered while the control plane was down: **513-516 of 513-516 (100%)**.
-- `stale` was raised on every edge **2.92-2.93 s** after the stop, against a bound of MaxStale plus the poll wait plus 1 s.
+- Requests answered while the control plane was down: **513 of 513 (100%)** in every run.
+- `stale` was raised on every edge **2.917-2.923 s** after the stop, against a bound of MaxStale plus the poll wait plus 1 s.
 - The control plane was down for about 3.4 s. Stopping it took 1.05-1.09 s, which is the server's shutdown grace.
 - After the restart:
-  - every edge polled again within **83-149 ms**;
-  - the post-restart change reached every edge in **0.47-4.07 s** after it was made, which is **0.56-4.16 s** after the restart (both measured when the last edge applied it);
+  - every edge polled again within **181-451 ms** (83-149 ms at `8e7dc82`: the first retry is now jittered over [0.1 s, 1 s], F1's fix);
+  - the post-restart change reached every edge in **0.74-3.42 s** after it was made, which is **1.16-3.80 s** after the restart (both measured when the last edge applied it);
   - `stale` cleared.
 - No edge went back to an older revision. The rollout state was restored from its file.
 
@@ -277,29 +278,27 @@ For each case the harness also runs `rollout.Check` on the same two configs with
 
 **Setup.** 20 edges on the HTTP long-poll path. The API listener is stopped and restarted immediately. The harness records each edge's first poll after the restart.
 
-**Measured (all 4 runs).**
-- **20 of 20 edges** landed in the same 100 ms bucket. The histogram is `[0 0 0 0 0 0 0 0 0 20]`, and the spread of the first polls was **2.4-9.9 ms**.
-- Every edge was back within **940-971 ms**, inside the 5 s bound.
+**Measured.**
+- The largest 100 ms bucket held **3-5 of 20 edges (15-25%)**, against a bound of 50%. The histograms spread over 9-10 buckets, for example `[1 4 2 3 0 4 0 2 3 1]`, and the spread of the first polls was **683-867 ms**. At `8e7dc82` all 20 edges landed in one bucket, within 2.4-9.9 ms.
+- Every edge was back within **844-928 ms**, inside the 5 s bound.
+- The API was down for 1.06-1.09 s (the stop's shutdown grace).
 
-**Why.** In `Edge.backoff` (`internal/edge/run.go:618-629`), the first retry is `max(d/2 + jitter(d/2+1), backoffMin)` with `d = backoffMin`. That is always exactly `backoffMin` (1 s), so every edge that lost its long-poll at the same moment retries at the same moment.
-
-**Verdict.** This is **FAIL (finding F1)**, a gap against O8's approach ("edges reconnect with jittered exponential backoff"). Later retries are jittered. At 20 edges the herd is harmless; at fleet scale, every edge arrives in the same millisecond window after a restart. H8 itself (writes accepted within 5 min of losing a provider, CP p99 under a 10x reconnect, no restart loop) is not measured; R7 shows no restart loop.
+**Verdict.** **PASS; F1 is fixed.** O8's approach ("edges reconnect with jittered exponential backoff") now holds from the first retry. H8 itself (writes accepted within 5 min of losing a provider, CP p99 under a 10x reconnect, no restart loop) is not measured; R7 shows no restart loop.
 
 ### R8a: break-before-make key rotation (Mar 21 2025 class)
 
 **Setup.**
-- 3 edges trust key A, with steady traffic.
+- 3 edges trust key A, with steady traffic. Edge 0 is the canary.
 - The control plane restarts signing with key B only, then makes a change.
 
 **Measured:**
-- Requests failed: **0 of 369-384**.
+- Requests failed: **0 of 339-426**.
 - Edges that applied the B-only config: **0 of 3**.
-- The canary reported the rejection: `edgeconfig: no signature from a trusted key`.
-- The control-plane restart (stop, start, edges back, rollout decided) took 1.93-2.02 s. The change came after it.
-- The rollout halted (`rejected by edge-0: ...`) **43-48 ms** after the change, on the canary's explicit rejection; the apply timeout (3 s) was not involved. In these runs the restart did not hold the change for approval.
-- No non-canary edge was targeted.
+- The control-plane restart (stop, start, edges back, rollout decided) took 1.70-2.30 s, and the rollout restored its stable revision from the edges' reports (`"edges"`). The change came after it. In these runs the restart did not hold the change for approval.
+- The rollout halted **16-58 ms** after the change, on an edge's explicit rejection (`edgeconfig: no signature from a trusted key`); the apply timeout (3 s) was not involved.
+- **The rejecting edge was the canary in 3 of 4 runs.** In the second `-race` run the halt read `rejected by edge-2: ...`: edge 2, not the canary, had been offered the candidate. The check "non-canary edges targeted: 0" still passed, because it reads the targets after the halt, when every edge is back on stable. Over all 19 runs of this version the halt came from edge-2 in 4 (all under `-race`) and from edge-0 in 15. See N1.
 
-**Verdict.** H9 is supported for break-before-make (Mar 2025 class).
+**Verdict.** H9 is supported for break-before-make (Mar 2025 class): no edge applied the untrusted config and no request failed. That a non-canary edge can stand in for the canary after a restart is N1, outside H9.
 
 ### R8b: make-before-break key rotation
 
@@ -313,8 +312,8 @@ For each case the harness also runs `rollout.Check` on the same two configs with
 
 **Measured.**
 - **0 problems**: no rejection, halt or hold at any step.
-- **0 of 793-814** requests failed.
-- The rotation took 5.3-5.5 s.
+- **0 of 647-781** requests failed.
+- The rotation took 4.3-5.2 s.
 
 **Note.** After the restart with B only, the rollout state was restored from `"edges"`, because the state file lagged the stable revision. That was handled correctly.
 
@@ -322,72 +321,116 @@ For each case the harness also runs `rollout.Check` on the same two configs with
 
 ### R9: CPU-explosive rule (Jul 2 2019 class)
 
-**Admission.** The attacker's rule is chosen adaptively: the first rule of a family, ordered from the most regex work per request to the least, that the API admits in a dry run (`PUT ...?dry_run=true`). The family is n copies of `http.uri matches "(.*a){k}x"`, for n = 8 down to 1 with k = 30, then k = 16, 8, 4, 2, 1. The rule's cost is taken from the API's `phase_cost`. If no rule of the family is admitted, the cost bound protects at the API and the scenario passes there without the isolation measurement.
+R9 was rewritten with F4's fix: it now checks the edge's evaluation budget and the per-zone CPU share as well as the API's cost bound.
 
-- In all 4 runs the API refused 8, 7 and 6 copies (6 copies: `expression cost 11161 exceeds the limit of 10000`) and admitted **5 copies at cost 9,301**.
-- A phase of 108 copies is refused with **422** (`phase cost 1004508 exceeds the limit of 1000000`).
+**Admission.** The attacker's rule is chosen adaptively: the first rule of a family, ordered from the most regex work per request to the least, that the API admits in a dry run (`PUT ...?dry_run=true`). The family is n copies of `http.uri matches "(.*a){k}x"`, for n = 8 down to 1 with k = 30, then k = 16, 8, 4, 2, 1. These regexes have no selective literal, so W2's prefilter does not skip them. The rule's cost is taken from the API's `phase_cost`. If no rule of the family is admitted, the cost bound protects at the API and the scenario passes there without the isolation measurement.
+
+- In all 4 runs the API refused the 8 rules with k = 30 (1 copy: `expression cost 1253533 exceeds the limit of 750000 per rule (the edge's evaluation budget)`) and admitted **1 copy of `(.*a){16}x` at cost 680,023**.
+- A phase of 2 such rules is refused with **422** (`the enabled rules cost 1360046 and 21 are reserved for the rule security.bot may add`).
 - The store was unchanged by the refused rules.
+- The edge's default evaluation budget is the API's phase limit: `security.DefaultPhaseBudget == policy.MaxPhaseCost == 750,000`.
+
+**Rules measured.**
+- *Budget-sized rule*: the admitted `(.*a){16}x` (680,023 units). The budget pays for it on an 8 KiB URI, so it runs on every attack request; a matching URI of that length was blocked (403) in every run.
+- *The priciest regex classes*, each in a rule that fills the budget over the 8 KiB URI: `(?i)a{88}x` (case-folded literals, 746,933 units, which includes its prefilter scan; the scan passes on a URI of `a`s, so the regex runs) and `\pL{29}x` (a Unicode class, 737,374 units).
+- *Heaviest admitted phase*: 11 copies of `(.*a){1}x` (65,548 units each) and the cheap rule, phase cost 721,161 (96.15% of `MaxPhaseCost`). Every regex of the phase runs on every attack request; only the zone's CPU share holds it back.
+- *Field-reference phase*: 200 rules of 85 references to `http.uri` each (51,200 units), on an 8 KiB URI with a query.
 
 **Isolation.**
 - **Setup:**
-  - The admitted rule runs on one zone (phase cost 9,434: 0.94% of the phase limit).
-  - 4 attackers each send an 8,000-byte URI every 50 ms to that zone.
-  - 8 concurrent clients poll a victim zone without the rule every 20 ms. Each window lasts at least 2 s and until the victim has **at least 500 samples** (at most 6 s), first with a cheap rule (baseline), then with the admitted rule.
-  - The check is `p99 <= max(2 x baseline, baseline + 5 ms)`: a sub-millisecond baseline p99 doubles on scheduling noise alone.
-- **Measured:**
+  - 4 attackers each send an 8,000-byte URI every 50 ms to the attack zone.
+  - 8 concurrent clients poll a victim zone without the rule every 20 ms. Each window lasts at least 2 s and until the victim has **at least 500 samples** (at most 6 s): first with a cheap rule (baseline), then with the budget-sized rule, then with the heaviest admitted phase.
+  - The check is `p99 <= max(2 x baseline, baseline + 5 ms)`. It is hard in every build under the heaviest phase. Under the budget-sized rule it is hard in the normal build and soft under `-race`, where each attack request is a CPU burst of 80-90 ms, longer than the slack.
+- **Measured** (806-816 victim samples per window, 0 failed):
 
-  | Build | Victim p99 (samples) | Victim p50 | Attack request mean (samples) |
-  |-------|----------------------|------------|-------------------------------|
-  | normal | 2.75 ms (808) -> **45 ms (786), x16.6** | 0.37 ms -> 6.2 ms | 0.95 ms -> 51 ms (158) |
-  | `-race` | 5.1-6.3 ms (808-816) -> 81-102 ms (528-535), **x14.0-16.1** | 1.6-1.8 ms -> 32-40 ms | 2.4-2.6 ms -> 1.41-1.50 s (8) |
+  | Build | Victim p99 baseline | budget-sized rule | heaviest admitted phase | Attack requests (mean): baseline / budget-sized / heaviest |
+  |-------|---------------------|-------------------|-------------------------|-------------------------------------------------------------|
+  | normal | 2.78 ms | 1.81 ms, **x0.7** | 1.76 ms, **x0.6** | 0.80 ms / 9.0 ms / 7.2 ms, all 200 |
+  | `-race` | 5.65-6.05 ms | 4.35-5.25 ms, **x0.8-0.9** | 4.82-7.47 ms, **x0.8-1.3** | 2.0-2.6 ms / 265-292 ms / 231-292 ms |
 
-  The p99 ratio varies between runs (x14-17 here; the earlier single-client version measured x18-45 with 33-200 samples), and under race the attack mean rests on only 8 requests. The outcome is far from the bound in every run.
-- **Noise check of the isolation threshold.** A scratch test (added through a build overlay, not in the tree) measured two identical windows with the cheap rule 8 times per build: ratios 0.41-1.35 (normal) and 0.70-1.25 (race), and 0 of 16 trials crossed the bound.
-- **CPU per cost unit.** About **5.4 µs per static cost unit** in the normal build and 152-161 µs under race. Extrapolated to a phase at `MaxPhaseCost` (1,000,000), that is **about 5.4 s of CPU per request** in the normal build, against the 50 ms soft threshold.
-- **Root cause:**
-  - The static cost of a regex (`internal/policy/compile.go:584-598`, `regexWeight`, `regexChunks` at line 227) is `20 + size/4` per 256 input bytes, while Go's RE2 NFA does about `size` steps per input byte, so it under-prices RE2's work by orders of magnitude.
-  - The edge's runtime budget, `security.Options.PhaseBudget` (`internal/edge/security/runtime.go:94-99`, charged at `view.go:451`), counts the same static units and is not wired by any composition root.
-  - Nothing isolates one tenant's policy CPU from another's.
-- **A fixed cost model turns R9 into PASS without edits.** With `regexWeight` returning `20 * (regexBaseCost + size/4)` in a temporary build overlay, every rule of the family was refused (1 copy of `(.*a){1}x` already costs 14,084), and R9 passed on the API cost bound.
+  Victim p50 was 0.25-0.30 ms in the normal build and 1.3-2.1 ms under race. Under race, 2-7 of the 30-32 attack requests in the budget-sized window were answered 503 (`policy_limited`): the attack zone was over its CPU share. Every other attack request was answered 200.
+
+  In the 15 flake runs (`-race`, not in the table) the hard check under the heaviest phase read x0.6-1.7, always within its bound. Once, the budget-sized window read FAIL (soft): x2.5, 4.28 -> 10 ms against a bound of 9.28 ms.
+
+**CPU per cost unit and per phase.** Sequential probes, 9 per rule, one at a time and paced to stay under the zone's share, so every probe is evaluated (all answered 200):
+
+| Rule | normal: median, ns per unit | `-race`: median, ns per unit |
+|------|-----------------------------|------------------------------|
+| cheap rule | 0.50 ms | 1.21-1.85 ms |
+| `(.*a){16}x`, 680,023 units | 4.06 ms, **5.2 ns** | 83-87 ms, 121-127 ns |
+| `(?i)a{88}x`, 746,933 units | 7.29 ms, **9.1 ns** | 122-167 ms, 162-223 ns |
+| `\pL{29}x`, 737,374 units | 4.17 ms, **5.0 ns** | 50-56 ms, 66-75 ns |
+
+- At the evaluation budget (750,000 units) at the priciest price measured, a phase costs **6.8 ms** in the normal build and 122-167 ms under race.
+- Under the heaviest admitted phase, the attack requests took 6.3 ms more than the baseline in the normal build (229-290 ms under race).
+- The field-reference phase cost 0.80 ms more than the cheap rule in the normal build (3.8-6.0 ms under race).
+- The check "evaluation budget bounds an admitted phase's CPU" (each of the three at most 50 ms) is hard in the normal build, where it passed, and soft under `-race`, where it read FAIL (soft) in all 3 runs (the race detector makes the regex 15-30x slower).
+- At `8e7dc82` a cost unit cost about 5.4 µs, and a phase at the old limit was extrapolated to 5.4 s of CPU. The re-priced units cost 5.0-9.1 ns: about 1,000 times less per unit, because a unit now stands for about one regex NFA step.
 
 **Verdict.**
-- This is **FAIL (finding F4)**.
-- The API cost bound refuses what it prices above the limit, and RE2 removes catastrophic backtracking.
-- "Other zones' p99 within 2x" is falsified, as is H6's "policy CPU never exceeds the static bound (250 µs for 1,000 rules)". 0.94% of the admitted budget already costs 51 ms per request.
+- **PASS; F4 is fixed.** The API's bound is priced in the units the edge charges, the edge charges them before a regex runs, and the zone's CPU share keeps an attacking zone from moving another zone's p99 (x0.6-1.3 in the 4 measured runs and at most x1.7 in the 15 flake runs, against x14-17 at `8e7dc82`).
+- RE2 removes catastrophic backtracking; the cost bound refuses what it prices above the limit.
+- H6 is supported in the sense "policy CPU stays within the static bound": at most 6.8 ms per phase at the budget in the normal build. H6's older figure, "250 µs for 1,000 rules", is not the bound: one phase at the budget costs 3.6-6.8 ms.
+
+## Outside TestReplay
+
+The package's other tests ran in every run (`go test ./internal/replay/...` runs them all):
+
+- **`TestChallengeLaneUnderNormalBakes`** (W2, the ACME challenge lane). 3 edges on the normal lane, with the canary's bake raised to 10 minutes after a control-plane restart. A dns-01 challenge is presented through the control plane's solver.
+  - The challenge-only revision was on every edge's DNS **43-83 ms** after it was presented, on the `challenge` lane, instead of waiting for a 10-minute bake.
+  - A challenge presented while a record change rolls takes the normal lane with it: the rollout was at its canary stage, the non-canary edges did not answer the second challenge, and the solver kept waiting.
+  - PASS in all 4 runs, 4.7-5.7 s.
+- **Harness unit tests** (`TestWithDefaultLoggerRestoresStdLog`, `TestGapMessage`, `TestEdgeShare`, `TestHaltLayer`): PASS in all 4 runs.
 
 ## Hypotheses
 
 | Hypothesis | Verdict | Evidence |
 |------------|---------|----------|
-| **O0**: every class reproducible deterministically in under 15 min of CI; flake rate at most 1% | **Supported for coverage and runtime; flake rate not yet shown** | 9 of 9 classes covered (16 scenarios). The suite runs in 54-69 s. 0 flakes in 80 scenario runs of this version (95% upper bound about 3.8%); showing at most 1% needs about 300 runs without a flake. |
-| **H1**: bad revision on at most 1% of requests; LKG within 120 s | **Supported only with the canary cohort weighted to O1's 1%; the 1% bound is not testable on this harness's traffic** (R1, R1b) | Only the canary built the bad revision, and every edge was back on stable within 26-68 ms (watchdog, R1) or 236-313 ms (control-plane 5xx gate, R1b). Over the exposure the bad revision answered 2.5-10% (R1) and 14.7-20% (R1b) of the raw requests, because the canary carries 20% of this harness's traffic; weighted to a 1% canary cohort that is 0.12-0.50% and 0.74-1.00%. The p50 time to 100% of the fleet was not measured at production stage lengths. |
-| **H2**: 100% of doublings, empty selectors and topology shrinks held before any edge | **Partly falsified** | Empty selectors are refused (R3a). Topology is protected by floors (R5). **A doubling is not held: not with the default limits (R2b), and not at any limit when other lists share the section (R2c).** Growth past x3 above 1 MiB is held (R2). Duplicate rows were not replayed. The false-hold rate was not measured. |
-| **H3**: alarm at least half the validity window before expiry; 0 silent expired serving | **Partly falsified** | 0 of 30 silent (R4b): supported. The lead time is a fixed warning, so 50% of validity is not met (59 min against 1.5 h; F7): falsified for the product as built. |
-| **H6** (policy CPU within the static bound) and the 2019 class | **Falsified** | The API refuses what it prices above the bound, but CPU per cost unit is about 5.4 µs, and another zone's p99 rose x14-17 (R9). |
-| **H7**: 100% served with the CP down | **Supported for minutes** (R4, R6) | 100% of 513-516 requests; `stale` after MaxStale. The 7-day horizon and the CA, storage and queues dependencies were not replayed. |
-| **H8**: writes within 5 min of losing a provider; full-fleet reconnect at 10x keeps CP p99 within SLO, no restart loop | **Not tested** | Neither the provider loss nor the CP's p99 was measured. R7 tests O8's approach (jittered reconnect backoff) and finds the first retry unjittered: 20 of 20 edges in one 100 ms bucket (F1). R7 shows no restart loop. |
-| **H9**: empty selector (Feb 2026), over-broad disable (Feb 2025) and break-before-make (Mar 2025) blocked or budgeted | **Supported for 2 of 3 classes; the third not tested** | Empty selectors are blocked (R3a) and break-before-make is blocked (R8a). The over-broad disable was not replayed. Separately, O9's change budget does not exist: a paced mass delete removes 60% of zones (R3c, F3). |
+| **O0**: every class reproducible deterministically in under 15 min of CI; flake rate at most 1% | **Supported, the flake rate at the bound's edge** | 9 of 9 classes covered (16 scenarios). The suite runs in 55-75 s (`TestReplay`), 61-83 s with compilation. 0 flakes in 304 scenario runs of this version: 95% upper bound 0.99%. R9 under `-race` reaches the brief's 20 s per scenario (over it in 1 of 18 runs). Outcomes are deterministic; one measured detail is not: which edge's rejection halts R8a (N1). |
+| **H1**: bad revision on at most 1% of requests; LKG within 120 s | **Supported only with the canary cohort weighted to O1's 1%; the 1% bound is not testable on this harness's traffic** (R1, R1b) | Only the canary built the bad revision, and every edge was back on stable within 16-44 ms (watchdog, R1) or 231-281 ms (control-plane 5xx gate, R1b). Over the exposure the bad revision answered 1.1-5.0% (R1) and 14.7-20.0% (R1b) of the raw requests, because the canary carries 20% of this harness's traffic; weighted to a 1% canary cohort that is 0.06-0.25% and 0.74-1.00%. After a control-plane restart, a non-canary edge can take the canary's place (N1, R8a), which cohort weighting assumes away. The p50 time to 100% of the fleet was not measured at production stage lengths. |
+| **H2**: 100% of doublings, empty selectors and topology shrinks held before any edge | **Supported for the replayed kinds** | A doubling is held at the default limits, small or large (R2b), and next to a larger list (R2c). Growth past the limits is held (R2). Empty selectors are refused (R3a). Topology is protected by floors (R5). Mass deletes are held, fast (R3b) and paced (R3c). Duplicate rows were not replayed. The false-hold rate was not measured. |
+| **H3**: alarm at least half the validity window before expiry; 0 silent expired serving | **Supported with the share set to 0.5; the defaults alarm at a quarter** | 0 of 30 silent (R4b). With `CertExpiryWarningFraction` 0.5 the lead was 1 h 30 min of a 3 h validity (R4b). The default share is 0.25, capped at 30 days, by design (F7), and `platform edge` exposes no flag to change it. |
+| **H6** (policy CPU within the static bound) and the 2019 class | **Supported** (R9), normal build | The edge charges the API's units before a regex runs: at the 750,000-unit budget a phase costs at most 6.8 ms at the priciest class measured (9.1 ns per unit), and another zone's p99 moved x0.6-1.3 (at most x1.7 in the 15 flake runs). H6's figure of 250 µs for 1,000 rules is not the bound: a phase at the budget costs 3.6-6.8 ms. Under `-race` the CPU figures are 15-30x higher (soft). |
+| **H7**: 100% served with the CP down | **Supported for minutes** (R4, R6) | 100% of 513 requests (R6) and of 45-49 (R4); `stale` after MaxStale. The 7-day horizon and the CA, storage and queues dependencies were not replayed. |
+| **H8**: writes within 5 min of losing a provider; full-fleet reconnect at 10x keeps CP p99 within SLO, no restart loop | **Not tested** | Neither the provider loss nor the CP's p99 was measured. R7 tests O8's approach: reconnects are jittered from the first retry, at most 3-5 of 20 edges per 100 ms bucket (F1 fixed). R7 shows no restart loop. |
+| **H9**: empty selector (Feb 2026), over-broad disable (Feb 2025) and break-before-make (Mar 2025) blocked or budgeted | **Supported for 2 of 3 classes; the third not tested** | Empty selectors are blocked (R3a) and break-before-make is blocked (R8a). The over-broad disable was not replayed. O9's change budget now exists: a paced mass delete is held at 20% of the zones (R3c, F3 fixed). |
 | **H10**: RTT, failover time and mis-mapping of steered DNS | **Not tested** | These need real geography. R5 supports O10's answer-set floors: never empty, never below 3 of 5, fail open when all are down or the feed is stale. |
 
-## Findings (product defects; fixes belong to a later package)
+## Findings
 
-- **F1: the reconnect herd (R7).** `internal/edge/run.go` `Edge.backoff`, lines 618-629. The first retry is exactly `backoffMin` with no jitter. A fix is to jitter the first retry, for example over `[backoffMin/2, 3*backoffMin/2]`, or to use full or decorrelated jitter, without clamping the jittered value back up to `backoffMin`.
-- **F2: the default limits miss doublings (R2b).** `internal/rollout/guard.go` `DefaultLimits` (line 196) and `checkSection` (line 283). The grow rule needs a factor above 3.0 (strict `>`) and a section above 1 MiB. A fix is a doubling factor of 2.0 or less with an inclusive comparison (`>=`), plus a small row or byte floor instead of 1 MiB. On its own this would turn R2b into PASS but not R2c.
-- **F3: no change budget over time (R3c).** `internal/control/rollout.go:667` calls `rollout.Check` against the stable revision only, and `internal/control` does not accumulate change. A fix is to budget each section's cumulative shrink and growth over a window, for example 20% per hour against the oldest stable revision in the window, and hold when the budget is exceeded.
-- **F4: CPU-explosive rules are admitted and not isolated (R9).**
-  - `internal/policy/compile.go` (`regexWeight`, `regexChunks`, the cost at lines 584-598) under-prices RE2.
-  - `internal/edge/security/runtime.go` `Options.PhaseBudget` exists but is never wired, and counts the same static units.
-  - Nothing bounds or isolates per-tenant policy CPU on the edge.
-  - A fix is to re-derive the regex weight from the NFA's work (about program size per input byte, with a calibrated ns-per-step constant checked by a benchmark), add a CPU-time-aware phase budget that fails the phase through FailMode, and isolate CPU per tenant.
-- **F5: rejections are not reported (R4, soft).** `internal/configsync/httpsource.go`, around lines 360-445 (poll and decode). A decode or schema error never reaches `Status.Rejected`, so the control plane sees only `stale`.
-- **F6: the file source is silent (R4, soft).** `internal/configsync/file.go` `NewFileSource`. An unreadable newer file is skipped with only a log line on `slog.Default`. There is no logger option, no alarm and no `ContactReporter`.
-- **F7: the expiry warning is a fixed duration (R4b, soft).** `internal/edge/edge.go` `DefaultCertExpiryWarning` (7 days) and `generation.go` `certAlarms`. A share of the validity period would meet H3 as written.
-- **F8: the guard measures lists per section, not per artifact (R2c).** `internal/rollout/guard.go` `Stats` (lines 74-121) adds every list into one `lists` and one `list_items` section, and `checkSection` compares only those totals. One list that doubles (or is truncated) next to larger lists is invisible at any limit. A fix is to measure growth and shrink per artifact (per list ID, per generated artifact kind) in addition to per section.
+All eight findings of `8e7dc82` are fixed. Each fixed scenario passed in every run of this version.
+
+- **F1: the reconnect herd (R7). Fixed in `5c874d1`.** `configsync.Backoff` (`internal/configsync/backoff.go:32`) draws every retry, the first included, uniformly from `[d/10, d]`, where `d = backoffMin x 2^(n-1)` capped at `backoffMax`. `Edge.backoff` (`internal/edge/run.go:760`) and the other retry paths (feed poll, enrollment, token rotation) use it, and the first periodic report comes at a random phase. R7: 3-5 of 20 edges per 100 ms bucket.
+- **F2: the default limits missed doublings (R2b). Fixed in `32be8a7`.** `DefaultLimits` (`internal/rollout/guard.go:468`): `MaxGrowFactor` is 2.0, compared with `>=`. Sections keep the 1 MiB floor; generated artifacts (each list, each managed ruleset) are measured one by one with small floors (50 rows, 64 KiB).
+- **F3: no change budget over time (R3c). Fixed in `32be8a7`.** `rollout.Budget` (`internal/rollout/budget.go`, the check at line 349) keeps each section's peak item count over the stable revisions of the last hour (`Limits.BudgetWindow`) and holds a candidate that takes a section more than 20% below it (`budget_shrink`) or empties it (`budget_emptied`). Keyed sections (zones, lists, tunnels, edge addresses) also count removals by name. The control plane calls it through `rollout.CheckWithBudget` (`internal/control/rollout.go:765`). A budget hold stays until it is approved or reverted, and the budget is saved in the rollout state file.
+- **F4: CPU-explosive rules admitted and not isolated (R9). Fixed in `a15c656`.**
+  - Cost model: a regex costs its instructions per input byte, with character classes weighted (`regexCost` and `regexWeight`, `internal/policy/compile.go:342-353`), calibrated so that one unit is about one NFA step (`BenchmarkCostModel`).
+  - One limit: `MaxRuleCost = MaxPhaseCost = 750,000` (`internal/policy/catalog.go:497-498`) is also the edge's default evaluation budget (`security.DefaultPhaseBudget`, `internal/edge/security/runtime.go:255`), charged before a regex runs. The managed WAF is accounted separately (12M per rule, 100M per phase).
+  - Isolation: a per-zone policy CPU share (`internal/edge/security/zonecpu.go`; `DefaultZoneCPUShare` 0.25 of the edge's CPUs with a 250 ms burst, `runtime.go:272-273`). A zone over its share has its mitigating phases answered 503 `policy_limited`, never skipped. Metrics `edge_security_zone_throttled_total`, `edge_security_limit_fail_closed_total`, `edge_security_zone_cpu_seconds_total`, `edge_security_zones_throttled` (`internal/edge/metrics.go:106-135`) and the alarm `zone_throttled:<zone>`.
+  - W2's regex prefilter (`bbf3c74`, `internal/policy/prefilter.go`) skips a regex whose required literals are absent and adds the scan to the static cost. It does not change R9's rules (no selective literal) except `(?i)a{88}x`, whose cost now includes its scan.
+  - Remaining limit, documented in `runtime.go`: the share is per zone, so several zones of one tenant get a share each. R9 does not replay that.
+- **F5: rejections were not reported (R4). Fixed in `5c874d1`.** `HTTPSource`, `FileSource` and `RoundTrip` return `*configsync.RejectError` (`internal/configsync/source.go:134`) for a config they received but cannot decode; the edge reports it in `Status.Rejected`, with the version from the envelope or the `X-Config-Epoch`/`X-Config-Rev` headers. `8369e6a` added the rollout side: a canary that reports a new rejection naming no revision after it was offered the candidate halts the rollout.
+- **F6: the file source was silent (R4). Fixed in `5c874d1`.** `configsync.NewFileSourceWith` (`internal/configsync/file.go:165`) takes a logger, logs skipped and loaded files, reports rejections, and reports contact, so `stale` fires when the file cannot be read.
+- **F7: the expiry warning was a fixed duration (R4b). Fixed in `5c874d1`.** The lead is `max(CertExpiryWarning, min(CertExpiryWarningFraction x validity, CertExpiryWarningFractionMax))` (`certAlarms`, `internal/edge/generation.go:185`; options in `internal/edge/edge.go`), defaults 7 days, 0.25 and 30 days. H3's 50% needs the share set to 0.5, which `platform edge` cannot do (no flag).
+- **F8: the guard measured lists per section, not per artifact (R2c). Fixed in `32be8a7`.** `checkArtifacts` (`internal/rollout/guard.go:335`) measures every generated artifact on its own, on rows and bytes, in addition to the sections.
+
+## New observations
+
+- **N1: after a control-plane restart, a non-canary edge can be offered the candidate first (R8a).** Open; not a scenario failure.
+  - What was seen: in 4 of the 19 runs of this version (1 of the 4 measured runs, 3 of the 15 flake runs, all under `-race`), R8a's rollout halted on `rejected by edge-2`, not on the canary edge-0. The outcome checks passed every time, because the stand-in edge rejected the untrusted revision and the halt put every edge back on stable.
+  - Evidence: a temporary overlay of `r8_test.go` that samples the rollout's targets every 5 ms (`go test -race -count=12 -overlay <ov> -run 'TestReplay/R8a$' ./internal/replay/`) saw edge-2 targeted at stage `canary`, 9-21 ms after the change, in 2 of 12 runs, while the hub's view at the moment of the change already listed edge-0 live with cohort `canary`. With a second overlay that adds one `r.ctrl.Observe(...)` of the hub's live edges just before `r.ctrl.Propose` in `proposeLocked`, 20 of 20 runs halted on edge-0 and edge-2 was never targeted.
+  - Cause: `proposeLocked` (`internal/control/rollout.go:661-679`) proposes the candidate without a fresh `Observe`. The controller takes its cohorts from the last `Observe` (`internal/rollout/controller.go:384-388`), which the rollout loop calls once per `RolloutTick` (`internal/control/rollout.go:975`; 50 ms in the harness, 2 s by default). `startRollingLocked` orders the edges from those cohorts at once (`controller.go:466-472`, `recomputeOrderLocked` at line 503). If the canary reconnected after the last `Observe`, the controller sees no canary cohort, and `stageMembership` (`controller.go:724`) makes the first edge in hash order the canary. Here that is edge-2. It is offered the candidate until the next `Observe` recomputes the order from the real cohorts.
+  - Why it shows now: after a restart the edges reconnect at jittered times (F1's fix), so the canary is sometimes not yet in the view the controller last observed. At `8e7dc82` they reconnected together.
+  - Impact: for up to one `RolloutTick` after a restart, a revision proposed in that window can go first to an edge outside the canary cohort, which O1's 1% exposure assumes it cannot. In R8a the stand-in rejected the revision; a revision that loads but fails would run on that edge until the gates or its watchdog act, as in R1.
+- **N2: three report lines of the harness say less than they seem to.** They do not change any outcome.
+  - R2b and R2c: the key metric "edges reached before any approval: 0 of 5" is not measured; the harness writes 0 when the change is held. The check's "5 of 5 edges applied it" is counted after the harness approved the change. R2 observes the held revision for 1 s; R2b and R2c could do the same.
+  - R3c: "paced deletions: 12 in ... ms (held after deletion 5)" prints the number of planned deletions; 5 were made.
+  - R8a: "non-canary edges targeted" reads the targets after the halt, which resets them (N1).
 
 ## Gaps: what this harness cannot show
 
 - **A real multi-host fleet.**
-  - All edges share one process, one loopback interface, one clock and 4 CPUs. Latencies are scheduling noise plus loopback, and R7's herd is one process's goroutines waking up together.
+  - All edges share one process, one loopback interface, one clock and 4 CPUs. Latencies are scheduling noise plus loopback, and R7's reconnects are one process's goroutines waking up.
   - Every edge gets the same traffic, so the canary carries 20% of the requests. O1's 1% canary cohort, and with it H1's request share, needs a fleet whose cohorts carry production-like traffic shares (R1 and R1b report a cohort-weighted share instead).
   - A real fleet adds independent processes, kernels and NICs. It also adds real connection setup over TLS and real load-balancer behaviour in front of the API. The control plane's own p99 under a 10x reconnect, which is H8's second half, needs that fleet.
 - **Network partitions.**
@@ -397,7 +440,7 @@ For each case the harness also runs `rollout.Check` on the same two configs with
 - **CPU and p99 under load.**
   - R9 measures relative isolation on a shared 4-CPU machine with race instrumentation in 3 of 4 runs.
   - Absolute numbers need a dedicated host, production-like traffic mixes, GC pressure, and a real request rate of thousands of RPS per edge rather than 50-400.
-  - Policy CPU per rule needs profiling on the target hardware to calibrate the cost model (F4).
+  - R9 replays one attacking zone. Several zones of one tenant each get their own CPU share; that is not replayed.
 - **Clock skew.**
   - Every edge shares the host clock. R4b uses a fake clock for one edge only.
   - Not covered:
@@ -409,7 +452,7 @@ For each case the harness also runs `rollout.Check` on the same two configs with
   - 100k zones and diff guard performance on large snapshots (H4a);
   - multi-provider mirrors (H4b);
   - a 7-day control-plane outage (H7);
-  - 30-day false-hold and false-rollback rates (H1, H2).
+  - 30-day false-hold and false-rollback rates (H1, H2), and the change budget's behaviour over a full hour's window (R3c uses seconds of it).
 - **Fault classes not replayed separately:**
   - the over-broad disable (Feb 2025, H9);
   - duplicate rows in a generated artifact, as opposed to a size change;
@@ -423,7 +466,13 @@ For each case the harness also runs `rollout.Check` on the same two configs with
   2. Write `rN_test.go` using `Fleet`, `Generations`, `Traffic` and `Report`.
   3. Use `res.Check` for every hypothesis threshold, `res.Soft` for observations that should not fail the scenario, and `res.GapCause` to name the product code a failure points to.
   4. Use `res.Missing` for any hook that does not exist.
-- Every measurement in the tables above comes from runs on 2026-12-08:
-  - three `go test -race -count=1 -p 2 -v ./internal/replay/...` runs;
-  - one `go test -count=1 -p 2 -v ./internal/replay/...` run.
-- The mutation checks quoted above (R1 without the watchdog revert, R1b without the 5xx gate, R9 with a 20x regex weight) and the R9 noise check used `go test -overlay` with temporary copies outside the tree; the tree was not changed.
+- Every measurement in this document comes from runs on 2026-12-13, on the tree described at the top:
+  - three `REPLAY_REPORT=<file> go test -race -count=1 -p 2 -v ./internal/replay/...` runs;
+  - one `REPLAY_REPORT=<file> go test -count=1 -v ./internal/replay/...` run;
+  - 15 more `-race` runs with the same command, used only to count flakes.
+- Before the runs, `go build ./...`, `go vet ./...` and `go test -count=1 ./internal/archtest` passed, and `gofmt -l` listed no file.
+- The mutation checks quoted above used `go test -overlay` with temporary copies outside the tree; the tree was not changed. Each one made its scenario fail as expected:
+  - under `-race`, R1 with the watchdog's revert disabled and R1b with the 5xx gate disabled (results in the R1 and R1b sections);
+  - in the normal build, each fix reverted on its own: F1 (the first retry back to a fixed `backoffMin`) made R7 fail with 20 of 20 edges in one 100 ms bucket and a spread of 0.52 ms; F2 (`MaxGrowFactor` back to 3.0) made R2b fail with neither doubling held; F8 (`checkArtifacts` returning nothing) made R2c fail, not held; F3 (`budgetWindow` set to 0) made R3c fail, never held, with 12 of 20 zones (60%) removed.
+  - F4, F5, F6 and F7 were not checked this way.
+- The R9 noise check of the isolation threshold quoted at `8e7dc82` (ratios 0.41-1.35 between two identical cheap windows) was not repeated on this version.

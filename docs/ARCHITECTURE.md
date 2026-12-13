@@ -6,8 +6,10 @@
 
 A networking and internet-infrastructure platform written in Go. It covers
 domains, authoritative DNS, reverse proxying, traffic routing, load balancing,
-health checking and TLS certificates. Security, caching, a distributed fleet
-and edge compute are being added in stages (see [Roadmap](#11-roadmap-and-extension-points)).
+health checking and TLS certificates, with security rule phases (WAF, rate
+limiting, bot signals, access control), an edge cache, secure tunnels, a
+node fleet with staged config rollouts, and traffic analytics. Edge compute,
+storage and queues are research only (see [Roadmap](#11-roadmap-and-extension-points)).
 
 The working product name is "the platform". The binary is called `platform`.
 
@@ -16,8 +18,9 @@ The working product name is "the platform". The binary is called `platform`.
 ## 1. Guiding principles
 
 1. **Three kinds of state, each with exactly one owner.**
-   - **Desired state** (zones, records, routes, pools, certificates, and later
-     rules and nodes) belongs to the control plane (CP). It lives in a `store`.
+   - **Desired state** (zones, records, routes, pools, certificates,
+     rulesets, lists, access, tunnels and nodes) belongs to the control
+     plane (CP). It lives in a `store`.
    - **Compiled state** is an immutable, versioned `edgeconfig.Config`. A pure
      function builds it from desired state.
    - **Observed state** (origin health, connection counts, rate-limit counters,
@@ -81,8 +84,9 @@ The working product name is "the platform". The binary is called `platform`.
                                  |   ^ Watch(rev)
                                  v   |
                        publisher loop --> compile.Compile --> configsync.Hub
-                       activation checker, cert manager         |
-                       (devCA / ACME via our own DNS)           |  POST /edge/v1/poll
+                       rollout controller, activation checker,  |
+                       cert manager (devCA / ACME via our DNS), |  POST /edge/v1/poll
+                       fleet loop (health feed), analytics      |
                                                                 |  (long-poll, gzip JSON,
                                                                 |   status piggybacked)
                      DATA PLANE  (platform edge)                v
@@ -92,39 +96,49 @@ The working product name is "the platform". The binary is called `platform`.
 
 **Modes**
 
-- `platform dev --data ./data` runs the CP and an edge in one process. The
-  edge's `Source` is the `*configsync.Hub` itself, wrapped in
-  `configsync.RoundTrip` so that every config goes through encode and decode;
-  this catches wire-format bugs early. Certificates come from the dev CA, whose
-  root is written to `./data/devca.pem`. Default listeners:
+- `platform dev` runs the CP and an edge in one process, with its state in
+  `-state-dir` (default `.platform-dev`). The edge polls the Hub through
+  `Hub.SourceFor(edgeID)`, wrapped in `configsync.RoundTrip` so that every
+  config goes through encode and decode; this catches wire-format bugs early.
+  Certificates come from the dev CA, whose certificate is written to
+  `.platform-dev/devca.pem`. Revisions take the immediate rollout lane and
+  zones can be force-activated. Default listeners (each has a flag):
 
   | Listener | Address |
   |---|---|
-  | API | 127.0.0.1:8080 |
-  | DNS | :5353 |
-  | HTTP | :8000 |
-  | HTTPS | :8443 |
-  | Edge admin | 127.0.0.1:9091 |
+  | API | 127.0.0.1:8000 |
+  | edge HTTP | 127.0.0.1:8080 |
+  | edge HTTPS | 127.0.0.1:8443 |
+  | edge DNS (UDP and TCP) | 127.0.0.1:5353 |
+  | edge tunnel | 127.0.0.1:7844 |
+  | edge admin | 127.0.0.1:9090 |
 
-- `platform control` runs the API, store, publisher, Hub endpoint, activation
-  checker and certificate manager.
-- `platform edge --control-url URL --edge-id ID --state-dir DIR` runs DNS, the
-  proxy and health checks. It uses `HTTPSource` and keeps the LKG file in the
-  state directory. `--config-file` (`FileSource`) runs a standalone edge from a
-  static file.
+- `platform control` runs the API, store, publisher, Hub endpoints, rollout
+  controller, activation checker, certificate manager, fleet loop (health
+  feed) and analytics collector. With `-dev-ca` it writes the dev CA
+  certificate to `devca.pem` next to `-store-file` (mode 0644, never the key)
+  and serves it at `GET /api/v1/dev_ca`.
+- `platform edge -control URL -state-dir DIR` runs DNS, the proxy, tunnels
+  and health checks. It uses `HTTPSource` and keeps the LKG file and its
+  node identity in the state directory. With `-join-token-file` it enrolls
+  once (§6f), `-edge-id` becoming the node's name, and is known by its node
+  ID from then on; with a shared `-token-file` it is known by `-edge-id`. `-config-file` (`FileSource`)
+  runs a standalone edge from a static file.
 
 **Process config versus desired state.** Process config comes from flags and
-environment variables and changes only on restart: listen addresses, the state
-directory, tokens, the ACME directory, and platform parameters (edge IPs,
-nameserver hosts, platform zone). Desired state is changed through the API and
-takes effect without a restart. Platform parameters are CP process config that
-the compiler copies into each snapshot, so all edges agree on them.
+changes only on restart: listen addresses, the state directory, tokens and
+keys (read only from files), the ACME directory, the edge's origin dial
+policy (`-origin-allow-*`, `-origin-deny-cidr`, §6c) and platform parameters
+(edge IPs, nameserver hosts, platform zone). Desired state is changed through
+the API and takes effect without a restart. Platform parameters are CP
+process config that the compiler copies into each snapshot, so all edges
+agree on them.
 
 **How an edge degrades**
 
 | Situation | Edge behaviour |
 |---|---|
-| CP unreachable at start, LKG present | Load the LKG and become ready; report staleness; retry with backoff (1s to 30s, with jitter) |
+| CP unreachable at start, LKG present | Load the LKG and become ready; raise `stale` after `MaxStale`; retry with full-jitter backoff (retry n after a random delay in [d/10, d], d = 1s·2^(n-1), at most 30s; §6g) |
 | CP unreachable at start, no LKG | Start with an empty snapshot; `/readyz` returns 503; DNS answers REFUSED; HTTP returns 503 |
 | CP unreachable while running | Keep serving the current snapshot; health checks continue locally |
 | Config fails `Load` | Reject it, keep the old snapshot, report the error, wait for a newer revision |
@@ -138,39 +152,57 @@ the compiler copies into each snapshot, so all edges agree on them.
 ## 3. Package layout and dependency rules
 
 ```
-cmd/platform/              subcommands dev | control | edge; flags -> wiring only
+cmd/platform/              subcommands dev | control | edge | connector | keygen | check-config; flags -> wiring only
 internal/
+  assemble/                composition root shared by cmd/platform and testenv
   model/                   desired-state types, normalisation, per-object Validate()
   store/                   doc-store interface (Store/Tx/Doc) + typed generic helpers; memory.go (+file)
   compile/                 PURE: desired state -> edgeconfig.Config (deterministic); golden tests
+  compile/managed/         the managed WAF ruleset (platform-core) and its request corpus
   edgeconfig/              THE CONTRACT (stdlib only)
-  configsync/              Source iface, Hub (CP side + HTTP handler), HTTPSource, FileSource, RoundTrip, LKG I/O
+  edgeconfig/originaddr/   origin address classes, shared by the edge's dial policy and the CP's pool checks
+  configsync/              Source iface, Hub (CP side + HTTP handler), HTTPSource, FileSource, RoundTrip, LKG I/O, enrollment
   certs/                   Issuer/Solver ifaces, DevCA, ACMEIssuer, upload parsing
-  control/                 application services, background loops (publisher, activation, certs)
+  policy/                  the typed, cost-bounded rule language (parser, checker, cost model, evaluator)
+  rollout/                 diff guard, change budget, staged rollout controller (pure logic)
+  fleet/                   provider-agnostic scaling plans (dry run)
+  control/                 application services, background loops (publisher, rollout, activation, certs, fleet, analytics)
   api/                     REST handlers (Go 1.22 ServeMux patterns), auth, envelopes
-  edge/                    data-plane composition root: Snapshot, Load, sync loop, servers, admin
+  edge/                    data-plane composition root: Snapshot, Load, sync loop, watchdog, reports, servers, admin
   edge/reqctx/             per-request state shared by pipeline stages (the edge's internal contract)
-  edge/dnsserver/          authoritative zone tables, pure Resolve(), UDP/TCP servers
+  edge/dnsserver/          authoritative zone tables, pure Resolve(), steering, UDP/TCP servers
   edge/proxy/              TLS/SNI cert index, ingress, router, balancers, forwarder
+  edge/egress/             the origin dial policy (connect-time Guard)
+  edge/security/           rule phases: WAF, rate limiting, bot challenge, access; budgets and zone CPU shares
+  edge/cache/              the HTTP cache stage
+  edge/tunnel/             tunnel termination (HTTP/2 streams to connectors)
   edge/health/             active health checker + passive outlier tracker (lock-free reads)
+  edge/telemetry/          per-interval traffic summaries for reports
+  connector/               the tunnel connector (ships to customer hosts)
   testenv/                 in-process full stack on 127.0.0.1:0 for end-to-end tests
+  e2e/, conformance/       end-to-end and cross-component tests
+  replay/                  the incident replay harness (test-only)
   archtest/                test-only: enforces the import rules below
 ```
 
-**Import rules (enforced by `archtest`)**
+**Import rules (enforced by `archtest`; the longest matching prefix wins)**
 
 | Package | May import (internal) |
 |---|---|
-| `edgeconfig` | nothing (stdlib only) |
-| `model` | nothing (stdlib + miekg/dns for RDATA parsing) |
+| `edgeconfig`, `edgeconfig/originaddr`, `policy`, `model`, `certs`, `connector` | nothing (leaves; `model` uses miekg/dns for RDATA parsing, `certs` x/crypto/acme) |
 | `store` | `model` |
-| `compile` | `model`, `edgeconfig` |
-| `certs` | nothing (stdlib + x/crypto/acme) |
 | `configsync` | `edgeconfig` |
-| `control` | `model`, `store`, `compile`, `configsync`, `certs`, `edgeconfig` |
-| `api` | `control`, `model`, `store` (errors only), `configsync` (handler mount) |
-| `edge/...` | `edgeconfig`, `configsync`, `edge/...`. **Never** `model`, `store`, `control`, `compile` or `api` |
-| `cmd`, `testenv` | anything (composition roots) |
+| `compile` | `model`, `edgeconfig`, `policy` |
+| `rollout` | `edgeconfig`, `configsync` |
+| `fleet` | `model`, `edgeconfig`, `configsync` |
+| `control` | `model`, `store`, `compile`, `configsync`, `certs`, `edgeconfig`, `policy`, `rollout`, `fleet` |
+| `api` | `control`, `model`, `store`, `configsync`, `edgeconfig`, `policy`, `rollout`, `fleet` |
+| `edge/...` | `edge/...`, `edgeconfig`, `configsync`, `policy`. **Never** `model`, `store`, `control`, `compile` or `api` |
+| `cmd`, `assemble`, `testenv`, `e2e`, `conformance`, `replay` | anything (composition roots and tests) |
+
+The only third-party modules allowed are `miekg/dns`, `golang.org/x/crypto`
+and `golang.org/x/net`. `panic` is forbidden outside tests in `edge`,
+`policy`, `edgeconfig` and `configsync`.
 
 **The edge module pattern.** Each edge sub-package exposes long-lived runtime
 state, plus an immutable per-snapshot view built from the config:
@@ -262,8 +294,11 @@ plus direct calls is enough) and no plugin registry.
 4. The zone is created with status `pending` and default settings. It is
    compiled and published immediately, so edge DNS answers SOA and NS at once.
    There is no gap when the registrar switches NS.
-5. A dev CA issues a certificate for `[apex, *.apex]` right away, so HTTPS
-   works before activation.
+5. If the zone's issuer is the dev CA, the automatic `[apex, *.apex]`
+   certificate is created and issued right away, so HTTPS works before
+   activation. If the issuer is ACME, the automatic certificate is created
+   only when the zone becomes active, because the wildcard needs dns-01 and
+   the CA can only see the platform's DNS once the zone is delegated (§6d).
 6. The **activation checker** checks pending zones with backoff (1m, 5m, 15m,
    then hourly). It queries the parent zone's nameservers without recursion
    for `NS <zone>` and requires the referral to **equal** the assigned set. On
@@ -292,7 +327,29 @@ plus direct calls is enough) and no plugin registry.
    - otherwise return **NXDOMAIN** with the SOA.
 6. **Proxied names** answer A and AAAA with the platform's edge addresses at
    `ProxiedTTL`, and are subject to the same wildcard and NODATA logic. Origin
-   addresses are never exposed.
+   addresses are never exposed. These answers are **steered**
+   (`dnsserver.SteeringOptions`, decision D7). Per address family:
+   - an address whose `NodeID` a fresh health feed (§6f) lists as down is
+     withheld, but at most 50% of the family's addresses are withheld
+     (`MaxRemovedPercent`, rounded down) and at least min(2, total) stay
+     (`MinAnswers`); when the cap or the floor applies, the down addresses
+     are withheld in (NodeID, IP) order: the first ones in that order are
+     withheld and the later ones stay in the answer;
+   - if the feed lists every address as down, it is ignored (fail open);
+   - an address without a `NodeID` (a static platform address) is never
+     withheld;
+   - a feed older than its `MaxStale` (5m from the control plane; a feed's
+     own value is capped at max(1h, the edge's)) is ignored: answers fall
+     back to the full set;
+   - when more than 8 addresses remain (`MaxAnswers`), each name gets a
+     stable subset of 8 chosen by rendezvous hashing over (name, IP).
+
+   The selection is pure, so every edge with the same config and feed gives
+   the same answers. The floors have no flags; they are the defaults in
+   `dnsserver`. Metrics: `edge_dns_steering_removed_total`,
+   `edge_dns_steering_floor_hits_total`, `edge_dns_steering_stale_answers_total`,
+   `edge_dns_steering_feed_seq`, `edge_dns_steering_feed_age_seconds`,
+   `edge_dns_steering_feed_stale`.
 7. EDNS0: the OPT record is echoed and responses are capped at 1232 bytes over
    UDP, with TC set when truncated. The same address also serves TCP.
 
@@ -309,11 +366,18 @@ assigned NS) and the apex NS set.
    latest `NotAfter`, and requires `SupportsCertificate`. An expired
    certificate is used only as a last resort.
 2. **Ingress.** Set the request ID, client IP (from the connection), host and
-   zone. Answer ACME http-01 tokens. A TLS host whose zone differs from the
+   zone. A URI or header block over its bound gets 414 or 431
+   (`request_too_large`). A path that the WAF, the router and the origin
+   could read differently (a dot-segment, an encoded slash or backslash, a
+   raw backslash, a `;`) gets **400** (`ambiguous_path`). Answer ACME
+   http-01 tokens. A TLS host whose zone differs from the
    SNI zone gets **421**; an unknown host also gets **421**. A `CDN-Loop` that
    already contains our token gets **508**. Plain HTTP with
    `always_use_https` is redirected (301 for GET and HEAD, 308 otherwise). A
-   websocket request when websockets are disabled gets 403.
+   websocket request when websockets are disabled gets 403. The security
+   phases (access, firewall, firewall_managed, ratelimit; §7) run between
+   ingress and the router; the cache phase and the cache stage run between
+   the router and the forwarder.
 3. **Router.** Within the host, the first matching route (by priority, then
    longest prefix, then age) supplies the pools in failover order.
 4. **Dispatch.** Pick the first pool that has at least `min_healthy` healthy,
@@ -330,30 +394,118 @@ assigned NS) and the apex NS set.
    - **Scheme to the origin**, by `ssl_mode`: off and flexible use HTTP; full
      uses HTTPS without verification; strict uses HTTPS, verified.
    - **Transports** are cached by (scheme, SNI, verify), outside snapshots.
+   - **Origin dial policy** (`internal/edge/egress`): every connection to
+     an origin, and every active health probe, is judged at connect time,
+     after DNS resolution, so hostnames and DNS rebinding cannot get around
+     it. Always refused: unspecified, link-local (169.254.0.0/16, the cloud
+     metadata services), the other cloud metadata addresses, multicast,
+     broadcast and the edge's own addresses. Loopback is refused unless the
+     edge runs with `-origin-allow-loopback`; private ranges (RFC 1918,
+     fc00::/7, 100.64.0.0/10 and other non-global ranges) unless it runs
+     with `-origin-allow-private`. `-origin-allow-cidr` opens a range
+     (including an always-refused one) and `-origin-deny-cidr` closes one,
+     whatever else says. `platform dev` allows loopback and private
+     origins. Tunnel origins are not dialed and are not affected. The
+     address classes live in `internal/edgeconfig/originaddr`, which the
+     control plane shares to judge pool origins at save time (§7).
    - **Retries:** only after a dial failure and only for requests without a
      body, to one alternate origin.
-   - **Errors:** 502 (unreachable), 504 (timeout), 502 (`origin_tls_invalid`),
-     each with `X-Edge-Error`.
+   - **Errors**, each with `X-Edge-Error`: 502 `origin_unreachable`, 504
+     `origin_timeout`, 502 `origin_tls_invalid`, 502 `origin_forbidden` (the
+     dial policy refused the address; counted in
+     `edge_proxy_origin_forbidden_total`, not an edge fault) and 502
+     `tunnel_unavailable` (a tunnel origin with no connector that could take
+     the request).
+   - **Client aborts:** when the visitor goes away or its request body
+     breaks mid-request, the response is aborted (never sent as an empty
+     200). The access log and telemetry record status **499** with
+     `client_closed`; 499 is never sent to anyone, and it is not counted
+     as an edge response.
+   - **Slow bodies:** the edge's HTTP servers fail a request whose body
+     sends nothing for `RequestBodyIdleTimeout` (60s between two reads; an
+     upload that keeps sending is never cut). Request headers must arrive
+     within 10s.
    - **Passive health:** each origin outcome is recorded.
 6. **Access log.** One structured `slog` line per request.
 
+Only `internal_error` and `policy_unavailable` count as edge faults
+(`edge_proxy_edge_errors_total`), which the watchdog acts on. The other
+codes are the tenant's configuration or traffic: `origin_forbidden`,
+`tunnel_unavailable`, `policy_limited` (§7, a rule cost or CPU limit failed
+a mitigating phase closed, 503) and the origin errors. The rollout's 5xx
+gate (§6e) counts every 5xx, but compares the candidate with the edges on
+the stable revision, so a cause present under both cancels out.
+
+A pool whose `strategy` is empty in a hand-written edge config (the
+compiler always fills it in) is balanced round-robin with the load warning
+`pool <id>: unknown strategy "", using round_robin`, which raises the
+`load_warnings` alarm.
+
 ### 6d. Certificate issuance and renewal
 
-The CP certificate manager handles certificates that are `pending`, or
-`active` and past `RenewAfter`, once their `NextTry` has passed.
+The CP certificate manager handles managed certificates that are `pending`,
+or `active` and past `RenewAfter`, once their `NextTry` has passed. It runs
+at start, every `-cert-loop-interval` (30s) and whenever a write nudges it,
+with at most 16 issuances in flight and at most 30 minutes per issuance.
 
 1. Generate a fresh ECDSA P-256 key and call `Issuer.Issue`.
 2. **Dev CA:** sign immediately, with a 30-day lifetime.
-3. **ACME:** run the order through the issuer. A wildcard needs dns-01, which
-   our own authoritative DNS serves. For http-01 the edge serves the token.
-   `Solver.Present` writes a `Challenge` and waits until every live edge has
-   applied that revision (`Hub.WaitApplied`) before telling the CA.
+3. **ACME** (`-acme-directory`, §2): run the order through the issuer.
+   - **Challenge preference:** in an active zone dns-01 first, then
+     http-01; in a pending or moved zone http-01 first, then dns-01. The
+     platform's own authoritative DNS serves dns-01 TXT records under
+     `_acme-challenge`; the edges serve http-01 tokens on port 80.
+   - **Wildcards wait for the delegation.** A wildcard name needs dns-01,
+     which the CA can only see once the zone is delegated to the platform's
+     nameservers. An ACME certificate with a wildcard is not attempted while
+     its zone is not active; its `last_error` says it is waiting for the
+     delegation, and its attempt count does not grow. The automatic
+     `[apex, *.apex]` certificate is created when the zone becomes active
+     (§6a).
+   - **One revision per order.** The solvers (`control/solvers.go`) are
+     `certs.BatchSolver`s: all of an order's challenges of a type are
+     stored in one transaction (at most 64), so the edges get them in one
+     revision, and withdrawn in one. `PresentAll` returns once every live
+     edge has applied that revision (`Hub.WaitApplied`); only then is the
+     CA told to validate. Such a revision takes the `challenge` rollout lane
+     (§6e) when it differs from the stable revision only in challenge
+     material, so it reaches every edge without bakes.
+   - The ACME HTTP client (`certs.NewACMEHTTPClient`) requires TLS 1.2,
+     bounds each request to 30s and response headers to 64 KiB, and trusts
+     the system roots, or only the CAs in `-acme-ca-file`. An account the CA
+     no longer knows is registered again and the call retried once.
 4. **On success:** store the chain and set `RenewAfter = NotAfter -
    lifetime/3`. The old and new certificates coexist, and selection prefers
-   the later `NotAfter`.
-5. **On failure:** retry with exponential backoff and jitter (1m to 24h).
-6. **Uploaded certificates** are validated (the key matches the leaf, the
+   the later `NotAfter`. A renewal requested while an issuance is in flight
+   keeps that issuance's result.
+5. **On failure:** retry with exponential backoff (1m, doubling, at most
+   24h, ±10% jitter), or after the CA's `Retry-After` when it sends one.
+   From the third failure in a row the failure is logged at ERROR
+   (`certificate issuance failed`) instead of WARN, and the certificate is
+   listed in the `warnings` of `GET /config/status` (at most 20 lines, then
+   `and N more certificates whose issuance keeps failing`). There is no
+   expiry warning there; the edges raise `cert_expiring` and
+   `cert_expired` alarms (§6g).
+6. **Activation resets the backoff.** When a zone becomes active (delegation
+   check, or a dev-mode forced activation), every ACME certificate of the
+   zone that wants issuance and is not in flight gets `attempts` 0 and
+   `next_try` now, in the activation's own transaction (so it survives a
+   restart), and the manager is nudged. Without this, a certificate that
+   failed while the zone was pending would wait out its backoff.
+7. **Uploaded certificates** are validated (the key matches the leaf, the
    chain is ordered, every SAN is in the zone) and are never renewed.
+
+The ACME path has been run end to end against Pebble, a test ACME CA
+(`internal/e2e/acme_pebble_test.go`, with `PLATFORM_PEBBLE` set to a Pebble
+binary; skipped otherwise): dns-01 for the automatic `[apex, *.apex]`
+certificate of an activated zone, http-01 for a pending zone, a failed
+validation (recorded, retried with backoff, challenge withdrawn), renewal of
+short-lived certificates, a CA that forgot the account (registered again),
+and issuance on the staged rollout lane. With 1s stage bakes, activation to
+the certificate on every edge took 3.2-3.6s, 1.1-1.2 rollouts (about 6-7
+minutes at the default 2m bakes); without the challenge lane it took
+6.3-12.5s, 2.1-4.2 rollouts (same machine, 2026-12-13). It has not been run against Let's Encrypt
+itself, and Pebble does not check CAA records.
 
 ### 6e. Config change propagation
 
@@ -364,25 +516,104 @@ The CP certificate manager handles certificates that are `pending`, or
    digest is final; unsigned in dev), checks its size and calls
    `Hub.Publish(cfg)`. Then it proposes the revision to the staged-rollout
    controller (`internal/rollout`, wired in `control/rollout.go`).
-3. The rollout guard (`rollout.Check`) compares the new config with the
-   stable revision's config. A change that empties, shrinks or grows a
-   section past `Options.RolloutLimits` is **held**: no edge is served it
-   until `POST /config/rollout/approve`. Otherwise it rolls out in a lane:
-   `normal` (canary, 10%, 50%, 100%, with a bake at each stage), `emergency`
-   (a change of cache purges only, short bakes) or `immediate` (dev mode, and
-   content identical to the stable revision's). A stage passes once it
-   targets at least one live edge, all of them have applied the candidate
-   and its bake has elapsed. The candidate **halts** on any of these:
-   - an edge rejects or reverts it, or panics on it;
-   - its 5xx ratio exceeds that of the edges on the stable revision by
-     more than the gate allows;
-   - an edge fails to apply it within the apply timeout.
+3. **Guard and change budget.** `rollout.CheckWithBudget` compares the new
+   config with the **stable** revision's config (the last one that
+   completed a rollout), never with the previous proposal: configs are full
+   state, so a held change would otherwise ride in with the next write. A
+   violation **holds** the candidate: no edge is served it until
+   `POST /config/rollout/approve`. The rules (`rollout.DefaultLimits`; no
+   flags, `control.Options.RolloutLimits` in code):
+   - `emptied`: a section (or artifact) went from non-empty to empty,
+     whatever its size.
+   - `shrink`: a section with at least 10 items (`MinItems`) lost more than
+     20% of them (`MaxShrinkPercent`). Synthesized records (each zone's
+     apex SOA and NS, and ACME dns-01 TXT records) are not counted.
+   - `grow`: a section's encoded size became at least 2x (`MaxGrowFactor`,
+     `>=`, so an exact doubling is held) and is at least 1 MiB
+     (`MinGrowBytes`), or an empty section received 1 MiB.
+   - Each **generated artifact** is also judged on its own, with the same
+     rules: each list (under `list_items`) and each managed ruleset (under
+     `managed_rules`). Its growth counts when the new artifact has at least
+     50 rows (`MinArtifactItems`) or 64 KiB (`MinArtifactBytes`), so a 60-row
+     feature file that doubles is held even next to a 1,000-row list.
+     Per-zone collections written by tenants through the API are judged
+     only through their sections.
+   - The **change budget** (`budget_shrink`, `budget_emptied`): a candidate
+     is also held when it would leave a section more than 20% below the
+     most items it had in the stable revisions of the last hour
+     (`BudgetWindow`), or empty one that had items, or when more than 20%
+     of a keyed section's members (zones, lists, tunnels, edge addresses)
+     were removed within the window by name, whatever was added. Small
+     steps therefore cannot add up to a large withdrawal. A budget hold
+     pins the window's end, however late the budget is checked, until an
+     operator approves a revision or the change is reverted; when an
+     approved revision becomes stable, the history restarts from it. The
+     history and the hold are saved in the rollout state file.
+   - `internal`: the guard failed or the control plane cannot compare the
+     change (for example the stable config is unknown after a restart):
+     held, fail closed.
+   - The `http_challenges` section is exempt.
 
-   On a halt, every edge goes back to the stable revision.
-   `POST /config/rollout/abort` does the same by hand.
-4. The Hub retains up to 16 configs of the current epoch (the latest
-   ones, always including the stable and candidate revisions). It serves
-   each edge its target.
+   Sections: zones, records, proxied, hosts, routes, pools, origins, certs,
+   http_challenges, rules, lists, list_items, managed_rules, tunnels,
+   edge_addrs and total.
+4. **Lanes** (`rollout.Lane`). A stage passes once it targets at least one
+   live edge, every edge it targets runs the candidate, and its bake has
+   elapsed with the gate holding.
+   - `normal`: canary, 10%, 50%, 100%, with a 2m bake after each stage
+     but the last (three bakes, at least 6m; percentages of the non-canary
+     edges, rounded up; canary edges are in every stage).
+   - `emergency`: the same stages with 30s bakes, for a change of cache
+     purges only (and the SOA serials they bump).
+   - `challenge`: the canary, then every edge, without bakes, for a
+     revision that differs from the stable revision only in the control
+     plane's own ACME challenge material (http-01 tokens, the TXT records
+     of its dns-01 challenges, and the SOA serials they bump). The guard,
+     the change budget and sticky halts do not hold it; the canary must
+     still apply it with the gate holding. TXT records a tenant writes under
+     `_acme-challenge` names are not challenge material and take the
+     normal lane.
+   - `immediate`: one 100% stage. It is the dev-mode lane
+     (`-rollout-lane immediate`), and any revision whose content is the
+     stable revision's completes in one immediate stage.
+   - A revision with purge or challenge material **and** any other change
+     takes the normal lane. `-rollout-lane` sets the default lane (normal,
+     emergency or immediate); `Options.RolloutPlans` overrides a lane's
+     stages.
+5. **Release train.** While a candidate rolls, newer revisions wait: the
+   latest is kept as `deferred` and proposed once the candidate completes
+   or halts. It carries every change made meanwhile (configs are full
+   state). A held candidate (no edge runs it) is superseded at once, and a
+   rolling one only by content identical to the stable revision's (a
+   revert). Without the train a steady stream of writes would restart the
+   rollout at the canary forever. A challenge-only revision waits too.
+6. **Halts.** The candidate halts, and every edge goes back to the stable
+   revision, when:
+   - an edge reports it rejected (`Status.Rejected`) or reverted it, or an
+     edge running it reports a panic;
+   - its 5xx ratio exceeds the control group's (edges on the stable
+     revision) by more than 0.02 (`MaxErrorRateDelta`), once both groups
+     served 200 requests (`MinRequests`); below that the comparison
+     abstains;
+   - a targeted edge has not applied it 2m after it was first targeted
+     (`ApplyTimeout`);
+   - an edge it targets stops reporting: silent edges are counted as not
+     running it, so a candidate that kills the edges it reaches halts at
+     the first one;
+   - a targeted edge not running it reports a rejection that names no
+     revision (a config it could not even decode) which differs from the
+     rejection it reported when the candidate was first offered. The same
+     text again cannot be told apart from an old rejection; the apply
+     timeout catches that edge instead.
+
+   `POST /config/rollout/abort` halts by hand. **Halts are sticky:** every
+   later revision is held for approval with a notice of the halt, unless
+   its content is the stable revision's (the change was reverted);
+   revisions with the halted content itself stay halted. The notice goes
+   once a later revision completes.
+7. **Serving targets.** The Hub retains up to 16 configs of the current
+   epoch (the latest ones, always including the stable and candidate
+   revisions). It serves each edge its target.
    `HubOptions.Target` (wired to `Service.RolloutTarget` by the composition
    root) names the target: the candidate for edges in a passed or current
    stage, else the stable revision. It returns 0 (hold: the edge keeps what
@@ -392,33 +623,54 @@ The CP certificate manager handles certificates that are `pending`, or
    use `Hub.SourceFor(edgeID)`; `Hub` itself still serves the latest
    revision. Without the Target hook, every edge gets the latest revision,
    and `rollout.enforced` is false.
-5. The edge runs `Load`. If the digest is unchanged, it just records the new
+8. The edge runs `Load`. If the digest is unchanged, it just records the new
    revision. Otherwise it builds a new snapshot and swaps it in atomically,
    then reconciles health checks, writes the LKG file and reports the applied
-   revision. Its reports feed the controller every `RolloutTick` (2s).
-6. `GET /api/v1/config/status?wait_rev=N` blocks until every live edge has
+   revision. The rollout loop reads the reports every `-rollout-tick` (2s),
+   and sooner when woken: after each publish, approve or abort, and, while
+   a candidate rolls in a lane without bakes, whenever the Hub sees an edge
+   report (at most one run per 100ms).
+9. `GET /api/v1/config/status?wait_rev=N` blocks until every live edge has
    applied revision N. Tests use it. With staging, that takes the whole
    rollout, and never ends for a held revision.
 
-**Restart safety.** The stable revision and its config are saved in
-`Options.RolloutStateFile` (0600). A halted candidate is saved too. On
-start, the stable config is re-signed, published and re-proposed before any
-new revision. Without a usable file, the publisher waits one poll round
-(`RolloutSeedWait`, 30s), and longer if no edge has reported. It then
-takes the revision most live edges report as stable. If that revision's
-config is unknown, the next revision is held for approval. The first
-revision of a new store epoch completes at once.
+**Restart safety.** The rollout controller lives in memory; its state is
+saved in `-rollout-state-file` (default: the store file plus `.rollout`,
+mode 0600): the stable revision and its config, a halt, and the change
+budget's history and hold. Approvals are not saved: a candidate approved
+before a restart is held again. At start (lanes other than immediate) every
+edge is held for one report round (`-rollout-seed-wait`, 30s, at most 10m;
+longer if no edge has reported), then the stable revision is decided from
+what the live edges report:
+- The saved stable revision is trusted (its config re-signed with the
+  current keys and published) unless most live edges of this epoch run
+  newer revisions, which means the file is stale.
+- Otherwise, if every live edge runs the same revision of this epoch, that
+  one. If they run different ones, the stable revision is unknown and the
+  next candidate is held for approval.
+- If every live edge runs a revision of another store epoch, the store was
+  reset: the latest revision completes at once.
+- **Seed hold.** If no live edge runs a revision of this epoch (a first
+  deployment, new edges) or some run revisions beyond the store's latest (a
+  store restored from a backup), nothing tells what the fleet runs: every
+  edge stays held, `GET /config/rollout` shows `seed_hold` with the reason,
+  and the log says `rollout: SEED HOLD`. Approving the latest revision
+  (`POST /config/rollout/approve {"rev":N}`) sends it to every edge at
+  once. A first deployment without a state file needs that approval.
 
 **Endpoints (admin token):**
 
-- `GET /config/rollout`: the state, plus each edge's target and applied
-  revision.
-- `POST /config/rollout/approve {"rev":N}`: 409 unless N is the held
-  candidate.
+- `GET /config/rollout`: the state (`phase` idle, held, rolling, complete or
+  halted; `candidate`, `stable`, `lane`, `stage`, `held` violations,
+  `halt`, `deferred`, `seeding`, `seed_hold`, `restored`, `budget`), plus
+  each edge's target and applied revision.
+- `POST /config/rollout/approve {"rev":N}`: 409 `rollout_conflict` unless N
+  is the held candidate (or, under a seed hold, the latest revision).
 - `POST /config/rollout/abort` (optionally `{"rev":N}`): 409 unless a
   candidate is held or rolling.
 - `POST /config/preview`: compiles without publishing. It returns
-  `stats_stable`, `stats_next`, `violations` and `lane`.
+  `stats_stable`, `stats_next`, `violations` (guard and budget), `lane` and
+  `budget`.
 
 `GET /config/status` includes `rollout`.
 
@@ -458,11 +710,43 @@ wire protocol lives in `configsync`, so edges never import `control` or
 2. **Identity.** The answer is an `Identity {node_id, token, issued_at,
    expires_at}`. The edge stores it with `SaveIdentity` (atomic, mode 0600).
    - The node token is 32 random bytes, and only its SHA-256 is stored. It
-     lives `NodeTokenTTL` (default 30 days).
-   - Edges rotate at half-life with `configsync.Rotate`, which calls
-     `POST /edge/v1/rotate` with the current token as bearer. The old token
-     stops working at once.
-   - Admins re-provision with `POST /api/v1/nodes/{id}/rotate_token`.
+     lives `-node-token-ttl` (default 720h, 30 days).
+   - **Rotation.** Edges rotate at half-life (`RotateAfter`) plus a random
+     part of a tenth of the time left, with `configsync.Rotate`, which
+     calls `POST /edge/v1/rotate {edge_id, request_id}` with the current
+     token as bearer. Before sending, the edge draws a request ID (32
+     random bytes, base64url, 43 characters) and saves it in its identity
+     file as `rotate_request_id`; it resends the same ID on every retry,
+     also after a restart, and a saved pending ID makes the rotation due at
+     once. The edge keeps its previous token and the pending ID until it
+     has saved the new identity; failures are retried with full-jitter
+     backoff from 30s to 30m.
+   - **Grace window.** The previous token keeps working until the new token
+     is first used (any authorized poll, report, feed fetch or rotation),
+     or for at most `-node-token-rotate-grace` (default 24h, never past the
+     previous token's own expiry), whichever comes first. A rotation that
+     presents the previous token within the window is a retry of a lost
+     answer: with the same request ID it gets the same identity and changes
+     nothing. The new token is an HMAC derived from the previous token, the
+     node ID, a random seed and the request ID, so the store holds only
+     digests and the seed (`node_token_rotations` records, which survive a
+     restart). A retry with a wrong or missing request ID, when the
+     rotation had one, gets the same 401 as any refusal, changes nothing,
+     and is logged at WARN ("the previous token may have been stolen"). A
+     `request_id` over 128 bytes gets 422. Rotations and retries are
+     limited to 10 per minute per node (429).
+   - **What a thief can do.** Someone holding a stolen previous token can
+     poll within the window (normally until the edge's next poll, seconds;
+     up to the grace while the answer stays lost), but cannot start a
+     rotation (only the current token can) and cannot fetch the new token:
+     that takes the request ID, which leaves the edge only inside the
+     rotation request. An edge too old to send a request ID is answered
+     unbound, as before, with a WARN line: then whoever presents the
+     previous token within the window gets the node's live identity.
+   - Admins re-provision with `POST /api/v1/nodes/{id}/rotate_token`, which
+     issues a fresh token (no request ID) and ends any grace window.
+     Disabling or deleting the node ends it too, and revokes what a thief
+     obtained.
    - The Hub authenticates poll and feed requests per edge through
      `HubOptions.Authorize = svc.Authorize`. Behind it is an in-memory index
      of node ID → token digest and expiry. It is rebuilt from the store at
@@ -518,10 +802,10 @@ wire protocol lives in `configsync`, so edges never import `control` or
    - The feed is republished (`Seq`+1) on every change and at least every
      60s as a heartbeat, with `MaxStale` 5m. Edges can therefore tell a
      fresh feed from a stale one.
-   - Edges enforce the floors on their side: at least k addresses, never
-     empty, and a cap on how much is removed per interval. A stale feed is
-     ignored. A wrong feed therefore cannot withdraw more than a bounded
-     share of capacity.
+   - Edges enforce the floors on their side (§6b): at most 50% of a
+     family's addresses withheld, at least min(2, total) kept, an all-down
+     feed ignored, and a stale feed ignored. A wrong feed therefore cannot
+     withdraw more than half of the capacity a name is answered with.
 5. **Scaling (C11, dry run only).** `fleet.Provider` adapters implement
    list, create and destroy.
    - `StaticProvider` covers manually managed fleets.
@@ -545,6 +829,83 @@ wire protocol lives in `configsync`, so edges never import `control` or
      reconcile loop will execute them behind a flag once the dry run has
      been exercised.
 
+### 6g. Config sync, reports, alarms and analytics
+
+**Fetching config.** An edge long-polls `POST /edge/v1/poll` through
+`configsync.HTTPSource` (in-process edges use the Hub directly; standalone
+edges can watch a file).
+- Failures are retried with full-jitter backoff (`configsync.Backoff`):
+  retry n waits a random delay in [d/10, d], d = 1s·2^(n-1) capped at 30s.
+  Edges that lost a control plane together therefore do not come back in
+  the same instant (replay R7). Enrollment retries the same way. A
+  response from the control plane restarts the failure count; for the
+  health feed, any contact does (`FeedContactReporter`).
+- A config received in full that cannot be decoded (an unsupported schema,
+  a corrupt or truncated encoding, a digest mismatch, a content type that
+  is not a config) is a `configsync.RejectError`: the edge keeps serving
+  what it runs and reports `Status.Rejected` (the version the envelope or
+  the response headers claim) and `Status.Error`. Transport errors, HTTP
+  errors and bodies cut short are not rejections; they are retried.
+- `configsync.FileSource` (`platform edge -config-file`) checks the file
+  every second. A file that cannot be read or decoded is skipped (the last
+  good config keeps serving); if it is still the same file at the next
+  check (not a file being written), it is reported once as a rejection.
+  The source reports contact on every check that finds a good config, so
+  an edge raises `stale` once the file has been bad or missing for longer
+  than `MaxStale`.
+- The `stale` alarm is raised when the source has not confirmed the config
+  for longer than `MaxStale` (edge default 15m; a config's own `MaxStale`
+  takes precedence).
+- The edge's private HTTP transports (for config, enrollment and rotation)
+  are closed when it stops.
+
+**Reports (C2).** Every 15s (`ReportInterval`) the edge sends
+`POST /edge/v1/report` with its `configsync.Status`: applied and rejected
+versions, gate counters since the applied revision, unhealthy origins,
+connected tunnels, alarms, the telemetry summary of the interval (C5, at
+most 64 KiB) and `summary_dropped`, the count of summaries it dropped for
+size since it started (drops are counted, never silent). The first
+periodic report comes at a random point of the first interval, so a fleet
+started together does not report together. A state change (swap, revert,
+rejection) is reported at once. At shutdown, a report in flight gets up to
+2s to finish and a final report follows; no new periodic report starts.
+
+**Alarms** (`Status.Alarms`, also on the admin `/status`; alarms never stop
+serving):
+
+| Alarm | Raised when |
+|---|---|
+| `stale` | the source has not confirmed the config for longer than `MaxStale` |
+| `load_warnings` | the live config loaded with module warnings (degradations that did not reject it) |
+| `watchdog_no_fallback` | the watchdog judged a revision faulty but has no last good config to revert to |
+| `lkg_write_failed` | the last-known-good file could not be written |
+| `reverted_write_failed` | the list of reverted revisions could not be saved, so a restart could re-apply one |
+| `cert_expiring:<id>` | a name stops being covered by a valid certificate within the lead: max(7 days, min(25% of that certificate's validity, 30 days)), inclusive |
+| `cert_expired:<id>` | no certificate of a name is valid, and a handshake serves this one as a last resort |
+| `zone_throttled:<zone_id>` | the zone's policy CPU share has been failing its phases for a minute, without a pause of 10s; clears after 10s without one; at most 16 zones named |
+
+**Edge metrics** (admin `/metrics`, Prometheus text): config (`edge_config_rev`,
+`edge_config_age_seconds`, `edge_last_contact_age_seconds`, `edge_alarms`,
+`edge_config_warnings`, `edge_ready`, `edge_watchdog_state`,
+`edge_rejects_total`, `edge_reverts_total`, `edge_report_errors_total`,
+`edge_summary_dropped_total`, `edge_status_truncated_total`), proxy
+(`edge_proxy_*`, including `edge_proxy_origin_forbidden_total`), security
+(`edge_security_*`, including `edge_security_budget_exceeded_total`,
+`edge_security_zone_throttled_total`, `edge_security_limit_fail_closed_total`,
+`edge_security_zone_cpu_seconds_total` and the gauge
+`edge_security_zones_throttled`), cache (`edge_cache_*`), DNS and steering
+(`edge_dns_*`, §6b), tunnels and origin health.
+
+**Summaries and analytics.** The Hub queues each edge's telemetry summaries
+for one reader, the analytics collector: up to 4 per edge besides the
+newest, and at most 32 MiB in all, oldest evicted first. Every
+`-analytics-interval` (default 5s, at most 15s) the collector folds every
+summary that arrived since its last pass into a rolling window
+(`-analytics-window`, default 60m, at most 3h). Evicted summaries are
+counted (`ingestion.hub_evicted`) and show up as gaps and partial results.
+`GET /api/v1/analytics` and `GET /api/v1/zones/{zone_id}/analytics` serve
+it (§7).
+
 ---
 
 ## 7. Control-plane REST API (`/api/v1`)
@@ -564,10 +925,26 @@ GET                  /pools/{pool_id}/health
 GET|POST             /zones/{zone_id}/certificates
 GET|DELETE           /zones/{zone_id}/certificates/{cert_id}
 POST                 /zones/{zone_id}/certificates/{cert_id}/renew
-GET    /config/status?wait_rev=N
-GET    /healthz
-Edge-facing: POST /edge/v1/poll (long-poll; body {edge_id, have, status, wait_ms}; edge bearer token)
+GET                  /dev_ca                       the dev CA certificate (PEM); 404 not_configured without -dev-ca
+GET    /config/status?wait_rev=N&timeout=30s
+GET    /config/rollout                     POST /config/rollout/approve {"rev":N}
+POST   /config/rollout/abort {"rev":N}?    POST /config/preview
+GET|POST             /join_tokens          GET|DELETE /join_tokens/{token_id}
+GET                  /nodes                GET|PATCH|DELETE /nodes/{node_id}
+POST                 /nodes/{node_id}/drain | undrain | rotate_token
+GET                  /fleet/feed           GET /fleet/plan
+GET                  /analytics?since=15m&until=0m&step=1m
+GET                  /zones/{zone_id}/analytics?since=15m&step=1m
+GET    /healthz                            at the root, not under /api/v1; no auth
 ```
+
+Edge-facing endpoints (outside `/api/v1`, mounted by the Hub's handler):
+`POST /edge/v1/poll` (long-poll; body `{edge_id, have, status, wait_ms}`),
+`POST /edge/v1/report`, `POST /edge/v1/feed`, `POST /edge/v1/enroll`
+(join token in the body) and `POST /edge/v1/rotate` (§6f). All but enroll
+take the node token (or, except rotate, the shared edge token) as bearer;
+rotate takes only the node's current token, or its previous one within
+the grace window (§6f).
 
 **Conventions:**
 
@@ -580,23 +957,68 @@ Edge-facing: POST /edge/v1/poll (long-poll; body {edge_id, have, status, wait_ms
   |---|---|
   | 201 | created |
   | 204 | deleted |
-  | 400 | malformed request |
+  | 400 | malformed request (`bad_request`), including an invalid query parameter |
   | 401 | unauthenticated |
-  | 404 | not found |
-  | 409 | already exists or overlaps |
+  | 403 | `forbidden`: `activate` outside dev mode, `activation_check` without a delegation resolver |
+  | 404 | not found (`not_found`), or a feature not configured (`not_configured`) |
+  | 405 | method not allowed, with an `Allow` header |
+  | 409 | `already_exists` (or overlaps), `in_use`, `rollout_conflict` |
   | 412 | `If-Match` failed |
+  | 413 | `too_large`: request body over its bound (1 MiB for most writes) |
   | 422 | validation failed |
+  | 429 | `rate_limited` (enrollment, rotation) |
+  | 502 | `config_rejected`: `wait_rev` saw an edge reject the revision |
+  | 503 | `canceled`: the request was canceled (e.g. at shutdown); `unavailable`: no control service configured |
+  | 504 | `timeout`: `wait_rev` timed out |
 
 - `ETag` carries the object Version. Every write returns `X-Config-Revision`.
 - **Auth:** static bearer tokens, compared in constant time. A `Principal` is
   placed in the request context; this is the hook for RBAC later. Edges use a
-  separate token.
+  separate token: their node token, or the shared `-edge-token-file` token.
+
+**Config status** (`GET /config/status`): `epoch`, `store_rev`,
+`published_rev`, `digest`, `last_error`, `edges` (each edge's applied
+revision and liveness), `rollout` (§6e) and `warnings`:
+the steering floor notice (§6f) and the certificate manager's failing
+issuances (§6d), or `certificate issuance status unavailable: <err>` when
+the store cannot be read. It carries no per-edge telemetry summary.
+`?wait_rev=N` waits until every live edge has applied N (`timeout` default
+30s, at most 60s; 504 `timeout`, 502 `config_rejected`).
+
+**Pools and the origin dial policy.** Pool writes judge each origin IP
+with the same classes as the edges' dial policy (§6c), mirrored by
+`platform control` flags of the same names (`-origin-allow-loopback`,
+`-origin-allow-private`, `-origin-allow-cidr`, `-origin-deny-cidr`):
+- an address no edge would ever dial (link-local, metadata, unspecified,
+  multicast and the like, unless `-origin-allow-cidr` covers it) is 422
+  `validation_failed` on `origins[i].address`;
+- a loopback or private address that the control plane's flags do not
+  allow is saved, with `warnings`
+  `[{kind: origin_loopback|origin_private, field, address, edge_option, message}]`
+  naming the edge flag that would allow it; requests routed to it fail
+  with 502 `origin_forbidden` on edges without that flag.
+
+Hostnames and `tunnel:<id>` origins are not checked at save time; the
+edges judge hostnames after resolving them. `platform dev` allows loopback
+and private origins.
+
+**Analytics** (`GET /analytics`, `GET /zones/{zone_id}/analytics`, admin
+token): platform totals, per-minute series, and top zones, hosts, paths
+and client IPs (per zone: its top hosts and paths), from the collector's
+window (§6g). `since` (default 15m, at most the window) and `until`
+(default 0m) are whole minutes before now; `step` is 1m (default), 5m or
+15m and must divide `since - until`. A bad parameter is 400; an unknown
+zone 404. Results carry `window`, `partial` (a summary was truncated, a
+minute is still open, or ingestion dropped data), `edges_reporting` and,
+for the platform, the `ingestion` counters (`passes`, `summaries`,
+`duplicates`, `late`, `future`, `schema_rejected`, `malformed`,
+`oversize`, `sketch_errors`, `gaps`, `hub_evicted`, ...).
 
 ### Security, cache and access configuration
 
 ```
 GET                  /zones/{zone_id}/rulesets                  rulesets of the zone, in pipeline order
-GET|PUT|DELETE       /zones/{zone_id}/rulesets/{phase}          PUT {"rules":[...]} [?dry_run=true] -> 201|200
+GET|PUT|DELETE       /zones/{zone_id}/rulesets/{phase}          GET and PUT answer {...ruleset, warnings, phase_cost}; PUT {"rules":[...]} [?dry_run=true] -> 201|200
 POST                 /zones/{zone_id}/rulesets/test             evaluate a sample request (read-only)
 GET|POST             /lists                                     GET returns summaries (item_count, no items); POST [?dry_run=true]
 GET|PUT|DELETE       /lists/{list_id}                           PUT [?dry_run=true]
@@ -624,7 +1046,7 @@ GET                  /managed_rulesets                          managed WAF rule
   (`GET /managed_rulesets`). A mode other than `off` adds the implicit
   `platform-waf` rule (`true`, `execute` `platform-core`) to
   `firewall_managed`. Detail fields index the normalised (sorted) ID list.
-  The managed ruleset is `platform-core` 2026.12.2 (52 rules, embedded in
+  The managed ruleset is `platform-core` 2026.12.2 (51 rules, embedded in
   `internal/compile/managed`); its rules match `http.path` (decoded, dot
   segments removed, as the edge computes it), the decoded query and
   arguments, selected headers and text-like bodies. A request corpus
@@ -633,13 +1055,18 @@ GET                  /managed_rulesets                          managed WAF rule
   and through the edge in `internal/conformance`. The rules executed at
   paranoia 1..4 cost about 56.5M, 67.1M, 73.9M and 74.9M units (static
   cost, which prices every regex at its worst case over its field's full
-  length, and the scan of its prefilter). The CPU they take is far less:
-  a regex runs only when its input contains one of the literals every
-  match of it holds, so through the edge (`BenchmarkPolicyCPU`, reference
-  machine, 2026-12-10) a 2 KiB JSON body takes about 22 us at paranoia 1
-  and 29 us at paranoia 4, and an 8 KiB query 0.36 ms and 1.05 ms (385 us,
-  489 us, 6.0 ms and 10.0 ms before the prefilters); inputs full of the
-  literals of some regexes take more (3.5 ms for 16 KiB of `' or `).
+  length, and the scan of its prefilter). The CPU they take is far less,
+  by how much depends on the text: a regex runs only when its input
+  contains one of the literals every match of it holds. Through the edge
+  (`BenchmarkPolicyCPU`, reference machine, 2026-12-13, paranoia 1 and 4)
+  requests that hold none of these literals take 20 and 29 us for a 2 KiB
+  JSON body and 0.37 and 1.0 ms for an 8 KiB query (364 us, 486 us, 5.2 ms
+  and 9.7 ms before the prefilters). Ordinary English text holds some of
+  them (an apostrophe, "and", "or", "on", the "select" of "selection"):
+  2 KiB JSON bodies of prose take 87-265 and 101-265 us (330-340 and
+  430-470 us before), and 8 KiB queries of search terms or sentences
+  1.1-1.4 and 2.2-2.3 ms (4.2 and 7.4-7.6 ms before); inputs full of the
+  literals of some regexes take more (3.5-3.6 ms for 16 KiB of `' or `).
   Managed rules are accounted
   apart from the zone's: they have their own ceilings (12,000,000 units
   per rule and 100,000,000 per phase, checked when the managed ruleset is
@@ -697,7 +1124,17 @@ GET                  /managed_rulesets                          managed WAF rule
   an IP list lookup, and a zone's total is bounded by its policy CPU
   share). The managed WAF's rules are not
   counted (see `security.waf`). A regex compiles to at most 2,048
-  instructions (`[a-z]{1000}` is about a thousand). Rules stored under the
+  instructions (`[a-z]{1000}` is about a thousand). A regex with a
+  prefilter (literals every match contains, found by a scan before the
+  regex runs) is priced at its worst case plus the scan, 1,366 units per
+  scan pass at 8 KiB and 2,731 at 16 KiB; the edge charges the scan, and
+  the regex only when the scan finds a literal. Pricing the scans raised
+  the cost of such regexes, so a tenant phase stored within the sum of its
+  scans of the phase limit is now over it (for example, the set of rules
+  the phase limit is sized for, described above, with 22 `contains` rules
+  instead of 20, went from 745,997 to 756,922 units): it is
+  reported and kept like the rules below, and a write that raises its cost
+  is refused. Rules stored under the
   earlier, higher limits or priced by the earlier cost model (including
   regexes of up to about 40,000 instructions over short fields such as
   `http.host`) keep compiling, publishing and running. The edge's budget
@@ -727,13 +1164,38 @@ GET                  /managed_rulesets                          managed WAF rule
   and the implicit rule the settings add, without the managed rules).
   `?dry_run=true` validates and compiles but commits nothing:
   the response has `dry_run: true` and `X-Config-Revision` is the current,
-  unchanged revision.
+  unchanged revision. `GET .../rulesets/{phase}` returns the same analysis
+  (`warnings` and `phase_cost`), with the ruleset version as `ETag`, so
+  rules stored over today's limits are visible without a write. When the
+  zone's stored configuration does not compile at all (a rule naming a
+  deleted list, a broken rule in another phase, a record, a pool), GET
+  still answers 200 with the ruleset, `phase_cost` 0 and one warning
+  `{kind: "not_compiled", phase, message}` carrying the compiler's error,
+  so the rules can be read and fixed with a conditional PUT.
 - `POST .../rulesets/test` takes `{method, url, headers{}, client_ip, body?,
   signals{}}` (signals set fields such as `bot.score`; absent signals are
   unknown) and returns, per phase and rule, `{rule_id, action, result:
   true|false|unknown, reached}` (managed rules under the execute rule), the
   `first_terminating` `{phase, rule_id, managed_rule_id?, action}` (or
   null), and the derived `fields`. Rate-limit rules never terminate here.
+
+**Evaluation limits at the edge** (`internal/edge/security`, DECISIONS
+D11, D12). Each phase of each request has a cost budget: the zone's own
+rules 750,000 units (`DefaultPhaseBudget`, equal to the API's phase
+limit), the managed rules their static cost (no cap by default). Each zone
+also has a policy CPU share: 25% of the edge's CPUs on average
+(`security.Options.ZoneCPUShare`; no flag), with a 250 ms burst, and at
+most ceil(0.25 × GOMAXPROCS) of its phases evaluating at once. When a limit
+stops a rule that blocks, challenges, rate-limits or executes managed block
+rules (not simulated), its phase fails closed with 503 `policy_limited`;
+other rules stopped by a limit are skipped as if they had not matched, and
+a phase without mitigating rules is skipped while its zone is over its
+share. A limit never lets a request past a mitigating rule. A zone held
+back for a minute raises the `zone_throttled:<zone_id>` alarm (§6g).
+Faults (a broken phase, an evaluation error, a panic) follow the zone's
+`security.fail_mode` and answer `policy_unavailable` when closed; the
+access phase, and any phase reading `auth.*` or `tls.client.*`, always
+fails closed.
 
 **Lists** (global, referenced as `$name`): names `^[a-z][a-z0-9_]{0,63}$`,
 unique; kind `ip` (addresses and CIDR prefixes, normalised, IPv4-mapped
@@ -843,14 +1305,28 @@ create/rotate responses — never in GET or list responses, and never in logs.
   failover.
 - **Architecture:** `archtest` enforces the import rules. Fuzz targets cover
   the resolver, config decoding and host normalisation.
-- **Conformance:** `internal/conformance` (tests only; the one package
-  `archtest` lets import anything) drives a control plane and the edge
+- **Conformance:** `internal/conformance` (tests only; one of the
+  composition roots and test harnesses `archtest` lets import anything,
+  §3) drives a control plane and the edge
   runtimes together where each side validates or interprets the same data:
   JWKS keys the control plane accepts verify at the edge (`access.New`),
   normalised purge values invalidate exactly the edge cache entries they
   name, and representative zones (every security, access and cache
   feature; a phase at the cost limit) build in the edge security and cache
   runtimes without warnings, with the managed WAF corpus run through them.
+- **ACME against a real CA:** `internal/e2e/acme_pebble_test.go` runs the
+  control plane, edges and Pebble together (§6d). It needs a Pebble binary
+  in `PLATFORM_PEBBLE` and is skipped otherwise.
+- **Incident replays:** `internal/replay` (`make replay`) replays the fault
+  classes behind past large-scale outages against an in-process fleet with
+  real listeners, the real long-poll sync, API and rollout gates: a panic
+  in a rare path (R1, R1b), a generated artifact that grows or doubles (R2,
+  R2b, R2c), mass deletes (R3a-c), unparseable and expiring data (R4,
+  R4b), a topology feed that withdraws capacity (R5), loss of the control
+  plane (R6), a reconnect herd (R7), signing key rotations (R8a, R8b) and a
+  CPU-explosive rule (R9). Each scenario passes only if the protection held.
+  Results, numbers and the findings fixed so far are in
+  [`docs/research/replay-results.md`](research/replay-results.md).
 
 ---
 
@@ -867,22 +1343,38 @@ create/rotate responses — never in GET or list responses, and never in logs.
 | Record content | 4 KiB |
 | DNS UDP payload | 1232 bytes |
 | CNAME chase | 8 hops |
-| Rule cost (zone rules) | 750,000 units per rule and per phase (the edge's default evaluation budget); 2,048 instructions per regex |
-| Rule cost (managed rules) | 12,000,000 units per rule, 100,000,000 per phase executed |
+| Rule cost (zone rules) | 750,000 units per rule and per phase (the edge's default evaluation budget); 2,048 instructions per regex (40,000 for rules stored under earlier limits) |
+| Rule cost (managed rules) | 12,000,000 units per rule, 100,000,000 per phase executed; no evaluation budget cap at the edge by default |
+| Zone policy CPU share (edge) | 25% of the edge's CPUs on average, a 250 ms burst, and ceil(0.25 × GOMAXPROCS) phases evaluating at once (1 on a 4-CPU edge) |
+| Request headers / body | 10s to read the headers; 60s idle between two reads of a body |
+| DNS steering (edge) | at most 50% of a family withheld; at least 2 answers; at most 8 addresses per answer; feed stale after 5m |
+| Rollout guard | shrink > 20% (sections or artifacts of 10+ items); grow ≥ 2x (sections ≥ 1 MiB; artifacts ≥ 50 rows or 64 KiB); change budget over 1h |
+| Rollout stages | normal: canary, 10%, 50%, 100%, 2m bakes after the first three stages; emergency: the same with 30s bakes; challenge: canary then 100%, no bakes |
+| Rollout gate | 5xx delta 0.02 over the control group, from 200 requests per group; apply timeout 2m |
+| Node tokens | 720h lifetime, rotation at half-life, previous token valid up to 24h after a rotation |
+| ACME issuance | 16 in flight, 30 min each, retries from 1m to 24h; 64 challenges per batch |
+| Edge summaries queued at the Hub | 4 per edge besides the newest, 32 MiB in all |
+| Analytics window | 60m (at most 3h), collected every 5s (at most 15s) |
 
 ---
 
 ## 11. Roadmap and extension points
 
 The full capability analysis and the evidence behind it are in
-`docs/research/`. Summary:
+`docs/research/` (`capability-map.md` for what is built against each
+contract). Status at this revision:
 
-| Capability | Where it plugs in |
+| Capability | Status |
 |---|---|
-| Caching / CDN | A `cache` stage between router and dispatch; purges travel in the snapshot as data |
-| WAF, rate limiting, bot, access | A small, typed policy language (`internal/policy`) shared by CP (validation) and edge (compiled evaluators). Rule phases run as pipeline stages. Modules contribute **signals** (bot score, identity) and **actions**; rules make the **decisions** |
-| Secure tunnels | Outbound-only connectors; `tunnel:<id>` origins dispatched over multiplexed HTTP/2 |
-| Traffic monitoring / analytics | Per-edge metrics and sampled logs, aggregated summaries in edge `Status` |
-| Distributed fleet | Node registry, enrollment and identity, health-gated **progressive config rollout**, DNS-based traffic steering (provider-agnostic), drain |
-| Edge compute | WebAssembly (WASI) runtime as a dispatch target; experimental |
-| Storage, queues | Independent services with their own failure domains; see the research notes |
+| Authoritative DNS, proxied names, steering | Built (§6b). No anycast: the platform hands out edge addresses by DNS; the operator provides the edges' networking |
+| HTTP(S) proxy, routing, load balancing, health | Built (§6c) |
+| Certificates | Dev CA built. ACME built and run end to end against Pebble (§6d), not yet against Let's Encrypt itself |
+| Caching / CDN | Built: a `cache` stage between the router and the forwarder; purges travel in the snapshot as data (rollout latency; a fast purge channel is future work) |
+| WAF, rate limiting, bot, access | Built: a small, typed, cost-bounded policy language (`internal/policy`) shared by the CP (validation, cost) and the edge (evaluation, budgets). Modules contribute **signals** (bot score, identity) and **actions**; rules make the **decisions**. The managed WAF is small (51 rules) |
+| Secure tunnels | Built: outbound-only connectors (`platform connector`); `tunnel:<id>` origins dispatched over multiplexed HTTP/2 |
+| Traffic analytics | Built: mergeable per-edge summaries in `Status`, folded into a rolling window on the CP (§6g, §7) |
+| Distributed fleet | Built: node registry, enrollment and identity with safe rotation, staged config rollout with guard and change budget, health feed with steering floors, drain (§6e, §6f). Scaling plans are a dry run only |
+| Control plane | One process with a JSON file store. No high availability yet: a store lease and a database backend (`store.Store`) are the extension points |
+| DDoS absorption | Not built beyond per-rule rate limiting and per-zone CPU shares |
+| Edge compute, storage, queues | Research only (see the research notes); nothing in the edge runs tenant code |
+| Security review | Not audited by a third party |
