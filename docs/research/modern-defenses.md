@@ -13,6 +13,33 @@ External claims carry a source and a date in section 7.
 
 ## 1. The question and the short answer
 
+> **Update (2026-12-14): the platform now builds with Go 1.27.5**
+> (`go.mod`: `go 1.27.5`; package toolchain, gap G-1). The text below is
+> the research as of 2026-12-13, on go1.24.7. What changed, measured under
+> go1.27.5 with scratch tests (confirmed):
+> - `ConnectionState.CurveID` and `crypto/mldsa` are available.
+> - The visitor listener accepts X25519MLKEM768, SecP256r1MLKEM768 and
+>   SecP384r1MLKEM1024 (`tlssecpmlkem`, Go 1.26), and X25519, P-256,
+>   P-384 and P-521. A default Go client offers all three hybrids, sends
+>   X25519MLKEM768 and P-384 key shares, and negotiates X25519MLKEM768
+>   with the visitor listener and with origins. Without a hybrid, a Go
+>   1.27 client now prefers P-384 over X25519 (`tlsdemote256ecc`, set by
+>   the toolchain, not by the `go` line). Visitors are not affected: the
+>   edge takes the client's key share (TLS 1.3) or first group (TLS 1.2),
+>   and `openssl s_client` gets X25519 in both. The cost falls on the
+>   edge's own outbound handshakes (origins, health probes, control link,
+>   ACME): against an OpenSSL 3.0 origin they use P-384, at 1.55-1.73 ms
+>   of client CPU per handshake against 0.71-0.72 ms with X25519
+>   (`tlsdemote256ecc=0`), and an origin limited to X25519 and P-256
+>   costs a HelloRetryRequest in TLS 1.3. Kept as the default for now; an
+>   explicit outbound curve list belongs to pq-kex.
+> - `GODEBUG=tlsmlkem=0` still removes every hybrid silently: G-5 stays
+>   open until pq-kex lands.
+> - govulncheck found 10 vulnerabilities the code reaches in
+>   `golang.org/x/net` v0.48.0 and `golang.org/x/text` v0.32.0 (HTTP/2,
+>   IDNA); `x/net` moved to v0.64.0 (which raises `x/text` to v0.44.0)
+>   and none remain. `make vuln` runs it.
+
 The question: *"Can we add quantum encryption or new ways we can defend
 against cyberattacks in this new day and age?"*
 
@@ -325,6 +352,12 @@ the user's question as a tie-breaker.
 
 ### 4.1 conn-guard (wave 1)
 
+Status 2026-12-14: implemented (commit 8b68af3), with a per-IPv6-/48
+share added to the per-key caps (2048 connections, 16 pre-auth slots).
+Open: the 256 tunnel pre-auth slots can still be held by about 64 IPv4
+sources (or 16 IPv6 /48s) redialling idle connections every 5 s; IPv4
+has no aggregate cap.
+
 - **Attack stopped.** Connection exhaustion, slow-read responses, HTTP/2
   zero-window stalls (HTTP2Crash class), per-connection reset abuse
   multiplied by many connections, and tunnel pre-auth slot exhaustion. It
@@ -507,6 +540,11 @@ the user's question as a tie-breaker.
 
 ### 4.3 dns-rrl (wave 1)
 
+Status 2026-12-14: implemented (commit 8b68af3); the replay ratio fell
+from 26.2 to 0.61. Open: the budgets are per client prefix, not per
+victim network (spread over a /16, 26.7x as with RRL off); no coarser
+budget; RRL does not protect the link.
+
 - **Attack stopped.** Reflection and amplification through the
   authoritative server (measured 26x), and random-subdomain floods that
   consume CPU.
@@ -565,6 +603,13 @@ the user's question as a tie-breaker.
 
 ### 4.4 admin-auth (wave 1)
 
+Status 2026-12-14: implemented (commit e3b35a2); rotation never replaces
+an unarchived `.1` (a full log refuses changes instead). Open: a
+zone-scoped editor can name global lists and pools in its rules and
+routes and so probe their existence and membership; a stolen admin
+token is not contained (two-person, wave 2); the chain is unkeyed; no
+metric or alarm for `audit_unavailable`.
+
 - **Attack stopped.**
   - A leaked token no longer means total control: a token can be scoped to
     some zones or to read-only.
@@ -616,6 +661,12 @@ the user's question as a tie-breaker.
   - legacy file compatibility.
 
 ### 4.5 origin-hygiene (wave 1)
+
+Status 2026-12-14: implemented (commit e3bba48). Open: an old edge does
+not ignore `origin_ca_pem`, as the design below assumed; it rejects every
+config that carries it (the digest is recomputed from the decoded
+struct), as it would any new optional snapshot field, until cap-gating
+lands, so every edge must be upgraded first.
 
 - **Attack stopped.**
   - Client-IP spoofing at origins that trust `X-Real-IP` or

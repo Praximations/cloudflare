@@ -18,11 +18,36 @@ Evidence lives in `docs/research/`: the assessment, the opportunity analysis
 
 **Status:** adopted
 
-**Decision.** Write the platform in Go 1.24. Allow three dependencies:
+**Decision.** Write the platform in Go: `go.mod` requires go 1.27.5 (the
+platform started on Go 1.24 and moved on 2026-12-14, when 1.24 was out of
+support). Allow three dependencies:
 
 - `miekg/dns` for the DNS wire format;
 - `x/crypto/acme` for ACME;
 - `x/net` for HTTP/2 framing in tunnels.
+
+**GODEBUG defaults.** The `go 1.27.5` line takes every default Go 1.25-1.27
+changed; no `//go:debug` or `godebug` line keeps an old one:
+
+| Setting (Go) | What changed | Where it touches the platform |
+|---|---|---|
+| `containermaxprocs` (1.25) | GOMAXPROCS is the container's CPU limit, rounded up, at least 2, if below the CPU count | the per-zone policy CPU share (a quarter of GOMAXPROCS) |
+| `updatemaxprocs` (1.25) | the runtime changes GOMAXPROCS while running | the share and slots are recomputed at every Build and once a second |
+| `decoratemappings` (1.25) | anonymous mappings named in /proc/self/maps | none |
+| `tlssha1` (1.25) | no SHA-1 handshake signatures in TLS 1.2 | a SHA-1-only TLS 1.2 origin gets 502 `origin_tls_invalid` (README upgrade notes) |
+| `x509sha256skid` (1.25) | generated subject key IDs use SHA-256 | the dev CA and test CAs |
+| `cryptocustomrand` (1.26) | crypto key generation ignores a caller's rand reader | none: the product passes `crypto/rand` |
+| `httpservecontentmaxranges` (1.26) | `http.ServeContent` range limit | none: no `ServeContent` |
+| `tlssecpmlkem` (1.26) | SecP256r1MLKEM768 and SecP384r1MLKEM1024 on by default | every TLS endpoint |
+| `urlstrictcolons` (1.26) | `url.Parse` refuses an IPv6 host without brackets | `-control`, `-service`, `-acme-directory` fail at start; a misread HTTP(S)_PROXY is refused at start |
+| `tracebacklabels` (1.27) | pprof labels in tracebacks | none: no labels set |
+| `x509sslcertoverrideplatform` (1.27) | SSL_CERT_FILE/DIR override the macOS and Windows verifiers | developer runs on macOS only |
+
+Toolchain-wide, whatever the `go` line: Go 1.27 orders classical groups
+P-384 first (`tlsdemote256ecc`), which costs the edge's outbound
+handshakes to classical origins CPU, not visitors (research note
+`modern-defenses.md` §1); and net/http's HTTP/2 counts new error names
+(`edge_http2_errors_total`).
 
 **Alternatives considered.**
 - Rust, in the style of Pingora or FL2: faster at steady state and memory-safe.
@@ -462,3 +487,311 @@ static cost still prices the regex at its worst case, plus the scan.
 requests without the literals, 1.3-4.6 times on ordinary English text
 (`BenchmarkPolicyCPU`, ARCHITECTURE §7). Two managed regexes have no
 selective literal and always run.
+
+---
+
+## D19. Per-client connection caps: per address or /64, a share per /48, a reset over the cap
+
+**Status:** adopted (conn-guard, `docs/research/modern-defenses.md` §4.1)
+
+**Context.** One client could hold visitor connections until the edge ran
+out of memory or file descriptors (slow reads, HTTP/2 zero-window stalls).
+A cap derived from `RLIMIT_NOFILE` caps nothing: the Go runtime raises the
+soft limit to the hard limit at start, often 524288 (the systemd default)
+or more.
+
+**Decision.** Fixed defaults, sized by flags: 512 connections per client
+key (an IPv4 address or an IPv6 /64), 2048 (4 times that) per IPv6 /48,
+32768 in all, one count for HTTP and HTTPS. A connection over a per-client
+cap is closed at once with no response bytes, as a reset (`SO_LINGER` 0,
+so a flood of refused connections leaves no `TIME_WAIT` sockets), and
+Accept goes on with the next one. Tunnel pre-auth uses the same keys: 4
+per key, 16 per /48. CGNAT ranges, load balancers and NAT'd connector
+fleets go in `-conn-limit-exempt` (at most 1000 prefixes), which skips the
+per-client caps, never the global one.
+
+**Alternatives considered.**
+- Derive the caps from `RLIMIT_NOFILE`. Rejected: see above.
+- Key on the /64 alone. Rejected: a subscriber is usually given a /56 or a
+  /48, and tunnel brokers hand out /48s for free. Measured: one /58 (64
+  /64s x 512) filled all 32768 slots and held every other visitor at
+  Accept; with the /48 share the outsider is accepted at once.
+
+**Consequences.** A dense /48 (a carrier giving each device a /64) shares
+2048 connections per edge, and users behind one IPv4 NAT share 512; the
+remedy is `-conn-limit-exempt`, and refusals are logged with the client's
+prefix. IPv4 has no aggregate, so 64 IPv4 addresses can still fill the
+global cap (ARCHITECTURE §11, known limitations).
+
+---
+
+## D20. At the global connection cap, Accept holds
+
+**Status:** adopted (conn-guard)
+
+**Context.** The per-client caps (D19) do not bound what many clients
+hold together.
+
+**Decision.** At `MaxConns` (32768) the limiter holds the connection it
+just accepted until a slot frees and accepts nothing more: new
+connections wait in the kernel's listen backlog, and time out on the
+client side if no slot frees. From 90% of the cap the visitor servers
+stop keep-alives, and the guard closes, every second, connections with no
+request in flight for 1s; both stop below 80%.
+
+**Consequences.** The edge keeps serving the connections it has instead
+of running out of memory or file descriptors, and new visitors wait,
+which is the intended behaviour. The idle sweep closes a connection under
+TLS without a GOAWAY, so a request that arrives at that instant fails.
+Global waits are counted (`edge_conn_refused_total{reason="global"}`, the
+`conn_limited:<listener>` alarm) but not logged per client.
+
+---
+
+## D21. Write-idle timeouts, not total-duration timeouts
+
+**Status:** adopted (conn-guard)
+
+**Context.** A client that stops reading, or never opens its HTTP/2
+flow-control window, pinned the handler, the origin request and the
+response buffer. A deadline on the whole response
+(`http.Server.WriteTimeout`) would also cut long downloads, server-sent
+events and long polls.
+
+**Decision.** `connguard.WriteIdle` arms a write deadline of now+d before
+each write (in pieces of 16 KiB), each flush and each 1xx header, and
+clears it after, so no deadline is armed while a handler waits between
+writes. One last deadline bounds the server's own final flush after the
+handler returns. Default 60s (`-response-write-idle-timeout`, 0 off);
+`http.Server.WriteTimeout` stays 0. HTTP/2 adds its own bounds (no byte
+written for 30s, PING after 60s of silence).
+
+**Consequences.** A slow but steady reader is never cut, and neither is a
+stream idle between events. A client whose link stalls one 16 KiB piece
+for d loses the response. Values under a few seconds can cut a steady
+slow reader, because TCP window updates are bursty (measured on
+loopback: up to about 2s for one piece at 64 KiB/s). The wrapper costs
+about 0.85 µs and 2 allocations per response (`BenchmarkWriteIdle`). A
+slow leader of a collapsed cache fill no longer holds its followers.
+
+---
+
+## D22. DNS response rate limiting per client prefix and class, with slip; TCP never limited
+
+**Status:** adopted (dns-rrl, `docs/research/modern-defenses.md` §4.3)
+
+**Context.** The authoritative server reflected and amplified spoofed
+queries: the replay test (5000 small UDP queries for a TXT RRset of about
+1174 bytes) sent back 26.2 times the bytes it received.
+
+**Decision.** UDP responses are limited per client prefix (IPv4 /24, IPv6
+/56) and response class (answers and NODATA by name and type, NXDOMAIN by
+zone, referrals by delegation, errors by prefix): 20 a second by default,
+and 10 times that for the whole prefix. A response over either budget is
+dropped, except every `slip`-th (2), which gets a minimal truncated reply
+so a real resolver retries over TCP. Slip is counted on the bucket that
+refused, so a resolver over its prefix budget is never blackholed by its
+cache misses. TCP is never limited: a spoofed source cannot complete a
+handshake. Loopback is exempt by default: a response to it cannot reach a
+third party, and local monitoring polls far above the rate.
+
+**Consequences.** The replay ratio fell from 26.2 to 0.61. A large
+resolver behind one /24 is pushed to TCP, never blackholed; known
+resolvers can be exempted (`-dns-rrl-exempt`). The budgets are per
+client prefix, as in BIND, not per victim network: a spoofer that spreads
+its sources over a victim's /16 still gets 26.7x (ARCHITECTURE §11). A
+coarser budget would make many honest resolvers in one /16 share one
+budget; it is not built.
+
+---
+
+## D23. DNS cookies in a platform-local format, never BADCOOKIE, exempt from RRL
+
+**Status:** adopted (dns-rrl)
+
+**Context.** A client that returns a valid server cookie has proven its
+source address: a spoofer never sees the reply that carries the cookie.
+Edges share no secret.
+
+**Decision.** The server cookie is the platform's own 16 bytes: version,
+reserved bytes, a timestamp and 8 bytes of HMAC-SHA256 over the client
+cookie, the client IP and those fields, with a 32-byte secret per process
+rotated every hour (the previous one still accepted). It resembles RFC
+9018 but is not interoperable with it. A valid server cookie exempts the
+client's UDP responses from RRL. The server never answers BADCOOKIE: an
+invalid server cookie is treated as no cookie and a fresh one is issued,
+also for RFC 7873 §5.4 cookie-only queries (NOERROR, where the RFC says
+BADCOOKIE). Only a malformed COOKIE option is FORMERR.
+
+**Consequences.** A resolver that reaches another edge, or an edge that
+restarts, gets a new cookie, and its next exchange is rate limited like a
+cookieless one. No resolver is ever refused for a stale cookie.
+
+---
+
+## D24. Scoped admin tokens: five roles, one permission table, admin for anything unmapped
+
+**Status:** adopted (admin-auth, `docs/research/modern-defenses.md` §4.4)
+
+**Context.** Every admin token could do everything, so a leaked token
+meant total control, and nothing recorded what a token did.
+
+**Decision.** Five roles (viewer, editor, operator, approver, admin) over
+five permissions (read, zone_write, global_write, rollout, fleet). One
+table in `internal/api/auth.go` names the permission and zone parameter
+of every route (76 entries); route registration wraps each route with its
+check, and a route missing from the table needs admin.
+`TestRoutePermissionTableComplete` fails on a gap either way. Zone scope
+is an allow-list of zone IDs, required for an editor; an empty selector
+never means all. A refused call gets 403 before its handler runs, with
+the same body whether the object exists or not.
+
+**Consequences.** A new route that nobody mapped is admin-only, not open.
+Zone-scoped tokens cannot read the global objects their zones reference
+(pools, lists), and an editor cannot create zones, which may be too tight
+for some automation. They can still name global lists and pools in their
+zone's rules and routes, and so probe them (ARCHITECTURE §11). A stolen
+admin token is not contained until two-person approval exists.
+
+---
+
+## D25. Admin token files fail closed
+
+**Status:** adopted (admin-auth)
+
+**Context.** A legacy token file is one token: the whole file, trimmed.
+Read as legacy, a damaged v2 file, or a file of only comments, would
+become an admin token whose secret is the file's text.
+
+**Decision.** The first line that is neither blank nor a comment decides
+the format. A legacy token must be one line of printable ASCII without
+spaces, quotes, braces or brackets, so a damaged v2 file is an error,
+never a legacy token. A file of only comments holds no token and revokes
+the tokens it held; a deleted file revokes its tokens at the next poll.
+A file that does not parse at reload keeps the previous set of all files
+and logs an error: a reload is all or nothing.
+
+**Consequences.** Revoking a token is removing its line, effective within
+one poll (5s by default), provided every token file parses: one damaged
+file holds back every change, revocations in other files included, until
+all files parse again (check the log for `admin tokens reloaded`). A
+reload may leave no token, which locks the API until a file holds one
+again, and the next start fails meanwhile. A legacy token outside the
+character set no longer starts (README, upgrade notes). A deleted file
+makes the next start fail until its flag is removed, and a
+delete-and-recreate edit can revoke briefly.
+
+---
+
+## D26. A hash-chained audit log: no intent, no change; history is never overwritten
+
+**Status:** adopted (admin-auth)
+
+**Context.** Scoped tokens limit what a token can do; they do not show
+what it did.
+
+**Decision.** Every change (a non-read permission on a non-GET method)
+first writes an `intent` entry to a JSON Lines file, fsynced, each entry
+carrying the SHA-256 of the previous one. If the intent cannot be written
+the call gets 503 `audit_unavailable` and nothing changes. An `outcome`
+entry follows. Reads, fleet reads included, are never blocked by the log.
+Authentication failures are recorded at a bounded rate. At
+`-audit-log-max-bytes` the file is renamed to `.1` and a new file
+continues the chain, but an existing `.1` is never replaced: while it is
+there, a full log refuses changes. `platform audit verify` checks the
+chain.
+
+**Alternatives considered.**
+- Replace `.1` at each rotation (the first design). Rejected: an
+  unauthenticated 401 flood, or an editor's refused changes (about 1500 a
+  second measured), could force two rotations and erase other
+  principals' history.
+
+**Consequences.** A visible availability failure is preferred to a silent
+loss of evidence: the operator must archive `.1` before the next
+rotation, and disk use stays under about twice the limit. Each change
+costs two fsynced writes (about 64 µs each measured). The chain is not
+keyed: it proves tampering only against a last hash kept elsewhere
+(`-prev`). There is no metric or alarm on `audit_unavailable` yet.
+
+---
+
+## D27. Client-IP headers are always overwritten; no passthrough setting
+
+**Status:** adopted (origin-hygiene, `docs/research/modern-defenses.md`
+§4.5)
+
+**Context.** `X-Real-IP` and `True-Client-IP` passed from the visitor to
+the origin unchanged, so any client could claim any address to origins
+that trust these common headers.
+
+**Decision.** The edge sets both to the socket client IP, the value of
+`X-Edge-Client-IP`, and deletes all three when the client IP is invalid.
+Inbound copies spelled with `_` (`X_Real_IP`) are stripped, as are those
+of the `X-Forwarded-*` and `X-Edge-*` headers. `X-Forwarded-For` keeps the
+inbound chain and appends the client IP, as before.
+
+**Alternatives considered.**
+- A setting to pass the visitor's values through (for an edge behind
+  another proxy). Rejected: a passthrough lets any client spoof its
+  address to origins that trust these headers.
+
+**Consequences.** Origins that relied on a visitor-supplied `X-Real-IP`
+now see the real client address, which is the intent. An edge behind a
+load balancer or NAT reports that device's address; the PROXY protocol is
+not read.
+
+---
+
+## D28. A pool's origin CA replaces the edge roots in strict; an unusable bundle fails only its pool
+
+**Status:** adopted (origin-hygiene)
+
+**Context.** An origin on a private CA could use only `ssl_mode full`,
+which does not verify, or the edge's `-origin-ca-file`, which makes every
+edge trust that CA for every tenant.
+
+**Decision.** A pool may carry `origin_ca_pem` (1 to 20 certificates,
+64 KiB, checked at save). In strict, the pool's origins are verified
+against that bundle alone, in place of the edge roots; under full,
+flexible and off it has no effect on proxying. The pool's verifying https
+health checks use it in every mode. Transports and parsed CA pools are
+keyed by the full SHA-256 of the bundle, never by its 64-bit ID. A bundle
+the edge cannot use fails only its own pool, closed (its strict requests
+get 502 `origin_tls_invalid`, with a `load_warnings` warning); the rest of
+the config loads.
+
+**Alternatives considered.**
+- Add private CAs to the edge-wide roots. Rejected: every tenant's
+  origins would be trusted to present certificates from them.
+- Reject the whole config for an unusable bundle. Rejected: it would
+  freeze every tenant on its last good config, for example after a store
+  restore or on an edge whose certificate parser is stricter.
+
+**Consequences.** A pool's bundle must cover all of its origins: in
+strict, a certificate from any other CA, public ones included, no longer
+verifies for them, and their verifying health checks fail in every
+mode. Edges
+built before the field reject every config that carries a bundle
+(`edgeconfig: digest mismatch`), so every edge must be upgraded first;
+capability gating is not built (ARCHITECTURE §11).
+
+---
+
+## D29. The edge admin listener speaks TLS; plain HTTP off loopback raises an alarm
+
+**Status:** adopted (conn-guard)
+
+**Context.** The edge's admin listener (`/status`, `/debug/*`, metrics)
+served plain HTTP, so its bearer token crossed the network in clear when
+bound off loopback.
+
+**Decision.** `-admin-cert-file` and `-admin-key-file` serve it over TLS
+1.2 or later. Without them on a non-loopback address the edge still
+starts, logs a WARN and raises `admin_plaintext` while serving, unless
+`-admin-insecure-plaintext` acknowledges a TLS proxy in front. Loopback
+never alarms.
+
+**Consequences.** Existing deployments keep starting and are told,
+instead of failing at upgrade. The admin listener has no connection
+limiter, write-idle timeout or idle sweep (ARCHITECTURE §6h).

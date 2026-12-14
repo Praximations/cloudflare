@@ -128,8 +128,10 @@ The working product name is "the platform". The binary is called `platform`.
 **Process config versus desired state.** Process config comes from flags and
 changes only on restart: listen addresses, the state directory, tokens and
 keys (read only from files), the ACME directory, the edge's origin dial
-policy (`-origin-allow-*`, `-origin-deny-cidr`, §6c) and platform parameters
-(edge IPs, nameserver hosts, platform zone). Desired state is changed through
+policy (`-origin-allow-*`, `-origin-deny-cidr`, §6c), its connection and
+DNS limits (§6b, §6h) and platform parameters (edge IPs, nameserver hosts,
+platform zone). One exception: the control plane's admin token files are
+re-read when they change (§7). Desired state is changed through
 the API and takes effect without a restart. Platform parameters are CP
 process config that the compiler copies into each snapshot, so all edges
 agree on them.
@@ -240,8 +242,9 @@ The Go source in `internal/model` is authoritative. In summary:
   `pools` (failover order), `host_header`, `disabled`.
 - **Pool**: `origins` (`name`, `address` (an IP, a hostname or
   `tunnel:<id>`), `port`, `weight`, `disabled`), `strategy` (round_robin,
-  random, ip_hash, least_requests), `min_healthy`, `health_check`, and
-  `outlier` (passive health).
+  random, ip_hash, least_requests), `min_healthy`, `health_check`,
+  `outlier` (passive health), and `origin_ca_pem` (a private CA bundle
+  that verifies the pool's origins in `ssl_mode` strict, §6c).
 - **Certificate**: `hostnames`, `source` (managed or uploaded), `issuer`
   (devca or acme), `status`, chain and key PEMs (the key is never returned by
   the API), validity window, `renew_after`, and retry bookkeeping.
@@ -309,7 +312,8 @@ plus direct calls is enough) and no plugin registry.
 
 ### 6b. DNS query handling (`dnsserver`, pure `Resolve`)
 
-1. A non-QUERY opcode gets NOTIMP; QDCOUNT ≠ 1 gets FORMERR. RA is always 0.
+1. A non-QUERY opcode gets NOTIMP; QDCOUNT ≠ 1 gets FORMERR (except a
+   cookie-only query, below). RA is always 0.
 2. Find the zone by longest suffix. If none matches, answer **REFUSED** (no
    recursion, no root referrals).
 3. If the query falls at or below a delegation (an NS cut below the apex),
@@ -356,7 +360,89 @@ plus direct calls is enough) and no plugin registry.
 The compiler synthesises the apex SOA (serial = `ContentRev`, mname = first
 assigned NS) and the apex NS set.
 
+**Shedding, cookies and response rate limiting.** The server wraps
+`Resolve` with three defenses (`edge.DNSDefenseOptions`; the `-dns-*`
+flags of `platform edge`). The DNS library (miekg/dns) screens every
+message before any of them runs: a message shorter than a DNS header, or
+a response (QR set), is dropped; an opcode other than QUERY and NOTIFY is
+answered NOTIMP; a message that does not unpack, or whose counts the
+library refuses (a question count other than 1, except the cookie-only
+query of step 2; more than 1 answer or authority record; more than 2
+additional records), is answered FORMERR. Those answers carry no
+answer, authority or additional records, so they are no larger than the
+query; they are never shed, cookie-checked or rate-limited, and are not
+counted in `edge_dns_queries_total` or any other `edge_dns_*` metric.
+A query that passes goes through the defenses in this order. The
+in-flight bound and RRL apply to UDP only; cookies (step 2) are checked,
+answered and counted for TCP queries as well:
+
+1. **In-flight bound.** A UDP query that finds none of the
+   `-dns-udp-inflight` slots (4096) free is dropped unanswered
+   (`edge_dns_udp_shed_total`). It is not counted as a query.
+2. **Cookies (RFC 7873)**, when the query has exactly one OPT record with
+   EDNS version 0. The client cookie is 8 bytes; client and server cookie
+   together are 16 to 40 bytes. Any other length, non-hex content or more
+   than one COOKIE option is answered FORMERR with an OPT. The server
+   cookie is 16 bytes: version 1, 3 reserved bytes, a 4-byte Unix
+   timestamp and the first 8 bytes of HMAC-SHA256(secret, client cookie
+   || client IP (16 bytes, IPv4 mapped) || version || reserved ||
+   timestamp). It is valid under the current or the previous secret
+   while its timestamp is within [now-1h, now+5m], and refreshed once it
+   is 30 minutes old. The secret is 32 random bytes per process, rotated
+   every hour. Only the platform's own server cookies can be valid; an
+   invalid one is answered as if there were none, with a fresh cookie:
+   the server never sends BADCOOKIE (D23). With cookies on, a query with no
+   question but a COOKIE option (RFC 7873 §5.4) is answered NOERROR with
+   only the OPT and a server cookie; without a COOKIE option it is FORMERR.
+3. `Resolve`; then the cookie is attached and the response truncated again
+   to the client's UDP size (at most 1232 bytes, 512 without EDNS).
+4. **Response rate limiting (RRL)**, skipped over TCP, for a valid server
+   cookie, for an exempt prefix (`-dns-rrl-exempt`; loopback always) and
+   for an unknown source. The key is (client prefix, class, name, type),
+   the prefix being the IPv4 /24 or IPv6 /56: answers and NODATA by query
+   name and type, NXDOMAIN by zone apex, referrals by delegation point,
+   errors and no-question queries one key per prefix. Each key has a token
+   bucket of `-dns-rrl-rate` (20) responses a second, with a burst of the
+   same; every response also draws on a bucket of 10 times the rate for
+   its prefix, and is sent only when both have a token. The buckets live
+   in a table of 65,536 (64 shards, the least recently used evicted; an
+   evicted bucket comes back full), allocated once (about 2.5 MiB plus a
+   512 KiB index). The clock is monotonic, so a wall-clock step neither
+   refills nor freezes a bucket.
+5. **Slip.** A limited response counts on the bucket that refused it: the
+   key's, or the prefix's when only the prefix budget ran out. Every
+   `-dns-rrl-slip`-th one (2) is sent as a minimal reply with TC=1 (same
+   ID, question and RCODE, no records, only the OPT with its cookie); the
+   others are dropped. A resolver over budget is pushed to TCP, which is
+   never limited, and gets a cookie on the way (D22).
+
+Responses RRL drops are not counted in `edge_dns_queries_total`,
+`edge_dns_answered_total` or the telemetry summary; slipped replies are.
+Metrics: `edge_dns_rrl_dropped_total`, `edge_dns_rrl_slipped_total`,
+`edge_dns_udp_shed_total` and `edge_dns_cookies_total{result}` (`valid`,
+`invalid`, `new`, `malformed`; absent with cookies off). The `dns` object
+of `/status` adds `RRLDropped`, `RRLSlipped`, `CookiesValid`,
+`CookiesInvalid`, `CookiesNew`, `CookiesMalformed` and `UDPShed`. The alarm
+`dns_rrl_active` (§6g) is raised once RRL has been limiting responses for
+a minute without a pause over 10s, and clears a minute after the last
+limited response.
+
+What it does not stop: the budgets are per client prefix, not per victim
+network, so a spoofer that spreads forged sources over many /24s (or
+/56s) of one network gets each prefix's budget (`TestRRLBudgetIsPerPrefix`:
+spread over the 256 /24s of a /16, the amplification is 26.7x, as with
+RRL off; from one source, 0.76x). There is no coarser budget. RRL does not
+protect the link, and miekg/dns starts a goroutine per UDP packet before
+the in-flight bound applies. A random-subdomain flood under a wildcard
+makes one key per name, bounded only by the prefix budget and the table.
+The cookie secret is per process, so a resolver that reaches another edge
+gets a new cookie.
+
 ### 6c. An HTTP(S) request through the edge
+
+Before any of this, the connection passes the connection guard (§6h):
+per-client and global connection caps at accept, HTTP/2 stream limits,
+and a write-idle timeout around the whole handler chain.
 
 1. **TLS.** `GetConfigForClient` normalises the SNI and finds the zone. If
    there is no zone, or `ssl_mode=off`, the handshake fails. Otherwise it uses
@@ -390,10 +476,28 @@ assigned NS) and the apex NS set.
      set by the edge.
    - **Edge headers:** `X-Edge-Client-IP` and `X-Edge-Request-ID` are added,
      and `CDN-Loop` is appended.
-   - **Stripped:** hop-by-hop headers and any inbound `X-Edge-*` header.
+   - **Client-IP headers:** `X-Real-IP` and `True-Client-IP` are always
+     set to the socket client IP, the value of `X-Edge-Client-IP` (which
+     stays the header origins should trust); if the client IP is invalid,
+     all three are deleted. There is no passthrough setting (D27). On the
+     wire the names are in Go's canonical form, `X-Real-Ip` and
+     `True-Client-Ip`.
+   - **Stripped:** hop-by-hop headers, any inbound `X-Edge-*` header, and
+     any inbound header whose name, read with `_` as `-` and ignoring
+     case, starts with `x-edge-` or is `x-real-ip`, `true-client-ip`,
+     `x-forwarded-for`, `x-forwarded-host` or `x-forwarded-proto` (such as
+     `X_Real_IP`): CGI-style servers map both spellings to one variable,
+     and Go writes headers sorted with `_` after `-`, so the visitor's copy
+     could override or pollute the edge's. Other headers with `_` pass.
    - **Scheme to the origin**, by `ssl_mode`: off and flexible use HTTP; full
-     uses HTTPS without verification; strict uses HTTPS, verified.
-   - **Transports** are cached by (scheme, SNI, verify), outside snapshots.
+     uses HTTPS without verification; strict uses HTTPS, verified against
+     the pool's `origin_ca_pem` when it has one (alone, in place of the
+     edge's roots), else against the edge's roots (`-origin-ca-file`, or
+     the system pool). See "Per-pool origin CA" below.
+   - **Transports** are cached by (scheme, SNI, verify, CA), outside
+     snapshots; CA is the full SHA-256 of the pool's bundle when verifying
+     with one, so pools with different bundles never share a transport or
+     a pooled connection.
    - **Origin dial policy** (`internal/edge/egress`): every connection to
      an origin, and every active health probe, is judged at connect time,
      after DNS resolution, so hostnames and DNS rebinding cannot get around
@@ -415,7 +519,29 @@ assigned NS) and the apex NS set.
      dial policy refused the address; counted in
      `edge_proxy_origin_forbidden_total`, not an edge fault) and 502
      `tunnel_unavailable` (a tunnel origin with no connector that could take
-     the request).
+     the request). `origin_tls_invalid` covers every failed TLS handshake
+     with an origin: a certificate that does not verify, a TLS alert
+     (protocol version or group mismatch, a required client certificate;
+     in TLS 1.3 that alert arrives on the first read), a reply that is not
+     TLS (plain HTTP on the HTTPS port, formerly `origin_unreachable`), the
+     origin closing the connection during the handshake (seen by an
+     `httptrace` `TLSHandshakeDone` hook), and a strict pool whose bundle
+     is unusable. Since Go 1.25 (`tlssha1`, RFC 9155) the edge offers no
+     SHA-1 signature in TLS 1.2, so an origin that can sign its TLS 1.2
+     handshake only with SHA-1 answers a `handshake failure` alert: 502
+     `origin_tls_invalid`, and its health checks fail the same way.
+     `GODEBUG=tlssha1=1` in the edge's environment restores SHA-1 for the
+     whole process, visitors' TLS 1.2 handshakes included. `classifyError`
+     checks, in order: the dial policy (`origin_forbidden`), a tunnel dial
+     error (`tunnel_unavailable`), a certificate verification error, a
+     timeout of the error or of the traced handshake (504
+     `origin_timeout`), the traced handshake error, a
+     `tls.RecordHeaderError` or a `*net.OpError` with Op `remote error`
+     (`origin_tls_invalid`), and otherwise `origin_unreachable`. TLS
+     failures are not dial errors, so they are never retried.
+   - **Slow reads:** a write to the client that stalls for
+     `ResponseWriteIdleTimeout` (60s) fails the response (§6h); the time
+     between writes is not counted.
    - **Client aborts:** when the visitor goes away or its request body
      breaks mid-request, the response is aborted (never sent as an empty
      200). The access log and telemetry record status **499** with
@@ -440,6 +566,44 @@ A pool whose `strategy` is empty in a hand-written edge config (the
 compiler always fills it in) is balanced round-robin with the load warning
 `pool <id>: unknown strategy "", using round_robin`, which raises the
 `load_warnings` alarm.
+
+**Per-pool origin CA** (`origin_ca_pem`, D28). The published pool carries
+the bundle and `origin_ca_id`, the hex of the first 8 bytes of its SHA-256
+(both omitted when empty). A bundle enters the published config as soon
+as an enabled route of any zone, in any `ssl_mode`, targets the pool; the
+compiler re-checks only its size (at most 64 KiB).
+- **Proxying.** In zones on strict, the pool's origins are verified
+  against the bundle alone, in place of `Options.OriginRootCAs`
+  (`-origin-ca-file`) or the system pool. full never verifies, and off and
+  flexible use HTTP.
+- **Health checks.** The pool's https checks that verify (no
+  `skip_verify`) use the bundle in place of the checker's roots in every
+  `ssl_mode`, because the health checker does not know zone modes: a
+  bundle that does not cover the pool's origins marks them unhealthy even
+  while their zones are on full.
+- **Parsing.** The edge parses each distinct bundle once, keyed by the
+  full SHA-256 of its text, and reuses it across loads. The 64-bit
+  `origin_ca_id` is only a consistency check, never a cache key.
+- **An unusable bundle fails only its pool, closed.** A bundle that does
+  not parse, breaks a limit, or has an `origin_ca_id` that is missing its
+  PEM or does not match it, does not reject the config. Its pool trusts no
+  root at all, so its strict requests get 502 `origin_tls_invalid` (never
+  the edge's or the system roots), and the load warning `proxy: pool <id>:
+  origin CA bundle unusable, its origins fail verification in ssl_mode
+  strict: <reason>` raises `load_warnings` at every load. Every other pool
+  and tenant is unaffected. The health checker parses as strictly, and
+  every probe of such a pool fails with `the pool's origin CA bundle is
+  unusable: <reason>`. Rejecting the whole config instead would freeze
+  every tenant on its last good config, for example after a store restore
+  or on an edge whose x509 parser is stricter.
+- **Older edges.** An edge built before these fields does not ignore them:
+  `edgeconfig.Decode` recomputes the digest from the fields it knows, so it
+  rejects every config that carries a bundle (`edgeconfig: digest
+  mismatch`), keeps its last good config for every tenant and reports
+  `Rejected`, which halts a staged rollout (§6e). Configs without a bundle
+  are unaffected. Upgrade every edge before any pool that an enabled route
+  targets gets an `origin_ca_pem` (`TestOriginCAFieldsBreakOlderEdges`;
+  capability gating is not built, §11).
 
 ### 6d. Certificate issuance and renewal
 
@@ -658,7 +822,9 @@ what the live edges report:
   (`POST /config/rollout/approve {"rev":N}`) sends it to every edge at
   once. A first deployment without a state file needs that approval.
 
-**Endpoints (admin token):**
+**Endpoints** (`GET /config/rollout` and `POST /config/preview` need the
+read permission; approve and abort need the rollout permission, held by
+the approver and admin roles, §7):
 
 - `GET /config/rollout`: the state (`phase` idle, held, rolling, complete or
   halted; `candidate`, `stable`, `lane`, `stage`, `held` violations,
@@ -883,6 +1049,9 @@ serving):
 | `cert_expiring:<id>` | a name stops being covered by a valid certificate within the lead: max(7 days, min(25% of that certificate's validity, 30 days)), inclusive |
 | `cert_expired:<id>` | no certificate of a name is valid, and a handshake serves this one as a last resort |
 | `zone_throttled:<zone_id>` | the zone's policy CPU share has been failing its phases for a minute, without a pause of 10s; clears after 10s without one; at most 16 zones named |
+| `dns_rrl_active` | DNS response rate limiting has been limiting responses for a minute, without a pause over 10s (a reflection attack, a random-subdomain flood, or a large resolver over its budget); clears a minute after the last limited response (§6b) |
+| `conn_limited:<listener>` | the listener (`http`, `https` or `tunnel`) refused connections in every second of the last minute (gaps of at most 2s; a wait at the global cap counts throughout); clears after a minute without a refusal; at most 3 (§6h) |
+| `admin_plaintext` | the admin listener serves plain HTTP on a non-loopback address without `-admin-insecure-plaintext` (§6h) |
 
 **Edge metrics** (admin `/metrics`, Prometheus text): config (`edge_config_rev`,
 `edge_config_age_seconds`, `edge_last_contact_age_seconds`, `edge_alarms`,
@@ -894,7 +1063,20 @@ serving):
 `edge_security_zone_throttled_total`, `edge_security_limit_fail_closed_total`,
 `edge_security_zone_cpu_seconds_total` and the gauge
 `edge_security_zones_throttled`), cache (`edge_cache_*`), DNS and steering
-(`edge_dns_*`, §6b), tunnels and origin health.
+(`edge_dns_*`, §6b), tunnels and origin health. The connection guard
+(§6h) adds:
+
+| Metric | Type | Labels |
+|---|---|---|
+| `edge_conns_open` | gauge | none: open connections of the HTTP and HTTPS listeners |
+| `edge_conn_refused_total` | counter | `listener` (`http`, `https`, `tunnel`) and `reason`: `per_ip`, `per_prefix` and `global` for http and https; `preauth_global`, `preauth_per_ip` and `preauth_per_prefix` for tunnel (9 series used, at most 16) |
+| `edge_response_write_timeouts_total` | counter | none: responses failed by the write-idle timeout (not the server's own final flush, below) |
+| `edge_http2_errors_total` | counter | `type`: one of 33 net/http error names (such as `over_max_streams`, `too_many_early_resets`, `stream_idle`; since Go 1.27 also `bodyless_content_length` and `duplicate_content_length`, request smuggling shapes, `trailers_too_large` and `unparsable_priority_update`, and since Go 1.26 `userinfo_in_authority`), `frame` for malformed frames, or `other` (at most 41 series) |
+
+DNS defenses (§6b) add `edge_dns_rrl_dropped_total`,
+`edge_dns_rrl_slipped_total`, `edge_dns_udp_shed_total` (counters, no
+labels) and `edge_dns_cookies_total{result}` (`valid`, `invalid`, `new`,
+`malformed`; all four at 0 from start, absent with cookies off).
 
 **Summaries and analytics.** The Hub queues each edge's telemetry summaries
 for one reader, the analytics collector: up to 4 per edge besides the
@@ -905,6 +1087,126 @@ summary that arrived since its last pass into a rolling window
 counted (`ingestion.hub_evicted`) and show up as gaps and partial results.
 `GET /api/v1/analytics` and `GET /api/v1/zones/{zone_id}/analytics` serve
 it (§7).
+
+### 6h. Connection guard, tunnel pre-auth and the admin listener
+
+The edge bounds what one client can hold (`internal/edge/connguard`,
+wired in `internal/edge/connguard_wiring.go`; `edge.Options.MaxConns` and
+the fields after it; the flags of `platform edge`). At start it logs the
+effective limits once: INFO `connection limits` with `max_conns`,
+`max_conns_per_ip`, `max_conns_per_ipv6_48`, `conn_limit_exempt` (a
+count), `response_write_idle_timeout`, `http2_max_streams`,
+`tunnel_preauth_max`, `tunnel_preauth_per_ip` and
+`tunnel_preauth_per_ipv6_48` (negative: no cap). Flag value 0 means no cap
+or off (`-max-conns`, `-max-conns-per-ip`,
+`-response-write-idle-timeout`); in `edge.Options` and
+`assemble.EdgeConfig`, zero means the default and a negative value off.
+
+**Visitor connections** (HTTP and HTTPS):
+
+```
+TCP accept -> connguard.Limiter (one count for both listeners) -> [https: TLS, ALPN h2, http/1.1]
+  -> http.Server (HTTP2Config) -> connguard.WriteIdle -> request body idle timeout -> handler (§6c)
+```
+
+- **Per-client caps.** After the inner Accept returns, the client key is
+  the IPv4 address (/32) or the IPv6 /64. A key at `MaxConnsPerIP` (512)
+  is refused with reason `per_ip`; a key under its cap whose IPv6 /48
+  already holds 4 times that (2048) with reason `per_prefix`. IPv4 has no
+  aggregate. A refused connection is reset (SO_LINGER 0, so an RST) and
+  Accept goes on with the next one. Prefixes in `ConnLimitExempt` (at
+  most 1000) skip both caps (D19).
+- **Global cap.** At `MaxConns` (32768) Accept holds: it accepts nothing
+  until a slot frees, and new connections wait in the kernel's listen
+  backlog (D20). Each wait counts once as a `global` refusal, and as
+  refusing throughout for the alarm.
+- **Pressure.** From ceil(0.9 × MaxConns) open connections (29,492 by
+  default) the visitor servers turn keep-alives off
+  (`SetKeepAlivesEnabled(false)`: `Connection: close`, idle HTTP/1
+  connections closed), and back on below ceil(0.8 × MaxConns) (26,215).
+  One goroutine applies the switch, a few milliseconds after the
+  crossing. While under pressure the guard also closes, every second, the
+  visitor connections that have had no request in flight for 1s (tracked
+  through `http.Server.ConnState`). That covers HTTP/2 connections, which
+  `SetKeepAlivesEnabled` does not close (Go issue 26303), and new HTTP/2
+  connections that never open a stream, which would otherwise hold a slot
+  for the 120s idle timeout. It closes the TCP connection under TLS
+  without a GOAWAY, so a request arriving at that instant fails. Logs:
+  WARN `visitor connections near the cap; keep-alives off` and INFO
+  `visitor connections below low water; keep-alives on`.
+- **HTTP/2** (`http.Server.HTTP2` on both visitor servers; cleartext h2c
+  is not enabled, so only HTTPS uses it): at most `HTTP2MaxStreams` (100,
+  1 to 1000) concurrent streams per connection; a PING after 60s without a
+  frame and 15s for its answer; a connection to which no byte could be
+  written for 30s, with data waiting, is closed; protocol errors are
+  counted in `edge_http2_errors_total{type}`.
+- **Write-idle timeout** (`connguard.WriteIdle`, the outermost handler;
+  `ResponseWriteIdleTimeout`, 60s; D21). Each write and flush of a
+  response is armed with a write deadline of now+d through
+  `http.ResponseController` and disarmed after. Writes are cut into
+  16 KiB pieces, each armed apart, so a slow but steady reader is never
+  cut, and the time between writes (SSE, long polls) is never counted. A
+  write that fails after its deadline counts once per request in
+  `edge_response_write_timeouts_total`: on HTTP/1 the connection is
+  closed, on HTTP/2 the stream is reset (RST_STREAM INTERNAL_ERROR), and
+  the origin request is cancelled through the request context. WebSockets
+  (hijacked connections) never get a deadline. After the handler returns:
+  - HTTP/1 arms one last deadline for net/http's final flush.
+  - HTTP/2, with bytes not yet flushed: when the handler set
+    Content-Length or the headers already went out, WriteIdle flushes the
+    rest itself under the deadline (one extra empty DATA frame then
+    carries END_STREAM); otherwise (a small response that net/http gives a
+    Content-Length) it only arms the stream's write timer, so a stalled
+    final flush resets the stream after d. The stream is never touched
+    after the handler returns.
+  - Stalls of the server's own final flush (HTTP/1, and the second
+    HTTP/2 case) are not counted in the metric.
+
+  A slow-reading leader of a collapsed cache fill no longer holds its
+  followers: its write fails after d, which abandons the fill, and the
+  followers fetch again.
+- **Refusal log.** A client refused over a per-client cap is logged at
+  WARN `connection refused: client over its connection cap; exempt its
+  prefix (ConnLimitExempt, -conn-limit-exempt) if it is a NAT or a load
+  balancer`, with `listener`, `reason`, `client` (the /32, /64 or /48) and
+  `limit`: each client at most once a minute and at most 16 a minute, then
+  one WARN `more clients refused over their connection caps this minute;
+  not logged until the next`. Global refusals are not logged per client.
+
+**Tunnel pre-auth.** The tunnel registry admits each accepted connection
+before its TLS handshake:
+
+1. The key is the IPv4 address or the IPv6 /64. Addresses in
+   `ConnLimitExempt` skip steps 2 and 3.
+2. Per key, fewer than `TunnelPreAuthPerIP` (4) connections in their
+   handshake, else reset (`preauth_per_ip`).
+3. Per IPv6 /48, fewer than 4 times that (16), else reset
+   (`preauth_per_prefix`).
+4. One of `TunnelPreAuthMax` (256) slots, taken without waiting, else
+   reset (`preauth_global`).
+
+The TLS handshake and the hello must finish within 5s (`PreAuthTimeout`;
+10s before, as `HandshakeTimeout`, now a deprecated alias); the slot is
+freed when the handshake ends, either way. Refused connections are reset
+at once instead of queueing in the backlog. Refusals feed
+`edge_conn_refused_total{listener="tunnel"}`, `conn_limited:tunnel` and
+the refusal log. Measured: a real connector attached in about 6ms during
+a flood of 300 idle connections from 1 or from 30 addresses (the old
+registry did not attach within 2s). `TunnelPreAuthMax` still bounds what
+many addresses hold together (§11, known limitations).
+
+**Admin listener.** With `-admin-cert-file` and `-admin-key-file`
+(`Options.AdminTLS`) it serves TLS 1.2 or later; a plain-HTTP client gets
+Go's 400 `Client sent an HTTP request to an HTTPS server.`. Without TLS on
+a non-loopback address (wildcards included) the edge logs a WARN once
+(`admin listener serves plain HTTP on a non-loopback address: ...`) and
+raises `admin_plaintext` while serving, unless `-admin-insecure-plaintext`
+(`AdminInsecurePlaintext`: a TLS proxy in front) acknowledges it, which
+leaves one INFO line. A loopback bind (127.0.0.0/8, ::1) never alarms
+(D29).
+The admin listener has no connection limiter, no write-idle timeout and
+no idle sweep; `/livez`, `/readyz` and `/metrics` stay open, `/status` and
+`/debug/*` need the admin token.
 
 ---
 
@@ -958,8 +1260,8 @@ the grace window (§6f).
   | 201 | created |
   | 204 | deleted |
   | 400 | malformed request (`bad_request`), including an invalid query parameter |
-  | 401 | unauthenticated |
-  | 403 | `forbidden`: `activate` outside dev mode, `activation_check` without a delegation resolver |
+  | 401 | `unauthorized`: a missing or unknown token; `token_expired`: an expired token |
+  | 403 | `forbidden`: a token whose role or zones do not allow the route (before the handler runs, the same answer whether the object exists or not), `activate` outside dev mode, `activation_check` without a delegation resolver |
   | 404 | not found (`not_found`), or a feature not configured (`not_configured`) |
   | 405 | method not allowed, with an `Allow` header |
   | 409 | `already_exists` (or overlaps), `in_use`, `rollout_conflict` |
@@ -968,20 +1270,28 @@ the grace window (§6f).
   | 422 | validation failed |
   | 429 | `rate_limited` (enrollment, rotation) |
   | 502 | `config_rejected`: `wait_rev` saw an edge reject the revision |
-  | 503 | `canceled`: the request was canceled (e.g. at shutdown); `unavailable`: no control service configured |
+  | 503 | `canceled`: the request was canceled (e.g. at shutdown); `unavailable`: no control service configured; `audit_unavailable`: the audit log cannot be written, so the change was refused and nothing changed |
   | 504 | `timeout`: `wait_rev` timed out |
 
 - `ETag` carries the object Version. Every write returns `X-Config-Revision`.
-- **Auth:** static bearer tokens, compared in constant time. A `Principal` is
-  placed in the request context; this is the hook for RBAC later. Edges use a
-  separate token: their node token, or the shared `-edge-token-file` token.
+- **Auth:** bearer tokens with a role and optionally zones, compared in
+  constant time; every route is checked against one permission table, and
+  every change is written to a hash-chained audit log before it runs (see
+  "Authorization and the audit log" below). Edges use a separate token:
+  their node token, or the shared `-edge-token-file` token.
 
 **Config status** (`GET /config/status`): `epoch`, `store_rev`,
 `published_rev`, `digest`, `last_error`, `edges` (each edge's applied
 revision and liveness), `rollout` (§6e) and `warnings`:
-the steering floor notice (§6f) and the certificate manager's failing
+the steering floor notice (§6f), the certificate manager's failing
 issuances (§6d), or `certificate issuance status unavailable: <err>` when
-the store cannot be read. It carries no per-edge telemetry summary.
+the store cannot be read, and one line per zone of the published config
+on `ssl_mode` full with a route to a pool holding a non-tunnel origin:
+`zone <name>: ssl_mode full does not verify the origin certificate
+(origin_unverified)`, in name order, at most 20, then `... and N more
+zones (origin_unverified)`. These lines follow the published config, so
+they change only when a revision is published. It carries no per-edge
+telemetry summary.
 `?wait_rev=N` waits until every live edge has applied N (`timeout` default
 30s, at most 60s; 504 `timeout`, 502 `config_rejected`).
 
@@ -1002,9 +1312,33 @@ Hostnames and `tunnel:<id>` origins are not checked at save time; the
 edges judge hostnames after resolving them. `platform dev` allows loopback
 and private origins.
 
-**Analytics** (`GET /analytics`, `GET /zones/{zone_id}/analytics`, admin
-token): platform totals, per-minute series, and top zones, hosts, paths
-and client IPs (per zone: its top hosts and paths), from the collector's
+**Pool origin CA** (`origin_ca_pem`, §6c). A PEM bundle of 1 to 20
+certificates (`model.MaxOriginCACerts`), at most 65,536 bytes
+(`model.MaxOriginCABytes`), `CERTIFICATE` blocks only, without PEM
+headers, nothing but whitespace between blocks, each an X.509
+certificate; stored trimmed with one trailing newline (empty: none).
+Expiry and CA-ness are not checked. A refused bundle is 422
+`validation_failed` on `origin_ca_pem` with a message starting
+`invalid_origin_ca: ` (for example `block 1: PEM type "PRIVATE KEY" is
+not allowed (only CERTIFICATE)`); the bundle text is never quoted. Pool
+create and update (POST, PUT) answer the warning
+`{kind: origin_ca_unused, field: origin_ca_pem, message}` (GET of a pool
+and the pool list do not carry it) while no enabled
+route of a zone on strict targets the pool (a new pool always has it):
+proxied requests do not use the bundle then, but the pool's verifying
+https health checks already do.
+
+**Zone warnings.** `GET /zones/{zone_id}` and `PATCH
+/zones/{zone_id}/settings` add, for a zone on `ssl_mode` full,
+`"warnings":[{"kind":"origin_unverified","field":"settings.ssl_mode","message":...}]`
+(full encrypts to the origin but does not verify its certificate; use
+strict, with the pool's `origin_ca_pem` for a private CA). The key is
+absent otherwise, and on zone create and zone list.
+
+**Analytics** (`GET /analytics`, `GET /zones/{zone_id}/analytics`, the
+read permission): platform totals, per-minute series, and top zones,
+hosts, paths and client IPs (per zone: its top hosts and paths), from the
+collector's
 window (§6g). `since` (default 15m, at most the window) and `until`
 (default 0m) are whole minutes before now; `step` is 1m (default), 5m or
 15m and must divide `since - until`. A bad parameter is 400; an unknown
@@ -1013,6 +1347,183 @@ minute is still open, or ingestion dropped data), `edges_reporting` and,
 for the platform, the `ingestion` counters (`passes`, `summaries`,
 `duplicates`, `late`, `future`, `schema_rejected`, `malformed`,
 `oversize`, `sketch_errors`, `gaps`, `hub_evicted`, ...).
+
+### Authorization and the audit log
+
+**Tokens.** `Authorization: Bearer <token>`. The control plane accepts
+every legacy admin token (`api.Options.Tokens`, or a legacy
+`-admin-token-file`) and every token of the v2 token files
+(`api.TokenStore`), together; a token is compared as a SHA-256 digest, in
+constant time, against all of them. Each `-admin-token-file` is legacy or
+v2, chosen by its first line that is neither blank nor a `#` comment (a
+leading UTF-8 byte order mark is ignored):
+
+- **Legacy** (that line does not start with `{`): the whole file, trimmed,
+  is one admin token named `token:<i>` (`i`, the file's index among the
+  flags). It is one line of at most 4096 bytes of printable ASCII without
+  spaces, quotes, braces or brackets; anything else is an error (`a legacy
+  token is printable ASCII without spaces, quotes, braces or brackets; is
+  this a damaged v2 file? ...`), so a damaged v2 file never becomes an
+  admin token whose secret is the file's text (D25). A token under 32
+  characters is warned about at every load. Blank lines around the token
+  are allowed, comments are not: a `#` line next to the token is an error
+  (`a legacy token file holds one line ...`), and a token that starts with
+  `#` makes the file read as comments only, a file with no token.
+- **v2** (that line starts with `{`): one JSON object per line, unknown
+  fields rejected, `{"name","sha256","role","zones","expires"}`. `name`:
+  1-64 characters of `[a-z0-9._-]`, unique across the files. `sha256`: the
+  64 lowercase hex digits of SHA-256(token), unique across the files.
+  `role`: viewer, editor, operator, approver or admin. `zones`: viewer and
+  editor only, at most 100 zone IDs without duplicates, required for an
+  editor; a present but empty list is an error for every role (an empty
+  selector never means all). `expires`: optional, RFC 3339. Errors name
+  the file and the line, never its content. A file of only comments holds
+  no token, which revokes the tokens it held.
+- At start the files must hold at least one token. A reload may leave
+  none (every line removed, every file deleted): it is accepted with WARN
+  `admin tokens reloaded: the token files hold no token; ...`, every API
+  call then gets 401, and the next start fails until a file holds a
+  token. A file is at most 1 MiB, and the files hold at most 1000 tokens
+  together.
+
+**Roles** (`api.Role.Allows`) grant permissions; zone scope is checked
+apart:
+
+| Role | read | zone_write | global_write | rollout | fleet |
+|---|---|---|---|---|---|
+| viewer | yes (only its zones when it has zones) | | | | |
+| editor | its zones | its zones | | | |
+| operator | yes | every zone | yes | | |
+| approver | yes | | | yes | |
+| admin | yes | yes | yes | yes | yes, and routes missing from the table |
+
+**The permission table** (`routePermissions` in `internal/api/auth.go`):
+76 entries keyed `METHOD PATTERN` exactly as registered, each naming the
+permission and the path parameter of its zone; HEAD follows GET. The
+route registration looks each route up and wraps it with the check, so no
+route is served without one; a route missing from the table needs admin
+and is logged at WARN `route missing from the permission table: only
+admin tokens may call it` (D24). `TestRoutePermissionTableComplete` fails
+on an unmapped route and on an entry that is not registered.
+
+- **read:** the zone reads (the zone, records, routes, certificates,
+  rulesets, access, service tokens, zone analytics) and `POST
+  .../rulesets/{phase}` (it serves only `rulesets/test`, which changes
+  nothing); the global reads (pools and their health, lists, tunnels,
+  managed rulesets, `dev_ca`, analytics, config status and rollout) and
+  `POST /config/preview` (it compiles and publishes nothing); `GET /zones`.
+- **zone_write:** zone settings, `activation_check` and `activate`,
+  records, routes, certificates (create, delete, renew), ruleset PUT and
+  DELETE, access, service tokens (create, delete, rotate), cache purges.
+- **global_write:** creating and deleting zones, pools, lists and their
+  items, tunnels and `rotate_secret`.
+- **rollout:** `POST /config/rollout/approve` and `/abort`.
+- **fleet:** join tokens, nodes (with drain, undrain and `rotate_token`),
+  `GET /fleet/feed` and `GET /fleet/plan`.
+
+**Zone scope.** A token limited to zones (a viewer with zones, every
+editor) may call only the routes whose `{zone_id}` is one of its zones,
+plus `GET /zones`, which then lists its zones only. Every other route
+answers 403, global reads included, because they reveal other tenants.
+
+**Answers.** 401 `unauthorized` with `WWW-Authenticate: Bearer
+realm="api"` for a missing or unknown token; 401 `token_expired` with
+`WWW-Authenticate: Bearer realm="api", error="invalid_token"` from the
+instant `expires` is reached; 403 `forbidden` (`this token is not allowed
+to do this`) before the handler runs, with the same body whether the
+object exists or not. `X-Request-ID` (16 hex characters) is set on
+audited calls, on 401 and 403 answers, and on `/edge/v1/enroll` and
+`/edge/v1/rotate`, when the control plane has an audit log (always in
+`platform control`; never in `platform dev`, whose access log then has
+an empty `request_id`); reads get none. The access log line (`http
+request`, component `api`) adds `principal` (the token name, `token:<i>`,
+`join:<id>` or `node:<id>`), `role` and `request_id`. Expiry: WARN `admin
+token expires soon; issue a new one (platform token new)` within 7 days,
+at most once per 24h per token name, at load, on use and at each poll;
+afterwards WARN `admin token has expired; remove it from its file`.
+
+**Reload.** Every `-admin-token-reload` (5s; 0: never) the files'
+modification times and sizes are checked. On a change every file is
+parsed again and the token set swapped atomically: INFO `admin tokens
+reloaded` (`tokens`, `per_role`) and an audit `token_reload` entry. A
+reload is all or nothing: a parse or read error in any file keeps the
+previous set of all files, including tokens just removed from another
+file: ERROR `admin token reload failed; the previous tokens stay in use`
+and an audit `token_reload_failed` entry, once per attempt. The next
+attempt comes when a file changes again, so a revocation takes effect
+only once every file parses. A deleted file revokes its tokens at the
+next poll (WARN `admin token file is gone: its tokens are revoked`); at
+start a missing file is still an error.
+
+**Audit log** (`api.AuditLog`; `-audit-log`, default `audit.jsonl` next
+to `-store-file`, mode 0600). `platform control` always has one;
+`platform dev` and testenv by default have none. JSON Lines, one write and
+one fsync per entry, under a mutex. Fields, in a fixed order: `seq`,
+`time` (RFC 3339 with nanoseconds, UTC), `kind`, `principal`, `role`,
+`method`, `path`, `remote` (the IP only), `request_id`, `status`,
+`dropped`, `node`, `reason`, `counts`, `prev`, `hash`; all but `seq`,
+`time`, `kind`, `prev` and `hash` are omitted when empty. `hash` is
+SHA-256(`prev`'s 32 bytes || the entry's JSON with `hash` empty); a new
+chain starts at `seq` 1 with `prev` 64 zeros. What is written:
+
+- **Changes** (a permission other than read, on a method other than
+  GET): an `intent` entry before the handler and an `outcome` entry after
+  it, with the status (500 if the handler panicked; the panic is
+  re-raised). No intent, no change: when the intent cannot be written the
+  call gets 503 `audit_unavailable` and the handler does not run (D26). A
+  failed outcome write is logged at ERROR, and the next write first cuts
+  the partial line. Changes keep the request URI with its query. Fleet
+  reads need the fleet permission but are reads: not audited, no
+  `X-Request-ID`, and they keep working when the log cannot be written.
+  Request bodies and tokens are never written.
+- **Refusals** (`auth_failure`; reasons `missing_token`, `invalid_token`,
+  `token_expired`, `forbidden`, `enroll_refused`, `rotate_refused`): one
+  token bucket of 10 a second, burst 20, for everyone; failures beyond it
+  are counted in `dropped` of the next entry of any kind. Since anyone can
+  cause them, they keep only the escaped path without its query, at most
+  256 bytes; the method is kept like any entry string, up to 2048 bytes.
+  JSON escaping writes `&` (legal in a method and in a path) as `\u0026`,
+  so one such line can reach about 14 KB (measured: 14,144 bytes; 605
+  with an ordinary method and path). At 10 a second that is up to about
+  140 KB/s: a 256 MiB file fills in about half an hour of sustained
+  refusals, and the fill after that refuses changes unless `.1` was
+  archived (rotation, below).
+- **Edges:** `enroll` (principal `join:<join token id>`, `node` the new
+  node ID) and `rotate` (principal `node:<edge id>`). A failed audit write
+  is logged; the edge is not refused.
+- **Token reloads:** `token_reload` (tokens per role) and
+  `token_reload_failed` (the error).
+- Strings are capped at 2048 bytes and made valid UTF-8; lines read back
+  are capped at 1 MiB.
+
+**Rotation.** When a write would take the file past
+`-audit-log-max-bytes` (256 MiB, at least 1 MiB), the file is renamed to
+`<file>.1` and a new file continues the chain: its first `prev` is the
+old file's last hash, and `seq` goes on. This logs WARN `audit log
+rotated; the new file continues the chain` with `rotated_to`, `seq`,
+`last_hash` and the `action` to take. The log never replaces an existing
+`.1` and never deletes an entry (D26): when `.1` is still there and a
+rotation is needed, the write fails (`the log is full and <file>.1 is
+still there: archive or remove it (the log never overwrites it)`), so
+changes get 503 `audit_unavailable`, refusals are only counted in
+`dropped`, and edge and reload entries are logged as not recorded, until
+the operator moves `.1` away; the next write then rotates. Disk use stays
+under about twice `-audit-log-max-bytes`.
+
+**Open and anchors.** At open the chain resumes from the last entry. An
+incomplete last line (a crash mid-write) is cut off with a WARN; a last
+line that is not a valid entry stops the control plane. If the file holds
+no entry and `.1` exists, the chain continues from `.1`'s last entry (to
+start a fresh chain, remove both). The last hash is logged, with `seq` and
+`last_hash`, at open (`audit log opened`), at each rotation and at close
+(`audit log closed`). The chain has no key: rewriting every later hash,
+or cutting the tail, is detectable only against such an anchor kept
+elsewhere. `platform audit verify [-file F] [-prev H]` recomputes the
+chain: stdout `ok entries=N first_seq=F last_seq=L last_hash=H` (exit 0),
+or stderr `platform audit verify: <file>: chain broken at line N:
+<reason>` (exit 1); an unreadable file exits 1 and a malformed `-prev` 2.
+Measured on a virtio disk: about 64 µs per entry (write and fsync) and
+about 384 bytes per intent entry; a change writes two entries.
 
 ### Security, cache and access configuration
 
@@ -1185,7 +1696,11 @@ rules 750,000 units (`DefaultPhaseBudget`, equal to the API's phase
 limit), the managed rules their static cost (no cap by default). Each zone
 also has a policy CPU share: 25% of the edge's CPUs on average
 (`security.Options.ZoneCPUShare`; no flag), with a 250 ms burst, and at
-most ceil(0.25 × GOMAXPROCS) of its phases evaluating at once. When a limit
+most ceil(0.25 × GOMAXPROCS) of its phases evaluating at once. GOMAXPROCS
+follows the container's CPU limit and changes while the edge runs (Go
+1.25 `containermaxprocs`, `updatemaxprocs`); the share and the slots are
+recomputed at every config Build and at most once a second while phases
+run, so a zone keeps a quarter of the CPUs the edge has now. When a limit
 stops a rule that blocks, challenges, rate-limits or executes managed block
 rules (not simulated), its phase fails closed with 503 `policy_limited`;
 other rules stopped by a limit are skipped as if they had not matched, and
@@ -1277,7 +1792,10 @@ create/rotate responses — never in GET or list responses, and never in logs.
   published.
 - **State that must survive a swap** lives outside snapshots and is keyed by
   stable keys: health and outlier state by origin key, transports by
-  (scheme, SNI, verify), in-flight counters by origin key.
+  (scheme, SNI, verify, CA), parsed origin CA bundles by the SHA-256 of
+  their text, in-flight counters by origin key. The connection guard's
+  counts and the DNS rate limiter's buckets live in the edge's runtime
+  and survive swaps too.
 - **Listeners** are never touched by a reload. Shutdown drains with
   `http.Server.Shutdown` and `dns.Server.ShutdownContext`.
 - **Control plane.** `store.Update` is serialised. One publisher goroutine
@@ -1347,6 +1865,18 @@ create/rotate responses — never in GET or list responses, and never in logs.
 | Rule cost (managed rules) | 12,000,000 units per rule, 100,000,000 per phase executed; no evaluation budget cap at the edge by default |
 | Zone policy CPU share (edge) | 25% of the edge's CPUs on average, a 250 ms burst, and ceil(0.25 × GOMAXPROCS) phases evaluating at once (1 on a 4-CPU edge) |
 | Request headers / body | 10s to read the headers; 60s idle between two reads of a body |
+| Visitor connections (edge, §6h) | 32,768 open HTTP and HTTPS connections in all (at the cap Accept holds); keep-alives off from 90% (29,492), back on below 80% (26,215); under pressure, connections idle for 1s are closed every second |
+| Connections per client (edge) | 512 per IPv4 address or IPv6 /64, 2,048 per IPv6 /48 (over: reset); at most 1,000 exempt prefixes |
+| Response write stall (edge) | 60s per write, written in 16 KiB pieces; the time between writes is not counted |
+| HTTP/2 (edge) | 100 concurrent streams per connection (1 to 1,000); PING after 60s, answered within 15s; 30s write-byte timeout |
+| Tunnel pre-auth (edge) | 256 connections in their TLS handshake or hello, 4 per IPv4 address or IPv6 /64, 16 per IPv6 /48; 5s for the TLS handshake and hello |
+| Connection refusals | `edge_conn_refused_total` at most 16 series; `edge_http2_errors_total` at most 41; the refusal log names each client at most once a minute, 16 clients a minute |
+| DNS rate limiting (edge, §6b) | 20 UDP responses a second per client prefix (/24, /56) and class, 200 per prefix in all (rate at most 10,000); slip 2; 65,536 buckets; at most 1,000 exempt prefixes (the DNS server itself takes 1,024) |
+| DNS UDP in flight (edge) | 4,096 queries |
+| DNS cookies | 8 bytes (client cookie only) or 16 to 40 bytes; valid up to 1h old (and up to 5m in the future); refreshed after 30 min; secret rotated hourly |
+| Admin token files | 1 MiB per file, 1,000 tokens in all, 100 zones per token, names of 1-64 characters, legacy tokens at most 4,096 bytes (a warning under 32); checked every 5s |
+| Audit log | 256 MiB per file (at least 1 MiB), then `.1`; about 2 x that on disk; refusals recorded at 10 a second, burst 20; entry strings 2,048 bytes; refusal paths 256 bytes (a refusal line up to about 14 KB); lines read back 1 MiB |
+| Pool origin CA | 1 to 20 certificates, 64 KiB |
 | DNS steering (edge) | at most 50% of a family withheld; at least 2 answers; at most 8 addresses per answer; feed stale after 5m |
 | Rollout guard | shrink > 20% (sections or artifacts of 10+ items); grow ≥ 2x (sections ≥ 1 MiB; artifacts ≥ 50 rows or 64 KiB); change budget over 1h |
 | Rollout stages | normal: canary, 10%, 50%, 100%, 2m bakes after the first three stages; emergency: the same with 30s bakes; challenge: canary then 100%, no bakes |
@@ -1375,6 +1905,80 @@ contract). Status at this revision:
 | Traffic analytics | Built: mergeable per-edge summaries in `Status`, folded into a rolling window on the CP (§6g, §7) |
 | Distributed fleet | Built: node registry, enrollment and identity with safe rotation, staged config rollout with guard and change budget, health feed with steering floors, drain (§6e, §6f). Scaling plans are a dry run only |
 | Control plane | One process with a JSON file store. No high availability yet: a store lease and a database backend (`store.Store`) are the extension points |
-| DDoS absorption | Not built beyond per-rule rate limiting and per-zone CPU shares |
+| DDoS absorption | Not built beyond per-rule rate limiting, per-zone CPU shares, per-client connection caps (§6h) and DNS response rate limiting (§6b). These bound what one client or prefix holds or reflects; nothing absorbs a flood that fills the link |
 | Edge compute, storage, queues | Research only (see the research notes); nothing in the edge runs tenant code |
 | Security review | Not audited by a third party |
+
+### Known limitations
+
+The connection, DNS, admin and origin defenses (§6b, §6c, §6h, §7) leave
+these gaps open. Each is a design decision still to make, not an
+oversight.
+
+- **Tunnel pre-auth is shared.** The `TunnelPreAuthMax` (256) slots are one
+  pool. 64 IPv4 addresses with 4 idle connections each, or 16 IPv6 /48s
+  with 16 each, that redial every connection within the 5s pre-auth
+  timeout (about 51 connections a second) keep new connectors out. The
+  per-address and per-/48 bounds only raise the number of sources needed.
+  Options not yet chosen: reserve slots for client keys that authenticated
+  recently, a larger `TunnelPreAuthMax` with a memory budget, or a short
+  deadline for the first bytes.
+- **IPv4 has no aggregate cap.** 64 IPv4 addresses at 512 connections
+  each fill `MaxConns` (32768), and Accept then holds for everyone else.
+- **DNS rate limits are per client prefix, not per victim network.** A
+  spoofer that spreads forged sources over many /24s (or /56s) of one
+  victim network gets every prefix's budget: over the 256 /24s of a /16
+  the measured amplification is 26.7x, the same as with RRL off, against
+  0.76x from one source (`TestRRLBudgetIsPerPrefix`). There is no coarser
+  budget (per /16 or /40); it would make many honest resolvers in one /16
+  share one budget. RRL also does nothing against a flood that fills the
+  link, and the DNS library starts a goroutine for each UDP packet before
+  the in-flight bound applies.
+- **A zone-scoped editor or viewer can probe global lists.** A zone's
+  rules and routes may name global lists and pools its scoped tokens
+  cannot read. Any token that can read the zone, a zone-scoped viewer
+  included, can call `POST /zones/{zone_id}/rulesets/test` with a chosen
+  `client_ip` to learn whether the address is in a global list the
+  zone's stored rules name (a read, so not audited). An editor can also
+  test list names by saving a rule: a rule naming a list that does not
+  exist is 422 `unknown list $<name>`; and the reference pins the list
+  (deleting it is 409 `in_use`). Closing this
+  needs per-object permissions on lists and pools, which are not built.
+- **Older edges reject new optional snapshot fields.** `edgeconfig.Decode`
+  recomputes the digest from the fields it knows, so an edge built before
+  a field was added rejects every config that carries it (`edgeconfig:
+  digest mismatch`), keeps its last good config and halts the rollout
+  (§6c, Older edges). `origin_ca_pem` is the first such field. Until
+  capability gating lands (`docs/research/modern-defenses.md` §4.7), every
+  edge must be upgraded before any config uses a new field.
+- **Admin tokens and the audit log.**
+  - A stolen admin token, or an operator token (every zone), is not
+    contained: two-person approval is not built.
+  - The hash chain is unkeyed: whoever can write the file can rewrite it
+    and recompute the hashes, and cutting the tail leaves a valid shorter
+    chain. Only a last hash kept elsewhere (`platform audit verify -prev`)
+    detects that. Nothing ships entries to a remote sink.
+  - A token with `zone_write` can fill the log quickly with refused
+    changes. Nothing is erased and the entries name the token, but once
+    `.1` exists and the current file is full, every change is 503
+    `audit_unavailable` until `.1` is archived. There is no per-token
+    limit on changes and no metric or alarm for `audit_unavailable`,
+    rotation or token reload failures (logs and audit entries only).
+  - Failed authentications are recorded through one global bucket (10 a
+    second, burst 20), not one per source; under a flood most are only
+    counted in the next entry's `dropped`.
+  - A token file edit that keeps both modification time and size is
+    missed until the next change. With `-admin-token-reload 0` an unused
+    token never warns about its expiry after start.
+  - Unknown `/api` paths (404) and wrong methods (405) are answered to any
+    valid token: they show that a route exists, never an object.
+  - `platform dev` runs without token files or an audit log.
+- **Origins.** A pool's bundle is not checked for expiry or CA flags at
+  save: such a bundle fails at handshake as `origin_tls_invalid`. The
+  `origin_unverified` zone warning appears on GET and PATCH settings, not
+  on zone create or list.
+- **HTTP/2 write-idle residue.** For about 4% of small HTTP/2 responses
+  without Content-Length that the handler never flushed, the stream's
+  write timer fires after the stream closed and sends one redundant
+  RST_STREAM(INTERNAL_ERROR) one write-idle timeout later, which clients
+  ignore.

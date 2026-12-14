@@ -37,6 +37,15 @@ tested:
   gates, change-size guards and a change budget over time, config
   signatures, fail static and last-known-good restarts, and traffic
   analytics;
+- defenses at the edge and the control plane: per-client connection caps,
+  HTTP/2 stream limits and a write-stall timeout, bounded tunnel
+  handshakes, an admin listener that can serve TLS, DNS response rate
+  limiting and cookies, scoped and expiring admin tokens with a
+  hash-chained audit log, client-IP headers set by the edge, origin TLS
+  failures reported as such and per-pool private origin CAs (see
+  [Admin tokens and the audit log](#admin-tokens-and-the-audit-log),
+  [Edge limits and DNS defenses](#edge-limits-and-dns-defenses) and
+  [Origins](#origins-client-ip-tls-errors-and-private-cas));
 - an incident replay suite (`make replay`) that replays the fault classes
   behind past large outages against an in-process fleet: all 16 scenarios
   pass under the race detector at this revision
@@ -52,8 +61,10 @@ JSON file; high availability and other storage engines are on the roadmap
   JSON file. Edges keep serving while it is down, but nothing can change.
 - A global network: there is no anycast. Proxied names resolve to the edge
   addresses you configure; you provide the edges and their networking.
-- DDoS protection: beyond rate-limit rules and per-zone CPU shares, there is
-  no attack absorption.
+- DDoS protection: beyond rate-limit rules, per-zone CPU shares,
+  per-client connection caps and DNS response rate limiting, there is no
+  attack absorption. These bound what one client or prefix can hold or
+  reflect; they do not absorb a flood that fills the link.
 - A large WAF: the managed ruleset has 51 rules.
 - Edge compute, storage or queues: these are research notes only.
 - Security-audited: no third party has reviewed the code.
@@ -62,9 +73,16 @@ JSON file; high availability and other storage engines are on the roadmap
 
 ## Quick start
 
-You need Go 1.24, `curl` (7.84 or later), `jq` and, for the DNS query,
-`dig`. Build the binary and run the control plane and one edge in one
-process:
+You need Go 1.27.5 or later (`go.mod` says `go 1.27.5`), `curl` (7.84 or
+later), `jq` and, for the DNS query, `dig`. An older `go` command (1.21 or
+later) works too: with `GOTOOLCHAIN=auto` (the go command's default) it
+downloads go1.27.5 once through the module proxy, checks it against the Go
+checksum database and runs it. With `GOTOOLCHAIN=local` it refuses and
+stops with "go.mod requires go >= 1.27.5". The Makefile leaves
+`GOTOOLCHAIN` to you: the environment, `go env -w`, or your Go
+installation's `go.env` (some distribution packages set `local` there;
+`go env -w GOTOOLCHAIN=auto` allows the download). Build the binary and
+run the control plane and one edge in one process:
 
 ```sh
 make build             # writes bin/platform
@@ -348,6 +366,284 @@ certificates after activation) and is covered by
 `internal/e2e/acme_pebble_test.go` (set `PLATFORM_PEBBLE` to a Pebble
 binary). It has not yet been run against Let's Encrypt itself.
 
+## Admin tokens and the audit log
+
+`platform control` reads its API tokens from `-admin-token-file`
+(repeatable). Each file is either **legacy**, one admin token as in the
+example above, or **v2**: one JSON object per line, one token per line.
+`platform token new` prints a token and its line:
+
+```sh
+$PLATFORM token new -name ci-deploy -role editor -zones zn_abc123 -expires 720h
+```
+
+Line 1 is the token (`plt_` and 43 more characters; it is shown once and
+stored nowhere, so give it to its user), line 2 the line to add to a token
+file (`expires` is now plus `-expires`, in UTC); a hint goes to stderr.
+Only the token's SHA-256 is in the file:
+
+```
+{"name":"ci-deploy","sha256":"<64 hex digits>","role":"editor","zones":["zn_abc123"],"expires":"2027-01-13T05:39:03Z"}
+```
+
+| Role | May |
+|---|---|
+| `viewer` | read; with `zones`, only those zones |
+| `editor` | read and change its zones only (records, routes, certificates, rulesets, access, service tokens, settings, purges); needs `zones` |
+| `operator` | read and change every zone and the global objects: pools, lists, tunnels, creating and deleting zones |
+| `approver` | read, and approve or abort rollouts |
+| `admin` | everything, including join tokens and nodes |
+
+A token limited to zones (a viewer with `zones`, every editor) reaches
+only its zones' routes and `GET /api/v1/zones`, which lists only its
+zones; every other route, global reads included, answers 403 `forbidden`.
+A missing or unknown token gets 401 `unauthorized`, an expired one 401
+`token_expired`. The file rules:
+
+- A file is v2 when its first line that is neither blank nor a `#` comment
+  starts with `{`. In a v2 file, blank and `#` lines are ignored. A UTF-8
+  byte order mark at the start is ignored in both formats.
+- `name`: 1-64 characters of `a-z`, `0-9`, `.`, `_` and `-`, unique across
+  the files. `zones`: only for viewers and editors, at most 100. A global
+  viewer leaves `zones` out: an empty list is an error, never "all zones".
+  `expires` (RFC 3339) is optional.
+- A legacy token must be printable ASCII without spaces, quotes, braces or
+  brackets (hex, base64 and `plt_` tokens are); anything else is an error,
+  so a damaged v2 file can never become an admin token. A legacy token
+  shorter than 32 characters is logged as a warning.
+- A legacy file is one token line and nothing else: blank lines around it
+  are allowed, comments are not (a `#` line next to the token is an
+  error). A legacy token must not start with `#`: the file would read as
+  comments only, a file with no token.
+- At start the files must hold at least one token, and a malformed file
+  stops the control plane.
+
+The files are checked every `-admin-token-reload` (default 5s; 0: never)
+and re-read, all of them, when one changes. A reload is all or nothing:
+if any file fails to parse or read, the whole reload is refused and every
+file keeps its previous tokens, including tokens just removed from
+another file. The control plane logs an ERROR `admin token reload failed;
+the previous tokens stay in use` (once per attempt), and the next attempt
+comes when a file changes again; nothing changes until all files parse.
+So, without a restart:
+
+- **rotate** a token: add a line for the new token under a new name (for
+  example `ci-deploy-2`; names are unique across the files), wait one poll
+  and check the log for `admin tokens reloaded`, hand out the new token,
+  then remove the old line. A legacy file holds one token, so it cannot
+  hold the old and the new one at once: move to a v2 file first;
+- **revoke** a token: remove or comment out its line (a file of only
+  comments holds no token), then check the log for `admin tokens
+  reloaded`: the revocation takes effect only once every file parses;
+- **revoke a file**: delete it; its tokens are revoked at the next poll.
+  Remove its `-admin-token-file` flag before the next restart, which
+  otherwise fails.
+
+A reload may leave no token at all (every line removed, or every file
+deleted). It is accepted with a WARN `admin tokens reloaded: the token
+files hold no token; ...`; the API then refuses every call with 401,
+and the control plane will not start again until the files hold a token.
+
+Tokens are logged as expiring within 7 days of `expires`, at most once a
+day each.
+
+**The audit log.** Every API call that changes something, every refused
+call (401, 403), every enrollment and node token rotation, and every
+token reload is appended to `audit.jsonl` next to `-store-file`
+(`-audit-log`; mode 0600): one JSON line each, synced to disk, holding
+the hash of the line before. A change is written down before it runs:
+when that fails (full disk, broken file), the call gets 503
+`audit_unavailable` and changes nothing; reads keep working. Request
+bodies and tokens are never written. Refused calls are recorded at most
+10 a second (bursts of 20); the rest are counted in the next entry's
+`dropped`.
+
+When a write would take the file past `-audit-log-max-bytes` (default
+256 MiB, at least 1 MiB), it is renamed to `audit.jsonl.1` and a new file
+continues the chain; the control plane logs a WARN `audit log rotated;
+the new file continues the chain`. The log never replaces an existing
+`.1`: **archive it (move it away) after every rotation.** If `.1` is still
+there when the new file fills up, every change is refused with 503 until
+it is moved.
+
+Check a log with `platform audit verify`:
+
+```sh
+$PLATFORM audit verify -file cp/audit.jsonl
+# ok entries=9 first_seq=1 last_seq=9 last_hash=69a00aaa...
+```
+
+An edited byte breaks the chain at its line: stderr `platform audit
+verify: <file>: chain broken at line N: <reason>`, exit 1. A file that
+continues another one starts from that file's last hash: verify the
+oldest archived file first, then each newer one with `-prev <the
+previous file's last_hash>` (archive, then `.1`, then the current file).
+The chain has no key, so someone who can write the file can rewrite it
+whole: keep the last hash, which the control plane logs at start (`audit
+log opened`), at each rotation and at stop (`audit log closed`),
+somewhere else.
+
+`platform dev` has no token files and no audit log: one admin token, as
+before.
+
+## Edge limits and DNS defenses
+
+`platform edge` bounds what one client can hold and what its DNS server
+reflects. The defaults suit most edges. Negative values are usage errors
+(exit 2), as are 0 for `-http2-max-streams`, `-tunnel-preauth-max` and
+`-tunnel-preauth-per-ip`, `-http2-max-streams` above 1000, `-dns-rrl-rate`
+above 10000, more than 1000 prefixes in `-conn-limit-exempt` or
+`-dns-rrl-exempt`, and the admin flag combinations the table rules out:
+
+| Flag | Default | |
+|---|---|---|
+| `-max-conns N` | 32768 | open HTTP and HTTPS connections in all. At the cap new ones wait in the listen backlog; from 90% keep-alives are off and idle connections are closed (0: no cap) |
+| `-max-conns-per-ip N` | 512 | open HTTP and HTTPS connections per client IPv4 address or IPv6 /64, and 4 times that per IPv6 /48; more are reset (0: no cap) |
+| `-conn-limit-exempt CIDR` | none | client prefixes exempt from the per-client caps, here and at the tunnel listener: a CGNAT range, a load balancer, connectors behind one NAT (repeatable, at most 1000) |
+| `-response-write-idle-timeout D` | 60s | fail a response whose write to the client stalls this long (slow read, HTTP/2 zero window); time between writes (SSE, long polls) is not counted (0: off) |
+| `-http2-max-streams N` | 100 | concurrent streams per HTTP/2 visitor connection (1 to 1000) |
+| `-tunnel-preauth-max N` | 256 | tunnel connections in their TLS handshake or hello at once; more are reset |
+| `-tunnel-preauth-per-ip N` | 4 | the same per client IPv4 address or IPv6 /64 (4 times that per IPv6 /48) |
+| `-dns-rrl-rate N` | 20 | UDP responses per second per client prefix (/24, /56) and response class, and 10 times that per prefix in all (0: off; at most 10000) |
+| `-dns-rrl-slip N` | 2 | answer every Nth rate-limited response with a truncated reply (TC=1), so a real resolver retries over TCP (0: drop them all) |
+| `-dns-rrl-exempt CIDR` | none | client prefixes never rate-limited, such as a known resolver (repeatable, at most 1000; loopback is always exempt) |
+| `-dns-cookies` | true | DNS cookies (RFC 7873); a client returning a valid server cookie is not rate-limited |
+| `-dns-udp-inflight N` | 4096 | UDP queries answered at once; more are dropped unanswered (0: unlimited) |
+| `-admin-cert-file`, `-admin-key-file` | none | serve the admin listener over TLS (1.2 or later); they go together and need `-admin` |
+| `-admin-insecure-plaintext` | off | acknowledge a plain-HTTP admin listener on a non-loopback address (a TLS proxy in front); excludes `-admin-cert-file` |
+
+TCP DNS is never rate-limited. A tunnel connection must finish its TLS
+handshake and hello within 5s. The edge logs its effective limits at
+start (`connection limits`) and each client it refuses over a cap at
+WARN, with the prefix to exempt (each at most once a minute, at most 16 a
+minute). An admin listener serving plain HTTP on a non-loopback address
+without `-admin-insecure-plaintext` logs a warning and raises the
+`admin_plaintext` alarm.
+
+New metrics on the admin `/metrics`: `edge_conns_open`,
+`edge_conn_refused_total{listener,reason}`,
+`edge_response_write_timeouts_total`, `edge_http2_errors_total{type}`,
+`edge_dns_rrl_dropped_total`, `edge_dns_rrl_slipped_total`,
+`edge_dns_udp_shed_total` and `edge_dns_cookies_total{result}`. New
+alarms: `conn_limited:<listener>` (a listener refusing connections for a
+minute), `dns_rrl_active` (rate limiting for a minute) and
+`admin_plaintext` ([docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §6g and
+§6h).
+
+**Behind a load balancer or NAT.** The per-IP cap is on by default and
+counts every open connection of a client across all zones: WebSockets,
+SSE, long polls and idle HTTP/2 connections (up to 120s). The edge does
+not read the PROXY protocol, so behind an L4 balancer or NAT that rewrites
+source addresses (Kubernetes `externalTrafficPolicy: Cluster`, a load
+balancer without client-IP preservation, a large corporate NAT) every
+visitor seems to come from a few addresses: exempt those addresses with
+`-conn-limit-exempt`, or set `-max-conns-per-ip 0`.
+
+## Origins: client IP, TLS errors and private CAs
+
+- **Client IP.** The edge sets `X-Real-IP` and `True-Client-IP` on every
+  request to an origin to the visitor's socket address, the value of
+  `X-Edge-Client-IP` (the header origins should trust), and drops the
+  copies the visitor sent, including underscore spellings such as
+  `X_Real_IP` that CGI-style servers read as the same header. There is no
+  setting to pass the visitor's values through. `X-Forwarded-For` is
+  unchanged: the inbound chain, then the socket address.
+- **Origin TLS errors.** In `ssl_mode` full and strict, every failed TLS
+  handshake with an origin is 502 with `X-Edge-Error: origin_tls_invalid`:
+  a certificate that does not verify, a TLS alert (protocol version or
+  group mismatch, a required client certificate), a reply that is not TLS
+  (plain HTTP on the HTTPS port, `origin_unreachable` before), or the
+  origin closing the connection during the handshake. A handshake timeout
+  stays 504 `origin_timeout`, a refused or unreachable address 502
+  `origin_unreachable`. TLS failures are not retried on another origin.
+- **Private origin CAs.** A pool can carry `origin_ca_pem`: a PEM bundle
+  of 1 to 20 CA certificates, at most 64 KiB, `CERTIFICATE` blocks only
+  and no PEM headers. In zones on `ssl_mode` strict, the pool's origins
+  are verified against the bundle alone, in place of the edge's roots
+  (the system pool, or `-origin-ca-file`); `full` never verifies and
+  `flexible` uses HTTP. The pool's https health checks that verify (no
+  `skip_verify`) use the bundle in every `ssl_mode`, so a bundle that does
+  not cover the pool's origins marks them unhealthy. A bad bundle is 422
+  `validation_failed` on `origin_ca_pem` (`invalid_origin_ca: ...`).
+
+```sh
+jq -n --rawfile ca origin-ca.pem \
+  '{name:"private",origins:[{name:"o1",address:"192.0.2.10",port:443}],origin_ca_pem:$ca}' \
+  | curl -s -H "Authorization: Bearer $TOKEN" -d @- $API/pools
+```
+
+Creating or updating a pool that has an `origin_ca_pem` (POST, PUT)
+answers the warning `origin_ca_unused` while no enabled route of a zone
+on strict uses the pool (a new pool always has it); `GET` of a pool and
+the pool list do not carry it. Zone responses (`GET` and `PATCH
+.../settings`) warn `origin_unverified` for a zone on `full`, and `GET
+/api/v1/config/status` lists the published zones on `full` that route to
+a non-tunnel origin.
+
+**Upgrade every edge before giving any pool an `origin_ca_pem`.** An edge
+built before this field rejects every config that carries a bundle
+(`edgeconfig: digest mismatch`): it keeps serving its last good config,
+for every tenant, and reports the rejection, which halts a staged
+rollout. A bundle enters the published config as soon as an enabled route
+targets its pool.
+
+### Upgrade notes for this revision
+
+- Edges cap connections per client by default (above): exempt load
+  balancers and NATs first. Tunnel connectors behind one NAT also share
+  the per-address pre-auth bound and reconnect slowly after an edge
+  restart unless the NAT's prefix is exempt.
+- A tunnel connection must finish its TLS handshake and hello within 5s
+  (10s before); connections over the pre-auth bounds are reset instead of
+  waiting.
+- A legacy admin token file must hold printable ASCII without spaces,
+  quotes, braces or brackets, or the control plane does not start; a
+  legacy token starting with `#` reads as a comment, so its file holds no
+  token. Re-issue other tokens with `platform token new`.
+- Admin token files are re-read within `-admin-token-reload` (5s) of a
+  change; deleting one revokes its tokens. A file that does not parse
+  holds back the whole reload, revocations in other files included
+  (above).
+- `platform control` now keeps a hash-chained audit log, `audit.jsonl`
+  next to `-store-file` (`-audit-log`). The control plane does not start
+  when it cannot open that file, and its directory must stay writable for
+  rotations; API changes are refused with 503 `audit_unavailable` while
+  the log cannot be written. Archive `audit.jsonl.1` after each rotation
+  (WARN `audit log rotated; ...`), or changes stop when the file is full
+  again.
+- Origins receive `X-Real-IP` and `True-Client-IP` from the edge, never
+  from the visitor.
+- Upgrade every edge before any pool gets an `origin_ca_pem` (above).
+- The platform now builds with Go 1.27.5, whose defaults differ from Go
+  1.24's in ways operators can see:
+  - **SHA-1 in TLS 1.2.** The edge refuses SHA-1 handshake signatures in
+    TLS 1.2 (RFC 9155; Go's `tlssha1` default since 1.25). An origin that
+    can sign its TLS 1.2 handshake only with SHA-1 gets 502
+    `origin_tls_invalid`, logged as `remote error: tls: handshake
+    failure`, and fails its health checks; fix the origin.
+    `GODEBUG=tlssha1=1` in the edge's environment is a stopgap for the
+    whole process: visitors' TLS 1.2 handshakes may then use SHA-1 too.
+  - **IPv6 addresses in URLs need brackets** (`https://[2001:db8::5]:8443`,
+    Go's `urlstrictcolons` default since 1.26). `platform edge -control`,
+    `platform connector -service` and `platform control -acme-directory`
+    with an unbracketed address now stop at start with an invalid-URL
+    error.
+    net/http would read such an `HTTPS_PROXY` or `HTTP_PROXY` as a proxy
+    at host `http`, or ignore it, so `platform edge` with `-control` and
+    `platform control` with `-acme-directory` refuse one at start.
+  - **GOMAXPROCS follows the container's CPU limit** and changes while the
+    process runs (a resize, a CPU affinity change). The per-zone policy
+    CPU share, a quarter of GOMAXPROCS, follows within a second. Under a
+    CPU limit below the host's CPU count, GOMAXPROCS is now the limit
+    rounded up (at least 2), so each zone gets a quarter of that, not of
+    the host's CPUs.
+  - **Origin TLS key exchange.** Toward an origin without post-quantum key
+    exchange that supports P-384 (OpenSSL's default), the edge now uses
+    P-384 instead of X25519 (Go 1.27's curve order), 2 to 2.5 times the
+    edge's CPU per new handshake, and an origin that accepts only X25519
+    and P-256 costs one more round trip in TLS 1.3. Visitors are not
+    affected: the edge takes the client's choice.
+
 ## Commands
 
 `platform help <command>` lists a command's flags. Every command takes
@@ -362,6 +658,8 @@ binary). It has not yet been run against Let's Encrypt itself.
 | `platform connector` | a tunnel connector next to a private service; dials out to edges (`-edge`, repeatable) |
 | `platform keygen` | writes an ed25519 config signing key (`-out FILE`, never overwritten) and `FILE.pub` |
 | `platform check-config` | loads a config file as an edge would and prints a JSON report; exit 1 if an edge would reject it |
+| `platform token new` | prints a new admin API token and its token file line (`-name`, `-role`, `-zones`, `-expires`) |
+| `platform audit verify` | checks the hash chain of an audit log (`-file`, `-prev`); exit 1 at the first broken line |
 | `platform version` | version, commit and Go version |
 
 For example, `platform check-config -config-file .platform-dev/edge/lkg.json
@@ -371,7 +669,9 @@ without faults).
 
 ## Development
 
-Every target uses the local Go toolchain (`GOTOOLCHAIN=local`):
+Every target runs the go command under your `GOTOOLCHAIN` (`auto` unless
+you or your Go installation set it), so with the toolchain `go.mod` names:
+go1.27.5, or a newer local one:
 
 | Target | |
 |--------|--|
@@ -383,6 +683,7 @@ Every target uses the local Go toolchain (`GOTOOLCHAIN=local`):
 | `make e2e` | the end-to-end tests (`internal/e2e`) |
 | `make replay` | the incident replays under the race detector; report in `bin/replay-report.md` |
 | `make cover` | a coverage profile in `bin/cover.out` and the total |
+| `make vuln` | `govulncheck` (latest, through `go run`, so `go.mod` does not change; built with the toolchain the module's go commands use, `go env GOVERSION`): known vulnerabilities the code reaches; `VULNDB=file:///dir` uses a local copy of the database instead of vuln.go.dev |
 | `make dev` | `go run ./cmd/platform dev` |
 | `make clean` | removes `bin/` (not `.platform-dev/`) |
 
@@ -429,7 +730,7 @@ docs/                  architecture, decisions, research
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): how it works: the planes,
   packages and their import rules, the data model, flows, the API, limits.
-- [docs/DECISIONS.md](docs/DECISIONS.md): the decision log (D1-D18).
+- [docs/DECISIONS.md](docs/DECISIONS.md): the decision log (D1-D29).
 - [docs/research/](docs/research/): the capability map with its contracts
   (and what was built against each), opportunities and research notes
   behind the roadmap.

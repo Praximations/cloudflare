@@ -118,9 +118,31 @@ platform does (`docs/ARCHITECTURE.md` describes it); these notes say how.
 | C6 | `internal/policy`: typed fields, phases, actions, static cost per rule and phase, edge budgets, rule IDs, `rulesets/test` trace | Two cost classes: tenant rules (750,000 units, equal to the edge budget) and managed rules (12M/100M), costed apart (DECISIONS D11) |
 | C7 | Signals with an explicit unknown (`bot.score`, identity claims) | No confidence field |
 | C8, C9 | Not built | |
-| C10 | HTTP/2 multiplexed streams; connectors attach to several edges (`-edge`, repeatable) | Connectors authenticate with a per-tunnel secret, not a C3 identity; no QUIC |
+| C10 | HTTP/2 multiplexed streams; connectors attach to several edges (`-edge`, repeatable); the edge bounds connections before authentication (256 in all, 4 per address or /64, 16 per IPv6 /48, 5s to finish the handshake and hello) | Connectors authenticate with a per-tunnel secret, not a C3 identity; no QUIC; the shared pre-auth pool can still be held by many sources (`docs/ARCHITECTURE.md` §11) |
 | C11 | `fleet.Provider` (static, exec); `fleet.Plan` with guards; `GET /fleet/plan` | Dry run only: plans are not executed |
-| C12 | Explicit selectors (empty never means "all"); `?dry_run=true` on rulesets and lists; `POST /config/preview` (section stats, guard and budget violations, lane); change budgets over 1h; holds approved with `POST /config/rollout/approve` | Approval is an admin-token API call: no separate approval tokens and no two-person approval yet |
+| C12 | Explicit selectors (empty never means "all"); `?dry_run=true` on rulesets and lists; `POST /config/preview` (section stats, guard and budget violations, lane); change budgets over 1h; holds approved with `POST /config/rollout/approve`; scoped, expiring admin tokens (five roles, zone allow-lists; DECISIONS D24, D25); a hash-chained audit log of every change (DECISIONS D26) | Approval is an API call that needs the rollout permission (the approver or admin role): no separate approval tokens and no two-person approval yet |
+
+### Defense status (2026-12-14)
+
+The first wave of `modern-defenses.md` (sections 4.1, 4.3, 4.4 and 4.5)
+changed these capabilities; `docs/ARCHITECTURE.md` describes the result
+and §11 there lists what stays open.
+
+| # | Capability | Change |
+|---|---|---|
+| 2, 4 | Load balancing, health monitoring | A pool's `origin_ca_pem` verifies its origins in `ssl_mode strict` and its verifying https health checks in every mode (DECISIONS D28). In `ssl_mode` full and strict, TLS handshake failures with an origin, other than a timeout, are 502 `origin_tls_invalid` |
+| 3 | Traffic management | `X-Real-IP` and `True-Client-IP` are always set by the edge, never passed from the visitor (DECISIONS D27) |
+| 10 | Secure tunnels | Pre-auth bounds, see C10 above |
+| 11 | Traffic monitoring | Metrics `edge_conns_open`, `edge_conn_refused_total`, `edge_response_write_timeouts_total`, `edge_http2_errors_total` and the DNS defense counters; alarms `conn_limited:<listener>`, `dns_rrl_active`, `admin_plaintext` |
+| 14 | Traffic distribution (edge DNS) | Response rate limiting per client prefix with slip, DNS cookies, a UDP in-flight bound (DECISIONS D22, D23). Budgets are per client prefix, not per victim network |
+| 22 | Automation | Scoped tokens and the audit log, see C12 above |
+
+The edge's visitor listeners, which have no row of their own, gained
+per-client connection caps (512 per address or /64, 2048 per IPv6 /48,
+32768 in all), HTTP/2 stream and ping limits and a 60s write-idle
+timeout (DECISIONS D19-D21). Not changed: DDoS absorption. These limits
+bound what one client or prefix holds or reflects; nothing absorbs a
+flood that fills the link.
 
 **Dependency-tier rule.** Enforce it in `internal/archtest` and with runtime egress allowlists.
 
