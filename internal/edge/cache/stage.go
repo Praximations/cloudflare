@@ -413,6 +413,14 @@ func (f *fetch) Write(b []byte) (int, error) {
 	if f.status == 0 {
 		f.WriteHeader(http.StatusOK)
 	}
+	if len(b) == 0 {
+		// Nothing to send or store. A visitor writer may refuse an empty
+		// write after a status without a body (net/http's HTTP/2 server
+		// does after a 204 or 304, on every Go version; httptest's
+		// recorder does since Go 1.27; its HTTP/1 server accepts it): that
+		// is not a client error, and must not abandon storing.
+		return 0, nil
+	}
 	if f.mode != modeStream {
 		return len(b), nil // body of a 304 or of a replaced error
 	}

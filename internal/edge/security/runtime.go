@@ -197,7 +197,10 @@ type Options struct {
 	// rules cannot starve the others (defence in depth behind PhaseBudget):
 	// the time a zone's phases spend evaluating (body reads, response
 	// writes and Country lookups excluded), averaged over time, may be at
-	// most this fraction of the edge's CPUs (GOMAXPROCS at NewRuntime). The
+	// most this fraction of the edge's CPUs (GOMAXPROCS, which the runtime
+	// changes when the container's CPU limit or the CPU affinity does: the
+	// share and the slots follow it, re-read at every Build and at most
+	// once a second while phases run). The
 	// time is wall time read from Now (its monotonic reading with
 	// time.Now), so a phase that waits (it should not: signals are local)
 	// or is descheduled is charged for it; the slots below keep a zone's
@@ -327,7 +330,7 @@ func NewRuntime(o Options) *Runtime {
 		o.ZoneCPUBurst = DefaultZoneCPUBurst
 	}
 	rt := &Runtime{opts: o, log: o.Logger.With("component", "security"), limits: ratelimit.NewRegistry(o.RateLimit)}
-	rt.cpu.init(o.Now, o.ZoneCPUShare, o.ZoneCPUBurst, runtime.GOMAXPROCS(0))
+	rt.cpu.init(o.Now, o.ZoneCPUShare, o.ZoneCPUBurst, func() int { return runtime.GOMAXPROCS(0) })
 	_, _ = rand.Read(rt.secret[:]) // never fails (Go >= 1.24 crashes instead)
 	return rt
 }

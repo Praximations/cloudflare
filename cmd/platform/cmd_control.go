@@ -14,6 +14,7 @@ import (
 	"io/fs"
 	"net"
 	"net/netip"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -161,6 +162,11 @@ func runControl(ctx context.Context, e *env, f *controlFlags) int {
 		return e.usageErr(cmd, "-admin-token-reload %s: must not be negative (0 disables reloading)", f.adminTokenReload)
 	case f.auditLogMaxBytes < minAuditLogMaxBytes:
 		return e.usageErr(cmd, "-audit-log-max-bytes %d: at least %d", f.auditLogMaxBytes, minAuditLogMaxBytes)
+	}
+	if f.acmeDirectory != "" {
+		if err := checkProxyEnv(os.Getenv); err != nil {
+			return e.usageErr(cmd, "%v", err)
+		}
 	}
 	opts, err := f.options()
 	if err != nil {

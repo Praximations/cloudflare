@@ -169,6 +169,7 @@ func (rt *Runtime) Build(cfg *edgeconfig.Config) (*View, error) {
 	}
 	v := &View{rt: rt, rev: cfg.Rev, sets: policy.Sets{}, zones: make(map[string]*zoneView)}
 	b := &builder{v: v, gen: rt.limits.NextGen(), kinds: map[string]string{}, managed: map[string]*managedSet{}}
+	rt.cpu.resize() // GOMAXPROCS may have changed (Options.ZoneCPUShare)
 	b.buildLists(cfg.Lists)
 	b.buildManaged(cfg.ManagedRulesets)
 	for i := range cfg.Zones {

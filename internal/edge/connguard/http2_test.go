@@ -10,6 +10,8 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -62,21 +64,79 @@ func TestHTTP2ErrorType(t *testing.T) {
 	}
 }
 
-// TestHTTP2ErrorTypesMatchNetHTTP checks the names against net/http's
-// source when it is installed: every kept name is still one net/http
-// counts (a renamed one would silently become "other").
-func TestHTTP2ErrorTypesMatchNetHTTP(t *testing.T) {
-	src, err := os.ReadFile(filepath.Join(build.Default.GOROOT, "src", "net", "http", "h2_bundle.go"))
-	if err != nil {
+// netHTTPErrorNames returns the HTTP/2 error names net/http counts, read
+// from the toolchain's source: the literal countError names of
+// h2_bundle.go (up to Go 1.26) or of net/http/internal/http2 (Go 1.27 on),
+// and, where the server counts a request's InvalidReason as it is (Go
+// 1.26 on), the reasons net/http/internal/httpcommon gives. It skips the
+// test only when the toolchain has no net/http source at all, and fails
+// it when the source is there in a layout it does not know (the test used
+// to skip then, and went blind when Go 1.27 moved the code).
+func netHTTPErrorNames(t *testing.T) map[string]bool {
+	t.Helper()
+	dir := filepath.Join(build.Default.GOROOT, "src", "net", "http")
+	if _, err := os.Stat(filepath.Join(dir, "server.go")); err != nil {
 		t.Skipf("net/http source not available: %v", err)
 	}
+	goFiles := func(d string) []string {
+		var out []string
+		m, _ := filepath.Glob(filepath.Join(d, "*.go"))
+		for _, f := range m {
+			if !strings.HasSuffix(f, "_test.go") {
+				out = append(out, f)
+			}
+		}
+		return out
+	}
+	files := goFiles(filepath.Join(dir, "internal", "http2"))
+	if b := filepath.Join(dir, "h2_bundle.go"); len(files) == 0 {
+		if _, err := os.Stat(b); err == nil {
+			files = []string{b}
+		}
+	}
+	if len(files) == 0 {
+		t.Fatalf("net/http in %s has neither h2_bundle.go nor internal/http2: where is its HTTP/2 server now?", dir)
+	}
 	names := map[string]bool{}
-	for _, m := range regexp.MustCompile(`countError\("([a-z0-9_]+)"`).FindAllSubmatch(src, -1) {
-		names[string(m[1])] = true
+	dynamic := false
+	for _, f := range files {
+		src, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range regexp.MustCompile(`countError\("([a-z0-9_]+)"`).FindAllSubmatch(src, -1) {
+			names[string(m[1])] = true
+		}
+		dynamic = dynamic || bytes.Contains(src, []byte("countError(res.InvalidReason"))
+	}
+	if dynamic {
+		common := goFiles(filepath.Join(dir, "internal", "httpcommon"))
+		n := len(names)
+		for _, f := range common {
+			src, err := os.ReadFile(f)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, m := range regexp.MustCompile(`InvalidReason:\s*"([a-z0-9_]+)"`).FindAllSubmatch(src, -1) {
+				names[string(m[1])] = true
+			}
+		}
+		if len(names) == n {
+			t.Fatal("net/http counts a request's InvalidReason, but no reason was found in net/http/internal/httpcommon")
+		}
 	}
 	if len(names) == 0 {
-		t.Skip("no countError names found in net/http's source")
+		t.Fatalf("no countError names found in %v", files)
 	}
+	return names
+}
+
+// TestHTTP2ErrorTypesMatchNetHTTP checks the names against net/http's
+// source: every kept name is still one net/http counts (a renamed one
+// would silently become "other"), and every name net/http counts is kept
+// (or is a frame error).
+func TestHTTP2ErrorTypesMatchNetHTTP(t *testing.T) {
+	names := netHTTPErrorNames(t)
 	labels := map[string]bool{}
 	for n := range names {
 		for _, in := range []string{n, "conn_PROTOCOL_ERROR_" + n, "stream_REFUSED_STREAM_" + n} {
@@ -97,6 +157,92 @@ func TestHTTP2ErrorTypesMatchNetHTTP(t *testing.T) {
 	}
 	if len(labels) > MaxHTTP2ErrorTypes {
 		t.Fatalf("%d labels", len(labels))
+	}
+}
+
+// TestHTTP2CountErrorNames is the wire check of review finding
+// tc-completeness-1: under Go 1.27 net/http counts new stream errors
+// (bodyless_content_length, duplicate_content_length) and the request's
+// InvalidReason (userinfo_in_authority, bad_path), which were "other".
+func TestHTTP2CountErrorNames(t *testing.T) {
+	var mu sync.Mutex
+	var got []string
+	addr := serveH2(t, http.NotFoundHandler(), 0, func(typ string) {
+		mu.Lock()
+		got = append(got, typ)
+		mu.Unlock()
+	})
+	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 5 * time.Second}, "tcp", addr, &tls.Config{
+		RootCAs: cert(t).pool, ServerName: "localhost", NextProtos: []string{"h2"}, MinVersion: tls.VersionTLS12,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+	if _, err := io.WriteString(conn, http2.ClientPreface); err != nil {
+		t.Fatal(err)
+	}
+	fr := http2.NewFramer(conn, conn)
+	if err := fr.WriteSettings(); err != nil {
+		t.Fatal(err)
+	}
+	var hb bytes.Buffer
+	enc := hpack.NewEncoder(&hb)
+	streams := []struct {
+		want      string
+		endStream bool
+		fields    []hpack.HeaderField
+	}{
+		{"bodyless_content_length", true, []hpack.HeaderField{{Name: "content-length", Value: "5"}}},
+		{"duplicate_content_length", false, []hpack.HeaderField{{Name: "content-length", Value: "5"}, {Name: "content-length", Value: "6"}}},
+		{"userinfo_in_authority", true, []hpack.HeaderField{{Name: ":authority", Value: "user@localhost"}}},
+		{"bad_path", true, []hpack.HeaderField{{Name: ":path", Value: "x"}}},
+	}
+	var want []string
+	for i, s := range streams {
+		hb.Reset()
+		fields := map[string]string{":method": "POST", ":scheme": "https", ":authority": "localhost", ":path": "/"}
+		for _, f := range s.fields {
+			if f.Name[0] == ':' {
+				fields[f.Name] = f.Value
+			}
+		}
+		for _, n := range []string{":method", ":scheme", ":authority", ":path"} {
+			_ = enc.WriteField(hpack.HeaderField{Name: n, Value: fields[n]})
+		}
+		for _, f := range s.fields {
+			if f.Name[0] != ':' {
+				_ = enc.WriteField(f)
+			}
+		}
+		if err := fr.WriteHeaders(http2.HeadersFrameParam{StreamID: uint32(2*i + 1), BlockFragment: hb.Bytes(), EndStream: s.endStream, EndHeaders: true}); err != nil {
+			t.Fatal(err)
+		}
+		want = append(want, s.want)
+	}
+	// Each stream is reset (a stream error; the connection stays).
+	for resets := 0; resets < len(streams); {
+		f, err := fr.ReadFrame()
+		if err != nil {
+			t.Fatalf("after %d stream resets: %v", resets, err)
+		}
+		switch f := f.(type) {
+		case *http2.RSTStreamFrame:
+			resets++
+		case *http2.GoAwayFrame:
+			t.Fatalf("GOAWAY %v instead of stream resets", f.ErrCode)
+		}
+	}
+	waitFor(t, "the errors to be counted", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(got) >= len(want)
+	})
+	mu.Lock()
+	defer mu.Unlock()
+	if !slices.Equal(got, want) {
+		t.Fatalf("counted %q, want %q", got, want)
 	}
 }
 

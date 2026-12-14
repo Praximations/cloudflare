@@ -3,7 +3,6 @@ package access
 import (
 	"bytes"
 	"crypto"
-	"crypto/ecdh"
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
@@ -209,12 +208,13 @@ func parseKey(rk *rawJWK) (*jwk, string, error) {
 		if err != nil {
 			return nil, "", fmt.Errorf("y: %v", err)
 		}
-		// crypto/ecdh validates that the point is on the curve.
-		if _, err := ecdh.P256().NewPublicKey(append(append([]byte{4}, x...), y...)); err != nil {
+		// ParseUncompressedPublicKey refuses a point that is not on the
+		// curve (and the point at infinity).
+		pub, err := ecdsa.ParseUncompressedPublicKey(elliptic.P256(), append(append([]byte{4}, x...), y...))
+		if err != nil {
 			return nil, "", errors.New("point is not on P-256")
 		}
-		k.kt = ktEC
-		k.ec = &ecdsa.PublicKey{Curve: elliptic.P256(), X: new(big.Int).SetBytes(x), Y: new(big.Int).SetBytes(y)}
+		k.kt, k.ec = ktEC, pub
 	case "OKP":
 		if rk.Crv != "Ed25519" {
 			return nil, "unsupported curve " + quoteClip(rk.Crv), nil

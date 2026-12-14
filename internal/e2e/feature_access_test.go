@@ -64,10 +64,11 @@ func (s *signer) jwk() map[string]string {
 	case ed25519.PublicKey:
 		m["kty"], m["crv"], m["x"] = "OKP", "Ed25519", b64u.EncodeToString(pub)
 	case *ecdsa.PublicKey:
-		var x, y [32]byte
-		pub.X.FillBytes(x[:])
-		pub.Y.FillBytes(y[:])
-		m["kty"], m["crv"], m["x"], m["y"] = "EC", "P-256", b64u.EncodeToString(x[:]), b64u.EncodeToString(y[:])
+		p, err := pub.Bytes() // 0x04 || x || y
+		if err != nil {
+			panic(err)
+		}
+		m["kty"], m["crv"], m["x"], m["y"] = "EC", "P-256", b64u.EncodeToString(p[1:33]), b64u.EncodeToString(p[33:])
 	case *rsa.PublicKey:
 		m["kty"], m["n"], m["e"] = "RSA", b64u.EncodeToString(pub.N.Bytes()), b64u.EncodeToString(big.NewInt(int64(pub.E)).Bytes())
 	}

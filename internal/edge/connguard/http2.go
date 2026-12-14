@@ -48,8 +48,12 @@ func HTTP2Config(maxStreams int, onError func(errType string)) *http.HTTP2Config
 	return c
 }
 
-// HTTP/2 error types HTTP2ErrorType keeps (net/http's names). Every
-// malformed frame (frame_*) is "frame"; anything else is "other".
+// HTTP/2 error types HTTP2ErrorType keeps (net/http's names, Go 1.27:
+// the literal countError names of net/http/internal/http2 and the
+// InvalidReason values of net/http/internal/httpcommon, "bad_path" and
+// "userinfo_in_authority"). Every malformed frame (frame_*) is "frame";
+// anything else is "other". TestHTTP2ErrorTypesMatchNetHTTP checks them
+// against the toolchain's source.
 var http2ErrorTypes = map[string]bool{
 	"ack_mystery": true, "bad_connect": true, "bad_flow": true, "bad_path": true,
 	"bad_path_method": true, "closed": true, "data_flow": true, "data_on_idle": true,
@@ -58,6 +62,12 @@ var http2ErrorTypes = map[string]bool{
 	"priority": true, "push_promise": true, "reset_idle_stream": true, "send_too_much": true,
 	"setting_win_size": true, "settings_big_or_dups": true, "stream_idle": true, "stream_went_down": true,
 	"too_many_early_resets": true, "trailers_bogus": true, "trailers_not_ended": true, "trailers_pseudo": true,
+	// Counted since Go 1.26 (userinfo in :authority) and Go 1.27 (the
+	// rest): request smuggling shapes (a Content-Length on a stream
+	// without a body, two different ones), a trailer flood and a bad
+	// PRIORITY_UPDATE.
+	"bodyless_content_length": true, "duplicate_content_length": true, "trailers_too_large": true,
+	"unparsable_priority_update": true, "userinfo_in_authority": true,
 }
 
 // Labels of HTTP2ErrorType besides the names of http2ErrorTypes.
@@ -67,8 +77,9 @@ const (
 )
 
 // MaxHTTP2ErrorTypes bounds the values HTTP2ErrorType returns (a metric
-// label set).
-const MaxHTTP2ErrorTypes = 32
+// label set): the 33 names of http2ErrorTypes, "frame" and "other", and
+// room for a few names a later toolchain adds.
+const MaxHTTP2ErrorTypes = 40
 
 // HTTP2ErrorType maps an http.HTTP2Config.CountError type
 // ("conn_PROTOCOL_ERROR_frame_ping_length",

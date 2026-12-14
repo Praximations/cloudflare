@@ -162,6 +162,92 @@ func TestCacheableStatuses(t *testing.T) {
 	}
 }
 
+// noBodyWriter refuses every body write after a status that allows no
+// body, an empty one included, as httptest.ResponseRecorder does since Go
+// 1.27 and net/http's HTTP/2 server does (its HTTP/1 server accepts an
+// empty write).
+type noBodyWriter struct{ *httptest.ResponseRecorder }
+
+func (w noBodyWriter) Write(b []byte) (int, error) {
+	if w.Code == http.StatusNoContent || w.Code == http.StatusNotModified {
+		return 0, http.ErrBodyNotAllowed
+	}
+	return w.ResponseRecorder.Write(b)
+}
+
+// An origin's empty write after a 204 is not a visitor error: the response
+// is stored and the next request is a hit, whatever the visitor's writer
+// says about empty writes.
+func TestEmptyWriteIsNotAClientError(t *testing.T) {
+	h := newHarness(t, defaultCache())
+	h.origin.set(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Cache-Control", "max-age=60")
+		w.WriteHeader(http.StatusNoContent)
+		if n, err := w.Write(nil); n != 0 || err != nil {
+			t.Errorf("empty write = %d, %v; want 0, nil", n, err)
+		}
+	})
+	do := func() (int, string) {
+		r := httptest.NewRequest("GET", "http://example.com/e", nil)
+		r = r.WithContext(reqctx.With(r.Context(), &reqctx.Info{ID: "rid", ZoneID: testZone, Host: "example.com"}))
+		w := noBodyWriter{httptest.NewRecorder()}
+		h.h.ServeHTTP(w, r)
+		return w.Code, w.Header().Get(HeaderCacheStatus)
+	}
+	if code, st := do(); code != http.StatusNoContent || st != StatusMiss {
+		t.Fatalf("first request: %d %s, want 204 MISS", code, st)
+	}
+	if code, st := do(); code != http.StatusNoContent || st != StatusHit {
+		t.Fatalf("second request: %d %s, want 204 HIT (the 204 was not stored)", code, st)
+	}
+	if h.origin.count() != 1 {
+		t.Fatalf("origin hits = %d, want 1", h.origin.count())
+	}
+}
+
+// TestEmptyWriteBehindHTTP2Server: the same through a real HTTP/2
+// server, whose response writer refuses an empty write after a 204 (review
+// finding tc-completeness-3: on every Go version, not only under Go 1.27's
+// httptest recorder).
+func TestEmptyWriteBehindHTTP2Server(t *testing.T) {
+	h := newHarness(t, defaultCache())
+	h.origin.set(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Cache-Control", "max-age=60")
+		w.WriteHeader(http.StatusNoContent)
+		_, _ = w.Write(nil)
+	})
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r = r.WithContext(reqctx.With(r.Context(), &reqctx.Info{ID: "rid", ZoneID: testZone, Host: "example.com"}))
+		r.Host = "example.com"
+		h.h.ServeHTTP(w, r)
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+	do := func() (int, string) {
+		t.Helper()
+		resp, err := srv.Client().Get(srv.URL + "/e")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		if resp.ProtoMajor != 2 {
+			t.Fatalf("served over %s, want HTTP/2", resp.Proto)
+		}
+		return resp.StatusCode, resp.Header.Get(HeaderCacheStatus)
+	}
+	if code, st := do(); code != http.StatusNoContent || st != StatusMiss {
+		t.Fatalf("first request: %d %s, want 204 MISS", code, st)
+	}
+	if code, st := do(); code != http.StatusNoContent || st != StatusHit {
+		t.Fatalf("second request: %d %s, want 204 HIT (the 204 was not stored)", code, st)
+	}
+	if h.origin.count() != 1 {
+		t.Fatalf("origin hits = %d, want 1", h.origin.count())
+	}
+}
+
 func TestAuthorization(t *testing.T) {
 	auth := withHeader("Authorization", "Bearer x")
 

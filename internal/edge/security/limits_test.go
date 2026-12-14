@@ -112,7 +112,8 @@ func TestZoneEvaluationSlots(t *testing.T) {
 		lookups.Store(0)
 		acct := te.view.zones[testZoneID].cpu
 		// Another phase of the zone holds its only slot.
-		if _, ok := te.rt.cpu.acquire(acct); !ok {
+		pool, _, ok := te.rt.cpu.acquire(acct)
+		if !ok {
 			t.Fatal("no slot")
 		}
 		if a, _ := te.rt.ZoneCPU(testZoneID); a.Evaluating != 1 {
@@ -138,7 +139,7 @@ func TestZoneEvaluationSlots(t *testing.T) {
 			if l := lookups.Load(); l != 0 {
 				t.Errorf("%d phases evaluated while the zone's only slot was taken", l)
 			}
-			te.rt.cpu.release(acct)
+			te.rt.cpu.release(pool)
 			for range left {
 				if got := <-done; got != "200 " {
 					t.Errorf("after the slot was given back: %q, want 200 (evaluated)", got)
@@ -164,7 +165,7 @@ func TestZoneEvaluationSlots(t *testing.T) {
 		if l, st := lookups.Load(), te.rt.Stats(); l != 0 || st.ZoneThrottled != n || st.LimitFailClosed != n {
 			t.Errorf("%d phases evaluated, stats %+v", l, st)
 		}
-		te.rt.cpu.release(acct)
+		te.rt.cpu.release(pool)
 		if a, _ := te.rt.ZoneCPU(testZoneID); a.Evaluating != 0 || a.Throttled != n {
 			t.Errorf("account %+v", a)
 		}
@@ -392,14 +393,14 @@ func TestZoneCPUSlotsDefault(t *testing.T) {
 		{-1, 0},
 	} {
 		rt := NewRuntime(Options{ZoneCPUShare: tc.share})
-		if rt.cpu.slots != tc.want {
-			t.Errorf("share %v: %d slots, want %d", tc.share, rt.cpu.slots, tc.want)
+		if got := rt.cpu.params.Load().slots; got != tc.want {
+			t.Errorf("share %v: %d slots, want %d", tc.share, got, tc.want)
 		}
 		v, err := rt.Build(config(pol(phase("firewall", rule("r", "true", "log")))))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := cap(v.zones[testZoneID].cpu.slots); got != tc.want {
+		if got := poolCap(v.zones[testZoneID].cpu); got != tc.want {
 			t.Errorf("share %v: account with %d slots, want %d", tc.share, got, tc.want)
 		}
 	}

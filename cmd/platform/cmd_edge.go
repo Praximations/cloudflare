@@ -135,6 +135,11 @@ func runEdge(ctx context.Context, e *env, f *edgeFlags) int {
 	if err := f.checkConnLimits(); err != nil {
 		return e.usageErr(cmd, "%v", err)
 	}
+	if f.controlURL != "" {
+		if err := checkProxyEnv(os.Getenv); err != nil {
+			return e.usageErr(cmd, "%v", err)
+		}
+	}
 	labels := maps.Clone(map[string]string(f.labels))
 	if f.region != "" {
 		labels["region"] = f.region

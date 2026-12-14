@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -103,6 +104,28 @@ func TestAdminEndpointsAndToken(t *testing.T) {
 	}
 	if rec.Header().Get("Content-Type") != "application/json" || rec.Header().Get("Cache-Control") != "no-store" {
 		t.Fatalf("headers: %v", rec.Header())
+	}
+}
+
+// Without the token, no admin endpoint publishes the Go toolchain version
+// (runtime.Version): a caller must not pick known toolchain bugs from it.
+// Only token-protected reports (/status, /debug/*) may carry it.
+func TestAdminDoesNotRevealTheToolchain(t *testing.T) {
+	origin := newOrigin(t, "a")
+	e := newTestEdge(t, Options{AdminToken: adminToken})
+	mustLoad(t, e, testConfig(t, 7, origin.URL))
+	h := e.AdminHandler()
+	ver := runtime.Version()
+	for _, path := range []string{"/livez", "/readyz", "/metrics", "/status", "/debug/config", "/debug/pprof/", "/nope"} {
+		rec := admin(h, path, "")
+		if strings.Contains(rec.Body.String(), ver) {
+			t.Errorf("GET %s without the token reveals %s: %s", path, ver, rec.Body)
+		}
+		for k, vv := range rec.Header() {
+			if strings.Contains(strings.Join(vv, " "), ver) {
+				t.Errorf("GET %s without the token: header %s reveals %s", path, k, ver)
+			}
+		}
 	}
 }
 

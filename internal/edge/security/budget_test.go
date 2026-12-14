@@ -49,8 +49,8 @@ func TestBudgetOptionDefaults(t *testing.T) {
 	if got := NewRuntime(Options{ZoneCPUBurst: -time.Second}).opts.ZoneCPUBurst; got != DefaultZoneCPUBurst {
 		t.Errorf("ZoneCPUBurst default = %v", got)
 	}
-	if rt := NewRuntime(Options{ZoneCPUShare: -1}); rt.cpu.scale != 0 {
-		t.Errorf("a negative share must disable the limit (scale %v)", rt.cpu.scale)
+	if rt := NewRuntime(Options{ZoneCPUShare: -1}); rt.cpu.params.Load().scale != 0 {
+		t.Errorf("a negative share must disable the limit (scale %v)", rt.cpu.params.Load().scale)
 	}
 }
 

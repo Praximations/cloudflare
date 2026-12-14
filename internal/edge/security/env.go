@@ -63,11 +63,13 @@ type env struct {
 	// writing responses, Options.Country), which is not charged to the
 	// zone's policy CPU (Options.ZoneCPUShare).
 	io time.Duration
-	// slot is the zone's evaluation slot the current phase holds (nil:
-	// none, or given up meanwhile, see outside). slotLost: the phase gave
-	// it up and could not get it back within the wait; every field then
-	// reads unknown, and the phase fails (see evaluator.eval).
+	// slot is the zone's account whose evaluation slot the current phase
+	// holds (nil: none, or given up meanwhile, see outside), and pool the
+	// slot pool it was taken from. slotLost: the phase gave it up and
+	// could not get it back within the wait; every field then reads
+	// unknown, and the phase fails (see evaluator.eval).
 	slot     *zoneCPU
+	pool     *slotPool
 	slotLost bool
 }
 
@@ -95,8 +97,8 @@ func newEnv(v *View, z *zoneView, info *reqctx.Info, r *http.Request) *env {
 // releaseSlot gives the zone's evaluation slot back, if the phase holds it.
 func (e *env) releaseSlot() {
 	if e.slot != nil {
-		e.v.rt.cpu.release(e.slot)
-		e.slot = nil
+		e.v.rt.cpu.release(e.pool)
+		e.slot, e.pool = nil, nil
 	}
 }
 
@@ -113,8 +115,8 @@ func (e *env) outside(f func()) {
 	e.releaseSlot()
 	f()
 	if held != nil {
-		if _, ok := e.v.rt.cpu.acquire(held); ok {
-			e.slot = held
+		if pool, _, ok := e.v.rt.cpu.acquire(held); ok {
+			e.slot, e.pool = held, pool
 		} else {
 			e.slotLost = true
 		}

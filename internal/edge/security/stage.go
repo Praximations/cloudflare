@@ -246,11 +246,12 @@ func (v *View) evalPhase(st *reqState, pv *phaseView, w http.ResponseWriter, r *
 		return v.runPhase(st, pv, w, r)
 	}
 	start := lim.clock()
+	lim.refresh(start)
 	if !lim.allow(acct, start) {
 		v.zoneThrottled(st, pv, acct, errZoneCPU, start)
 		return resFailed, phaseFailure{reason: errZoneCPU, limit: limitCPU, closed: pv.mitigates}
 	}
-	waited, ok := lim.acquire(acct)
+	pool, waited, ok := lim.acquire(acct)
 	if !ok {
 		v.zoneThrottled(st, pv, acct, errZoneBusy, start)
 		return resFailed, phaseFailure{reason: errZoneBusy, limit: limitCPU, closed: pv.mitigates}
@@ -259,7 +260,7 @@ func (v *View) evalPhase(st *reqState, pv *phaseView, w http.ResponseWriter, r *
 		start = lim.clock()
 	}
 	e := st.env
-	e.slot, e.slotLost = acct, false
+	e.slot, e.pool, e.slotLost = acct, pool, false
 	defer func() {
 		e.releaseSlot()
 		e.slotLost = false // later stages read the fields again

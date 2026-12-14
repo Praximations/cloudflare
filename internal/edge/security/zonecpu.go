@@ -18,6 +18,13 @@ import (
 // share on average never waits; a zone using more is held back until its
 // average is back under the share.
 //
+// GOMAXPROCS is not fixed: since Go 1.25 (updatemaxprocs) the runtime
+// lowers or raises it about once a second when the container's CPU limit
+// or the process's CPU affinity changes (an in-place resize, a startup CPU
+// boost ending). The limiter re-reads it at every Build and at most once a
+// second while phases run (refresh), and resizes the share and the slots
+// to it, so a zone keeps its share of the CPUs the edge has now.
+//
 // The average alone does not bound a zone's CPU at a given moment: it is
 // checked before a phase and charged after it, so concurrent long phases
 // of one zone could occupy every CPU before the first is charged. Each
@@ -28,9 +35,9 @@ import (
 // never run on more than its share of the CPUs at once, whatever they
 // cost, and the zones of other tenants keep the rest.
 //
-// The hot path is one atomic load and an uncontended channel send before a
-// phase, and one compare-and-swap and a channel receive after it; the
-// accounts map is touched only by Build and ZoneCPU.
+// The hot path is a few atomic loads and an uncontended channel send
+// before a phase, and one compare-and-swap and a channel receive after it;
+// the accounts map is touched only by Build and ZoneCPU.
 
 // maxZoneAccounts bounds the accounts carried over between Builds. A
 // config with more zones still gives each zone an account, but the extra
@@ -64,24 +71,48 @@ type zoneCPU struct {
 	// latest throttled phase (valid once throttled > 0).
 	streak, lastThrottle atomic.Int64
 	gen                  uint64 // last Build that used the account (limiter.mu)
-	// slots holds a token per phase of the zone evaluating now; its
-	// capacity is the limiter's slots (nil: unbounded).
-	slots chan struct{}
+	// slots is the zone's current slot pool (nil: unbounded, the limit is
+	// disabled). When GOMAXPROCS changes, the next phase replaces it with
+	// a pool of the new size (slotPool); phases holding a slot of the old
+	// one give it back there.
+	slots atomic.Pointer[slotPool]
 }
+
+// slotPool holds a token per phase of a zone evaluating now; its capacity
+// is the limiter's slots when it was made.
+type slotPool struct{ c chan struct{} }
+
+// cpuParams are the parameters of the limit for one GOMAXPROCS.
+type cpuParams struct {
+	procs int // GOMAXPROCS they were computed for
+	// scale is the debt, in wall ns, of one ns of evaluation: 1 / (share *
+	// GOMAXPROCS). 0 when the limit is disabled (time is still measured).
+	scale float64
+	// slots is the number of phases of one zone that may evaluate at once:
+	// ceil(share * GOMAXPROCS), at least 1 (0: unbounded, the limit is
+	// disabled).
+	slots int
+}
+
+// procsCheckEvery is how often a running limiter re-reads GOMAXPROCS (the
+// runtime updates it at most once a second).
+const procsCheckEvery = time.Second
 
 // cpuLimiter holds the accounts and the shared parameters.
 type cpuLimiter struct {
 	now   func() time.Time
 	epoch time.Time
-	// scale is the debt, in wall ns, of one ns of evaluation: 1 / (share *
-	// GOMAXPROCS). 0 when the limit is disabled (time is still measured).
-	scale float64
-	burst int64 // ns
-	// slots is the number of phases of one zone that may evaluate at once:
-	// ceil(share * GOMAXPROCS), at least 1 (0: unbounded, the limit is
-	// disabled). wait is the longest a phase waits for a slot (the burst).
-	slots int
-	wait  time.Duration
+	share float64 // the share of the CPUs (not positive: disabled)
+	burst int64   // ns
+	// wait is the longest a phase waits for a slot (the burst).
+	wait time.Duration
+	// procs reads GOMAXPROCS (runtime.GOMAXPROCS(0), from NewRuntime).
+	procs func() int
+	// params are the parameters for the GOMAXPROCS last read; nextCheck
+	// is the limiter time (ns since its epoch) of the next read by a
+	// running phase (refresh).
+	params    atomic.Pointer[cpuParams]
+	nextCheck atomic.Int64
 
 	// used is the evaluation time charged to every zone, ever (ns).
 	used atomic.Int64
@@ -93,16 +124,42 @@ type cpuLimiter struct {
 	streaks map[*zoneCPU]struct{}
 }
 
-// init sets the parameters: share of procs CPUs (disabled when not
-// positive) and burst.
-func (l *cpuLimiter) init(now func() time.Time, share float64, burst time.Duration, procs int) {
+// init sets the parameters: share of the CPUs procs reports (disabled
+// when not positive) and burst.
+func (l *cpuLimiter) init(now func() time.Time, share float64, burst time.Duration, procs func() int) {
 	l.now, l.epoch, l.burst, l.accounts, l.streaks = now, now(), int64(burst), map[string]*zoneCPU{}, map[*zoneCPU]struct{}{}
+	l.share, l.procs = share, procs
 	if share > 0 {
-		procs = max(procs, 1)
-		l.scale = 1 / (share * float64(procs))
-		l.slots = max(1, int(math.Ceil(share*float64(procs))))
 		l.wait = burst
 	}
+	l.resize()
+	l.nextCheck.Store(int64(procsCheckEvery))
+}
+
+// resize computes the parameters for the current GOMAXPROCS, if it
+// changed. A zone's debt (tat) is kept: it is wall time, paid back at the
+// same rate whatever the share; new charges use the new scale.
+func (l *cpuLimiter) resize() {
+	procs := max(l.procs(), 1)
+	if p := l.params.Load(); p != nil && p.procs == procs {
+		return
+	}
+	p := &cpuParams{procs: procs}
+	if l.share > 0 {
+		p.scale = 1 / (l.share * float64(procs))
+		p.slots = max(1, int(math.Ceil(l.share*float64(procs))))
+	}
+	l.params.Store(p)
+}
+
+// refresh re-reads GOMAXPROCS at most once per procsCheckEvery of
+// limiter time now (one atomic load otherwise).
+func (l *cpuLimiter) refresh(now int64) {
+	next := l.nextCheck.Load()
+	if now < next || !l.nextCheck.CompareAndSwap(next, now+int64(procsCheckEvery)) {
+		return
+	}
+	l.resize()
 }
 
 // clock returns the limiter's time: ns since its epoch (monotonic when
@@ -117,15 +174,34 @@ func (l *cpuLimiter) account(zoneID string, gen uint64) *zoneCPU {
 	a := l.accounts[zoneID]
 	if a == nil {
 		a = &zoneCPU{id: zoneID}
-		if l.slots > 0 {
-			a.slots = make(chan struct{}, l.slots)
-		}
 		if len(l.accounts) < maxZoneAccounts {
 			l.accounts[zoneID] = a
 		}
 	}
+	l.pool(a)
 	a.gen = gen
 	return a
+}
+
+// pool returns the zone's slot pool for the current parameters (nil:
+// unbounded), replacing a pool of another size: phases holding a slot of
+// the old pool give it back there, and the zone's new phases share the
+// new one.
+func (l *cpuLimiter) pool(a *zoneCPU) *slotPool {
+	n := l.params.Load().slots
+	if n == 0 {
+		return nil
+	}
+	for {
+		s := a.slots.Load()
+		if s != nil && cap(s.c) == n {
+			return s
+		}
+		ns := &slotPool{c: make(chan struct{}, n)}
+		if a.slots.CompareAndSwap(s, ns) {
+			return ns
+		}
+	}
 }
 
 // prune forgets the accounts that neither Build gen nor the one before it
@@ -142,36 +218,38 @@ func (l *cpuLimiter) prune(gen uint64) {
 
 // allow reports whether the zone may start a phase at time now.
 func (l *cpuLimiter) allow(a *zoneCPU, now int64) bool {
-	return l.scale == 0 || a.tat.Load()-now <= l.burst
+	return l.params.Load().scale == 0 || a.tat.Load()-now <= l.burst
 }
 
 // acquire takes one of the zone's evaluation slots, waiting at most
-// l.wait for one to be given back. It reports whether it had to wait and
-// whether it got a slot; a phase that got none is not evaluated. The wait
-// is real time (a timer), whatever Options.Now.
-func (l *cpuLimiter) acquire(a *zoneCPU) (waited, ok bool) {
-	if a.slots == nil {
-		return false, true
+// l.wait for one to be given back. It returns the pool the slot belongs
+// to (nil: unbounded), for release, and reports whether it had to wait
+// and whether it got a slot; a phase that got none is not evaluated. The
+// wait is real time (a timer), whatever Options.Now.
+func (l *cpuLimiter) acquire(a *zoneCPU) (s *slotPool, waited, ok bool) {
+	s = l.pool(a)
+	if s == nil {
+		return nil, false, true
 	}
 	select {
-	case a.slots <- struct{}{}:
-		return false, true
+	case s.c <- struct{}{}:
+		return s, false, true
 	default:
 	}
 	t := time.NewTimer(l.wait)
 	defer t.Stop()
 	select {
-	case a.slots <- struct{}{}:
-		return true, true
+	case s.c <- struct{}{}:
+		return s, true, true
 	case <-t.C:
-		return true, false
+		return nil, true, false
 	}
 }
 
-// release gives back a slot taken by acquire.
-func (l *cpuLimiter) release(a *zoneCPU) {
-	if a.slots != nil {
-		<-a.slots
+// release gives back a slot of pool s taken by acquire.
+func (l *cpuLimiter) release(s *slotPool) {
+	if s != nil {
+		<-s.c
 	}
 }
 
@@ -182,10 +260,11 @@ func (l *cpuLimiter) charge(a *zoneCPU, now int64, d time.Duration) {
 	}
 	a.used.Add(int64(d))
 	l.used.Add(int64(d))
-	if l.scale == 0 {
+	scale := l.params.Load().scale
+	if scale == 0 {
 		return
 	}
-	debt := int64(float64(d) * l.scale)
+	debt := int64(float64(d) * scale)
 	for {
 		old := a.tat.Load()
 		if a.tat.CompareAndSwap(old, max(old, now)+debt) {
@@ -281,8 +360,10 @@ type ZoneCPUStats struct {
 	// evaluation because it was over its share or its evaluation slots
 	// stayed busy for ZoneCPUBurst.
 	Throttled uint64
-	// Evaluating is the number of the zone's phases evaluating now (at
-	// most its slots, ceil(ZoneCPUShare * GOMAXPROCS)).
+	// Evaluating is the number of the zone's phases evaluating now with a
+	// slot of its current pool (at most its slots, ceil(ZoneCPUShare *
+	// GOMAXPROCS); phases that took theirs before GOMAXPROCS changed are
+	// not counted).
 	Evaluating int
 	// Ahead is how far the zone runs ahead of its share now (0 when it is
 	// within it); phases fail while it exceeds ZoneCPUBurst.
@@ -299,10 +380,13 @@ func (rt *Runtime) ZoneCPU(zoneID string) (ZoneCPUStats, bool) {
 	if a == nil {
 		return ZoneCPUStats{}, false
 	}
-	return ZoneCPUStats{
-		Used:       time.Duration(a.used.Load()),
-		Throttled:  a.throttled.Load(),
-		Ahead:      time.Duration(max(a.tat.Load()-l.clock(), 0)),
-		Evaluating: len(a.slots),
-	}, true
+	st := ZoneCPUStats{
+		Used:      time.Duration(a.used.Load()),
+		Throttled: a.throttled.Load(),
+		Ahead:     time.Duration(max(a.tat.Load()-l.clock(), 0)),
+	}
+	if s := a.slots.Load(); s != nil {
+		st.Evaluating = len(s.c)
+	}
+	return st, true
 }

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -212,6 +213,25 @@ func (e *apiEnv) createZone(t *testing.T, name string) *model.Zone {
 }
 
 func etag(v uint64) string { return fmt.Sprintf("%q", strconv.FormatUint(v, 10)) }
+
+// The control plane does not publish the Go toolchain version
+// (runtime.Version) to callers without a token: not in /healthz, a 401,
+// an unknown path or the edge endpoints.
+func TestUnauthenticatedResponsesDoNotRevealTheToolchain(t *testing.T) {
+	e := newAPI(t)
+	ver := runtime.Version()
+	for _, path := range []string{"/healthz", "/api/v1/zones", "/api/v1/status", "/edge/v1/config", "/nope"} {
+		r := e.doAuth(t, "", "GET", path, nil)
+		if strings.Contains(string(r.body), ver) {
+			t.Errorf("GET %s (%d) reveals %s: %s", path, r.status, ver, r.body)
+		}
+		for k, vv := range r.header {
+			if strings.Contains(strings.Join(vv, " "), ver) {
+				t.Errorf("GET %s: header %s reveals %s", path, k, ver)
+			}
+		}
+	}
+}
 
 func TestHealthzAndAuth(t *testing.T) {
 	e := newAPI(t)

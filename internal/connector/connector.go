@@ -373,10 +373,15 @@ func (r *runner) session(ctx context.Context, edge string, log *slog.Logger) (es
 	stopKill := context.AfterFunc(r.baseCtx, func() { _ = raw.Close() })
 	defer stopKill()
 	log.Info("tunnel connected")
+	// No BaseConfig: ConfigureServer(h1, h2) already ties h2 to h1, and
+	// that tie is what carries h1.Shutdown (GOAWAY, drain) to this
+	// connection. With x/net v0.64.0 on Go 1.27, http2.Server wraps
+	// net/http's HTTP/2 server, and a BaseConfig makes ServeConn serve
+	// the connection under a one-off copy of h1 that h1.Shutdown never
+	// reaches: in-flight requests were cut at the end of the grace period.
 	r.h2.ServeConn(tc, &http2.ServeConnOpts{
-		Context:    r.baseCtx,
-		BaseConfig: r.h1,
-		Handler:    r.handler,
+		Context: r.baseCtx,
+		Handler: r.handler,
 	})
 	_ = raw.Close()
 	return true, nil

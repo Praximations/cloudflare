@@ -65,10 +65,11 @@ func rsaJWK(kid string, k *rsa.PublicKey) map[string]any {
 }
 
 func ecJWK(kid string, k *ecdsa.PublicKey) map[string]any {
-	x, y := make([]byte, 32), make([]byte, 32)
-	k.X.FillBytes(x)
-	k.Y.FillBytes(y)
-	return map[string]any{"kty": "EC", "kid": kid, "crv": "P-256", "x": b64u(x), "y": b64u(y)}
+	p, err := k.Bytes() // 0x04 || x || y
+	if err != nil {
+		panic(err)
+	}
+	return map[string]any{"kty": "EC", "kid": kid, "crv": "P-256", "x": b64u(p[1:33]), "y": b64u(p[33:])}
 }
 
 func edJWK(kid string, k ed25519.PublicKey) map[string]any {
