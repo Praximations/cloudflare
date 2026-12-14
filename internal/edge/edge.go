@@ -160,6 +160,55 @@ type Options struct {
 	// bounded separately (10s). Negative disables it.
 	RequestBodyIdleTimeout time.Duration
 
+	// DNSDefense configures the DNS server's response rate limiting,
+	// cookies and UDP in-flight bound (see DNSDefenseOptions). The zero
+	// value is the production default.
+	DNSDefense DNSDefenseOptions
+
+	// MaxConns caps the open connections of the HTTP and HTTPS listeners
+	// together: at the cap they stop accepting (new connections wait in
+	// the kernel's listen backlog) until one closes, and from 90% of it
+	// until below 80% the visitor servers turn keep-alives off. Default
+	// DefaultMaxConns (32768); negative means no cap. A fixed number, not
+	// derived from RLIMIT_NOFILE (see package connguard).
+	MaxConns int
+	// MaxConnsPerIP caps the open connections of one client (an IPv4
+	// address, an IPv6 /64) on those listeners; one more is reset at once.
+	// The clients of one IPv6 /48 share 4 times it (one subscriber's
+	// prefix). Default DefaultMaxConnsPerIP (512); negative means no cap
+	// (and no /48 cap).
+	MaxConnsPerIP int
+	// ConnLimitExempt lists client prefixes exempt from MaxConnsPerIP and
+	// the /48 cap (CGNAT, a load balancer in front of the edge), and from
+	// the tunnel listener's per-address pre-auth bounds (connectors behind
+	// one NAT); at most MaxConnLimitExempt (1000). MaxConns and
+	// TunnelPreAuthMax still apply.
+	ConnLimitExempt []netip.Prefix
+	// ResponseWriteIdleTimeout bounds how long one write of a response to
+	// a visitor may stall (slow read, HTTP/2 zero window): the request then
+	// fails, releasing its handler, origin request and buffers. A response
+	// idle between writes (SSE, long poll) is never cut. Default
+	// DefaultResponseWriteIdleTimeout (60s); negative disables it. Not the
+	// admin server.
+	ResponseWriteIdleTimeout time.Duration
+	// HTTP2MaxStreams caps the concurrent streams of a visitor HTTP/2
+	// connection. Default DefaultHTTP2MaxStreams (100); 1..1000.
+	HTTP2MaxStreams int
+	// TunnelPreAuthMax and TunnelPreAuthPerIP bound the tunnel connections
+	// not yet authenticated, overall (default DefaultTunnelPreAuthMax, 256)
+	// and per client address (default DefaultTunnelPreAuthPerIP, 4; 4
+	// times that per IPv6 /48); a connection beyond them is reset at once.
+	// Negative is an error.
+	TunnelPreAuthMax, TunnelPreAuthPerIP int
+	// AdminTLS, if set, serves the admin listener over TLS (1.2 at least).
+	// Without it, an admin listener on a non-loopback address raises
+	// AlarmAdminPlaintext unless AdminInsecurePlaintext.
+	AdminTLS *tls.Config
+	// AdminInsecurePlaintext acknowledges a plain-HTTP admin listener on a
+	// non-loopback address (a TLS proxy in front, a private management
+	// network): no alarm, one log line. Not with AdminTLS.
+	AdminInsecurePlaintext bool
+
 	// Country is an optional geo signal (ip.src.country) for security.
 	Country func(netip.Addr) string
 	// Now is the clock. Default time.Now.
@@ -254,6 +303,7 @@ type Edge struct {
 	feedContact configsync.ContactReporter
 	tokenSum    *[sha256.Size]byte // nil: admin endpoints open
 	guard       *egress.Guard      // origin dial policy (never nil)
+	cg          *connGuard         // connection limits (connguard_wiring.go)
 
 	live atomic.Pointer[generation] // nil until the first successful load
 
@@ -364,6 +414,12 @@ func New(o Options) (*Edge, error) {
 	case o.CertExpiryWarningFractionMax < 0:
 		o.CertExpiryWarningFractionMax = 0 // no cap
 	}
+	if err := o.DNSDefense.check(); err != nil {
+		return nil, err
+	}
+	if err := checkConnGuard(o); err != nil {
+		return nil, err
+	}
 	o.Watchdog = o.Watchdog.withDefaults()
 	o.Labels = maps.Clone(o.Labels)
 	o.TrustedKeys = maps.Clone(o.TrustedKeys)
@@ -403,7 +459,8 @@ func New(o Options) (*Edge, error) {
 	e.collector = telemetry.NewCollector(telemetry.Options{Registry: e.reg, Logger: o.Logger, Now: o.Now})
 	e.checker = health.NewChecker(health.Options{Logger: o.Logger, RootCAs: o.OriginRootCAs, OriginGuard: guard, DialTimeout: 5 * time.Second, Jitter: true})
 	e.outliers = health.NewOutliers(o.Now)
-	e.tunnels = tunnel.NewRegistry(tunnel.Options{Logger: o.Logger, TLSConfig: o.TunnelTLS, Now: o.Now})
+	e.cg = newConnGuard(e)
+	e.tunnels = tunnel.NewRegistry(e.cg.tunnelOptions(tunnel.Options{Logger: o.Logger, TLSConfig: o.TunnelTLS, Now: o.Now}))
 	e.rts = runtimes{
 		proxy: proxy.NewRuntime(proxy.Options{
 			Logger:        o.Logger,
@@ -418,12 +475,19 @@ func New(o Options) (*Edge, error) {
 		sec:   security.NewRuntime(security.Options{Logger: o.Logger, Now: o.Now, Country: o.Country}),
 		cache: cache.NewRuntime(cache.Options{Logger: o.Logger, Now: o.Now}),
 	}
+	dnsDef := e.dnsDefense(o.DNSDefense, o.Now)
 	e.dns = dnsserver.NewServer(e.dnsView, dnsserver.Options{
 		Logger:   o.Logger,
 		Steering: dnsserver.SteeringOptions{Now: o.Now},
 		OnQuery: func(zone string, _ uint16, rcode int, dur time.Duration) {
+			if rcode == dnsserver.RcodeDropped {
+				return // no response was sent: counted by edge_dns_rrl_dropped_total
+			}
 			e.collector.ObserveDNS(zone, rcode, dur)
 		},
+		RRL:         dnsDef.rrl,
+		Cookies:     dnsDef.cookies,
+		UDPInFlight: dnsDef.udpInFlight,
 	})
 	e.registerMetrics()
 	return e, nil

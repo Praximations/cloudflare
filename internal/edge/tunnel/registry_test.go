@@ -148,7 +148,7 @@ func TestUpdateValidatesEntries(t *testing.T) {
 
 // TestHandshakeTimeout: clients that never finish TLS or never send a hello
 // are cut off at HandshakeTimeout, and while they hold the (bounded)
-// handshake slots nobody else is served.
+// handshake slots nobody else is served (a connector is refused, retries).
 func TestHandshakeTimeout(t *testing.T) {
 	const id, secret, timeout = "tn_hs", "s", 300 * time.Millisecond
 	e := startEdgeWith(t, "127.0.0.1:0", Options{HandshakeTimeout: timeout},
@@ -160,14 +160,15 @@ func TestHandshakeTimeout(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer silent.Close()
-	// Queued behind the silent client in the one handshake slot.
+	// Refused while the silent client holds the one pre-auth slot; it
+	// retries.
 	startConnector(t, connector.Options{Edges: []string{e.addr}, TunnelID: id, Secret: secret, Service: "http://127.0.0.1:1"})
 	time.Sleep(timeout / 3)
 	if got := e.r.Connected(); len(got) != 0 && time.Since(start) < timeout {
 		t.Fatal("a second handshake ran while the only slot was held")
 	}
 	assertCutOff(t, silent, start, timeout)
-	waitFor(t, "queued connector to attach", connected(e, id))
+	waitFor(t, "refused connector to attach", connected(e, id))
 
 	// TLS done, hello never sent.
 	start = time.Now()
@@ -496,7 +497,7 @@ func TestServeRequiresTLSConfig(t *testing.T) {
 func TestNewRegistryDefaults(t *testing.T) {
 	r := NewRegistry(Options{})
 	defer r.Close()
-	if r.o.HandshakeTimeout != 10*time.Second || r.o.PingInterval != 15*time.Second ||
+	if r.o.HandshakeTimeout != 5*time.Second || r.o.PingInterval != 15*time.Second ||
 		r.o.MaxConnsPerTunnel != 16 || r.o.Now == nil || r.o.Logger == nil {
 		t.Fatalf("defaults: %+v", r.o)
 	}

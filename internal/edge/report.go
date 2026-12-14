@@ -238,6 +238,8 @@ func (e *Edge) alarmsLocked(now time.Time) []string {
 	if e.revertFailed {
 		out = append(out, AlarmRevertedWriteFailed)
 	}
+	out = append(out, e.dnsDefenseAlarms()...)
+	out = append(out, e.connGuardAlarms(now, maxAlarms-len(out))...)
 	if e.rts.sec != nil {
 		out = append(out, zoneThrottledAlarms(e.rts.sec.ThrottledZones(ZoneThrottledAlarmAfter), min(maxZoneThrottledAlarms, maxAlarms-len(out)))...)
 	}

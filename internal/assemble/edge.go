@@ -13,6 +13,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -117,6 +118,21 @@ type EdgeConfig struct {
 	// OriginRootCAs verify origins in ssl_mode strict and https health
 	// checks; nil means the system pool.
 	OriginRootCAs *x509.CertPool
+	// DNSDefense configures the DNS server's response rate limiting,
+	// cookies and UDP in-flight bound; the zero value is the production
+	// default (edge.DNSDefenseOptions).
+	DNSDefense edge.DNSDefenseOptions
+	// Connection limits of the edge (see the edge.Options fields of the
+	// same names; zero values are the production defaults).
+	MaxConns, MaxConnsPerIP              int
+	ConnLimitExempt                      []netip.Prefix
+	ResponseWriteIdleTimeout             time.Duration
+	HTTP2MaxStreams                      int
+	TunnelPreAuthMax, TunnelPreAuthPerIP int
+	// AdminTLS serves the admin listener over TLS; AdminInsecurePlaintext
+	// acknowledges plain HTTP on a non-loopback address (edge.Options).
+	AdminTLS               *tls.Config
+	AdminInsecurePlaintext bool
 	// Logger defaults to slog.Default().
 	Logger *slog.Logger
 	// Tune, if set, adjusts the edge.Options NewEdge built (report
@@ -259,6 +275,17 @@ func NewEdge(ctx context.Context, cfg EdgeConfig) (_ *Edge, err error) {
 		OriginRootCAs: cfg.OriginRootCAs,
 		Origins:       cfg.Origins,
 		AdminToken:    cfg.AdminToken,
+		DNSDefense:    cfg.DNSDefense,
+
+		MaxConns:                 cfg.MaxConns,
+		MaxConnsPerIP:            cfg.MaxConnsPerIP,
+		ConnLimitExempt:          cfg.ConnLimitExempt,
+		ResponseWriteIdleTimeout: cfg.ResponseWriteIdleTimeout,
+		HTTP2MaxStreams:          cfg.HTTP2MaxStreams,
+		TunnelPreAuthMax:         cfg.TunnelPreAuthMax,
+		TunnelPreAuthPerIP:       cfg.TunnelPreAuthPerIP,
+		AdminTLS:                 cfg.AdminTLS,
+		AdminInsecurePlaintext:   cfg.AdminInsecurePlaintext,
 	}
 	if cfg.Tune != nil {
 		cfg.Tune(&o)

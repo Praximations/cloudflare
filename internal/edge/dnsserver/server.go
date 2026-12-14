@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/netip"
 	"runtime/debug"
 	"strings"
 	"sync"
@@ -41,11 +42,29 @@ type Options struct {
 	// written (or failed to be): zone is the name of the zone that
 	// answered without the trailing dot ("" when none did, e.g. REFUSED),
 	// qtype the first question's type (0 without one), rcode the response
-	// code sent (SERVFAIL after a recovered panic) and dur the time spent
-	// answering. It runs on the query goroutine: it must be fast and must
-	// not block. A panic in it is recovered and counted in Stats.HookPanics.
+	// code sent (SERVFAIL after a recovered panic; RcodeDropped when RRL
+	// dropped the response, so nothing was sent) and dur the time spent
+	// answering. A query shed by UDPInFlight is not reported. It runs on
+	// the query goroutine: it must be fast and must not block. A panic in
+	// it is recovered and counted in Stats.HookPanics.
 	OnQuery func(zone string, qtype uint16, rcode int, dur time.Duration)
+
+	// RRL rate-limits UDP responses per client prefix and response class
+	// (see RRLOptions). The zero value disables it; TCP is never limited.
+	RRL RRLOptions
+	// Cookies configures DNS cookies (see CookieOptions). The zero value
+	// disables them.
+	Cookies CookieOptions
+	// UDPInFlight bounds the UDP queries being answered at once: a query
+	// arriving when all are busy is dropped unanswered and counted in
+	// Stats.UDPShed. 0 is unlimited. TCP is not affected (its connections
+	// are bounded separately).
+	UDPInFlight int
 }
+
+// RcodeDropped is the rcode Options.OnQuery receives for a query whose
+// response RRL dropped (nothing was sent).
+const RcodeDropped = -1
 
 // Server serves DNS over UDP and TCP from whatever View the view callback
 // returns for each query. Listeners are long-lived; config reloads only
@@ -62,6 +81,16 @@ type Server struct {
 
 	queries, panics, hookPanics      atomic.Uint64
 	removed, floorHits, staleAnswers atomic.Uint64
+
+	// Defenses: RRL (nil: off), cookies (nil: off), the UDP in-flight
+	// bound (nil: unlimited), and their counters.
+	rrl                    *rrl
+	cookies                *cookieJar
+	onCookie               func(CookieResult)
+	udpSlots               chan struct{}
+	rrlDropped, rrlSlipped atomic.Uint64
+	cookieCounts           [CookieMalformed + 1]atomic.Uint64
+	udpShed                atomic.Uint64
 
 	closing atomic.Bool
 
@@ -85,18 +114,45 @@ func NewServer(view func() *View, o Options) *Server {
 		l = slog.Default()
 	}
 	st := o.Steering.withDefaults()
-	return &Server{view: view, log: l, steer: st, onQuery: o.OnQuery, base: NewSteer(st, nil)}
+	s := &Server{view: view, log: l, steer: st, onQuery: o.OnQuery, base: NewSteer(st, nil)}
+	s.rrl = newRRL(o.RRL, l)
+	s.cookies = newCookieJar(o.Cookies, l)
+	s.onCookie = o.Cookies.OnResult
+	if o.UDPInFlight > 0 {
+		s.udpSlots = make(chan struct{}, o.UDPInFlight)
+	}
+	return s
 }
 
 // ServeDNS implements dns.Handler. It never panics: a panic while resolving
 // is logged and answered with SERVFAIL. The query and a recovered panic are
 // counted on the Server and on the View that answered (View.Stats), if the
 // view callback returned one.
+//
+// Over UDP, a query arriving while Options.UDPInFlight queries are being
+// answered is dropped unanswered (Stats.UDPShed), and the response goes
+// through RRL (Options.RRL) unless the client is exempt or returned a valid
+// server cookie: over the limit it is dropped, or replaced by a minimal
+// truncated reply every Slip-th time.
 func (s *Server) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
+	if s.udpSlots != nil && !isTCP(w) {
+		select {
+		case s.udpSlots <- struct{}{}:
+			defer func() { <-s.udpSlots }()
+		default:
+			s.udpShed.Add(1)
+			return
+		}
+	}
+	s.serve(w, r)
+}
+
+func (s *Server) serve(w dns.ResponseWriter, r *dns.Msg) {
 	start := time.Now()
 	var (
-		rep Report
-		v   *View
+		rep     Report
+		v       *View
+		dropped bool
 	)
 	rcode := dns.RcodeServerFailure
 	defer func() {
@@ -107,11 +163,15 @@ func (s *Server) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 			}
 			s.log.Error("dnsserver: panic while answering query", "panic", p, "stack", string(debug.Stack()))
 			s.writeServFail(w, r)
-			rcode = dns.RcodeServerFailure
+			rcode, dropped = dns.RcodeServerFailure, false
 		}
-		s.queries.Add(1)
-		if v != nil {
-			v.queries.Add(1)
+		if dropped {
+			rcode = RcodeDropped
+		} else {
+			s.queries.Add(1)
+			if v != nil {
+				v.queries.Add(1)
+			}
 		}
 		if s.onQuery != nil {
 			s.callOnQuery(rep.Zone, qtypeOf(r), rcode, time.Since(start))
@@ -121,14 +181,148 @@ func (s *Server) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 	if s.view != nil {
 		v = s.view()
 	}
-	st, stale := s.currentSteer()
+	var (
+		client netip.Addr
+		ck     cookieIn
+	)
+	if s.rrl != nil || s.cookies != nil {
+		client = remoteIP(w)
+	}
+	var opt *dns.OPT
+	if s.cookies != nil && r != nil {
+		if o, n := requestOPT(r); n == 1 && o.Version() == 0 {
+			opt = o
+			ck = s.cookies.inspect(opt, client)
+			s.countCookie(ck.result)
+		}
+	}
 	var resp *dns.Msg
-	resp, rep = v.ResolveSteered(r, tcp, st)
-	s.countSteering(rep, stale)
+	if ck.result == CookieMalformed {
+		resp = formErrWithOPT(r)
+	} else {
+		st, stale := s.currentSteer()
+		resp, rep = v.ResolveSteered(r, tcp, st)
+		s.countSteering(rep, stale)
+		if ck.result != CookieNone {
+			attached := s.cookies.attach(resp, &ck, client)
+			if attached && len(r.Question) == 0 && r.Opcode == dns.OpcodeQuery && resp.Rcode == dns.RcodeFormatError {
+				// RFC 7873 §5.4: a query for a server cookie (no
+				// question, see acceptCookieQuery) is answered NOERROR.
+				resp.Rcode = dns.RcodeSuccess
+			}
+			// The cookie grew the OPT record: fit the response again.
+			resp.Truncate(responseLimit(opt, tcp))
+			resp.Compress = true
+		}
+	}
 	rcode = resp.Rcode
+	if !tcp && s.rrl != nil && ck.result != CookieValid {
+		switch s.rrl.decide(client, r, resp, &rep) {
+		case rrlDrop:
+			s.rrlDropped.Add(1)
+			dropped = true
+			return
+		case rrlSlip:
+			s.rrlSlipped.Add(1)
+			resp = slipReply(resp)
+		}
+	}
 	if err := w.WriteMsg(resp); err != nil {
 		s.log.Debug("dnsserver: write response", "err", err)
 	}
+}
+
+// remoteIP returns the client's address (zero when unknown).
+func remoteIP(w dns.ResponseWriter) netip.Addr {
+	switch a := w.RemoteAddr().(type) {
+	case *net.UDPAddr:
+		return a.AddrPort().Addr().Unmap()
+	case *net.TCPAddr:
+		return a.AddrPort().Addr().Unmap()
+	case nil:
+		return netip.Addr{}
+	default:
+		ap, err := netip.ParseAddrPort(a.String())
+		if err != nil {
+			return netip.Addr{}
+		}
+		return ap.Addr().Unmap()
+	}
+}
+
+// responseLimit is the size a response to a query with OPT record opt
+// (nil: none) may have: as in ResolveSteered.
+func responseLimit(opt *dns.OPT, tcp bool) int {
+	switch {
+	case tcp:
+		return dns.MaxMsgSize
+	case opt != nil:
+		return clampUDP(opt.UDPSize())
+	}
+	return dns.MinMsgSize
+}
+
+// formErrWithOPT answers r FORMERR with an OPT record (a malformed COOKIE
+// option, RFC 7873 §5.2.2).
+func formErrWithOPT(r *dns.Msg) *dns.Msg {
+	m := new(dns.Msg)
+	m.SetRcode(r, dns.RcodeFormatError)
+	m.RecursionAvailable = false
+	ropt := &dns.OPT{Hdr: dns.RR_Header{Name: ".", Rrtype: dns.TypeOPT}}
+	ropt.SetUDPSize(ednsUDPSize)
+	m.Extra = append(m.Extra, ropt)
+	return m
+}
+
+// slipReply is the minimal reply sent instead of a rate-limited response:
+// the same ID, opcode, RD, CD, question and RCODE, TC=1, no records but
+// the response's OPT record (EDNS echo and cookie). A resolver retries
+// over TCP, which is never limited.
+func slipReply(resp *dns.Msg) *dns.Msg {
+	m := &dns.Msg{
+		MsgHdr: dns.MsgHdr{
+			Id:               resp.Id,
+			Response:         true,
+			Opcode:           resp.Opcode,
+			RecursionDesired: resp.RecursionDesired,
+			CheckingDisabled: resp.CheckingDisabled,
+			Truncated:        true,
+			Rcode:            resp.Rcode,
+		},
+		Question: resp.Question,
+	}
+	if opt := resp.IsEdns0(); opt != nil {
+		m.Extra = []dns.RR{opt}
+	}
+	return m
+}
+
+// countCookie counts a query's cookie result and reports it to
+// CookieOptions.OnResult.
+func (s *Server) countCookie(r CookieResult) {
+	if r == CookieNone {
+		return
+	}
+	s.cookieCounts[r].Add(1)
+	if s.onCookie == nil {
+		return
+	}
+	defer func() {
+		if p := recover(); p != nil {
+			if n := s.hookPanics.Add(1); n&(n-1) == 0 {
+				s.log.Error("dnsserver: panic in the cookie hook; recovered", "panic", fmt.Sprint(p), "hook_panics", n)
+			}
+		}
+	}()
+	s.onCookie(r)
+}
+
+// RRLActive reports whether RRL has been limiting responses for at least
+// RRLActiveAfter without a pause longer than RRLActiveGap, and has limited
+// one within RRLActiveClear (RRLOptions.Now is the clock). It is false
+// with RRL disabled.
+func (s *Server) RRLActive() bool {
+	return s.rrl != nil && s.rrl.active()
 }
 
 func qtypeOf(r *dns.Msg) uint16 {
@@ -155,14 +349,36 @@ func (s *Server) callOnQuery(zone string, qtype uint16, rcode int, dur time.Dura
 // Stats are the Server's query counters (all Views; see View.Stats for
 // one View's).
 type Stats struct {
-	Queries    uint64 // queries answered, including SERVFAIL after a recovered panic
+	Queries    uint64 // queries answered (a slipped TC reply included, an RRL drop not), including SERVFAIL after a recovered panic
 	Panics     uint64 // panics recovered while answering
-	HookPanics uint64 // panics recovered in Options.OnQuery
+	HookPanics uint64 // panics recovered in Options.OnQuery and CookieOptions.OnResult
+
+	RRLDropped uint64 // UDP responses RRL dropped (nothing sent)
+	RRLSlipped uint64 // UDP responses RRL replaced by a minimal TC=1 reply
+
+	// Queries carrying a COOKIE option, by result (see CookieResult).
+	CookiesValid     uint64
+	CookiesInvalid   uint64
+	CookiesNew       uint64
+	CookiesMalformed uint64
+
+	UDPShed uint64 // UDP queries dropped unanswered by Options.UDPInFlight
 }
 
 // Stats returns the query counters.
 func (s *Server) Stats() Stats {
-	return Stats{Queries: s.queries.Load(), Panics: s.panics.Load(), HookPanics: s.hookPanics.Load()}
+	return Stats{
+		Queries:          s.queries.Load(),
+		Panics:           s.panics.Load(),
+		HookPanics:       s.hookPanics.Load(),
+		RRLDropped:       s.rrlDropped.Load(),
+		RRLSlipped:       s.rrlSlipped.Load(),
+		CookiesValid:     s.cookieCounts[CookieValid].Load(),
+		CookiesInvalid:   s.cookieCounts[CookieInvalid].Load(),
+		CookiesNew:       s.cookieCounts[CookieNew].Load(),
+		CookiesMalformed: s.cookieCounts[CookieMalformed].Load(),
+		UDPShed:          s.udpShed.Load(),
+	}
 }
 
 // ---- health feed (contract C4) -------------------------------------------------
@@ -318,11 +534,12 @@ func (s *Server) Start(udp net.PacketConn, tcp net.Listener) error {
 
 	if udp != nil {
 		srv := &dns.Server{
-			PacketConn:   udp,
-			Handler:      s,
-			UDPSize:      udpReadBuffer,
-			ReadTimeout:  readTimeout,
-			WriteTimeout: writeTimeout,
+			PacketConn:    udp,
+			Handler:       s,
+			UDPSize:       udpReadBuffer,
+			ReadTimeout:   readTimeout,
+			WriteTimeout:  writeTimeout,
+			MsgAcceptFunc: s.acceptFunc(),
 		}
 		if err := s.startOne(srv, "udp", udp.LocalAddr()); err != nil {
 			s.abortLocked(udp, tcp)
@@ -331,10 +548,11 @@ func (s *Server) Start(udp net.PacketConn, tcp net.Listener) error {
 	}
 	if tcp != nil {
 		srv := &dns.Server{
-			Listener:     newLimitListener(tcp, maxTCPConns),
-			Handler:      s,
-			ReadTimeout:  readTimeout,
-			WriteTimeout: writeTimeout,
+			Listener:      newLimitListener(tcp, maxTCPConns),
+			Handler:       s,
+			ReadTimeout:   readTimeout,
+			WriteTimeout:  writeTimeout,
+			MsgAcceptFunc: s.acceptFunc(),
 		}
 		if err := s.startOne(srv, "tcp", tcp.Addr()); err != nil {
 			s.abortLocked(udp, tcp)
@@ -342,6 +560,16 @@ func (s *Server) Start(udp net.PacketConn, tcp net.Listener) error {
 		}
 	}
 	return nil
+}
+
+// acceptFunc is the dns.MsgAcceptFunc of the listeners: miekg's default
+// (nil), or with cookies on acceptCookieQuery, which also lets RFC 7873
+// §5.4 queries for a server cookie (no question) reach ServeDNS.
+func (s *Server) acceptFunc() dns.MsgAcceptFunc {
+	if s.cookies == nil {
+		return nil
+	}
+	return acceptCookieQuery
 }
 
 // startOne runs srv in a goroutine and waits until it is serving or failed.

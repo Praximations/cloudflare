@@ -23,9 +23,23 @@
 // ping or a closed connection removes it at once; requests then use the
 // tunnel's other connections. A connection that can no longer open streams
 // (it received GOAWAY, or exhausted its stream IDs after ~1e9 requests) is
-// retired at the next ping tick, so its connector reconnects. TLS handshake
-// plus hello is bounded by HandshakeTimeout, and concurrent handshakes are
-// bounded.
+// retired at the next ping tick, so its connector reconnects.
+//
+// # Before authentication
+//
+// A connection is accepted at once; it then holds a pre-auth slot until
+// its hello is answered: TLS handshake plus hello within PreAuthTimeout
+// (default 5s), at most PreAuthMax such connections (default 256), at
+// most PreAuthPerIP from one client address (default 4; IPv4 /32, IPv6
+// /64) and at most 4 times that from one IPv6 /48 (16: so one IPv6
+// subscriber cannot take every slot with 64 of its /64s). Addresses in
+// PreAuthExempt (connectors behind one NAT) skip the per-address and
+// per-/48 bounds, never PreAuthMax. A connection that finds no slot is
+// closed (reset) at once, so idle or slow connections from a few
+// addresses cannot keep a connector from attaching; its connector
+// retries. PreAuthMax still bounds what many addresses together hold: 64
+// IPv4 addresses (or 16 IPv6 /48s) that keep 256 idle connections open,
+// each redialled within PreAuthTimeout, keep new connectors out.
 //
 // # Failure behaviour
 //
@@ -50,6 +64,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/netip"
 	"slices"
 	"sort"
 	"sync"
@@ -58,6 +73,7 @@ import (
 
 	"golang.org/x/net/http2"
 
+	"github.com/Praximations/cloudflare/internal/edge/connguard"
 	"github.com/Praximations/cloudflare/internal/edgeconfig"
 )
 
@@ -69,9 +85,30 @@ type Options struct {
 	// returned by GetConfigForClient, so the proxy's SNI-based config can be
 	// shared.
 	TLSConfig *tls.Config
-	// HandshakeTimeout bounds the TLS handshake plus the hello exchange.
-	// Default 10s.
+	// PreAuthTimeout bounds the TLS handshake plus the hello exchange.
+	// Default 5s.
+	PreAuthTimeout time.Duration
+	// HandshakeTimeout is the former name of PreAuthTimeout.
+	//
+	// Deprecated: use PreAuthTimeout. When both are set the larger wins.
 	HandshakeTimeout time.Duration
+	// PreAuthMax bounds the connections not yet authenticated (in their
+	// TLS handshake or hello); one more is closed at once. Default 256.
+	PreAuthMax int
+	// PreAuthPerIP bounds them per client address (IPv4 /32, IPv6 /64).
+	// Default 4. The addresses of one IPv6 /48 share PreAuthPerIP times
+	// connguard.PrefixFactor (16).
+	PreAuthPerIP int
+	// PreAuthExempt lists client prefixes (connectors behind a shared
+	// NAT) that skip the per-address and per-/48 bounds, not PreAuthMax.
+	// At most connguard.MaxExempt entries are used.
+	PreAuthExempt []netip.Prefix
+	// OnRefuse, if set, is called with RefusedPreAuthGlobal,
+	// RefusedPreAuthPerIP or RefusedPreAuthPerPrefix for each connection
+	// closed by those bounds, and the client key that was over (the
+	// address's connguard.Key, its /48 for RefusedPreAuthPerPrefix; the
+	// client's key for RefusedPreAuthGlobal). It must not block.
+	OnRefuse func(reason string, key netip.Prefix)
 	// PingInterval is how often each connection is pinged. Default 15s. A
 	// ping that is not answered within min(max(PingInterval, 1s), 15s)
 	// removes the connection.
@@ -83,12 +120,22 @@ type Options struct {
 	Now func() time.Time
 }
 
+// Pre-auth bounds (Options).
 const (
-	defaultHandshakeTimeout  = 10 * time.Second
+	DefaultPreAuthTimeout = 5 * time.Second
+	DefaultPreAuthMax     = 256
+	DefaultPreAuthPerIP   = 4
+
+	// Reasons given to Options.OnRefuse.
+	RefusedPreAuthGlobal    = "preauth_global"
+	RefusedPreAuthPerIP     = "preauth_per_ip"
+	RefusedPreAuthPerPrefix = "preauth_per_prefix"
+)
+
+const (
 	defaultPingInterval      = 15 * time.Second
 	defaultMaxConnsPerTunnel = 16
 
-	maxConcurrentHandshakes      = 64
 	defaultResponseHeaderTimeout = 100 * time.Second // matches the proxy's origin default
 	defaultDrainTimeout          = 5 * time.Second   // in-flight grace for revoked connections
 	maxResponseHeaderBytes       = 1 << 20
@@ -109,8 +156,13 @@ type Registry struct {
 
 	ctx    context.Context // cancelled by Close
 	cancel context.CancelFunc
-	hsSem  chan struct{} // bounds concurrent handshakes
+	hsSem  chan struct{} // pre-auth slots: connections not yet authenticated
 	wg     sync.WaitGroup
+
+	preMu       sync.Mutex
+	preByKey    map[netip.Prefix]int // pre-auth connections per client address
+	preByPrefix map[netip.Prefix]int // pre-auth connections per IPv6 /48
+	preExempt   connguard.PrefixSet  // Options.PreAuthExempt
 
 	pingTimeout   time.Duration
 	headerTimeout time.Duration // response header timeout per request
@@ -143,8 +195,18 @@ func NewRegistry(o Options) *Registry {
 	if o.Logger == nil {
 		o.Logger = slog.Default()
 	}
-	if o.HandshakeTimeout <= 0 {
-		o.HandshakeTimeout = defaultHandshakeTimeout
+	// The pre-auth timeout: whichever of the two names is set, the larger
+	// if both. handshake reads it as HandshakeTimeout.
+	o.PreAuthTimeout = max(o.PreAuthTimeout, o.HandshakeTimeout)
+	if o.PreAuthTimeout <= 0 {
+		o.PreAuthTimeout = DefaultPreAuthTimeout
+	}
+	o.HandshakeTimeout = o.PreAuthTimeout
+	if o.PreAuthMax <= 0 {
+		o.PreAuthMax = DefaultPreAuthMax
+	}
+	if o.PreAuthPerIP <= 0 {
+		o.PreAuthPerIP = DefaultPreAuthPerIP
 	}
 	if o.PingInterval <= 0 {
 		o.PingInterval = defaultPingInterval
@@ -161,7 +223,10 @@ func NewRegistry(o Options) *Registry {
 		log:           o.Logger.With("component", "tunnel"),
 		ctx:           ctx,
 		cancel:        cancel,
-		hsSem:         make(chan struct{}, maxConcurrentHandshakes),
+		hsSem:         make(chan struct{}, o.PreAuthMax),
+		preByKey:      map[netip.Prefix]int{},
+		preByPrefix:   map[netip.Prefix]int{},
+		preExempt:     connguard.NewPrefixSet(o.PreAuthExempt),
 		pingTimeout:   min(max(o.PingInterval, time.Second), 15*time.Second),
 		headerTimeout: defaultResponseHeaderTimeout,
 		drainTimeout:  defaultDrainTimeout,
@@ -267,10 +332,10 @@ func (r *Registry) Update(tunnels []edgeconfig.Tunnel) {
 }
 
 // Serve accepts tunnel connections on ln until Close; it always closes ln.
-// Each connection gets a TLS handshake and the hello exchange within
-// HandshakeTimeout; at most a fixed number of handshakes run at once (the
-// rest wait in the listen backlog). Serve may be called for several
-// listeners. It returns ErrClosed after Close.
+// Each accepted connection takes a pre-auth slot (see the package doc) or
+// is closed at once, and gets a TLS handshake and the hello exchange
+// within PreAuthTimeout. Serve may be called for several listeners. It
+// returns ErrClosed after Close.
 func (r *Registry) Serve(ln net.Listener) error {
 	if r.tls == nil {
 		_ = ln.Close()
@@ -293,14 +358,11 @@ func (r *Registry) Serve(ln net.Listener) error {
 
 	var delay time.Duration
 	for {
-		select {
-		case r.hsSem <- struct{}{}:
-		case <-r.ctx.Done():
-			return ErrClosed
-		}
+		// Accept first, never waiting for a slot: a connection waiting in
+		// the listen backlog cannot be told apart, so a few slow clients
+		// would hold every connector back.
 		nc, err := ln.Accept()
 		if err != nil {
-			<-r.hsSem
 			if r.ctx.Err() != nil {
 				return ErrClosed
 			}
@@ -319,29 +381,103 @@ func (r *Registry) Serve(ln net.Listener) error {
 			return err
 		}
 		delay = 0
+		pa, ok := r.admit(nc)
+		if !ok {
+			continue
+		}
 		r.mu.Lock()
 		if r.closed {
 			r.mu.Unlock()
 			_ = nc.Close()
-			<-r.hsSem
+			r.leave(pa)
 			return ErrClosed
 		}
 		r.wg.Add(1)
 		r.mu.Unlock()
-		go r.serveConn(nc)
+		go r.serveConn(nc, pa)
+	}
+}
+
+// preAuth is a pre-auth slot: the client key and /48 it counts against
+// (invalid when not counted: an exempt or non-IP address, IPv4 for the
+// /48).
+type preAuth struct{ key, prefix netip.Prefix }
+
+// admit takes a pre-auth slot for nc: one of its client address's
+// PreAuthPerIP, one of its /48's PreAuthPerIP*connguard.PrefixFactor
+// (unless exempt), then one of PreAuthMax. Without one, nc is reset at
+// once and OnRefuse told; admit returns false.
+func (r *Registry) admit(nc net.Conn) (preAuth, bool) {
+	a := connguard.AddrOf(nc.RemoteAddr())
+	var pa preAuth
+	if !r.preExempt.Contains(a) {
+		pa.key = connguard.Key(a)
+		pa.prefix = connguard.Aggregate(pa.key)
+	}
+	reason, over := "", pa.key
+	r.preMu.Lock()
+	switch {
+	case pa.key.IsValid() && r.preByKey[pa.key] >= r.o.PreAuthPerIP:
+		reason = RefusedPreAuthPerIP
+	case pa.prefix.IsValid() && r.preByPrefix[pa.prefix] >= r.o.PreAuthPerIP*connguard.PrefixFactor:
+		reason, over = RefusedPreAuthPerPrefix, pa.prefix
+	default:
+		select {
+		case r.hsSem <- struct{}{}:
+			if pa.key.IsValid() {
+				r.preByKey[pa.key]++
+			}
+			if pa.prefix.IsValid() {
+				r.preByPrefix[pa.prefix]++
+			}
+		default:
+			reason, over = RefusedPreAuthGlobal, connguard.Key(a)
+		}
+	}
+	r.preMu.Unlock()
+	if reason == "" {
+		return pa, true
+	}
+	connguard.Reject(nc)
+	if f := r.o.OnRefuse; f != nil {
+		func() {
+			defer func() { _ = recover() }() // a metrics hook must not stop Serve
+			f(reason, over)
+		}()
+	}
+	return pa, false
+}
+
+// leave gives back the pre-auth slot admit took.
+func (r *Registry) leave(pa preAuth) {
+	r.preMu.Lock()
+	uncount(r.preByKey, pa.key)
+	uncount(r.preByPrefix, pa.prefix)
+	<-r.hsSem
+	r.preMu.Unlock()
+}
+
+// uncount counts one less for k (if valid) in m, deleting it at zero.
+func uncount(m map[netip.Prefix]int, k netip.Prefix) {
+	if !k.IsValid() {
+		return
+	}
+	if m[k]--; m[k] <= 0 {
+		delete(m, k)
 	}
 }
 
 // serveConn owns one accepted connection for its whole life: handshake,
-// registration, then the ping loop. It recovers panics (D6): a fault on one
+// registration, then the ping loop. Its pre-auth slot pa is given back
+// once the handshake ends. It recovers panics (D6): a fault on one
 // connection closes that connection only.
-func (r *Registry) serveConn(nc net.Conn) {
+func (r *Registry) serveConn(nc net.Conn, pa preAuth) {
 	defer r.wg.Done()
 	released := false
 	release := func() {
 		if !released {
 			released = true
-			<-r.hsSem
+			r.leave(pa)
 		}
 	}
 	defer release()

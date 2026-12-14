@@ -90,10 +90,16 @@ func (e *Edge) Run(ctx context.Context) error {
 		}()
 	}
 	var httpServers []*http.Server
+	// The visitor servers get the connection guard (connguard_wiring.go):
+	// their listeners count and cap connections, their handlers the
+	// write-idle timeout, their HTTP/2 the stream cap and timeouts.
+	e.cg.logLimits()
 	if lns.HTTP != nil {
 		srv := e.newServer(e.Handler(), e.rts.proxy.ServerMaxHeaderBytes())
+		e.cg.guardVisitor(srv)
 		httpServers = append(httpServers, srv)
-		serve("http", func() error { return srv.Serve(lns.HTTP) }, http.ErrServerClosed)
+		ln := e.cg.listener("http", lns.HTTP)
+		serve("http", func() error { return srv.Serve(ln) }, http.ErrServerClosed)
 	}
 	if lns.HTTPS != nil {
 		srv := e.newServer(e.Handler(), e.rts.proxy.ServerMaxHeaderBytes())
@@ -102,13 +108,17 @@ func (e *Edge) Run(ctx context.Context) error {
 			NextProtos:         []string{"h2", "http/1.1"},
 			GetConfigForClient: e.getConfigForClient,
 		}
+		e.cg.guardVisitor(srv)
 		httpServers = append(httpServers, srv)
-		serve("https", func() error { return srv.ServeTLS(lns.HTTPS, "", "") }, http.ErrServerClosed)
+		ln := e.cg.listener("https", lns.HTTPS)
+		serve("https", func() error { return srv.ServeTLS(ln, "", "") }, http.ErrServerClosed)
 	}
 	if lns.Admin != nil {
 		srv := e.newServer(e.AdminHandler(), adminMaxHeaderBytes)
 		httpServers = append(httpServers, srv)
-		serve("admin", func() error { return srv.Serve(lns.Admin) }, http.ErrServerClosed)
+		// TLS (Options.AdminTLS), or plain HTTP with AlarmAdminPlaintext
+		// on a non-loopback address.
+		serve("admin", e.cg.serveAdmin(srv, lns.Admin), http.ErrServerClosed)
 	}
 	if lns.Tunnel != nil {
 		serve("tunnel", func() error { return e.tunnels.Serve(lns.Tunnel) }, tunnel.ErrClosed)

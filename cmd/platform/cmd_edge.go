@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/Praximations/cloudflare/internal/assemble"
+	"github.com/Praximations/cloudflare/internal/edge"
 	"github.com/Praximations/cloudflare/internal/edge/egress"
 )
 
@@ -40,6 +41,18 @@ type edgeFlags struct {
 	originAllowPrivate, originAllowLoopback bool
 	originAllow, originDeny                 prefixList
 	originCAFile                            string
+
+	dnsRRLRate, dnsRRLSlip, dnsUDPInFlight int
+	dnsRRLExempt                           prefixList
+	dnsCookies                             bool
+
+	maxConns, maxConnsPerIP           int
+	connLimitExempt                   prefixList
+	writeIdleTimeout                  time.Duration
+	http2MaxStreams                   int
+	tunnelPreAuthMax, tunnelPreAuthIP int
+	adminCert, adminKey               string
+	adminInsecurePlaintext            bool
 }
 
 func (f *edgeFlags) define(fs *flag.FlagSet) {
@@ -74,6 +87,23 @@ func (f *edgeFlags) define(fs *flag.FlagSet) {
 	fs.Var(&f.originAllow, "origin-allow-cidr", "`CIDR` tenant origins may use even if otherwise refused (repeatable)")
 	fs.Var(&f.originDeny, "origin-deny-cidr", "`CIDR` tenant origins may never use (repeatable; wins over everything)")
 	fs.StringVar(&f.originCAFile, "origin-ca-file", "", "PEM `file` of CAs verifying origins in ssl_mode strict (default: the system pool)")
+
+	fs.IntVar(&f.dnsRRLRate, "dns-rrl-rate", edge.DefaultDNSRRLRate, fmt.Sprintf("DNS response rate limit: UDP `responses` per second per client prefix (/24, /56) and response class, 10x that per prefix in all (0: off; at most %d; TCP is never limited)", edge.MaxDNSRRLRate))
+	fs.IntVar(&f.dnsRRLSlip, "dns-rrl-slip", edge.DefaultDNSRRLSlip, "answer every `N`th rate-limited DNS response with a truncated reply (TC=1, the resolver retries over TCP) instead of dropping it (0: drop them all)")
+	fs.Var(&f.dnsRRLExempt, "dns-rrl-exempt", fmt.Sprintf("client `CIDR` never DNS rate-limited, e.g. a known resolver (repeatable, at most %d; loopback is always exempt)", edge.MaxDNSRRLExempt))
+	fs.BoolVar(&f.dnsCookies, "dns-cookies", true, "DNS cookies (RFC 7873): a client returning a valid server cookie is exempt from rate limiting")
+	fs.IntVar(&f.dnsUDPInFlight, "dns-udp-inflight", edge.DefaultDNSUDPInFlight, "UDP DNS `queries` answered at once; more are dropped unanswered (0: unlimited)")
+
+	fs.IntVar(&f.maxConns, "max-conns", edge.DefaultMaxConns, "open HTTP and HTTPS `connections` in all; at the cap new ones wait in the listen backlog, from 90% keep-alives are off (0: no cap)")
+	fs.IntVar(&f.maxConnsPerIP, "max-conns-per-ip", edge.DefaultMaxConnsPerIP, "open HTTP and HTTPS `connections` per client IPv4 address or IPv6 /64 (an IPv6 /48 gets 4 times it); more are reset (0: no cap)")
+	fs.Var(&f.connLimitExempt, "conn-limit-exempt", fmt.Sprintf("client `CIDR` exempt from -max-conns-per-ip (and its /48 cap) and from -tunnel-preauth-per-ip, e.g. a CGNAT range, a load balancer or connectors behind one NAT (repeatable, at most %d)", edge.MaxConnLimitExempt))
+	fs.DurationVar(&f.writeIdleTimeout, "response-write-idle-timeout", edge.DefaultResponseWriteIdleTimeout, "fail a response whose write to the client stalls this `long` (slow read, HTTP/2 zero window); idle time between writes is not counted (0: off)")
+	fs.IntVar(&f.http2MaxStreams, "http2-max-streams", edge.DefaultHTTP2MaxStreams, fmt.Sprintf("concurrent `streams` per HTTP/2 connection (1 to %d)", edge.MaxHTTP2MaxStreams))
+	fs.IntVar(&f.tunnelPreAuthMax, "tunnel-preauth-max", edge.DefaultTunnelPreAuthMax, "tunnel `connections` in their TLS handshake or hello at once; more are reset")
+	fs.IntVar(&f.tunnelPreAuthIP, "tunnel-preauth-per-ip", edge.DefaultTunnelPreAuthPerIP, "tunnel `connections` in their TLS handshake or hello per client IPv4 address or IPv6 /64 (an IPv6 /48 gets 4 times it); more are reset")
+	fs.StringVar(&f.adminCert, "admin-cert-file", "", "PEM certificate chain `file`: serve the admin listener over TLS (with -admin-key-file)")
+	fs.StringVar(&f.adminKey, "admin-key-file", "", "PEM private key `file` of the admin listener")
+	fs.BoolVar(&f.adminInsecurePlaintext, "admin-insecure-plaintext", false, "acknowledge a plain-HTTP admin listener on a non-loopback address (a TLS proxy in front): no admin_plaintext alarm")
 }
 
 func setupEdge(fs *flag.FlagSet, e *env) func(context.Context) int {
@@ -98,6 +128,13 @@ func runEdge(ctx context.Context, e *env, f *edgeFlags) int {
 	case f.admin != "" && !isLoopbackListen(f.admin) && f.adminTokenFile == "":
 		return e.usageErr(cmd, "refusing an unauthenticated admin listener on non-loopback address %q: set -admin-token-file (it protects /status and /debug/*), or bind -admin to 127.0.0.1", f.admin)
 	}
+	dnsDefense, dnsErr := f.dnsDefense()
+	if dnsErr != nil {
+		return e.usageErr(cmd, "%v", dnsErr)
+	}
+	if err := f.checkConnLimits(); err != nil {
+		return e.usageErr(cmd, "%v", err)
+	}
 	labels := maps.Clone(map[string]string(f.labels))
 	if f.region != "" {
 		labels["region"] = f.region
@@ -116,6 +153,7 @@ func runEdge(ctx context.Context, e *env, f *edgeFlags) int {
 		Addrs:         f.addrs,
 		Version:       version,
 		Logger:        e.log,
+		DNSDefense:    dnsDefense,
 		Origins: egress.Policy{
 			AllowPrivate:  f.originAllowPrivate,
 			AllowLoopback: f.originAllowLoopback,
@@ -126,6 +164,7 @@ func runEdge(ctx context.Context, e *env, f *edgeFlags) int {
 	if len(labels) == 0 {
 		cfg.Labels = nil
 	}
+	f.applyConnLimits(&cfg)
 	var err error
 	if cfg.TrustedKeys, err = loadTrustedKeys(f.trustedKeys); err != nil {
 		return e.fail(err)
@@ -175,6 +214,11 @@ func runEdge(ctx context.Context, e *env, f *edgeFlags) int {
 	} else if tunnelAddr != "" {
 		e.log.Warn("tunnel listener disabled: it needs -tunnel-cert-file and -tunnel-key-file", "tunnel", tunnelAddr)
 		tunnelAddr = ""
+	}
+	if f.adminCert != "" {
+		if cfg.AdminTLS, err = loadServerTLS(e, "admin-cert-file", f.adminCert, "admin-key-file", f.adminKey); err != nil {
+			return e.fail(err)
+		}
 	}
 	if f.stateDir != "" {
 		if err := os.MkdirAll(f.stateDir, 0o700); err != nil {
@@ -253,4 +297,89 @@ func absPath(p string) string {
 		return a
 	}
 	return p
+}
+
+// dnsDefense validates the DNS defense flags and returns the edge's
+// options. 0 turns RRL off (-dns-rrl-rate), never slips (-dns-rrl-slip)
+// and lifts the bound (-dns-udp-inflight); negative values are usage
+// errors.
+func (f *edgeFlags) dnsDefense() (edge.DNSDefenseOptions, error) {
+	switch {
+	case f.dnsRRLRate < 0 || f.dnsRRLRate > edge.MaxDNSRRLRate:
+		return edge.DNSDefenseOptions{}, fmt.Errorf("-dns-rrl-rate must be 0 (off) to %d, got %d", edge.MaxDNSRRLRate, f.dnsRRLRate)
+	case f.dnsRRLSlip < 0:
+		return edge.DNSDefenseOptions{}, fmt.Errorf("-dns-rrl-slip must be 0 (never) or more, got %d", f.dnsRRLSlip)
+	case f.dnsUDPInFlight < 0:
+		return edge.DNSDefenseOptions{}, fmt.Errorf("-dns-udp-inflight must be 0 (unlimited) or more, got %d", f.dnsUDPInFlight)
+	case len(f.dnsRRLExempt) > edge.MaxDNSRRLExempt:
+		return edge.DNSDefenseOptions{}, fmt.Errorf("at most %d -dns-rrl-exempt prefixes, got %d", edge.MaxDNSRRLExempt, len(f.dnsRRLExempt))
+	}
+	d := edge.DNSDefenseOptions{
+		RRLRate:     f.dnsRRLRate,
+		RRLSlip:     f.dnsRRLSlip,
+		RRLExempt:   f.dnsRRLExempt,
+		CookiesOff:  !f.dnsCookies,
+		UDPInFlight: f.dnsUDPInFlight,
+	}
+	// The edge reads 0 as "default" and negative as "off".
+	if d.RRLRate == 0 {
+		d.RRLRate = -1
+	}
+	if d.RRLSlip == 0 {
+		d.RRLSlip = -1
+	}
+	if d.UDPInFlight == 0 {
+		d.UDPInFlight = -1
+	}
+	return d, nil
+}
+
+// checkConnLimits validates the connection limit and admin TLS flags.
+// Negative values are usage errors.
+func (f *edgeFlags) checkConnLimits() error {
+	switch {
+	case f.maxConns < 0:
+		return fmt.Errorf("-max-conns must be 0 (no cap) or more, got %d", f.maxConns)
+	case f.maxConnsPerIP < 0:
+		return fmt.Errorf("-max-conns-per-ip must be 0 (no cap) or more, got %d", f.maxConnsPerIP)
+	case len(f.connLimitExempt) > edge.MaxConnLimitExempt:
+		return fmt.Errorf("at most %d -conn-limit-exempt prefixes, got %d", edge.MaxConnLimitExempt, len(f.connLimitExempt))
+	case f.writeIdleTimeout < 0:
+		return fmt.Errorf("-response-write-idle-timeout must be 0 (off) or more, got %s", f.writeIdleTimeout)
+	case f.http2MaxStreams < 1 || f.http2MaxStreams > edge.MaxHTTP2MaxStreams:
+		return fmt.Errorf("-http2-max-streams must be 1 to %d, got %d", edge.MaxHTTP2MaxStreams, f.http2MaxStreams)
+	case f.tunnelPreAuthMax < 1:
+		return fmt.Errorf("-tunnel-preauth-max must be 1 or more, got %d", f.tunnelPreAuthMax)
+	case f.tunnelPreAuthIP < 1:
+		return fmt.Errorf("-tunnel-preauth-per-ip must be 1 or more, got %d", f.tunnelPreAuthIP)
+	case (f.adminCert == "") != (f.adminKey == ""):
+		return errors.New("-admin-cert-file and -admin-key-file go together")
+	case f.adminCert != "" && f.admin == "":
+		return errors.New("-admin-cert-file needs -admin")
+	case f.adminCert != "" && f.adminInsecurePlaintext:
+		return errors.New("-admin-insecure-plaintext and -admin-cert-file exclude each other")
+	}
+	return nil
+}
+
+// applyConnLimits copies the connection limit flags (checked) into cfg.
+// The edge reads 0 as "default" and negative as "off".
+func (f *edgeFlags) applyConnLimits(cfg *assemble.EdgeConfig) {
+	off := func(n int) int {
+		if n == 0 {
+			return -1
+		}
+		return n
+	}
+	cfg.MaxConns = off(f.maxConns)
+	cfg.MaxConnsPerIP = off(f.maxConnsPerIP)
+	cfg.ConnLimitExempt = f.connLimitExempt
+	cfg.ResponseWriteIdleTimeout = f.writeIdleTimeout
+	if f.writeIdleTimeout == 0 {
+		cfg.ResponseWriteIdleTimeout = -1
+	}
+	cfg.HTTP2MaxStreams = f.http2MaxStreams
+	cfg.TunnelPreAuthMax = f.tunnelPreAuthMax
+	cfg.TunnelPreAuthPerIP = f.tunnelPreAuthIP
+	cfg.AdminInsecurePlaintext = f.adminInsecurePlaintext
 }
