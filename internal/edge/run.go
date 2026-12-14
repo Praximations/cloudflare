@@ -53,6 +53,7 @@ func (e *Edge) Run(ctx context.Context) error {
 	e.mu.Lock()
 	e.started = e.now()
 	e.mu.Unlock()
+	e.kex.runSelfTest(ctx) // tlskex_wiring.go: alarm pq_unavailable on failure
 
 	if e.o.StateDir != "" {
 		if err := os.MkdirAll(e.o.StateDir, 0o700); err != nil {
@@ -108,6 +109,7 @@ func (e *Edge) Run(ctx context.Context) error {
 			NextProtos:         []string{"h2", "http/1.1"},
 			GetConfigForClient: e.getConfigForClient,
 		}
+		e.kex.observeVisitor(srv.TLSConfig) // the zones' configs are observed by the proxy
 		e.cg.guardVisitor(srv)
 		httpServers = append(httpServers, srv)
 		ln := e.cg.listener("https", lns.HTTPS)

@@ -104,9 +104,14 @@ func TestAnalyticsHubEvictionIsAGap(t *testing.T) {
 	if res.Ingestion.Summaries != kept || res.Ingestion.HubEvicted != 3 || res.Totals.Requests != kept {
 		t.Fatalf("requests %d, ingestion %+v; want %d summaries and 3 evicted", res.Totals.Requests, res.Ingestion, kept)
 	}
-	// The first kept summary does not start where analytics last saw the
-	// edge (it saw none): the evicted ones are only visible as a gap once
-	// the edge has a history. A later loss is a gap.
+	// Analytics never saw the edge before its first kept summary, so
+	// there is no End to see a gap from: the Hub tells how many of the
+	// edge's summaries it dropped before it (EdgeSummary.Dropped), so the
+	// loss is a gap all the same and the minute is partial.
+	if res.Ingestion.Gaps != 1 || !res.Partial || !res.Series[0].Partial {
+		t.Fatalf("partial %v, ingestion %+v; want the evicted summaries as a gap", res.Partial, res.Ingestion)
+	}
+	// A later loss is a gap too, seen from the edge's last End.
 	for i := n; i < n+7; i++ {
 		setClock(clk, 2*time.Minute+time.Duration(i-n+1)*time.Second)
 		s := sum(base.Add(time.Duration(i)*5*time.Second), base.Add(time.Duration(i+1)*5*time.Second), zn("z1", map[string]uint64{"2xx": 1}))
@@ -122,8 +127,88 @@ func TestAnalyticsHubEvictionIsAGap(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Ingestion.HubEvicted != 5 || res.Ingestion.Gaps != 1 || !res.Partial {
-		t.Fatalf("after a second overflow: partial %v, ingestion %+v; want 5 evicted, a gap and partial minutes", res.Partial, res.Ingestion)
+	if res.Ingestion.HubEvicted != 5 || res.Ingestion.Gaps != 2 || !res.Partial {
+		t.Fatalf("after a second overflow: partial %v, ingestion %+v; want 5 evicted, a second gap and partial minutes", res.Partial, res.Ingestion)
+	}
+}
+
+// PD-1: summaries reaching the Hub before the collector's first pass all
+// count. The Hub kept only each edge's newest summary until the first
+// pass called Hub.SummariesSince, so an edge that reported before it
+// (the first pass runs one AnalyticsInterval after Run, 5s by default)
+// and again before it (its final report at a graceful stop, or a short
+// report interval) lost every summary but the last, and nothing counted
+// the loss: no gap (analytics had no End of the edge yet), no
+// hub_evicted, the minutes complete. End-to-end tests that stop their
+// edges and then run one pass (flushAnalytics) lost a whole interval of
+// traffic whenever an edge's first periodic report (at a random phase of
+// its 15s interval) fell between their first requests and the stop.
+func TestAnalyticsSummariesBeforeTheFirstPassAllCount(t *testing.T) {
+	clk := &fakeClock{t: base}
+	svc, hub := newHubService(t, clk, nil) // the default interval: the loop would run
+	ctx := context.Background()
+	interval := func(i int, requests uint64) []byte {
+		s := sum(base.Add(time.Duration(i)*15*time.Second), base.Add(time.Duration(i+1)*15*time.Second), zn("z1", map[string]uint64{"2xx": requests}))
+		return encode(t, s)
+	}
+	report := func(at time.Duration, raw []byte) {
+		t.Helper()
+		setClock(clk, at)
+		if err := hub.Report(ctx, configsync.Status{EdgeID: "e1", Reported: clk.Now(), Summary: raw}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const served = 14 + 13
+	first, final := interval(0, 14), interval(1, 13)
+	report(15*time.Second, first)                      // a periodic report
+	report(15*time.Second+time.Millisecond, first)     // a state report re-sends it
+	report(15*time.Second+300*time.Millisecond, final) // the final report at a graceful stop
+	setClock(clk, 15*time.Second+400*time.Millisecond)
+	svc.CollectAnalytics() // the first pass
+	setClock(clk, time.Minute+50*time.Second)
+	svc.CollectAnalytics() // the minute has closed
+
+	res, err := svc.Analytics(ctx, AnalyticsQuery{Since: 2 * time.Minute, Until: time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Totals.Requests != served || res.Partial || res.Ingestion.Summaries != 2 || res.Ingestion.Duplicates != 0 ||
+		res.Ingestion.Gaps != 0 || res.Ingestion.HubEvicted != 0 {
+		t.Fatalf("requests %d (the edge served %d), partial %v, ingestion %+v", res.Totals.Requests, served, res.Partial, res.Ingestion)
+	}
+}
+
+// With the collector disabled (a negative AnalyticsInterval) nothing
+// declares the Hub's reader, so a CollectAnalytics call gets only each
+// edge's newest summary from before it: the ones it replaced are lost,
+// but never silently: counted (hub_evicted) and shown as a gap reaching
+// back as many intervals as were dropped (its minutes partial), though
+// analytics never saw the edge before.
+func TestAnalyticsDroppedBeforeAnyReaderIsAGap(t *testing.T) {
+	clk := &fakeClock{t: base}
+	svc, hub := newHubService(t, clk, func(o *Options) { o.AnalyticsInterval = -1 })
+	ctx := context.Background()
+	for i := range 6 { // [base+50s, base+80s): 30s of 5s intervals
+		start := base.Add(50*time.Second + time.Duration(i)*5*time.Second)
+		setClock(clk, start.Sub(base)+5*time.Second)
+		s := sum(start, start.Add(5*time.Second), zn("z1", map[string]uint64{"2xx": 1}))
+		if err := hub.Report(ctx, configsync.Status{EdgeID: "e1", Reported: clk.Now(), Summary: encode(t, s)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	svc.CollectAnalytics()
+	setClock(clk, 3*time.Minute)
+	svc.CollectAnalytics() // both minutes have closed
+	res, err := svc.Analytics(ctx, AnalyticsQuery{Since: 3 * time.Minute, Until: time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Totals.Requests != 1 || res.Ingestion.HubEvicted != 5 || res.Ingestion.Gaps != 1 {
+		t.Fatalf("requests %d, ingestion %+v; want the newest summary, 5 evicted and a gap", res.Totals.Requests, res.Ingestion)
+	}
+	// The five dropped intervals [base+50s, base+75s) end in both minutes.
+	if len(res.Series) != 2 || !res.Series[0].Partial || !res.Series[1].Partial {
+		t.Fatalf("series %+v; want both minutes partial", res.Series)
 	}
 }
 

@@ -13,7 +13,8 @@ const (
 	maxStatusWait     = 60 * time.Second
 )
 
-// configStatus returns control.ConfigStatus. With wait_rev=N it first waits
+// configStatus returns control.ConfigStatus, its warnings followed by the
+// admin token store's (TokenStore.warnings). With wait_rev=N it first waits
 // until revision N is published and applied by every live edge, for at
 // most timeout (default 30s, capped at 60s): 504 if that runs out, 502 if
 // an edge rejected the config.
@@ -42,6 +43,9 @@ func (s *server) configStatus(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		s.fail(w, r, err)
 		return
+	}
+	if s.store != nil { // tokens.go: admin_tokens_stale, admin_tokens_conflict, admin_tokens_empty
+		st.Warnings = append(st.Warnings, s.store.warnings()...)
 	}
 	writeJSON(w, http.StatusOK, st)
 }

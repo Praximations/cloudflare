@@ -70,6 +70,17 @@ type Options struct {
 	// MinBackoff and MaxBackoff bound the reconnect delay (defaults 1s and
 	// 30s). Each delay is jittered within [d/2, d).
 	MinBackoff, MaxBackoff time.Duration
+
+	// ConfigureTLS, if set, adjusts the TLS client config of each edge
+	// connection after the connector's defaults are set (the command
+	// restricts the key exchange with it: platform connector -kex
+	// require). It runs once per connection attempt on a fresh config.
+	ConfigureTLS func(*tls.Config)
+	// OnHandshake, if set, is called after each successful TLS handshake
+	// with an edge, before the hello (the command logs the negotiated key
+	// exchange). It must not block or use the connection; a panic in it
+	// is recovered.
+	OnHandshake func(*tls.Conn)
 }
 
 const (
@@ -347,6 +358,7 @@ func (r *runner) session(ctx context.Context, edge string, log *slog.Logger) (es
 	if err := tc.HandshakeContext(hctx); err != nil {
 		return fail(fmt.Errorf("tls handshake: %w", err))
 	}
+	r.onHandshake(tc, log)
 	if p := tc.ConnectionState().NegotiatedProtocol; p != ALPN {
 		return fail(fmt.Errorf("edge did not negotiate %s", ALPN))
 	}
@@ -392,11 +404,29 @@ func (r *runner) tlsConfig(edge string) *tls.Config {
 	if name == "" {
 		name, _, _ = net.SplitHostPort(edge)
 	}
-	return &tls.Config{
+	c := &tls.Config{
 		ServerName:         name,
 		RootCAs:            r.o.RootCAs,
 		InsecureSkipVerify: r.o.InsecureSkipVerify, //nolint:gosec // explicit development option
 		NextProtos:         []string{ALPN},
 		MinVersion:         tls.VersionTLS12,
 	}
+	if f := r.o.ConfigureTLS; f != nil {
+		f(c)
+	}
+	return c
+}
+
+// onHandshake calls Options.OnHandshake, recovering a panic.
+func (r *runner) onHandshake(tc *tls.Conn, log *slog.Logger) {
+	f := r.o.OnHandshake
+	if f == nil {
+		return
+	}
+	defer func() {
+		if p := recover(); p != nil {
+			log.Error("OnHandshake hook panicked", "panic", fmt.Sprint(p))
+		}
+	}()
+	f(tc)
 }

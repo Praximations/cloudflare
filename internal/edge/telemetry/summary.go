@@ -61,7 +61,10 @@ type Summary struct {
 	UniqueVisitors uint64       `json:"unique_visitors"`
 	Visitors       *HyperLogLog `json:"visitors,omitempty"`
 	DNS            DNSSummary   `json:"dns"`
-	Truncated      bool         `json:"truncated,omitempty"`
+	// Truncated: detail was folded or dropped to fit MaxSummaryBytes, or
+	// an observation was still in progress when Rotate gave up waiting
+	// for it (rotateSettleTimeout), so its counts may be missing.
+	Truncated bool `json:"truncated,omitempty"`
 }
 
 // ZoneSummary is one zone's HTTP traffic in an interval. Maps omit zero
@@ -96,6 +99,9 @@ type DNSSummary struct {
 // merged when the summary is taken.
 type interval struct {
 	start time.Time
+	// writers counts the observations in progress on the interval
+	// (Collector.acquire): Rotate waits for them before summarising it.
+	writers atomic.Int64
 
 	requests, bytes, dropped atomic.Uint64
 

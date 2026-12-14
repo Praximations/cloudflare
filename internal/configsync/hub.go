@@ -137,7 +137,7 @@ type Hub struct {
 	feedWake chan struct{}  // closed and replaced by every PublishFeed
 
 	// Telemetry summaries kept for the summary reader (summaries.go).
-	sumReader       bool   // SummariesSince was called: queue summaries
+	sumReader       bool   // QueueSummaries or SummariesSince was called: keep a backlog
 	sumSeq          uint64 // Seq of the last summary queued
 	sumHanded       uint64 // Seq of the last summary SummariesSince handed out
 	backlogBytes    int    // bytes of the queued summaries that are not their edge's newest
@@ -310,7 +310,7 @@ func (h *Hub) next(ctx context.Context, have Version) (*published, error) {
 
 // Report implements Source: it records st as the latest status of edge
 // st.EdgeID and marks the edge as seen now; a new telemetry summary is also
-// queued for the summary reader, once there is one (SummariesSince). A
+// queued for the summary reader (QueueSummaries, SummariesSince). A
 // status that breaks the
 // reporting limits (see MaxCohortLen and the constants around it) is
 // rejected with an error that names the limit; Error, Reverted.Reason and

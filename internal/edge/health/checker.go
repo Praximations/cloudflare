@@ -13,6 +13,7 @@ import (
 
 	"github.com/Praximations/cloudflare/internal/edge/egress"
 	"github.com/Praximations/cloudflare/internal/edgeconfig"
+	"github.com/Praximations/cloudflare/internal/tlskex"
 )
 
 // TunnelPrefix marks origins reached through a tunnel; they are not probed.
@@ -49,6 +50,10 @@ type Options struct {
 	// per probe. nil means no check; the edge composition root always
 	// installs one. Probes never follow redirects.
 	OriginGuard *egress.Guard
+	// TLSKex, if set, records the key exchange of every http(s) probe
+	// connection (path probe: the group of https probes, "plaintext" for
+	// http ones; tcp checks are not recorded).
+	TLSKex *tlskex.Monitor
 }
 
 // Checker runs active health checks. Reads (Healthy, Unhealthy) are

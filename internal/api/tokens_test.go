@@ -333,12 +333,13 @@ func TestTokenStoreNames(t *testing.T) {
 		t.Errorf("only the short token is warned about:\n%s", logs.String())
 	}
 
-	// Start errors: a missing file, a malformed one, a name or digest in
-	// two files, no token at all.
+	// Start errors: no file, a missing file, a malformed one, an empty
+	// one, a name or digest in two files. Files without a token start
+	// (TestTokenStoreStartWithoutTokens).
 	dup := writeTokenFile(t, filepath.Join(dir, "dup"), tokDef{name: "ci", secret: "other", role: RoleViewer})
 	sameSum := writeTokenFile(t, filepath.Join(dir, "same"), tokDef{name: "other", secret: "ci-secret", role: RoleViewer})
 	empty := filepath.Join(dir, "empty")
-	_ = os.WriteFile(empty, []byte("# nothing\n"), 0o600)
+	_ = os.WriteFile(empty, []byte(" \n\n"), 0o600)
 	bad := filepath.Join(dir, "bad")
 	_ = os.WriteFile(bad, []byte(`{"name":"x"}`), 0o600)
 	for _, c := range []struct {
@@ -350,7 +351,7 @@ func TestTokenStoreNames(t *testing.T) {
 		{[]string{bad}, "line 1"},
 		{[]string{v2, dup}, `the name "ci" is also used in`},
 		{[]string{v2, sameSum}, "same sha256"},
-		{[]string{empty}, "hold no token"},
+		{[]string{empty}, "the file is empty"},
 		{[]string{dir}, "not a regular file"},
 	} {
 		if _, err := NewTokenStore(c.files, 0, nil, quietLogger()); err == nil || !strings.Contains(err.Error(), c.err) {
@@ -426,7 +427,7 @@ func TestTokenStoreReload(t *testing.T) {
 	if !valid("secret-b") {
 		t.Fatal("a broken file dropped the previous tokens")
 	}
-	if !strings.Contains(logs.String(), "admin token reload failed") {
+	if !strings.Contains(logs.String(), "level=ERROR msg=\"admin token file cannot be loaded") {
 		t.Errorf("the failed reload was not logged:\n%s", logs.String())
 	}
 	// A deleted file revokes its tokens (deleting is how people revoke in

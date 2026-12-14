@@ -380,9 +380,39 @@ func validTokenName(s string) bool {
 	return true
 }
 
-// TokenStore holds the admin tokens of a set of token files, reloaded when
-// a file changes (Run). Lookups are lock-free: a reload swaps the whole set
-// atomically, and a failed reload keeps the previous set.
+// TokenStore holds the admin tokens of a set of token files (Run reloads
+// them). Lookups are lock-free: a reload swaps the whole set atomically.
+//
+// Each file is loaded on its own. A file that reads and parses replaces its
+// tokens; a deleted file holds none (its tokens are revoked); a file that
+// cannot be read or parsed keeps exactly the tokens it had in use (fail
+// static), is read again at every poll until it loads or is deleted, and
+// is reported: ERROR when it starts failing (or fails differently), INFO
+// when it loads again, a token_reload_failed audit entry, and an
+// admin_tokens_stale line in GET /api/v1/config/status (warnings). So one
+// damaged file never holds back another file's changes, revocations
+// included.
+//
+// Names and digests are unique across the files. At start a name or
+// digest in two files is an error. At a reload a token is refused (left
+// out, so it gets 401) when another file holds its name or digest, unless
+// it held that name or digest in the set in use: a token in use keeps
+// working, a newcomer that clashes with it is refused until the clash is
+// gone, and when no token in use holds the name or digest every token of
+// the clash is refused. Nothing is ever granted on a name or digest that
+// two files claim (admin_tokens_conflict, logged at ERROR and audited).
+//
+// The files hold at most MaxTokens tokens together. A reload that would
+// take them past it applies, for each file that loaded, only the tokens it
+// had in use and still lists: what it removed is revoked, what it added
+// waits (the file is reported stale) until the total allows it.
+//
+// Zero tokens is a state, at start as after a reload: files that are
+// present and parse but hold no token (only comments) are accepted, with a
+// WARN and admin_tokens_empty in the status; every API call presenting a
+// token of the files then gets 401. At start a missing, unreadable or
+// malformed file, a name or digest in two files and more than MaxTokens
+// tokens are errors (there are no previous tokens to keep).
 type TokenStore struct {
 	files  []string
 	reload time.Duration
@@ -392,14 +422,41 @@ type TokenStore struct {
 	cur   atomic.Pointer[tokenSet]
 	audit atomic.Pointer[AuditLog] // set by New; nil: reloads are not audited
 
-	mu     sync.Mutex // guards stats and warned
-	stats  []fileStat // the files as last read (Run)
+	reloadMu sync.Mutex  // serializes reloads (poll); guards state
+	state    []fileState // per file, in files order
+
+	mu     sync.Mutex // guards warned
 	warned map[string]time.Time
+}
+
+// fileState is what the store holds of one token file.
+type fileState struct {
+	stat fileStat // as last read
+	// specs are the tokens the file offers: those of its last load, or,
+	// while it fails (err), the tokens it had in use when it started
+	// failing.
+	specs []TokenSpec
+	err   string    // why it cannot be loaded (never its content); "": it loaded
+	since time.Time // when it started failing with err
+	gone  bool      // it did not exist at the last read: it holds no token
 }
 
 // tokenSet is one loaded set of tokens, every one named.
 type tokenSet struct {
 	specs []TokenSpec
+	file  []int // file[i] is the index of the file specs[i] comes from
+	// refused are the tokens left out because another file holds their
+	// name or digest.
+	refused []refusal
+	// warnings are the store's lines for GET /api/v1/config/status.
+	warnings []string
+}
+
+// refusal is a token left out of a set because another file holds its
+// name or digest.
+type refusal struct {
+	file, other int    // the token's file, and a file holding its name or digest
+	name, what  string // the token's name; "name" or "sha256"
 }
 
 // fileStat is what Run compares to notice a changed file.
@@ -409,12 +466,29 @@ type fileStat struct {
 	err  bool
 }
 
+// Status line markers (GET /api/v1/config/status warnings).
+const (
+	// WarnTokensStale marks a token file that cannot be loaded and keeps
+	// the tokens it had in use.
+	WarnTokensStale = "admin_tokens_stale"
+	// WarnTokensConflict marks tokens refused because another file holds
+	// their name or digest.
+	WarnTokensConflict = "admin_tokens_conflict"
+	// WarnTokensEmpty marks token files without a token in use.
+	WarnTokensEmpty = "admin_tokens_empty"
+
+	// maxRefusedLines bounds the admin_tokens_conflict status lines.
+	maxRefusedLines = 10
+)
+
 // NewTokenStore reads the token files (legacy or v2, see ParseTokenFile)
 // and returns their tokens. Names are unique across files and so are
-// digests; together the files hold at most MaxTokens and at least one
-// token. reload is how often Run polls the files' modification times and
-// sizes (0 or negative: Run returns at once). now is the clock of expiry
-// checks (default time.Now); log defaults to slog.Default().
+// digests; together the files hold at most MaxTokens tokens, and possibly
+// none (logged at WARN: admin_tokens_empty). A missing, unreadable or
+// malformed file is an error. reload is how often Run polls the files'
+// modification times and sizes (0 or negative: Run returns at once). now
+// is the clock of expiry checks (default time.Now); log defaults to
+// slog.Default().
 func NewTokenStore(files []string, reload time.Duration, now func() time.Time, log *slog.Logger) (*TokenStore, error) {
 	if len(files) == 0 {
 		return nil, errors.New("api: no admin token file")
@@ -430,17 +504,38 @@ func NewTokenStore(files []string, reload time.Duration, now func() time.Time, l
 		reload: reload,
 		now:    now,
 		log:    log.With("component", "api-tokens"),
+		state:  make([]fileState, len(files)),
 		warned: map[string]time.Time{},
 	}
-	s.stats = s.statFiles()
-	set, _, err := s.load(false)
-	if err != nil {
-		return nil, err
+	names := map[string]string{}
+	sums := map[[sha256.Size]byte]string{}
+	total := 0
+	for i, path := range s.files {
+		st := statToken(path) // before the read: a change during it is seen at the next poll
+		specs, err := s.loadFile(i)
+		if err != nil {
+			return nil, fmt.Errorf("api: admin token file %s: %w", path, err)
+		}
+		for _, sp := range specs {
+			if other, ok := names[sp.Name]; ok {
+				return nil, fmt.Errorf("api: admin token file %s: the name %q is also used in %s", path, sp.Name, other)
+			}
+			if other, ok := sums[sp.SHA256]; ok {
+				return nil, fmt.Errorf("api: admin token file %s: token %q has the same sha256 as a token in %s", path, sp.Name, other)
+			}
+			names[sp.Name], sums[sp.SHA256] = path, path
+		}
+		if total += len(specs); total > MaxTokens {
+			return nil, fmt.Errorf("api: the admin token files hold more than %d tokens", MaxTokens)
+		}
+		s.state[i] = fileState{stat: st, specs: specs}
 	}
-	if len(set.specs) == 0 {
-		return nil, fmt.Errorf("api: the admin token files hold no token: %s", strings.Join(files, ", "))
-	}
+	set := s.build(s.state, nil)
 	s.cur.Store(set)
+	if len(set.specs) == 0 {
+		s.log.Warn("the admin token files hold no token: every API call with a token from them gets 401 until a file holds one ("+WarnTokensEmpty+")",
+			"files", strings.Join(s.files, ", "))
+	}
 	s.warnExpiring(set)
 	return s, nil
 }
@@ -476,15 +571,19 @@ func (s *TokenStore) Expired(spec TokenSpec) bool {
 	return !spec.Expires.IsZero() && !s.now().Before(spec.Expires)
 }
 
-// Run polls the token files every reload interval until ctx ends. When a
-// file's modification time or size changed (or it became unreadable, or
-// readable again) every file is read again: on success the new set
-// replaces the old one at once, on any error the previous set is kept and
-// the error is logged. A file that no longer exists holds no token: deleting
-// a file revokes its tokens at the next poll (logged at warning; at start a
-// missing file is an error). Both outcomes are written to the audit log
-// (token_reload with the number of tokens per role; token_reload_failed with
-// the error). With reload 0 or negative Run returns at once.
+// warnings returns the store's lines for the warnings of GET
+// /api/v1/config/status: one per file that cannot be loaded
+// (admin_tokens_stale), the tokens refused because another file holds
+// their name or digest (admin_tokens_conflict, at most maxRefusedLines and
+// a line counting the rest), and one while no token of the files is in use
+// (admin_tokens_empty).
+func (s *TokenStore) warnings() []string { return slices.Clone(s.cur.Load().warnings) }
+
+// Run polls the token files every reload interval until ctx ends (see
+// TokenStore for what a reload does). A file is read again when its
+// modification time or size changed, when it became unreadable or
+// readable again, and at every poll while it cannot be loaded. With reload
+// 0 or negative Run returns at once.
 func (s *TokenStore) Run(ctx context.Context) {
 	if s.reload <= 0 {
 		return
@@ -501,53 +600,140 @@ func (s *TokenStore) Run(ctx context.Context) {
 	}
 }
 
-// poll is one round of Run: reload when a file changed; warn about tokens
-// that expire soon.
+// poll is one round of Run: read the files that changed and those that
+// failed, apply what loaded, report what changed; warn about tokens that
+// expire soon.
 func (s *TokenStore) poll() {
+	s.reloadMu.Lock()
+	defer s.reloadMu.Unlock()
 	defer func() {
 		if v := recover(); v != nil {
 			s.reloadFailed(fmt.Errorf("api: token reload panicked: %v", v))
 		}
 	}()
-	stats := s.statFiles()
-	s.mu.Lock()
-	changed := !slices.Equal(stats, s.stats)
-	s.stats = stats
-	s.mu.Unlock()
+	prev := s.cur.Load()
+	now := s.now()
+	next := slices.Clone(s.state)
+	loaded := make([]bool, len(s.files)) // read, parsed and applied in full this round
+	for i, path := range s.files {
+		st, old := statToken(path), s.state[i]
+		if st == old.stat && old.err == "" {
+			continue // unchanged (a failing file is read again at every poll)
+		}
+		specs, err := s.loadFile(i)
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			next[i] = fileState{stat: st, gone: true}
+		case err != nil:
+			n := fileState{stat: st, specs: old.specs, err: err.Error(), since: old.since}
+			if old.err == "" { // starts failing: keep what it has in use
+				n.specs, n.since = prev.of(i), now
+			}
+			next[i] = n
+		default:
+			next[i], loaded[i] = fileState{stat: st, specs: specs}, true
+		}
+	}
+	if countSpecs(next) > MaxTokens {
+		// Each file that loaded keeps only the tokens it had in use and
+		// still lists: removals apply, additions wait. That takes the
+		// total back under the previous one, which was within the bound.
+		limit := fmt.Sprintf("the admin token files would hold more than %d tokens: the tokens this file adds wait until the total allows them (those it removed are revoked)", MaxTokens)
+		for i := range next {
+			if !loaded[i] {
+				continue
+			}
+			kept := intersectSpecs(prev.of(i), next[i].specs)
+			if len(kept) == len(next[i].specs) {
+				continue // it adds nothing
+			}
+			n := fileState{stat: next[i].stat, specs: kept, err: limit, since: now}
+			if old := s.state[i]; old.err != "" {
+				n.since = old.since
+			}
+			next[i], loaded[i] = n, false
+		}
+	}
+	changed := slices.Contains(loaded, true)
+	for i := range next {
+		if !sameFileState(s.state[i], next[i]) {
+			changed = true
+		}
+	}
 	if !changed {
-		s.warnExpiring(s.cur.Load())
+		s.state = next
+		s.warnExpiring(prev)
 		return
 	}
-	set, gone, err := s.load(true)
-	if err != nil {
-		s.reloadFailed(err)
-		return
-	}
+	old := s.state
+	set := s.build(next, prev)
+	s.state = next
 	s.cur.Store(set)
-	for _, p := range gone {
-		s.log.Warn("admin token file is gone: its tokens are revoked", "file", p)
-	}
-	counts := set.counts()
-	if len(set.specs) == 0 {
-		s.log.Warn("admin tokens reloaded: the token files hold no token; only tokens given in code still work")
-	}
-	s.log.Info("admin tokens reloaded", "tokens", len(set.specs), "per_role", fmt.Sprint(counts))
-	if a := s.audit.Load(); a != nil {
-		if err := a.write(AuditEntry{Kind: AuditTokenReload, Counts: counts}); err != nil {
-			s.log.Error("audit log: the token reload could not be recorded", "err", err)
+	s.report(old, next, prev, set, loaded, now)
+}
+
+// report logs and audits what a reload changed: files gone, failing,
+// loading again, tokens refused, and the new set.
+func (s *TokenStore) report(old, next []fileState, prev, set *tokenSet, loaded []bool, now time.Time) {
+	reloaded := slices.Contains(loaded, true) || !sameSpecs(prev.specs, set.specs)
+	for i, path := range s.files {
+		o, n := old[i], next[i]
+		switch {
+		case n.gone && !o.gone:
+			reloaded = true
+			s.log.Warn("admin token file is gone: its tokens are revoked", "file", path)
+		case n.err != "" && n.err != o.err:
+			s.log.Error("admin token file cannot be loaded: it keeps the tokens it had in use and is read again at every poll ("+WarnTokensStale+")",
+				"file", path, "err", n.err, "tokens_kept", len(n.specs))
+			s.auditWrite(AuditEntry{Kind: AuditTokenReloadFailed, Reason: "api: admin token file " + path + ": " + n.err})
+		case n.err == "" && o.err != "" && !n.gone:
+			s.log.Info("admin token file loads again ("+WarnTokensStale+" cleared)", "file", path, "tokens", len(n.specs),
+				"failed_for", now.Sub(o.since).Round(time.Second))
 		}
 	}
-	s.mu.Lock()
-	for name := range s.warned {
-		if !set.has(name) {
-			delete(s.warned, name)
+	if !sameRefusals(prev.refused, set.refused) {
+		if len(set.refused) > 0 {
+			desc := s.describeRefused(set.refused)
+			s.log.Error("admin tokens refused: another token file holds their name or sha256; they get 401 until only one file does ("+WarnTokensConflict+")",
+				"refused", desc)
+			s.auditWrite(AuditEntry{Kind: AuditTokenReloadFailed, Reason: "api: admin tokens refused, another token file holds their name or sha256: " + desc})
+		} else {
+			s.log.Info("admin token conflict resolved: no token is refused (" + WarnTokensConflict + " cleared)")
 		}
 	}
-	s.mu.Unlock()
+	if reloaded {
+		counts := set.counts()
+		s.log.Info("admin tokens reloaded", "tokens", len(set.specs), "per_role", fmt.Sprint(counts),
+			"stale_files", countStale(next), "refused", len(set.refused))
+		if len(set.specs) == 0 {
+			s.log.Warn("admin tokens reloaded: the token files hold no token in use; every API call with a token from them gets 401 until a file holds one ("+WarnTokensEmpty+")",
+				"files", strings.Join(s.files, ", "))
+		}
+		s.auditWrite(AuditEntry{Kind: AuditTokenReload, Counts: counts})
+		s.mu.Lock()
+		for name := range s.warned {
+			if !set.has(name) {
+				delete(s.warned, name)
+			}
+		}
+		s.mu.Unlock()
+	}
 	s.warnExpiring(set)
 }
 
-// reloadFailed logs and audits a failed reload; the previous set stays.
+// auditWrite writes a reload's entry to the audit log, if there is one.
+func (s *TokenStore) auditWrite(e AuditEntry) {
+	a := s.audit.Load()
+	if a == nil {
+		return
+	}
+	if err := a.write(e); err != nil {
+		s.log.Error("audit log: a token reload could not be recorded", "err", err, "kind", e.Kind)
+	}
+}
+
+// reloadFailed logs and audits a reload that panicked; the set in use
+// stays.
 func (s *TokenStore) reloadFailed(err error) {
 	s.log.Error("admin token reload failed; the previous tokens stay in use", "err", err)
 	if a := s.audit.Load(); a != nil {
@@ -557,63 +743,134 @@ func (s *TokenStore) reloadFailed(err error) {
 	}
 }
 
-// statFiles returns the modification time and size of every file.
-func (s *TokenStore) statFiles() []fileStat {
-	out := make([]fileStat, len(s.files))
-	for i, p := range s.files {
-		fi, err := os.Stat(p)
-		if err != nil {
-			out[i] = fileStat{err: true}
-			continue
-		}
-		out[i] = fileStat{mod: fi.ModTime().UnixNano(), size: fi.Size()}
+// statToken returns the modification time and size of a file.
+func statToken(path string) fileStat {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return fileStat{err: true}
 	}
-	return out
+	return fileStat{mod: fi.ModTime().UnixNano(), size: fi.Size()}
 }
 
-// load reads and parses every file. Legacy tokens are named
-// "token:<file index>". With reload, a file that does not exist holds no
-// token (it was deleted: its tokens are revoked) and is returned in gone;
-// otherwise (at start) it is an error.
-func (s *TokenStore) load(reload bool) (*tokenSet, []string, error) {
-	set := &tokenSet{}
-	var gone []string
-	names := map[string]string{}
-	sums := map[[sha256.Size]byte]string{}
-	for i, path := range s.files {
-		data, err := readTokenFile(path)
-		if reload && errors.Is(err, fs.ErrNotExist) {
-			gone = append(gone, path)
-			continue
-		}
-		if err != nil {
-			return nil, nil, fmt.Errorf("api: admin token file %s: %w", path, err)
-		}
-		specs, legacyLen, err := parseTokenFile(data)
-		if err != nil {
-			return nil, nil, fmt.Errorf("api: admin token file %s: %w", path, err)
-		}
-		if legacyLen > 0 && legacyLen < minLegacyTokenLen {
-			s.log.Warn("admin token is short: use at least 32 random characters (platform token new)", "file", path, "length", legacyLen)
-		}
-		for _, sp := range specs {
-			if sp.Name == "" {
-				sp.Name = "token:" + strconv.Itoa(i)
-			}
-			if other, ok := names[sp.Name]; ok {
-				return nil, nil, fmt.Errorf("api: admin token file %s: the name %q is also used in %s", path, sp.Name, other)
-			}
-			if other, ok := sums[sp.SHA256]; ok {
-				return nil, nil, fmt.Errorf("api: admin token file %s: token %q has the same sha256 as a token in %s", path, sp.Name, other)
-			}
-			if len(set.specs) >= MaxTokens {
-				return nil, nil, fmt.Errorf("api: the admin token files hold more than %d tokens", MaxTokens)
-			}
-			names[sp.Name], sums[sp.SHA256] = path, path
-			set.specs = append(set.specs, sp)
+// loadFile reads and parses file i; a legacy token is named "token:<i>".
+// The error names neither the file (callers do) nor its content.
+func (s *TokenStore) loadFile(i int) ([]TokenSpec, error) {
+	path := s.files[i]
+	data, err := readTokenFile(path)
+	if err != nil {
+		return nil, err
+	}
+	specs, legacyLen, err := parseTokenFile(data)
+	if err != nil {
+		return nil, err
+	}
+	if legacyLen > 0 && legacyLen < minLegacyTokenLen {
+		s.log.Warn("admin token is short: use at least 32 random characters (platform token new)", "file", path, "length", legacyLen)
+	}
+	for j := range specs {
+		if specs[j].Name == "" {
+			specs[j].Name = "token:" + strconv.Itoa(i)
 		}
 	}
-	return set, gone, nil
+	return specs, nil
+}
+
+// build makes the set of state, the files' tokens in file order. A token
+// whose name or digest another file also holds is refused unless its file
+// held that name (or digest) in prev, the set in use (nil at start, where
+// clashes are errors before build). Its warnings describe state and the
+// refusals.
+func (s *TokenStore) build(state []fileState, prev *tokenSet) *tokenSet {
+	type cand struct {
+		file int
+		spec TokenSpec
+	}
+	var cands []cand
+	byName := map[string][]int{}
+	bySum := map[[sha256.Size]byte][]int{}
+	for i := range state {
+		for _, sp := range state[i].specs {
+			byName[sp.Name] = append(byName[sp.Name], len(cands))
+			bySum[sp.SHA256] = append(bySum[sp.SHA256], len(cands))
+			cands = append(cands, cand{file: i, spec: sp})
+		}
+	}
+	heldName, heldSum := map[string]int{}, map[[sha256.Size]byte]int{}
+	if prev != nil {
+		for j, sp := range prev.specs {
+			heldName[sp.Name], heldSum[sp.SHA256] = prev.file[j], prev.file[j]
+		}
+	}
+	// clash returns, when the token of cands[k] must be refused over group
+	// (the candidates sharing its name or digest), a file of the clash
+	// (the holder, if one is in it); -1 when it is kept.
+	clash := func(k int, group []int, holder int, held bool) int {
+		if len(group) < 2 {
+			return -1
+		}
+		other := -1
+		for _, g := range group {
+			f := cands[g].file
+			switch {
+			case f == cands[k].file:
+			case held && f == holder:
+				return f
+			case other < 0:
+				other = f
+			}
+		}
+		if held && cands[k].file == holder {
+			return -1 // in use: it keeps its name and digest
+		}
+		return other
+	}
+	set := &tokenSet{}
+	for k, c := range cands {
+		h, held := heldName[c.spec.Name]
+		other, what := clash(k, byName[c.spec.Name], h, held), "name"
+		if other < 0 {
+			h, held = heldSum[c.spec.SHA256]
+			other, what = clash(k, bySum[c.spec.SHA256], h, held), "sha256"
+		}
+		if other >= 0 {
+			set.refused = append(set.refused, refusal{file: c.file, other: other, name: c.spec.Name, what: what})
+			continue
+		}
+		set.specs = append(set.specs, c.spec)
+		set.file = append(set.file, c.file)
+	}
+	for i := range state {
+		if st := state[i]; st.err != "" {
+			set.warnings = append(set.warnings, fmt.Sprintf("admin token file %s cannot be loaded since %s: %s; %d of its tokens stay in use until it loads (%s)",
+				s.files[i], st.since.UTC().Format(time.RFC3339), st.err, len(set.of(i)), WarnTokensStale))
+		}
+	}
+	for j, r := range set.refused {
+		if j == maxRefusedLines {
+			set.warnings = append(set.warnings, fmt.Sprintf("... and %d more admin tokens refused (%s)", len(set.refused)-j, WarnTokensConflict))
+			break
+		}
+		set.warnings = append(set.warnings, fmt.Sprintf("admin token %q of %s is refused: its %s is also held by %s (%s)",
+			r.name, s.files[r.file], r.what, s.files[r.other], WarnTokensConflict))
+	}
+	if len(set.specs) == 0 {
+		set.warnings = append(set.warnings, "the admin token files hold no token in use: every API call with a token from them gets 401 ("+WarnTokensEmpty+")")
+	}
+	return set
+}
+
+// describeRefused is refused as one line for the log and the audit log:
+// names and files, never a digest.
+func (s *TokenStore) describeRefused(refused []refusal) string {
+	parts := make([]string, 0, min(len(refused), maxRefusedLines)+1)
+	for j, r := range refused {
+		if j == maxRefusedLines {
+			parts = append(parts, fmt.Sprintf("and %d more", len(refused)-j))
+			break
+		}
+		parts = append(parts, fmt.Sprintf("%s in %s (its %s is also in %s)", r.name, s.files[r.file], r.what, s.files[r.other]))
+	}
+	return strings.Join(parts, "; ")
 }
 
 // readTokenFile reads a regular file of at most MaxTokenFileBytes.
@@ -690,4 +947,72 @@ func (t *tokenSet) has(name string) bool {
 		}
 	}
 	return false
+}
+
+// of returns the tokens of the set that come from file i.
+func (t *tokenSet) of(i int) []TokenSpec {
+	var out []TokenSpec
+	for j, sp := range t.specs {
+		if t.file[j] == i {
+			out = append(out, sp)
+		}
+	}
+	return out
+}
+
+// countSpecs returns the number of tokens the files offer together.
+func countSpecs(state []fileState) int {
+	n := 0
+	for i := range state {
+		n += len(state[i].specs)
+	}
+	return n
+}
+
+// countStale returns the number of files that cannot be loaded.
+func countStale(state []fileState) int {
+	n := 0
+	for i := range state {
+		if state[i].err != "" {
+			n++
+		}
+	}
+	return n
+}
+
+// intersectSpecs returns the tokens of next that prev holds as they are
+// (same name, digest, role, zones and expiry), in next's order.
+func intersectSpecs(prev, next []TokenSpec) []TokenSpec {
+	bySum := make(map[[sha256.Size]byte]TokenSpec, len(prev))
+	for _, p := range prev {
+		bySum[p.SHA256] = p
+	}
+	var out []TokenSpec
+	for _, n := range next {
+		if p, ok := bySum[n.SHA256]; ok && sameSpec(p, n) {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// sameSpec reports whether a and b are the same token in every field.
+func sameSpec(a, b TokenSpec) bool {
+	return a.Name == b.Name && a.SHA256 == b.SHA256 && a.Role == b.Role && slices.Equal(a.Zones, b.Zones) && a.Expires.Equal(b.Expires)
+}
+
+// sameSpecs reports whether a and b hold the same tokens in the same order.
+func sameSpecs(a, b []TokenSpec) bool {
+	return slices.EqualFunc(a, b, sameSpec)
+}
+
+// sameFileState reports whether a reload leaves a file's state as it was
+// (its stat aside).
+func sameFileState(a, b fileState) bool {
+	return a.err == b.err && a.gone == b.gone && sameSpecs(a.specs, b.specs)
+}
+
+// sameRefusals reports whether a and b refuse the same tokens.
+func sameRefusals(a, b []refusal) bool {
+	return slices.Equal(a, b)
 }

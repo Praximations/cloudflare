@@ -22,10 +22,12 @@ import (
 // Every edge sends the telemetry summary of its last reporting interval
 // (about 15s) in configsync.Status.Summary; the Hub keeps each edge's latest
 // status, and queues every summary it receives for analytics
-// (Hub.SummariesSince, bounded: configsync/summaries.go). Every
-// AnalyticsInterval a collector pass folds every summary the Hub received
-// since the previous pass into one-minute buckets, keyed by the minute of
-// the summary's End. The control plane keeps
+// (Hub.SummariesSince, bounded: configsync/summaries.go) from the moment
+// New declares the collector the Hub's reader (Hub.QueueSummaries), so the
+// first pass gets every summary received since, not only each edge's
+// last. Every AnalyticsInterval a collector pass folds every summary the
+// Hub received since the previous pass into one-minute buckets, keyed by
+// the minute of the summary's End. The control plane keeps
 // AnalyticsWindow of buckets (a bounded rolling window, deliberately not a
 // time-series database) and answers queries over it (analytics_query.go).
 //
@@ -40,7 +42,14 @@ import (
 //     and its minutes are partial. (Before the Hub queued summaries, two
 //     arriving between two passes lost the first.) (An edge restart also
 //     shows as a gap: the control plane cannot tell it from a lost
-//     summary.)
+//     summary.) A summary the Hub hands out after dropping some of the
+//     edge's (configsync.EdgeSummary.Dropped) is a gap too, also when
+//     analytics has not seen the edge before (no End to measure from:
+//     the dropped intervals are taken to be as long as this one).
+//     (Until the collector declared itself the Hub's reader when it was
+//     created, the Hub kept only each edge's newest summary until the
+//     first pass: every summary an edge sent before it but the last was
+//     lost and nothing counted it, PD-1.)
 //   - A summary whose End lies before the window is dropped (Late), one more
 //     than analyticsFutureMinutes ahead of the control plane's clock too
 //     (Future); both are counted and make the current minute partial (the
@@ -139,13 +148,18 @@ type AnalyticsIngestion struct {
 	// summary's own estimate was used instead).
 	SketchErrors uint64 `json:"sketch_errors"`
 	// Gaps counts summaries that started later than their edge's previous
-	// one ended: the summaries in between never reached analytics (lost
-	// in transport, dropped by the Hub (HubEvicted), rejected, or the edge
-	// restarted). The minutes of each gap are partial.
+	// one ended, or that the Hub handed out after dropping some of the
+	// edge's before them: the summaries in between never reached
+	// analytics (lost in transport, dropped by the Hub (HubEvicted),
+	// rejected, or the edge restarted). The minutes of each gap are
+	// partial.
 	Gaps uint64 `json:"gaps"`
 	// HubEvicted counts the summaries the Hub received and dropped before
-	// a pass read them (an edge's backlog, or every edge's, was full:
-	// configsync.SummaryBatch.Evicted). Each also shows as a gap.
+	// a pass read them (an edge's backlog, or every edge's, was full; or,
+	// with the collector disabled, a newer one replaced it before a
+	// CollectAnalytics call read it: configsync.SummaryBatch.Evicted).
+	// Each also shows as a gap, unless the Hub forgot the edge (MaxEdges)
+	// and it never reported again.
 	HubEvicted uint64 `json:"hub_evicted"`
 	// ZonesFolded counts zone entries folded into "__other__" because a
 	// bucket was full, or held as many zones added by the reporting edge as
@@ -292,6 +306,14 @@ func newAnalytics(o Options) (*analytics, error) {
 	if log == nil {
 		log = slog.Default()
 	}
+	if iv > 0 && o.Hub != nil {
+		// The collector is the Hub's summary reader from now: the Hub
+		// queues every summary until a pass reads it, also those that
+		// arrive before the first pass (one interval after Run starts),
+		// where it would otherwise keep only each edge's newest. (Should
+		// New fail after this, the Hub's backlog stays within its bounds.)
+		o.Hub.QueueSummaries()
+	}
 	return &analytics{
 		interval:     iv,
 		window:       int64(w / time.Minute),
@@ -379,11 +401,12 @@ func (a *analytics) fault(where string, p any) {
 
 // ingestJob is one summary a pass looks at.
 type ingestJob struct {
-	edgeID string
-	hash   uint64
-	dup    bool // its encoding matches a summary seen before
-	sd     *summaryData
-	fail   decodeFailure
+	edgeID  string
+	hash    uint64
+	dup     bool   // its encoding matches a summary seen before
+	dropped uint64 // the edge's summaries the Hub dropped just before it
+	sd      *summaryData
+	fail    decodeFailure
 }
 
 // passLocked runs one pass at now over batch (Hub.SummariesSince: every
@@ -408,7 +431,7 @@ func (a *analytics) passLocked(ctx context.Context, live map[string]bool, batch 
 			return cursor
 		}
 		if len(sum.Summary) > 0 {
-			j := ingestJob{edgeID: sum.EdgeID, hash: hashBytes(sum.Summary)}
+			j := ingestJob{edgeID: sum.EdgeID, hash: hashBytes(sum.Summary), dropped: sum.Dropped}
 			if ent := a.edges[sum.EdgeID]; ent != nil && ent.seenHash(j.hash) {
 				j.dup = true
 			} else {
@@ -490,7 +513,7 @@ func (a *analytics) ingestLocked(j *ingestJob, cur int64) {
 		a.markLossyLocked(cur) // most likely data of the last minute
 		return
 	}
-	a.chainLocked(ent, j.sd, cur)
+	a.chainLocked(ent, j.sd, j.dropped, cur)
 	minute := minuteOf(j.sd.end)
 	switch {
 	case minute < cur-a.window+1:
@@ -511,11 +534,22 @@ func (a *analytics) ingestLocked(j *ingestJob, cur int64) {
 // starts each interval where the previous one ended, so a Start later than
 // the edge's last End means the summaries of [last End, Start) never
 // reached analytics. Such a gap is counted and the minutes their Ends fall
-// in (within the window) are marked lossy.
-func (a *analytics) chainLocked(ent *anEdge, sd *summaryData, cur int64) {
-	if !ent.lastEnd.IsZero() && sd.start.Sub(ent.lastEnd) > analyticsGapTolerance {
+// in (within the window) are marked lossy. Before analytics has an End of
+// the edge, dropped (the edge's summaries the Hub dropped just before sd)
+// tells of a gap ending at sd's Start, taken to span dropped intervals as
+// long as sd's. (Once there is an End, the chain shows every gap the Hub's
+// drops make.)
+func (a *analytics) chainLocked(ent *anEdge, sd *summaryData, dropped uint64, cur int64) {
+	gap, from := false, time.Time{} // from: where the gap starts
+	switch {
+	case !ent.lastEnd.IsZero():
+		gap, from = sd.start.Sub(ent.lastEnd) > analyticsGapTolerance, ent.lastEnd
+	case dropped > 0:
+		gap, from = true, sd.start.Add(-droppedSpan(sd.end.Sub(sd.start), dropped, time.Duration(a.window+1)*time.Minute))
+	}
+	if gap {
 		a.stats.Gaps++
-		lo := max(minuteOf(ent.lastEnd), cur-a.window+1)
+		lo := max(minuteOf(from), cur-a.window+1)
 		hi := min(minuteOf(sd.start), cur+analyticsFutureMinutes)
 		for m := lo; m <= hi; m++ {
 			a.markLossyLocked(m)
@@ -524,6 +558,18 @@ func (a *analytics) chainLocked(ent *anEdge, sd *summaryData, cur int64) {
 	if sd.end.After(ent.lastEnd) {
 		ent.lastEnd = sd.end
 	}
+}
+
+// droppedSpan returns how long n intervals of length iv last, at most
+// limit.
+func droppedSpan(iv time.Duration, n uint64, limit time.Duration) time.Duration {
+	if iv <= 0 {
+		return 0
+	}
+	if n > uint64(limit/iv) {
+		return limit
+	}
+	return time.Duration(n) * iv
 }
 
 // mergeLocked adds sd, reported by the edge with index idx, to b.

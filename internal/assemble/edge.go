@@ -25,6 +25,7 @@ import (
 	"github.com/Praximations/cloudflare/internal/edge"
 	"github.com/Praximations/cloudflare/internal/edge/egress"
 	"github.com/Praximations/cloudflare/internal/edgeconfig"
+	"github.com/Praximations/cloudflare/internal/tlskex"
 )
 
 // Defaults of the edge stack.
@@ -63,6 +64,9 @@ type EdgeConfig struct {
 	StateDir string
 	// TrustedKeys verify config signatures; empty disables verification.
 	TrustedKeys edgeconfig.Keys
+	// WarnUnsignedConfig raises the edge's unsigned_config alarm while
+	// TrustedKeys is empty (edge.Options.WarnUnsignedConfig).
+	WarnUnsignedConfig bool
 
 	// Hub is an in-process control plane's Hub: the edge polls
 	// configsync.RoundTrip(Hub.SourceFor(EdgeID)), which serves it its
@@ -133,6 +137,20 @@ type EdgeConfig struct {
 	// acknowledges plain HTTP on a non-loopback address (edge.Options).
 	AdminTLS               *tls.Config
 	AdminInsecurePlaintext bool
+	// Post-quantum key exchange (package tlskex; controlkex.go). TLSKex
+	// records the key exchange of every TLS handshake of the edge, its
+	// requests to ControlURL included (path control_client); nil creates
+	// one (edge.Edge.TLSKex returns it). ControlKexRequire restricts the
+	// link to ControlURL to TLS 1.3 and the hybrid groups and sends
+	// nothing while the self-test fails (it needs an https:// ControlURL
+	// and an HTTPClient whose Transport is nil or an *http.Transport,
+	// which is then modified: do not share it between edges);
+	// TunnelKexRequire restricts the tunnel listener the same way.
+	// KexSelfTest replaces tlskex.SelfTest (tests); it runs once per edge.
+	TLSKex            *tlskex.Monitor
+	ControlKexRequire bool
+	TunnelKexRequire  bool
+	KexSelfTest       func(context.Context) error
 	// Logger defaults to slog.Default().
 	Logger *slog.Logger
 	// Tune, if set, adjusts the edge.Options NewEdge built (report
@@ -218,6 +236,11 @@ func NewEdge(ctx context.Context, cfg EdgeConfig) (_ *Edge, err error) {
 		return nil, errors.New("assemble: Token and JoinToken need ControlURL")
 	}
 	e := &Edge{log: log, listeners: cfg.Listeners, now: time.Now, jitter: rand.Int64N, rotateMin: rotateBackoffMin, rotateMax: rotateBackoffMax}
+	kexMon, kexSelfTest, err := kexSetup(&cfg) // controlkex.go
+	if err != nil {
+		return nil, err
+	}
+	var controlKex edge.ControlKexOptions
 	id := cfg.EdgeID
 	var feed configsync.FeedSource
 	switch {
@@ -232,6 +255,10 @@ func NewEdge(ctx context.Context, cfg EdgeConfig) (_ *Edge, err error) {
 		}
 		e.Source = configsync.NewFileSourceWith(configsync.FileSourceOptions{Path: cfg.ConfigFile, Poll: DefaultFilePoll, Logger: log})
 	default:
+		// Every request to ControlURL uses the observed client (controlkex.go).
+		if controlKex, err = e.observeControl(&cfg, kexMon, kexSelfTest); err != nil {
+			return nil, err
+		}
 		e.given = cfg.HTTPClient
 		token, err := e.httpIdentity(ctx, cfg, log)
 		if err != nil {
@@ -286,6 +313,11 @@ func NewEdge(ctx context.Context, cfg EdgeConfig) (_ *Edge, err error) {
 		TunnelPreAuthPerIP:       cfg.TunnelPreAuthPerIP,
 		AdminTLS:                 cfg.AdminTLS,
 		AdminInsecurePlaintext:   cfg.AdminInsecurePlaintext,
+		WarnUnsignedConfig:       cfg.WarnUnsignedConfig,
+		TLSKex:                   kexMon,
+		KexSelfTest:              kexSelfTest,
+		TunnelKexRequire:         cfg.TunnelKexRequire,
+		ControlKex:               controlKex,
 	}
 	if cfg.Tune != nil {
 		cfg.Tune(&o)
@@ -404,6 +436,9 @@ func takeLabel(labels map[string]string, k string) string {
 // AllowInsecure, an oversized join token) or about the answer (not an
 // identity).
 func retryable(err error) bool {
+	if errors.Is(err, errControlKexGated) { // controlkex.go: the self-test will not pass later
+		return false
+	}
 	var se *configsync.StatusError
 	if errors.As(err, &se) {
 		return se.StatusCode == http.StatusTooManyRequests || se.StatusCode >= 500

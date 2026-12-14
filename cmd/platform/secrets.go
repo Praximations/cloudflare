@@ -1,9 +1,16 @@
 package main
 
 import (
+	"crypto/ecdh"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/asn1"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -171,7 +178,10 @@ func generateSigningKey() (priv ed25519.PrivateKey, privPEM, pubPEM []byte, err 
 		nil
 }
 
-// parseSigningKey parses a PKCS#8 PEM ed25519 private key.
+// parseSigningKey parses a PKCS#8 PEM private key of a signing algorithm
+// the control plane signs with (ed25519). A key of another algorithm is
+// an error naming it; a key Go cannot parse, an error naming its algorithm
+// OID. Errors never show key material.
 func parseSigningKey(b []byte) (ed25519.PrivateKey, error) {
 	block, _ := pem.Decode(b)
 	if block == nil || block.Type != pemPrivateKey {
@@ -179,36 +189,107 @@ func parseSigningKey(b []byte) (ed25519.PrivateKey, error) {
 	}
 	k, err := x509.ParsePKCS8PrivateKey(block.Bytes)
 	if err != nil {
-		return nil, err
+		return nil, unparsedKeyError("signing", pkcs8AlgorithmOID(block.Bytes), err)
 	}
 	priv, ok := k.(ed25519.PrivateKey)
 	if !ok {
-		return nil, fmt.Errorf("a %T, not an ed25519 key", k)
+		return nil, fmt.Errorf("unsupported signing key algorithm %s (configs are signed with %s keys; use platform keygen)", keyTypeName(k), edgeconfig.AlgEd25519)
 	}
 	return priv, nil
 }
 
-// parsePublicKey parses a PKIX PEM ed25519 public key. A private key is
+// parsePublicKey parses a PKIX PEM public key of a registered signature
+// algorithm (edgeconfig.AlgorithmOf: ed25519 today) into a trusted key. A
+// key of another algorithm is an error naming it, and a key Go cannot
+// parse an error naming its algorithm OID, so an edge with such a trust
+// file fails at start, never at its first config. A private key is
 // refused: edges must only ever hold public keys.
-func parsePublicKey(b []byte) (ed25519.PublicKey, error) {
+func parsePublicKey(b []byte) (edgeconfig.TrustedKey, error) {
 	block, _ := pem.Decode(b)
 	switch {
 	case block == nil:
-		return nil, errors.New("no PEM block found")
+		return edgeconfig.TrustedKey{}, errors.New("no PEM block found")
 	case strings.Contains(block.Type, "PRIVATE"):
-		return nil, errors.New("this is a private key; give edges the public key (the .pub file keygen wrote)")
+		return edgeconfig.TrustedKey{}, errors.New("this is a private key; give edges the public key (the .pub file keygen wrote)")
 	case block.Type != pemPublicKey:
-		return nil, fmt.Errorf("unexpected PEM block %q (want %q)", block.Type, pemPublicKey)
+		return edgeconfig.TrustedKey{}, fmt.Errorf("unexpected PEM block %q (want %q)", block.Type, pemPublicKey)
 	}
 	k, err := x509.ParsePKIXPublicKey(block.Bytes)
 	if err != nil {
-		return nil, err
+		return edgeconfig.TrustedKey{}, unparsedKeyError("trusted", spkiAlgorithmOID(block.Bytes), err)
 	}
-	pub, ok := k.(ed25519.PublicKey)
+	alg, ok := edgeconfig.AlgorithmOf(k)
 	if !ok {
-		return nil, fmt.Errorf("a %T, not an ed25519 key", k)
+		return edgeconfig.TrustedKey{}, fmt.Errorf("unsupported trusted key algorithm %s", keyTypeName(k))
 	}
-	return pub, nil
+	return edgeconfig.TrustedKey{Alg: alg, Pub: k}, nil
+}
+
+// unparsedKeyError reports a key x509 could not parse, naming its
+// algorithm OID when the outer structure gives one (an algorithm this Go
+// release does not know, or a malformed key of one it knows).
+func unparsedKeyError(kind string, oid asn1.ObjectIdentifier, err error) error {
+	if len(oid) == 0 {
+		return fmt.Errorf("malformed %s key: %v", kind, err)
+	}
+	return fmt.Errorf("unsupported or malformed %s key (algorithm OID %s): %v", kind, oid, err)
+}
+
+// spkiAlgorithmOID returns the algorithm OID of a DER SubjectPublicKeyInfo
+// (RFC 5280), or nil.
+func spkiAlgorithmOID(der []byte) asn1.ObjectIdentifier {
+	var spki struct {
+		Algorithm pkix.AlgorithmIdentifier
+		PublicKey asn1.BitString
+	}
+	if _, err := asn1.Unmarshal(der, &spki); err != nil {
+		return nil
+	}
+	return spki.Algorithm.Algorithm
+}
+
+// pkcs8AlgorithmOID returns the algorithm OID of a DER PKCS#8
+// PrivateKeyInfo (RFC 5208, 5958), or nil.
+func pkcs8AlgorithmOID(der []byte) asn1.ObjectIdentifier {
+	var info struct {
+		Version    int
+		Algorithm  pkix.AlgorithmIdentifier
+		PrivateKey []byte
+		// attributes and the public key (optional) are not needed
+	}
+	if _, err := asn1.Unmarshal(der, &info); err != nil {
+		return nil
+	}
+	return info.Algorithm.Algorithm
+}
+
+// keyTypeName names the algorithm of a key x509 parsed, for errors.
+func keyTypeName(k any) string {
+	curve := func(c elliptic.Curve) string {
+		if c == nil {
+			return ""
+		}
+		return " " + c.Params().Name
+	}
+	switch k := k.(type) {
+	case *rsa.PublicKey, *rsa.PrivateKey:
+		return "RSA"
+	case *ecdsa.PublicKey:
+		return "ECDSA" + curve(k.Curve)
+	case *ecdsa.PrivateKey:
+		return "ECDSA" + curve(k.Curve)
+	case *ecdh.PublicKey:
+		return fmt.Sprintf("ECDH %v", k.Curve())
+	case *ecdh.PrivateKey:
+		return fmt.Sprintf("ECDH %v", k.Curve())
+	case *mldsa.PublicKey:
+		return k.Parameters().String()
+	case *mldsa.PrivateKey:
+		return k.PublicKey().Parameters().String()
+	case ed25519.PublicKey, ed25519.PrivateKey:
+		return "Ed25519"
+	}
+	return fmt.Sprintf("%T", k)
 }
 
 // loadSigningKeys reads the -signing-key-file files.
@@ -231,24 +312,28 @@ func loadSigningKeys(log *slog.Logger, paths []string) ([]ed25519.PrivateKey, er
 	return keys, nil
 }
 
-// loadTrustedKeys reads the -trusted-key-file files (public keys).
+// loadTrustedKeys reads the -trusted-key-file files (public keys) into a
+// trust set: a key of an algorithm this build cannot verify is an error.
+// Without files it returns nil (verification disabled).
 func loadTrustedKeys(paths []string) (edgeconfig.Keys, error) {
-	var pubs []ed25519.PublicKey
+	keys := edgeconfig.Keys{}
 	for _, p := range paths {
 		b, err := readBoundedFile(p)
 		if err != nil {
 			return nil, fmt.Errorf("-trusted-key-file: %w", err)
 		}
-		pub, err := parsePublicKey(b)
+		k, err := parsePublicKey(b)
 		if err != nil {
 			return nil, fmt.Errorf("-trusted-key-file %s: %w", p, err)
 		}
-		pubs = append(pubs, pub)
+		if _, err := keys.Add(k.Alg, k.Pub); err != nil {
+			return nil, fmt.Errorf("-trusted-key-file %s: %w", p, err)
+		}
 	}
-	if len(pubs) == 0 {
+	if len(keys) == 0 {
 		return nil, nil
 	}
-	return edgeconfig.NewKeys(pubs...), nil
+	return keys, nil
 }
 
 // loadCertPool reads a PEM bundle of CA certificates.

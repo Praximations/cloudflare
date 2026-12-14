@@ -75,6 +75,7 @@ import (
 
 	"github.com/Praximations/cloudflare/internal/edge/connguard"
 	"github.com/Praximations/cloudflare/internal/edgeconfig"
+	"github.com/Praximations/cloudflare/internal/tlskex"
 )
 
 // Options configures a Registry.
@@ -118,6 +119,20 @@ type Options struct {
 	// Now is used for informational timestamps only; network deadlines use
 	// the real clock. Default time.Now.
 	Now func() time.Time
+
+	// TLSKex, if set, records the key exchange of every completed TLS
+	// handshake of the listener (path tunnel; kex.go).
+	TLSKex *tlskex.Monitor
+	// OnHandshake, if set, is called with the tunnel ID and the key
+	// exchange of every connection once it is authenticated and
+	// registered. It must not block; a panic in it is recovered.
+	OnHandshake func(tunnelID string, r tlskex.Result)
+	// KexRequire restricts the listener (also the configs TLSConfig's
+	// GetConfigForClient returns) to TLS 1.3 and the hybrid post-quantum
+	// groups (tlskex.Require): a connector without them fails the TLS
+	// handshake, before its hello (and secret) is sent. Such failures are
+	// logged at info.
+	KexRequire bool
 }
 
 // Pre-auth bounds (Options).
@@ -246,6 +261,7 @@ func NewRegistry(o Options) *Registry {
 	}
 	if o.TLSConfig != nil {
 		r.tls = listenerConfig(o.TLSConfig)
+		kexConfig(r.tls, o) // kex.go
 	}
 	empty := map[string]*pool{}
 	r.pools.Store(&empty)
@@ -510,7 +526,11 @@ func (r *Registry) handshake(nc net.Conn) (*conn, error) {
 
 	tc := tls.Server(nc, r.tls)
 	if err := tc.Handshake(); err != nil {
-		r.log.Debug("tunnel tls handshake failed", "remote", remote, "error", err)
+		lvl := slog.LevelDebug
+		if r.o.KexRequire {
+			lvl = slog.LevelInfo // a classical connector is refused here
+		}
+		r.log.Log(context.Background(), lvl, "tunnel tls handshake failed", "remote", remote, "error", err, "kex_require", r.o.KexRequire)
 		return fail(err)
 	}
 	if tc.ConnectionState().NegotiatedProtocol != ALPN {
@@ -580,6 +600,7 @@ func (r *Registry) handshake(nc net.Conn) (*conn, error) {
 		_ = cc.Close()
 		return nil, err
 	}
+	r.onHandshake(c.tunnelID, tc) // kex.go
 	return c, nil
 }
 

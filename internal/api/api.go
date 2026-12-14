@@ -22,6 +22,7 @@ import (
 
 	"github.com/Praximations/cloudflare/internal/configsync"
 	"github.com/Praximations/cloudflare/internal/control"
+	"github.com/Praximations/cloudflare/internal/tlskex"
 )
 
 // Options configures the handler returned by New.
@@ -46,6 +47,9 @@ type Options struct {
 	// Logger receives one access log line per request. Default
 	// slog.Default().
 	Logger *slog.Logger
+	// TLSKex is the control plane's key-exchange monitor, served by GET
+	// /api/v1/tls (tls.go). nil: that endpoint answers 404.
+	TLSKex *tlskex.Monitor
 }
 
 // Principal identifies the caller of an authenticated request: the token
@@ -73,8 +77,9 @@ type server struct {
 	svc    *control.Service
 	tokens [][sha256.Size]byte
 	log    *slog.Logger
-	store  *TokenStore // nil: Options.Tokens only
-	audit  *AuditLog   // nil: no audit
+	store  *TokenStore     // nil: Options.Tokens only
+	audit  *AuditLog       // nil: no audit
+	kex    *tlskex.Monitor // nil: GET /api/v1/tls answers 404 (tls.go)
 	// registered lists every "METHOD PATTERN" handle registered, for the
 	// permission table's test.
 	registered []string
@@ -90,6 +95,7 @@ func New(o Options) http.Handler {
 		o.Logger = slog.Default()
 	}
 	s := &server{svc: o.Service, log: o.Logger.With("component", "api"), store: o.TokenStore, audit: o.Audit}
+	s.kex = o.TLSKex
 	if o.TokenStore != nil && o.Audit != nil {
 		o.TokenStore.audit.Store(o.Audit)
 	}
@@ -149,6 +155,7 @@ func (s *server) routes(mux *http.ServeMux) {
 	s.handle(mux, "/api/v1/dev_ca", methods{"GET": s.devCA})
 
 	s.handle(mux, "/api/v1/config/status", methods{"GET": s.configStatus})
+	s.handle(mux, "/api/v1/tls", methods{"GET": s.getTLS}) // tls.go
 
 	// Feature groups register their endpoints in their own files.
 	s.fleetRoutes(mux)

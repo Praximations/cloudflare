@@ -121,6 +121,7 @@ var routePermissions = map[string]routeRule{
 	"GET /api/v1/dev_ca":                             globalRead,
 	"GET /api/v1/analytics":                          globalRead,
 	"GET /api/v1/config/status":                      globalRead,
+	"GET /api/v1/tls":                                globalRead,
 	"GET /api/v1/config/rollout":                     globalRead,
 	"POST /api/v1/config/preview":                    globalRead, // compiles without publishing; changes nothing
 	"POST /api/v1/config/rollout/approve":            rolloutPerm,

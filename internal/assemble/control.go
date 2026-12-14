@@ -24,6 +24,7 @@ import (
 	"github.com/Praximations/cloudflare/internal/control"
 	"github.com/Praximations/cloudflare/internal/rollout"
 	"github.com/Praximations/cloudflare/internal/store"
+	"github.com/Praximations/cloudflare/internal/tlskex"
 )
 
 // Defaults of the control stack.
@@ -118,6 +119,20 @@ type ControlConfig struct {
 	// MaxConns caps the API server's open connections. Default
 	// DefaultMaxConns.
 	MaxConns int
+	// Post-quantum key exchange (package tlskex; controlkex.go). TLSKex
+	// records the key exchange of the API listener's handshakes (path
+	// control_server: edges and admin clients) and of the ACME client
+	// (path acme); GET /api/v1/tls serves it. nil creates one
+	// (Control.TLSKex). NewControl runs the self-test (KexSelfTest, nil
+	// means tlskex.SelfTest) and records it there: a failure is an error
+	// log line, or with KexRequire a start error. KexRequire restricts
+	// the API listener to TLS 1.3 and the hybrid groups (tlskex.Require):
+	// edges and admin tools without a hybrid group are refused at the
+	// handshake (platform control -kex require); Run then needs a TLS
+	// config.
+	TLSKex      *tlskex.Monitor
+	KexRequire  bool
+	KexSelfTest func(context.Context) error
 }
 
 // ACMEConfig configures the ACME issuer of a control stack.
@@ -152,13 +167,16 @@ type Control struct {
 	Handler http.Handler
 	// DevCA is the dev CA issuer; nil unless ControlConfig.DevCA.
 	DevCA *certs.DevCA
+	// TLSKex is the key-exchange monitor (ControlConfig.TLSKex).
+	TLSKex *tlskex.Monitor
 
-	log       *slog.Logger
-	stateFile string
-	limits    serverLimits
-	ran       atomic.Bool
-	tokens    *api.TokenStore // nil without AdminTokenFiles
-	audit     *api.AuditLog   // nil without AuditLog
+	log        *slog.Logger
+	stateFile  string
+	limits     serverLimits
+	ran        atomic.Bool
+	tokens     *api.TokenStore // nil without AdminTokenFiles
+	audit      *api.AuditLog   // nil without AuditLog
+	kexRequire bool            // ControlConfig.KexRequire (controlkex.go)
 }
 
 // NewControl builds a control stack: it opens the store, builds the Hub
@@ -202,6 +220,10 @@ func NewControl(ctx context.Context, cfg ControlConfig) (*Control, error) {
 	}
 	if cfg.MaxConns <= 0 {
 		cfg.MaxConns = DefaultMaxConns
+	}
+	kexMon, err := controlKexSetup(ctx, &cfg, log) // controlkex.go: self-test
+	if err != nil {
+		return nil, err
 	}
 
 	var st *store.Memory
@@ -250,6 +272,7 @@ func NewControl(ctx context.Context, cfg ControlConfig) (*Control, error) {
 		stateFile: o.RolloutStateFile,
 		limits:    serverLimits{shutdown: cfg.ShutdownTimeout, readTimeout: cfg.ReadTimeout, maxConns: cfg.MaxConns},
 	}
+	c.TLSKex, c.kexRequire = kexMon, cfg.KexRequire
 	if cfg.DevCA {
 		ca, err := svc.EnsureDevCA(ctx)
 		if err != nil {
@@ -258,6 +281,7 @@ func NewControl(ctx context.Context, cfg ControlConfig) (*Control, error) {
 		c.DevCA = ca
 	}
 	if a := cfg.ACME; a != nil {
+		a = observeACME(a, kexMon) // controlkex.go
 		iss, err := certs.NewACMEIssuer(certs.ACMEOptions{
 			DirectoryURL: a.DirectoryURL,
 			Email:        a.Email,
@@ -290,7 +314,7 @@ func NewControl(ctx context.Context, cfg ControlConfig) (*Control, error) {
 			}
 		}()
 	}
-	c.Handler = api.New(api.Options{Service: svc, Hub: hub, Tokens: tokens, TokenStore: c.tokens, Audit: c.audit, Logger: log})
+	c.Handler = api.New(api.Options{Service: svc, Hub: hub, Tokens: tokens, TokenStore: c.tokens, Audit: c.audit, Logger: log, TLSKex: kexMon})
 	ok = true
 	return c, nil
 }
@@ -352,6 +376,10 @@ func (c *Control) Run(ctx context.Context, ln net.Listener, tlsConfig *tls.Confi
 		}
 		return errors.New("assemble: Control.Run called more than once")
 	}
+	if ln != nil && tlsConfig == nil && c.kexRequire {
+		_ = ln.Close()
+		return errors.New("assemble: ControlConfig.KexRequire needs a TLS listener")
+	}
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -375,6 +403,7 @@ func (c *Control) Run(ctx context.Context, ln net.Listener, tlsConfig *tls.Confi
 
 	var err error
 	if ln != nil {
+		tlsConfig = c.kexServerConfig(tlsConfig) // controlkex.go: observe (and require) control_server
 		err = serveHTTP(runCtx, ln, c.Handler, tlsConfig, c.limits, c.log)
 	} else {
 		<-runCtx.Done()

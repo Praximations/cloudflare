@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/Praximations/cloudflare/internal/assemble"
@@ -53,6 +54,9 @@ type edgeFlags struct {
 	tunnelPreAuthMax, tunnelPreAuthIP int
 	adminCert, adminKey               string
 	adminInsecurePlaintext            bool
+
+	// Post-quantum key exchange (cmd_connector.go: kexMode).
+	controlKex, tunnelKex kexMode
 }
 
 func (f *edgeFlags) define(fs *flag.FlagSet) {
@@ -104,6 +108,8 @@ func (f *edgeFlags) define(fs *flag.FlagSet) {
 	fs.StringVar(&f.adminCert, "admin-cert-file", "", "PEM certificate chain `file`: serve the admin listener over TLS (with -admin-key-file)")
 	fs.StringVar(&f.adminKey, "admin-key-file", "", "PEM private key `file` of the admin listener")
 	fs.BoolVar(&f.adminInsecurePlaintext, "admin-insecure-plaintext", false, "acknowledge a plain-HTTP admin listener on a non-loopback address (a TLS proxy in front): no admin_plaintext alarm")
+	fs.Var(&f.controlKex, "control-kex", "key exchange with the control plane: `prefer` (measured; a classical one raises control_link_classical) or require (TLS 1.3 with a post-quantum hybrid group only, needs an https:// -control: a refused handshake raises control_kex_refused and the edge keeps serving its last-known-good config)")
+	fs.Var(&f.tunnelKex, "tunnel-kex", "key exchange of the tunnel listener: `prefer` (measured; a classical connector raises tunnel_kex_classical:<tunnel>) or require (TLS 1.3 with a post-quantum hybrid group only: classical connectors fail the handshake)")
 }
 
 func setupEdge(fs *flag.FlagSet, e *env) func(context.Context) int {
@@ -127,6 +133,9 @@ func runEdge(ctx context.Context, e *env, f *edgeFlags) int {
 		return e.usageErr(cmd, "-edge-id is required (the host name is not available)")
 	case f.admin != "" && !isLoopbackListen(f.admin) && f.adminTokenFile == "":
 		return e.usageErr(cmd, "refusing an unauthenticated admin listener on non-loopback address %q: set -admin-token-file (it protects /status and /debug/*), or bind -admin to 127.0.0.1", f.admin)
+	}
+	if f.controlKex.require() && !strings.HasPrefix(strings.ToLower(f.controlURL), "https://") {
+		return e.usageErr(cmd, "-control-kex require needs an https:// -control")
 	}
 	dnsDefense, dnsErr := f.dnsDefense()
 	if dnsErr != nil {
@@ -170,6 +179,7 @@ func runEdge(ctx context.Context, e *env, f *edgeFlags) int {
 		cfg.Labels = nil
 	}
 	f.applyConnLimits(&cfg)
+	cfg.ControlKexRequire, cfg.TunnelKexRequire, cfg.KexSelfTest = f.controlKex.require(), f.tunnelKex.require(), kexSelfTest
 	var err error
 	if cfg.TrustedKeys, err = loadTrustedKeys(f.trustedKeys); err != nil {
 		return e.fail(err)
@@ -177,6 +187,8 @@ func runEdge(ctx context.Context, e *env, f *edgeFlags) int {
 	if len(cfg.TrustedKeys) == 0 {
 		e.log.Warn("no -trusted-key-file: config signatures are not checked")
 	}
+	// Synced from a control plane without trusted keys: alarm unsigned_config.
+	cfg.WarnUnsignedConfig = f.controlURL != ""
 	if f.tokenFile != "" {
 		if cfg.Token, err = readSecretFile(e.log, "token-file", f.tokenFile); err != nil {
 			return e.fail(err)

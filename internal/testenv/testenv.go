@@ -135,6 +135,14 @@ type Options struct {
 	// token files and the audit log, as `platform control` does). The
 	// admin token AdminToken stays valid.
 	AdminAuth func(*assemble.ControlConfig)
+	// ControlTLS serves the control plane over TLS (kex.go): a dev CA
+	// certificate for "localhost", URL https://127.0.0.1:port, and the
+	// edges and the API client verify it (ServerName "localhost"). It
+	// needs HTTPSync (Start fails the test otherwise).
+	// ControlTLSConfig, if set, adjusts the server's TLS config (e.g. its
+	// CurvePreferences) before Run.
+	ControlTLS       bool
+	ControlTLSConfig func(*tls.Config)
 }
 
 // Env is a running platform. Create it with Start.
@@ -219,6 +227,9 @@ func Start(t testing.TB, o Options) *Env {
 		o.Control(&opts)
 	}
 	ctx := context.Background()
+	if o.ControlTLS && !o.HTTPSync {
+		t.Fatal("testenv: ControlTLS needs HTTPSync")
+	}
 	cc := assemble.ControlConfig{
 		Options:     opts,
 		Hub:         configsync.HubOptions{LiveWindow: o.LiveWindow},
@@ -240,9 +251,10 @@ func Start(t testing.TB, o Options) *Env {
 		t.Fatalf("testenv: API listener: %v", err)
 	}
 	env.Control, env.URL = ctl, "http://"+ln.Addr().String()
+	ctlTLS := env.controlTLS(ctx, ln) // kex.go: nil without ControlTLS
 	runCtx, cancel := context.WithCancel(ctx)
 	env.ctlCancel, env.ctlDone = cancel, make(chan error, 1)
-	go func() { env.ctlDone <- ctl.Run(runCtx, ln, nil) }()
+	go func() { env.ctlDone <- ctl.Run(runCtx, ln, ctlTLS) }()
 
 	if env.tunnelTLS, err = assemble.DevTLSConfig(ctx, ctl.DevCA, "localhost"); err != nil {
 		t.Fatalf("testenv: tunnel certificate: %v", err)

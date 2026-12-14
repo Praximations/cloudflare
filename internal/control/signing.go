@@ -8,12 +8,17 @@ import (
 	"github.com/Praximations/cloudflare/internal/edgeconfig"
 )
 
+// unsignedWarning is the ConfigStatus warning of a control plane without
+// signing keys (signer.warnings).
+const unsignedWarning = "configs are published unsigned: edges cannot verify them (unsigned_config)"
+
 // signer signs every published config with every configured key
-// (Options.SigningKeys). Key material never appears in its errors or logs;
-// keys are identified by edgeconfig.KeyID of their public half.
+// (Options.SigningKeys), each an edgeconfig.Signer. Key material never
+// appears in its errors or logs; keys are identified by their key id
+// (edgeconfig.KeyIDFor of their public half).
 type signer struct {
-	keys []ed25519.PrivateKey
-	ids  []string
+	signers []edgeconfig.Signer
+	ids     []string
 }
 
 // newSigner validates and copies keys: each must be a well-formed ed25519
@@ -23,7 +28,7 @@ func newSigner(keys []ed25519.PrivateKey) (signer, error) {
 	if len(keys) > edgeconfig.MaxSignatures {
 		return signer{}, fmt.Errorf("control: %d SigningKeys, at most %d (edges examine no more signatures)", len(keys), edgeconfig.MaxSignatures)
 	}
-	var g signer
+	ss := make([]edgeconfig.Signer, 0, len(keys))
 	for i, k := range keys {
 		if len(k) != ed25519.PrivateKeySize {
 			return signer{}, fmt.Errorf("control: SigningKeys[%d] is not an ed25519 private key (%d bytes, want %d)", i, len(k), ed25519.PrivateKeySize)
@@ -32,46 +37,95 @@ func newSigner(keys []ed25519.PrivateKey) (signer, error) {
 		if !bytes.Equal(priv, k) {
 			return signer{}, fmt.Errorf("control: SigningKeys[%d] is malformed (its public half does not match its seed)", i)
 		}
-		id := edgeconfig.KeyID(priv.Public().(ed25519.PublicKey))
+		s, err := edgeconfig.NewEd25519Signer(priv)
+		if err != nil {
+			return signer{}, fmt.Errorf("control: SigningKeys[%d]: %w", i, err)
+		}
+		ss = append(ss, s)
+	}
+	return signerOf(ss)
+}
+
+// signerOf validates signers of any registered algorithm: at most
+// edgeconfig.MaxSignatures, each with the key id of its public key, none
+// repeated. (A second algorithm, such as ML-DSA, arrives as more Signers.)
+func signerOf(ss []edgeconfig.Signer) (signer, error) {
+	if len(ss) > edgeconfig.MaxSignatures {
+		return signer{}, fmt.Errorf("control: %d SigningKeys, at most %d (edges examine no more signatures)", len(ss), edgeconfig.MaxSignatures)
+	}
+	var g signer
+	for i, s := range ss {
+		if s == nil {
+			return signer{}, fmt.Errorf("control: SigningKeys[%d] is nil", i)
+		}
+		id, err := edgeconfig.KeyIDFor(s.Alg(), s.Public())
+		if err != nil {
+			return signer{}, fmt.Errorf("control: SigningKeys[%d]: %w", i, err)
+		}
+		if id != s.KeyID() {
+			return signer{}, fmt.Errorf("control: SigningKeys[%d] reports key id %q, but its %s public key has id %s", i, s.KeyID(), s.Alg(), id)
+		}
 		for j, other := range g.ids {
 			if other == id {
 				return signer{}, fmt.Errorf("control: SigningKeys[%d] repeats SigningKeys[%d] (key %s)", i, j, id)
 			}
 		}
-		g.keys = append(g.keys, priv)
+		g.signers = append(g.signers, s)
 		g.ids = append(g.ids, id)
 	}
 	return g, nil
 }
 
 // sign replaces c's signatures with one by every key, over its final digest
-// (edgeconfig.Sign recomputes it). Without keys c is left unsigned.
+// (edgeconfig.SignWith recomputes it). Without keys c is left unsigned. If
+// any key fails to sign, the error stops the publish: a config missing
+// one algorithm's signature would be refused by every edge that trusts it.
 func (g signer) sign(c *edgeconfig.Config) error {
 	c.Signatures = nil
-	for i, k := range g.keys {
-		if err := edgeconfig.Sign(c, k); err != nil {
+	for i, s := range g.signers {
+		if err := edgeconfig.SignWith(c, s); err != nil {
 			return fmt.Errorf("control: signing revision %d with key %s: %w", c.Rev, g.ids[i], err)
 		}
 	}
 	return nil
 }
 
-// verify checks that c's digest matches its content and that it carries a
-// valid signature by at least one of the signing keys (edgeconfig.Verify:
-// an invalid signature by one of them is an error too). Without keys there
-// is nothing to check against and every config passes.
+// verify checks c as an edge trusting exactly the signing keys would
+// (edgeconfig.Verify): its digest matches its content, and it carries a
+// valid signature for every algorithm of the signing keys, by any key of
+// that algorithm (AND across algorithms, OR within one; an invalid
+// signature by one of them is an error too). Without keys there is
+// nothing to check against and every config passes.
 func (g signer) verify(c *edgeconfig.Config) error {
-	if len(g.keys) == 0 {
+	if len(g.signers) == 0 {
 		return nil
 	}
-	pubs := make([]ed25519.PublicKey, len(g.keys))
-	for i, k := range g.keys {
-		pubs[i] = k.Public().(ed25519.PublicKey)
+	return edgeconfig.Verify(c, g.trust())
+}
+
+// trust returns the trust set of the signing keys' public halves.
+func (g signer) trust() edgeconfig.Keys {
+	keys := make(edgeconfig.Keys, len(g.signers))
+	for i, s := range g.signers {
+		keys[g.ids[i]] = edgeconfig.TrustedKey{Alg: s.Alg(), Pub: s.Public()}
 	}
-	return edgeconfig.Verify(c, edgeconfig.NewKeys(pubs...))
+	return keys
 }
 
 // keyIDs returns the KeyIDs of the signing keys, in configuration order.
 func (g signer) keyIDs() []string {
 	return append([]string(nil), g.ids...)
+}
+
+// warnings returns the ConfigStatus warnings of the signing setup: one
+// line when configs are published unsigned while edges (the number the Hub
+// knows) take them. An edge that trusts keys then rejects every config,
+// and one that trusts none accepts whatever its control link serves (its
+// unsigned_config alarm). Before any edge polls, the control plane's
+// start-up log line says it.
+func (g signer) warnings(edges int) []string {
+	if len(g.signers) == 0 && edges > 0 {
+		return []string{unsignedWarning}
+	}
+	return nil
 }

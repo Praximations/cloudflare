@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/Praximations/cloudflare/internal/edge/reqctx"
+	"github.com/Praximations/cloudflare/internal/tlskex"
 )
 
 const (
@@ -189,6 +190,7 @@ func (v *View) accessLog(ctx context.Context, r *http.Request, info *reqctx.Info
 		slog.String("path", r.URL.Path),
 		slog.String("proto", r.Proto),
 		slog.Bool("tls", info.TLS),
+		slog.String("tls_kex", kexLabel(r)),
 		slog.Int("status", status),
 		slog.Int64("bytes", bytes),
 		slog.Duration("duration", dur),
@@ -206,6 +208,14 @@ func (v *View) accessLog(ctx context.Context, r *http.Request, info *reqctx.Info
 		attrs = append(attrs, slog.String("edge_error", info.EdgeError))
 	}
 	v.rt.log.LogAttrs(ctx, slog.LevelInfo, "http", attrs...)
+}
+
+// kexLabel is the access log's tls_kex: the key exchange group of the
+// visitor's connection (tlskex labels: X25519MLKEM768, X25519, tls12, ...),
+// "plaintext" for plain HTTP.
+func kexLabel(r *http.Request) string {
+	res, _ := tlskex.RequestResult(r)
+	return res.Label
 }
 
 func ipString(a netip.Addr) string {

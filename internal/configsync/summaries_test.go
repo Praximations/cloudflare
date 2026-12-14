@@ -63,12 +63,13 @@ func TestHubSummariesSince(t *testing.T) {
 	reportSummary(t, h, "a", 0)
 	reportSummary(t, h, "b", 0)
 	mustReport(t, h, applied("c", "e1", 1)) // no summary
-	// Without a reader nothing is queued.
+	// Without a reader only each edge's newest is kept: no backlog.
 	for id, rec := range h.edges {
-		if rec.sums != nil {
-			t.Fatalf("edge %s queued summaries before any reader", id)
+		if want := map[string]int{"a": 1, "b": 1}[id]; len(rec.sums) != want {
+			t.Fatalf("edge %s queued %d summaries before any reader, want %d", id, len(rec.sums), want)
 		}
 	}
+	checkBacklog(t, h)
 
 	// The first call hands the latest summary of every edge that has one.
 	b := h.SummariesSince(0)
@@ -240,4 +241,84 @@ func TestHubSummariesConcurrent(t *testing.T) {
 		t.Fatalf("read %d, evicted %d, reported %d", len(seen), evicted, edges*intervals)
 	}
 	checkBacklog(t, h)
+}
+
+// TestHubQueueSummariesBeforeTheFirstRead (PD-1): a reader declared when
+// it is created (QueueSummaries) gets, at its first read, every summary
+// the Hub received since, not only each edge's newest; and an edge's
+// status without a summary does not take its newest summary away.
+func TestHubQueueSummariesBeforeTheFirstRead(t *testing.T) {
+	h, _ := newTestHub(HubOptions{})
+	h.QueueSummaries()
+	reportSummary(t, h, "a", 0)
+	reportSummary(t, h, "b", 0)
+	reportSummary(t, h, "a", 1)
+	mustReport(t, h, applied("a", "e1", 1)) // a state report before any summary of the next interval
+	reportSummary(t, h, "a", 1)             // re-sent: not queued twice
+	reportSummary(t, h, "a", 2)
+	h.QueueSummaries() // again: nothing changes
+	checkBacklog(t, h)
+	b := h.SummariesSince(0)
+	want := []string{string(sumOf("a", 0)), string(sumOf("b", 0)), string(sumOf("a", 1)), string(sumOf("a", 2))}
+	if got := summaryNames(b); !slices.Equal(got, want) || b.Evicted != 0 {
+		t.Fatalf("first read = %q, evicted %d; want %q, none evicted", got, b.Evicted, want)
+	}
+	for _, s := range b.Summaries {
+		if s.Dropped != 0 {
+			t.Fatalf("summary %s claims %d dropped before it", s.Summary, s.Dropped)
+		}
+	}
+}
+
+// TestHubSummariesDroppedAreCountedPerEdge: a summary the Hub drops
+// unread is never silent: it is counted (Evicted), and the edge's next
+// summary handed out says how many of its own were dropped just before
+// it (Dropped), whether they were replaced before any reader was declared
+// or pushed out of a full backlog. One handed out is not counted again.
+func TestHubSummariesDroppedAreCountedPerEdge(t *testing.T) {
+	t.Run("before a reader", func(t *testing.T) {
+		h, _ := newTestHub(HubOptions{})
+		for i := range 3 {
+			reportSummary(t, h, "a", i)
+		}
+		reportSummary(t, h, "b", 0)
+		mustReport(t, h, applied("a", "e1", 1)) // a status without a summary keeps a's newest
+		checkBacklog(t, h)
+		b := h.SummariesSince(0)
+		dropped := map[string]uint64{}
+		for _, s := range b.Summaries {
+			dropped[string(s.Summary)] = s.Dropped
+		}
+		if got := summaryNames(b); len(got) != 2 || b.Evicted != 2 ||
+			dropped[string(sumOf("a", 2))] != 2 || dropped[string(sumOf("b", 0))] != 0 {
+			t.Fatalf("first read = %q (dropped %v), evicted %d; want a/2 after 2 dropped and b/0", got, dropped, b.Evicted)
+		}
+		// From now on everything is queued.
+		reportSummary(t, h, "a", 3)
+		reportSummary(t, h, "a", 4)
+		if b = h.SummariesSince(b.Cursor); len(b.Summaries) != 2 || b.Evicted != 2 || b.Summaries[0].Dropped != 0 {
+			t.Fatalf("second read = %+v", b)
+		}
+	})
+	t.Run("full backlog", func(t *testing.T) {
+		h, _ := newTestHub(HubOptions{})
+		cur := h.SummariesSince(0).Cursor
+		reportSummary(t, h, "a", 0)
+		b := h.SummariesSince(cur) // a/0 handed out, not acknowledged
+		const n = maxEdgeSummaryBacklog + 4
+		for i := 1; i <= n; i++ {
+			reportSummary(t, h, "a", i)
+		}
+		checkBacklog(t, h)
+		b = h.SummariesSince(b.Summaries[0].Seq)
+		lost := uint64(n - maxEdgeSummaryBacklog - 1)
+		if len(b.Summaries) != maxEdgeSummaryBacklog+1 || b.Evicted != lost || b.Summaries[0].Dropped != lost {
+			t.Fatalf("got %q, evicted %d, first dropped %d; want %d evicted and dropped before the first", summaryNames(b), b.Evicted, b.Summaries[0].Dropped, lost)
+		}
+		for _, s := range b.Summaries[1:] {
+			if s.Dropped != 0 {
+				t.Fatalf("summary %s claims %d dropped before it", s.Summary, s.Dropped)
+			}
+		}
+	})
 }

@@ -239,7 +239,9 @@ func (e *Edge) alarmsLocked(now time.Time) []string {
 		out = append(out, AlarmRevertedWriteFailed)
 	}
 	out = append(out, e.dnsDefenseAlarms()...)
+	out = append(out, e.trustAlarms()...) // trust_alarms.go: unsigned_config, lkg_untrusted
 	out = append(out, e.connGuardAlarms(now, maxAlarms-len(out))...)
+	out = append(out, e.kexAlarms(maxAlarms-len(out))...) // tlskex_wiring.go
 	if e.rts.sec != nil {
 		out = append(out, zoneThrottledAlarms(e.rts.sec.ThrottledZones(ZoneThrottledAlarmAfter), min(maxZoneThrottledAlarms, maxAlarms-len(out)))...)
 	}

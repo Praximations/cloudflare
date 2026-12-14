@@ -78,7 +78,7 @@ func (e *Edge) start(addrs assemble.ListenAddrs) {
 	// shutdown waits for a connection that never carried a request.
 	var tr *http.Transport
 	if cfg.ControlURL != "" && cfg.HTTPClient == nil {
-		tr = &http.Transport{MaxIdleConnsPerHost: 4}
+		tr = &http.Transport{MaxIdleConnsPerHost: 4, TLSClientConfig: e.env.controlClientTLS()} // kex.go
 		cfg.HTTPClient = &http.Client{Transport: tr}
 	}
 	// Enrollment (HTTPSync) is retried until this context ends.

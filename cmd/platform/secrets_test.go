@@ -144,7 +144,7 @@ func TestSigningKeyFiles(t *testing.T) {
 	dir := t.TempDir()
 	pubPath := writeFile(t, filepath.Join(dir, "k.pub"), string(pubPEM), 0o644)
 	keys, err := loadTrustedKeys([]string{pubPath})
-	if err != nil || len(keys) != 1 || keys[edgeconfig.KeyID(pub)] == nil {
+	if err != nil || len(keys) != 1 || !keys[edgeconfig.KeyID(priv.Public().(ed25519.PublicKey))].Equal(pub) {
 		t.Fatalf("loadTrustedKeys: %v %v", keys, err)
 	}
 	if keys, err := loadTrustedKeys(nil); err != nil || keys != nil {

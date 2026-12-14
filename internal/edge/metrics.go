@@ -149,4 +149,5 @@ func (e *Edge) registerMetrics() {
 	})
 	e.registerDNSDefenseMetrics()
 	e.registerConnGuardMetrics()
+	e.registerKexMetrics()
 }

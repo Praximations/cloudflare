@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"strconv"
 	"time"
+
+	"github.com/Praximations/cloudflare/internal/tlskex"
 )
 
 // maxProbeBody bounds how much of a probe response body is read (and
@@ -105,6 +107,9 @@ func newProber(key string, s spec, o Options) *prober {
 			// The pool's own origin CA bundle, and only it (originca.go).
 			p.tr.TLSClientConfig.RootCAs, p.initErr = originCARoots(s.caPEM)
 		}
+		tlskex.Observe(p.tr.TLSClientConfig, tlskex.PathProbe, o.TLSKex)
+	} else {
+		p.tr.DialContext = tlskex.PlaintextDial(p.dial, tlskex.PathProbe, o.TLSKex)
 	}
 	p.client = &http.Client{
 		Transport: p.tr,

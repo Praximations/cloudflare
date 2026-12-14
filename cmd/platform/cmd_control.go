@@ -75,6 +75,9 @@ type controlFlags struct {
 	adminTokenReload time.Duration
 	auditLog         string
 	auditLogMaxBytes int64
+
+	// Post-quantum key exchange on the API listener (cmd_connector.go: kexMode).
+	kex kexMode
 }
 
 // minAuditLogMaxBytes is the smallest -audit-log-max-bytes.
@@ -93,6 +96,7 @@ func (f *controlFlags) define(fs *flag.FlagSet) {
 	fs.StringVar(&f.tlsCert, "tls-cert-file", "", "PEM certificate chain `file` for the API listener")
 	fs.StringVar(&f.tlsKey, "tls-key-file", "", "PEM private key `file` for the API listener")
 	fs.BoolVar(&f.insecurePlaintext, "insecure-plaintext", false, "allow plain HTTP on a non-loopback -listen (tokens and private keys then travel in clear text)")
+	fs.Var(&f.kex, "kex", "key exchange of the API listener: `prefer` (measured, see GET /api/v1/tls) or require (TLS 1.3 with a post-quantum hybrid group only: edges and admin tools without one are refused at the handshake; needs -tls-cert-file; the start-up self-test must pass)")
 
 	fs.BoolVar(&f.devCA, "dev-ca", false, "issue certificates from the dev CA kept in the store (development and private deployments; enables the devca issuer; its certificate is written to "+devCAFile+" next to -store-file and served at GET /api/v1/dev_ca)")
 	fs.BoolVar(&f.devMode, "dev-mode", false, "development mode: immediate rollout lane unless -rollout-lane is set, and forced zone activation")
@@ -162,6 +166,8 @@ func runControl(ctx context.Context, e *env, f *controlFlags) int {
 		return e.usageErr(cmd, "-admin-token-reload %s: must not be negative (0 disables reloading)", f.adminTokenReload)
 	case f.auditLogMaxBytes < minAuditLogMaxBytes:
 		return e.usageErr(cmd, "-audit-log-max-bytes %d: at least %d", f.auditLogMaxBytes, minAuditLogMaxBytes)
+	case f.kex.require() && f.tlsCert == "":
+		return e.usageErr(cmd, "-kex require needs TLS on the API listener: set -tls-cert-file and -tls-key-file")
 	}
 	if f.acmeDirectory != "" {
 		if err := checkProxyEnv(os.Getenv); err != nil {
@@ -173,6 +179,7 @@ func runControl(ctx context.Context, e *env, f *controlFlags) int {
 		return e.usageErr(cmd, "%v", err)
 	}
 	cfg := assemble.ControlConfig{StoreFile: f.storeFile, Options: opts, DevCA: f.devCA, Logger: e.log}
+	cfg.KexRequire, cfg.KexSelfTest = f.kex.require(), kexSelfTest // NewControl runs the self-test
 	if f.liveWindow > 0 {
 		cfg.Hub.LiveWindow = f.liveWindow
 	}
@@ -242,7 +249,7 @@ func runControl(ctx context.Context, e *env, f *controlFlags) int {
 	}
 	e.log.Info("control plane serving", "url", scheme+"://"+ln.Addr().String(), "store", f.storeFile,
 		"signing_keys", strings.Join(keyIDs, ","), "shared_edge_token", cfg.EdgeToken != "", "dev_ca", f.devCA, "acme", f.acmeDirectory != "",
-		"audit_log", cfg.AuditLog)
+		"audit_log", cfg.AuditLog, "kex", f.kex.String())
 	if len(keyIDs) == 0 {
 		e.log.Warn("configs are published unsigned: give edges no trusted keys, or set -signing-key-file (platform keygen)")
 	}

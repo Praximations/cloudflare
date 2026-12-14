@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Praximations/cloudflare/internal/model"
 )
@@ -54,8 +55,16 @@ import (
 // is the operator's job; until it is gone, a write that needs a rotation
 // fails, so changes are refused (503). Otherwise anyone able to make
 // entries (unauthenticated failures included) could flush the history by
-// forcing two rotations. auth_failure entries keep the path without its
-// query, at most maxFailurePath bytes, since anyone can make them.
+// forcing two rotations.
+//
+// Every string of an entry is bounded by its size as written, JSON-encoded
+// (json.Marshal writes '&', '<', '>', U+2028 and U+2029 as 6 bytes each,
+// and control characters as up to 6), and made valid UTF-8; the method is
+// a standard HTTP method or "OTHER" (sanitizeAuditEntry). An auth_failure
+// entry, which anyone can cause, keeps the path without its query and has
+// tighter bounds (failureCaps): a whole line stays within maxFailureEntry
+// bytes whatever the request, so the auth-failure rate bounds how fast
+// refusals fill the log.
 
 // Audit log limits and defaults.
 const (
@@ -73,10 +82,20 @@ const (
 	// MaxAuditLine bounds a line read back (at open and by the verifier).
 	MaxAuditLine = 1 << 20
 
-	// maxAuditField bounds the strings of an entry (paths, reasons).
+	// maxAuditField bounds every string of an entry (paths, reasons), in
+	// bytes as written (JSON-encoded, without the quotes).
 	maxAuditField = 2048
-	// maxFailurePath bounds the path of an auth_failure entry (no query).
+	// maxFailurePath bounds the path of an auth_failure entry (no query),
+	// in bytes as written; failureCaps bounds its other strings.
 	maxFailurePath = 256
+	// maxFailureEntry bounds a whole auth_failure line, newline included,
+	// whatever the request (TestAuditFailureEntryBound checks the sum of
+	// failureCaps and the fixed fields against it).
+	maxFailureEntry = 1 << 10
+	// auditTruncated ends a string the log cut to its bound.
+	auditTruncated = "...(truncated)"
+	// auditOtherMethod stands for a method that is not a standard one.
+	auditOtherMethod = "OTHER"
 )
 
 // Audit entry kinds.
@@ -107,9 +126,12 @@ type AuditEntry struct {
 	// empty for an unknown token.
 	Principal string `json:"principal,omitempty"`
 	Role      string `json:"role,omitempty"`
-	Method    string `json:"method,omitempty"`
-	Path      string `json:"path,omitempty"`   // with the query (auth_failure: without, at most 256 bytes)
-	Remote    string `json:"remote,omitempty"` // the client's IP
+	// Method is a standard HTTP method or "OTHER".
+	Method string `json:"method,omitempty"`
+	// Path is the request URI with its query (auth_failure: the escaped
+	// path without it, at most 256 bytes as written).
+	Path   string `json:"path,omitempty"`
+	Remote string `json:"remote,omitempty"` // the client's IP
 	// RequestID is also the X-Request-ID response header.
 	RequestID string `json:"request_id,omitempty"`
 	Status    int    `json:"status,omitempty"`
@@ -469,16 +491,109 @@ func syncDir(dir string) {
 	}
 }
 
-// sanitizeAuditEntry bounds the strings of e and makes them valid UTF-8,
-// so that an entry's JSON reads back to the same bytes.
+// failureCaps bound the strings of an auth_failure entry, in bytes as
+// written (JSON-encoded, without the quotes): with the fixed fields a line
+// stays within maxFailureEntry. Names are at most 64 bytes ("join:" or
+// "node:" and 64 for the edge endpoints), a remote address is an IP and a
+// request ID 16 hex digits; a method is at most 7 bytes (auditMethod).
+var failureCaps = struct{ principal, role, path, remote, requestID, node, reason int }{
+	principal: 80, role: 16, path: maxFailurePath, remote: 64, requestID: 32, node: 80, reason: 32,
+}
+
+// sanitizeAuditEntry bounds the strings of e by their JSON-encoded size
+// (failureCaps for an auth_failure, which anyone can cause; maxAuditField
+// otherwise), makes them valid UTF-8, so that an entry's JSON reads back
+// to the same bytes, and maps a method that is not a standard one to
+// "OTHER". An auth_failure carries no counts.
 func sanitizeAuditEntry(e *AuditEntry) {
-	for _, p := range []*string{&e.Principal, &e.Role, &e.Method, &e.Path, &e.Remote, &e.RequestID, &e.Node, &e.Reason} {
-		s := *p
-		if len(s) > maxAuditField {
-			s = s[:maxAuditField] + "...(truncated)"
+	e.Method = auditMethod(e.Method)
+	if e.Kind == AuditAuthFailure {
+		c := failureCaps
+		e.Counts = nil
+		for _, f := range []struct {
+			p   *string
+			max int
+		}{
+			{&e.Principal, c.principal}, {&e.Role, c.role}, {&e.Path, c.path}, {&e.Remote, c.remote},
+			{&e.RequestID, c.requestID}, {&e.Node, c.node}, {&e.Reason, c.reason},
+		} {
+			*f.p = capJSON(*f.p, f.max)
 		}
-		*p = strings.ToValidUTF8(s, "?")
+		return
 	}
+	for _, p := range []*string{&e.Principal, &e.Role, &e.Path, &e.Remote, &e.RequestID, &e.Node, &e.Reason} {
+		*p = capJSON(*p, maxAuditField)
+	}
+}
+
+// auditMethod returns m when it is a standard HTTP method (or empty), else
+// "OTHER": a client may send any token as its method, and the log keeps no
+// client-chosen text it does not need.
+func auditMethod(m string) string {
+	switch m {
+	case "", http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodPatch,
+		http.MethodDelete, http.MethodConnect, http.MethodOptions, http.MethodTrace:
+		return m
+	}
+	return auditOtherMethod
+}
+
+// capJSON returns s made valid UTF-8 (a run of invalid bytes becomes '?')
+// and cut at a rune boundary so that json.Marshal writes it in at most
+// bound bytes (without the quotes); a cut string ends with auditTruncated,
+// within the bound. bound must exceed len(auditTruncated).
+func capJSON(s string, bound int) string {
+	cut := false
+	// Every rune is written in at least its own size, so a string that
+	// fits is at most bound bytes once valid: past 4*bound (room for
+	// invalid runs, which shrink to one byte) the rest is never looked at.
+	if lim := 4*bound + utf8.UTFMax; len(s) > lim {
+		s, cut = s[:lim], true
+	}
+	s = strings.ToValidUTF8(s, "?")
+	if !cut && encodedLen(s) <= bound {
+		return s
+	}
+	budget, n, end := bound-len(auditTruncated), 0, 0
+	for i, r := range s {
+		l := jsonRuneLen(r)
+		if n+l > budget {
+			break
+		}
+		n, end = n+l, i+utf8.RuneLen(r)
+	}
+	// The encoder has the last word: should it ever escape more than
+	// jsonRuneLen counts, cut further rather than exceed the bound.
+	for end > 0 && encodedLen(s[:end]+auditTruncated) > bound {
+		_, size := utf8.DecodeLastRuneInString(s[:end])
+		end -= size
+	}
+	return s[:end] + auditTruncated
+}
+
+// jsonRuneLen returns the size of the valid rune r as json.Marshal writes
+// it inside a string: '"' and '\\' and \b \f \n \r \t take 2 bytes; other
+// control characters, '<', '>', '&', U+2028 and U+2029 take 6 (\uXXXX);
+// everything else its UTF-8 size. TestJSONRuneLen checks it against
+// json.Marshal.
+func jsonRuneLen(r rune) int {
+	switch {
+	case r == '"' || r == '\\' || r == '\b' || r == '\f' || r == '\n' || r == '\r' || r == '\t':
+		return 2
+	case r < 0x20 || r == '<' || r == '>' || r == '&' || r == '\u2028' || r == '\u2029':
+		return 6
+	}
+	return utf8.RuneLen(r)
+}
+
+// encodedLen returns the size of s as json.Marshal writes it, without the
+// quotes.
+func encodedLen(s string) int {
+	b, err := json.Marshal(s)
+	if err != nil { // never for a string
+		return int(^uint(0) >> 1)
+	}
+	return len(b) - 2
 }
 
 // encodeAuditEntry returns e's line (with its newline) and hash, chained
@@ -653,15 +768,10 @@ func newRequestID() string {
 func auditPath(r *http.Request) string { return r.URL.RequestURI() }
 
 // failurePath is the path of a refused request for its auth_failure entry:
-// without the query, at most maxFailurePath bytes. Anyone can make these
-// entries (at the auth-failure rate), so each is kept small.
-func failurePath(r *http.Request) string {
-	p := r.URL.EscapedPath()
-	if len(p) > maxFailurePath {
-		p = strings.ToValidUTF8(p[:maxFailurePath], "") + "...(truncated)"
-	}
-	return p
-}
+// the escaped path without the query. Anyone can make these entries (at the
+// auth-failure rate), so sanitizeAuditEntry keeps at most maxFailurePath
+// bytes of it as written, once the rate limit let the entry through.
+func failurePath(r *http.Request) string { return r.URL.EscapedPath() }
 
 // audited runs h, a call that changes something, between an intent and an
 // outcome entry. Without an audit log it just runs h. When the intent

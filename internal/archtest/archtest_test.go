@@ -49,6 +49,7 @@ var rules = []rule{
 	{pkg: "internal/model"},
 	{pkg: "internal/certs"},
 	{pkg: "internal/connector"}, // ships to customer hosts: no platform internals
+	{pkg: "internal/tlskex"},    // key-exchange measurement and enforcement (standard library only)
 
 	// Control-plane side (T2).
 	{pkg: "internal/store", allow: []string{"internal/model"}},
@@ -63,10 +64,11 @@ var rules = []rule{
 	{pkg: "internal/api", allow: []string{
 		"internal/control", "internal/model", "internal/store", "internal/configsync",
 		"internal/edgeconfig", "internal/policy", "internal/rollout", "internal/fleet",
+		"internal/tlskex",
 	}},
 
 	// Data plane (T0): only the contracts and its own sub-packages.
-	{pkg: "internal/edge", allow: []string{"internal/edge", "internal/edgeconfig", "internal/configsync", "internal/policy"}},
+	{pkg: "internal/edge", allow: []string{"internal/edge", "internal/edgeconfig", "internal/configsync", "internal/policy", "internal/tlskex"}},
 
 	// Composition roots.
 	{pkg: "internal/assemble", any: true}, // shared wiring of cmd/platform and testenv

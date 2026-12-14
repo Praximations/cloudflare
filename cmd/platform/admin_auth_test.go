@@ -289,3 +289,46 @@ func TestControlAdminAuthFlags(t *testing.T) {
 		t.Errorf("default audit size %s", s)
 	}
 }
+
+// TestControlRestartsAfterEveryTokenRevoked: revoking every token of the
+// token files (a lockout, every call 401) no longer turns a restart into an
+// outage: `platform control` starts on files that parse but hold no token,
+// with a WARN admin_tokens_empty, and a token added later works.
+func TestControlRestartsAfterEveryTokenRevoked(t *testing.T) {
+	dir := t.TempDir()
+	tok, line := newToken(t, "-name", "ops", "-role", "admin")
+	tokens := writeFile(t, filepath.Join(dir, "tokens.jsonl"), "# admin tokens\n"+line+"\n", 0o600)
+	storeDir := filepath.Join(dir, "state")
+	if err := os.Mkdir(storeDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"control", "-listen", "127.0.0.1:0", "-store-file", filepath.Join(storeDir, "store.json"), "-dev-mode",
+		"-admin-token-file", tokens, "-admin-token-reload", "20ms"}
+	serving := regexp.MustCompile(`msg="control plane serving" url=(\S+)`)
+	cp := start(t, args...)
+	base := cp.waitFor(cp.err, serving)[1]
+	waitStatus(t, base, tok, "GET", "/api/v1/zones", http.StatusOK)
+	writeFile(t, tokens, "# admin tokens\n# revoked: "+strings.SplitN(line, ",", 2)[0]+"\n", 0o600)
+	waitStatus(t, base, tok, "GET", "/api/v1/zones", http.StatusUnauthorized)
+	if code := cp.stop(); code != exitOK {
+		t.Fatalf("control exited %d", code)
+	}
+
+	cp = start(t, args...)
+	base = cp.waitFor(cp.err, serving)[1]
+	if !strings.Contains(cp.err.String(), "level=WARN") || !strings.Contains(cp.err.String(), "admin_tokens_empty") {
+		t.Errorf("no admin_tokens_empty WARN at start:\n%s", cp.err.String())
+	}
+	if code, _ := adminCall(t, base, tok, "GET", "/api/v1/zones", nil); code != http.StatusUnauthorized {
+		t.Fatalf("a revoked token after the restart: %d", code)
+	}
+	writeFile(t, tokens, "# admin tokens\n"+line+"\n", 0o600)
+	waitStatus(t, base, tok, "GET", "/api/v1/zones", http.StatusOK)
+	_, b := adminCall(t, base, tok, "GET", "/api/v1/config/status", nil)
+	if strings.Contains(string(b), "admin_tokens_empty") {
+		t.Errorf("admin_tokens_empty is still reported once a token is back: %s", b)
+	}
+	if code := cp.stop(); code != exitOK {
+		t.Fatalf("control exited %d", code)
+	}
+}

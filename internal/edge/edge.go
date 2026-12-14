@@ -32,6 +32,7 @@ import (
 	"github.com/Praximations/cloudflare/internal/edge/telemetry"
 	"github.com/Praximations/cloudflare/internal/edge/tunnel"
 	"github.com/Praximations/cloudflare/internal/edgeconfig"
+	"github.com/Praximations/cloudflare/internal/tlskex"
 )
 
 // Options configures an Edge.
@@ -61,6 +62,12 @@ type Options struct {
 	// (development); otherwise unsigned or wrongly signed configs are
 	// rejected, from the source and from StateDir alike.
 	TrustedKeys edgeconfig.Keys
+	// WarnUnsignedConfig raises the unsigned_config alarm while
+	// TrustedKeys is empty. Set it when the edge syncs from a remote
+	// control plane (platform edge -control without -trusted-key-file):
+	// it then accepts any config whoever controls that link serves.
+	// Development setups (platform dev, testenv) leave it false.
+	WarnUnsignedConfig bool
 
 	// Listen addresses; "" disables a listener. DNSAddr serves UDP and TCP
 	// on the same port (with port 0, TCP binds the port UDP was given).
@@ -209,6 +216,26 @@ type Options struct {
 	// network): no alarm, one log line. Not with AdminTLS.
 	AdminInsecurePlaintext bool
 
+	// TLSKex records the key exchange of the edge's TLS handshakes per
+	// path (package tlskex; tlskex_wiring.go): visitor, origin, probe and
+	// tunnel here, control_client by the composition root's control-plane
+	// transport. It feeds edge_tls_handshakes_total and the key-exchange
+	// alarms. nil: the edge creates one.
+	TLSKex *tlskex.Monitor
+	// KexSelfTest runs once when Run starts; nil means tlskex.SelfTest. A
+	// failure raises AlarmPQUnavailable (never fatal here).
+	KexSelfTest func(context.Context) error
+	// TunnelKexRequire restricts the tunnel listener to TLS 1.3 and the
+	// hybrid post-quantum groups (tlskex.Require): classical connectors
+	// fail the TLS handshake (`platform edge -tunnel-kex require`).
+	TunnelKexRequire bool
+	// ControlKex describes the link to the control plane for the
+	// key-exchange alarms (set by the composition root).
+	ControlKex ControlKexOptions
+	// AccessLog writes one log line per visitor request (the proxy's
+	// access log, with the tls_kex field). Default off.
+	AccessLog bool
+
 	// Country is an optional geo signal (ip.src.country) for security.
 	Country func(netip.Addr) string
 	// Now is the clock. Default time.Now.
@@ -304,6 +331,8 @@ type Edge struct {
 	tokenSum    *[sha256.Size]byte // nil: admin endpoints open
 	guard       *egress.Guard      // origin dial policy (never nil)
 	cg          *connGuard         // connection limits (connguard_wiring.go)
+	kex         *kexState          // key-exchange monitoring (tlskex_wiring.go)
+	trust       trustState         // config trust alarms (trust_alarms.go)
 
 	live atomic.Pointer[generation] // nil until the first successful load
 
@@ -456,11 +485,12 @@ func New(o Options) (*Edge, error) {
 	}
 
 	e.reg = telemetry.NewRegistry()
+	e.kex = newKex(e)
 	e.collector = telemetry.NewCollector(telemetry.Options{Registry: e.reg, Logger: o.Logger, Now: o.Now})
-	e.checker = health.NewChecker(health.Options{Logger: o.Logger, RootCAs: o.OriginRootCAs, OriginGuard: guard, DialTimeout: 5 * time.Second, Jitter: true})
+	e.checker = health.NewChecker(health.Options{Logger: o.Logger, RootCAs: o.OriginRootCAs, OriginGuard: guard, DialTimeout: 5 * time.Second, Jitter: true, TLSKex: e.kex.mon})
 	e.outliers = health.NewOutliers(o.Now)
 	e.cg = newConnGuard(e)
-	e.tunnels = tunnel.NewRegistry(e.cg.tunnelOptions(tunnel.Options{Logger: o.Logger, TLSConfig: o.TunnelTLS, Now: o.Now}))
+	e.tunnels = tunnel.NewRegistry(e.kex.tunnelOptions(e.cg.tunnelOptions(tunnel.Options{Logger: o.Logger, TLSConfig: o.TunnelTLS, Now: o.Now})))
 	e.rts = runtimes{
 		proxy: proxy.NewRuntime(proxy.Options{
 			Logger:        o.Logger,
@@ -471,6 +501,8 @@ func New(o Options) (*Edge, error) {
 			Tunnels:       e.tunnels.RoundTripper,
 			Now:           o.Now,
 			OnComplete:    e.onComplete,
+			TLSKex:        e.kex.mon,
+			AccessLog:     o.AccessLog,
 		}),
 		sec:   security.NewRuntime(security.Options{Logger: o.Logger, Now: o.Now, Country: o.Country}),
 		cache: cache.NewRuntime(cache.Options{Logger: o.Logger, Now: o.Now}),
@@ -642,6 +674,8 @@ func (e *Edge) load(cfg *edgeconfig.Config, fromLKG bool) error {
 	if err != nil {
 		if !fromLKG { // an LKG that does not load is ignored, not reported
 			e.reject(ver, err)
+		} else {
+			e.noteLKGLoadFailed(err) // trust_alarms.go: lkg_untrusted if it failed verification
 		}
 		return err
 	}
@@ -655,6 +689,7 @@ func (e *Edge) load(cfg *edgeconfig.Config, fromLKG bool) error {
 		e.good = g
 	}
 	e.mu.Unlock()
+	e.noteVerifiedInstall() // trust_alarms.go: clears lkg_untrusted
 	msg := "config applied"
 	if fromLKG {
 		msg = "last-known-good config loaded"
@@ -669,7 +704,7 @@ func (e *Edge) verifyAndBuild(cfg *edgeconfig.Config) (*generation, error) {
 		return nil, err
 	}
 	if err := edgeconfig.Verify(cfg, e.o.TrustedKeys); err != nil {
-		return nil, err
+		return nil, &untrustedError{err} // trust_alarms.go
 	}
 	return buildGeneration(e.rts, cfg, e.o.Chaos)
 }

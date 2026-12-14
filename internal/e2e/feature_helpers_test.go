@@ -1,6 +1,7 @@
 package e2e
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -177,15 +178,30 @@ func (c *offsetClock) pinToWindow(period, at time.Duration) time.Time {
 
 // flushAnalytics makes every edge's traffic so far visible to the control
 // plane's analytics deterministically: it stops the edges (each sends a
-// final status report carrying the telemetry summary of its last interval,
-// which the Hub keeps while the edge counts as live) and runs one collector
-// pass. The edges stay stopped.
+// final status report carrying the telemetry summary of its last interval)
+// and runs one collector pass, which folds every summary the edges sent
+// since the control plane started (the Hub queues them for the collector
+// from control.New on: the periodic reports' too, whenever their random
+// phase falls within the test). The edges stay stopped.
+//
+// It fails the test if the pass's ingestion counters show a summary lost
+// on the way (a gap, one the Hub dropped, one off the window or rejected),
+// so that an analytics assertion that fails names where the data went.
 func flushAnalytics(t *testing.T, env *testenv.Env) {
 	t.Helper()
 	for i := range env.Edges() {
 		env.StopEdge(i)
 	}
 	env.Control.Service.CollectAnalytics()
+	pa, err := env.Control.Service.Analytics(context.Background(), control.AnalyticsQuery{Since: zoneAnalyticsSince})
+	if err != nil {
+		t.Fatalf("analytics after the flush: %v", err)
+	}
+	in := pa.Ingestion
+	t.Logf("analytics after the flush: %d summaries, %d requests; ingestion %+v", pa.Totals.Summaries, pa.Totals.Requests, in)
+	if in.Gaps+in.HubEvicted+in.Late+in.Future+in.SchemaRejected+in.Malformed+in.Oversize+in.EdgesOverflow+in.Panics != 0 {
+		t.Errorf("analytics lost edge summaries on the way: ingestion %+v", in)
+	}
 }
 
 // zoneAnalyticsSince is how far back zoneAnalytics looks: an edge files a

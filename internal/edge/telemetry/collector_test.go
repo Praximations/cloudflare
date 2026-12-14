@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -620,8 +621,8 @@ func TestCollectorConcurrency(t *testing.T) {
 	close(stop)
 	bg.Wait()
 	total := rotated.Load() + c.Summary().Requests
-	if total > workers*iters {
-		t.Errorf("summaries counted %d requests, more than the %d observed", total, workers*iters)
+	if total != workers*iters {
+		t.Errorf("summaries counted %d requests, want exactly the %d observed", total, workers*iters)
 	}
 	var sum uint64
 	for z := 0; z < 7; z++ {
@@ -631,6 +632,118 @@ func TestCollectorConcurrency(t *testing.T) {
 	}
 	if sum != workers*iters {
 		t.Errorf("metrics counted %d requests, want exactly %d", sum, workers*iters)
+	}
+}
+
+// TestRotateCountsEveryObservation: under concurrent traffic every
+// observation counts in exactly one rotated summary, in its totals and in
+// its zone. An observation that loaded the interval just before a
+// rotation and wrote its counts after the summary was taken was lost:
+// about one zone count per rotation here (eight observers, a rotation
+// every few hundred observations), at every rotation under traffic in
+// production, silently (the summary was not marked).
+func TestRotateCountsEveryObservation(t *testing.T) {
+	clk := newClock()
+	c, _ := newTestCollector(t, Options{SampleRate: -1, Now: clk.Now})
+	const workers, iters = 8, 5000
+	var requests, zoneRequests, dns, rotations atomic.Uint64
+	add := func(s Summary) {
+		requests.Add(s.Requests)
+		for _, z := range s.Zones {
+			zoneRequests.Add(z.Requests)
+		}
+		dns.Add(s.DNS.Queries)
+		if s.Truncated {
+			t.Errorf("summary %d marked truncated", rotations.Load())
+		}
+		rotations.Add(1)
+	}
+	stop := make(chan struct{})
+	var bg sync.WaitGroup
+	bg.Add(1)
+	go func() {
+		defer bg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				add(c.Rotate())
+				clk.Advance(time.Millisecond)
+			}
+		}
+	}()
+	var wg sync.WaitGroup
+	for w := range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range iters {
+				info := req(fmt.Sprint("z", (w+i)%7), "", "h.test")
+				c.Observe(info, 200, 1, time.Microsecond)
+				c.ObserveDNS("zone.test", 0, time.Microsecond)
+			}
+		}()
+	}
+	wg.Wait()
+	close(stop)
+	bg.Wait()
+	add(c.Rotate())
+	const want = workers * iters
+	if requests.Load() != want || zoneRequests.Load() != want || dns.Load() != want {
+		t.Fatalf("over %d rotations the summaries counted %d requests, %d in zones, %d DNS queries; want %d of each",
+			rotations.Load(), requests.Load(), zoneRequests.Load(), dns.Load(), want)
+	}
+}
+
+// TestRotateWaitsForObservationInProgress: Rotate does not summarise the
+// interval it ends while an observation registered on it is still adding
+// its counts; the counts land in the summary, not in the next interval.
+func TestRotateWaitsForObservationInProgress(t *testing.T) {
+	c, _ := newTestCollector(t, Options{SampleRate: -1})
+	old := c.acquire() // an observation in progress
+	got := make(chan Summary, 1)
+	go func() { got <- c.Rotate() }()
+	for c.cur.Load() == old { // the rotation has begun
+		runtime.Gosched()
+	}
+	old.observeHTTP(req("z1", "a.test", "www.a.test"), 1, 0, 10, nil, "/") // after the swap
+	select {
+	case s := <-got:
+		t.Fatalf("Rotate returned with an observation in progress: %+v", s)
+	case <-time.After(20 * time.Millisecond):
+	}
+	old.release()
+	s := <-got
+	if s.Requests != 1 || len(s.Zones) != 1 || s.Zones[0].Requests != 1 || s.Truncated {
+		t.Fatalf("summary %+v; want the observation in it", s)
+	}
+	if next := c.Summary(); next.Requests != 0 {
+		t.Fatalf("the next interval holds %d requests", next.Requests)
+	}
+	// An observation that registers after the rotation takes the new
+	// interval.
+	c.Observe(req("z1", "a.test", "www.a.test"), 200, 1, time.Microsecond)
+	if old.requests.Load() != 1 || c.Summary().Requests != 1 {
+		t.Fatalf("old interval %d requests, current %d", old.requests.Load(), c.Summary().Requests)
+	}
+}
+
+// TestRotateGivesUpOnAStuckObservation: Rotate waits for an observation
+// in progress at most rotateSettleTimeout, then marks the summary
+// truncated (the control plane shows its minute partial).
+func TestRotateGivesUpOnAStuckObservation(t *testing.T) {
+	c, _ := newTestCollector(t, Options{SampleRate: -1})
+	c.Observe(req("z1", "a.test", "www.a.test"), 200, 1, time.Microsecond)
+	stuck := c.acquire()
+	defer stuck.release()
+	start := time.Now()
+	s := c.Rotate()
+	if waited := time.Since(start); waited < rotateSettleTimeout || waited > 20*rotateSettleTimeout {
+		t.Fatalf("Rotate waited %s, want about %s", waited, rotateSettleTimeout)
+	}
+	if !s.Truncated || s.Requests != 1 {
+		t.Fatalf("summary %+v; want it truncated with the request", s)
 	}
 }
 

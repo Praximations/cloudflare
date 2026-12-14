@@ -32,6 +32,7 @@ import (
 	"github.com/Praximations/cloudflare/internal/edge/egress"
 	"github.com/Praximations/cloudflare/internal/edge/reqctx"
 	"github.com/Praximations/cloudflare/internal/edgeconfig"
+	"github.com/Praximations/cloudflare/internal/tlskex"
 )
 
 // HealthView answers active health. Unknown keys must be healthy.
@@ -72,7 +73,13 @@ type Options struct {
 	Tunnels func(tunnelID string) (http.RoundTripper, bool)
 
 	Now       func() time.Time // default time.Now
-	AccessLog bool             // one slog line per request
+	AccessLog bool             // one slog line per request (with tls_kex, the visitor connection's key exchange)
+
+	// TLSKex, if set, records the key exchange of every visitor handshake
+	// with a zone's TLS config (path visitor, view.go) and of every origin
+	// connection (path origin: the group of https origins, "plaintext"
+	// for http ones; tunnel origins are covered by the tunnel path).
+	TLSKex *tlskex.Monitor
 
 	// OnComplete, if set, is called exactly once for every request that
 	// entered Ingress: answered by an origin or by the edge (edge errors),
@@ -333,6 +340,9 @@ func (rt *Runtime) newTransport(k transportKey, caRoots *x509.CertPool) *http.Tr
 				t.TLSClientConfig.RootCAs = poolRoots(caRoots) // the pool's bundle alone (originca.go)
 			}
 		}
+		tlskex.Observe(t.TLSClientConfig, tlskex.PathOrigin, rt.opts.TLSKex)
+	} else {
+		t.DialContext = tlskex.PlaintextDial(dial, tlskex.PathOrigin, rt.opts.TLSKex)
 	}
 	return t
 }

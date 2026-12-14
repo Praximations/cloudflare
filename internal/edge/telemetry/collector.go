@@ -8,6 +8,7 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"net/netip"
+	"runtime"
 	"runtime/debug"
 	"strconv"
 	"sync"
@@ -30,6 +31,12 @@ const (
 	maxRecordMethodLen = 32
 	maxRecordFieldLen  = 256
 )
+
+// rotateSettleTimeout bounds how long Rotate waits for the observations in
+// progress on the interval it ends (each takes microseconds; this only
+// binds for a goroutine descheduled that long). Past it the summary is
+// marked Truncated.
+const rotateSettleTimeout = 250 * time.Millisecond
 
 // Options configures a Collector.
 type Options struct {
@@ -286,7 +293,7 @@ func (c *Collector) ObserveRequest(r *http.Request, info *reqctx.Info, status in
 			path = r.URL.Path
 		}
 	}
-	c.cur.Load().observeHTTP(info, class, cache, uint64(bytes), decisions, path)
+	c.observeHTTP(info, class, cache, uint64(bytes), decisions, path)
 
 	reason := c.recordReason(info, decisions)
 	if reason < 0 {
@@ -356,7 +363,62 @@ func (c *Collector) ObserveDNS(zone string, rcode int, dur time.Duration) {
 	idx := rcodeIndex(rcode)
 	c.dnsQueries.With(rcodeNames[idx]).Inc()
 	c.dnsDuration.Observe(max(dur, 0).Seconds())
-	c.cur.Load().observeDNS(truncateUTF8(zone, maxSummaryKeyLen), idx)
+	c.observeDNS(truncateUTF8(zone, maxSummaryKeyLen), idx)
+}
+
+// acquire returns the current interval with an observation registered on
+// it; the caller adds its counts and then calls release. Rotate waits for
+// the observations registered on the interval it ends before summarising
+// it: an observation that loaded the interval just before the rotation
+// and wrote its counts just after the summary was taken was lost (or
+// torn: counted in the totals but not in its zone), silently, at every
+// rotation under traffic. One that registers after the rotation finds the
+// interval no longer current and takes the new one.
+func (c *Collector) acquire() *interval {
+	for {
+		iv := c.cur.Load()
+		iv.writers.Add(1)
+		if c.cur.Load() == iv {
+			return iv
+		}
+		iv.writers.Add(-1) // rotated meanwhile
+	}
+}
+
+// release ends an observation acquire registered.
+func (iv *interval) release() { iv.writers.Add(-1) }
+
+// settle waits until no observation is in progress on iv, which is no
+// longer current (so none can start), for at most timeout (real time, not
+// the collector's clock); it reports whether none is.
+func (iv *interval) settle(timeout time.Duration) bool {
+	if iv.writers.Load() == 0 {
+		return true
+	}
+	deadline := time.Now().Add(timeout)
+	for spin := 0; iv.writers.Load() != 0; spin++ {
+		if spin < 64 {
+			runtime.Gosched()
+			continue
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(20 * time.Microsecond)
+	}
+	return true
+}
+
+func (c *Collector) observeHTTP(info *reqctx.Info, class, cache int, bytes uint64, decisions []reqctx.Decision, path string) {
+	iv := c.acquire()
+	defer iv.release()
+	iv.observeHTTP(info, class, cache, bytes, decisions, path)
+}
+
+func (c *Collector) observeDNS(zone string, rcode int) {
+	iv := c.acquire()
+	defer iv.release()
+	iv.observeDNS(zone, rcode)
 }
 
 // Summary returns the telemetry summary of the current interval (since the
@@ -378,14 +440,23 @@ func (c *Collector) Reset() {
 }
 
 // Rotate starts a new summary interval and returns the summary of the one
-// it ends, so no observation falls between a Summary and a Reset.
+// it ends, so no observation falls between a Summary and a Reset: every
+// observation counts in exactly one interval. It waits for the
+// observations in progress on the interval it ends (at most
+// rotateSettleTimeout; past it the summary is marked Truncated).
 func (c *Collector) Rotate() Summary {
 	if c == nil {
 		return Summary{Schema: SummarySchema}
 	}
 	now := c.now()
 	old := c.cur.Swap(newInterval(now))
-	return c.summarize(old, now)
+	settled := old.settle(rotateSettleTimeout)
+	s := c.summarize(old, now)
+	if !settled {
+		s.Truncated = true
+		c.log.Warn("telemetry interval ended with an observation still in progress; its summary is marked truncated", "waited", rotateSettleTimeout)
+	}
+	return s
 }
 
 func (c *Collector) summarize(iv *interval, now time.Time) (s Summary) {
@@ -447,8 +518,10 @@ func (c *Collector) enqueue(rec Record, reason int) {
 func (c *Collector) drop(reason int) {
 	c.dropped[reason].Inc()
 	c.dropTotal.Add(1)
-	if iv := c.cur.Load(); iv != nil {
+	if c.cur.Load() != nil {
+		iv := c.acquire()
 		iv.dropped.Add(1)
+		iv.release()
 	}
 }
 

@@ -247,3 +247,186 @@ func TestAdminAuthScopedEditor(t *testing.T) {
 		t.Errorf("audit log mode: %v %v", fi, err)
 	}
 }
+
+// writeTokenLines writes a v2 token file of lines.
+func writeTokenLines(t *testing.T, path string, lines ...string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte("# admin tokens\n"+strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// tokenWarnings returns the warnings of GET /api/v1/config/status
+// (statusWarnings, read with the in-code admin token) that hold marker.
+func tokenWarnings(t *testing.T, env *testenv.Env, marker string) []string {
+	t.Helper()
+	var out []string
+	for _, w := range statusWarnings(t, env) {
+		if strings.Contains(w, marker) {
+			out = append(out, w)
+		}
+	}
+	return out
+}
+
+// readAuditEntries stops env's control plane and returns its audit log's
+// lines and entries, failing unless the chain verifies.
+func readAuditEntries(t *testing.T, env *testenv.Env, path string) ([]string, []api.AuditEntry) {
+	t.Helper()
+	env.StopControl()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := api.VerifyAuditLog(bytes.NewReader(raw), [sha256.Size]byte{}); err != nil {
+		t.Fatalf("the audit log does not verify: %v", err)
+	}
+	lines := strings.SplitAfter(strings.TrimSuffix(string(raw), "\n"), "\n")
+	entries := make([]api.AuditEntry, len(lines))
+	for i, l := range lines {
+		if err := json.Unmarshal([]byte(l), &entries[i]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return lines, entries
+}
+
+// TestAdminAuthStaleTokenFile runs the platform with two token files. One
+// is damaged while a token is removed from the other: the removal applies
+// at once (the token gets 401) while the damaged file keeps its tokens,
+// and the damaged file shows in GET /api/v1/config/status
+// (admin_tokens_stale) and in the audit log until it loads again.
+func TestAdminAuthStaleTokenFile(t *testing.T) {
+	dir := t.TempDir()
+	fileA, fileB := filepath.Join(dir, "a.jsonl"), filepath.Join(dir, "b.jsonl")
+	auditPath := filepath.Join(dir, "audit.jsonl")
+	ta, lineA := newScopedToken(t, "ta", api.RoleViewer)
+	tb, lineB := newScopedToken(t, "tb", api.RoleViewer)
+	tc, lineC := newScopedToken(t, "tc", api.RoleAdmin)
+	writeTokenLines(t, fileA, lineA)
+	writeTokenLines(t, fileB, lineB, lineC)
+	env := testenv.Start(t, testenv.Options{AdminAuth: func(c *assemble.ControlConfig) {
+		c.AdminTokenFiles = []string{fileA, fileB}
+		c.TokenReload = 20 * time.Millisecond
+		c.AuditLog = auditPath
+	}})
+	if r := callAs(t, env, tc, "GET", "/api/v1/zones", nil); r.status != http.StatusOK {
+		t.Fatalf("tc at start: %d", r.status)
+	}
+
+	// A damaged (a JSON array: never a legacy token), tc removed from B.
+	if err := os.WriteFile(fileA, []byte("["+lineA+"]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeTokenLines(t, fileB, lineB)
+	env.Eventually("tc is revoked although A is damaged", func() error {
+		if r := callAs(t, env, tc, "GET", "/api/v1/zones", nil); r.status != http.StatusUnauthorized {
+			return fmt.Errorf("status %d", r.status)
+		}
+		return nil
+	})
+	for name, tok := range map[string]string{"ta (kept by the damaged file)": ta, "tb": tb} {
+		if r := callAs(t, env, tok, "GET", "/api/v1/zones", nil); r.status != http.StatusOK {
+			t.Errorf("%s: %d %s", name, r.status, r.body)
+		}
+	}
+	env.Eventually("A is reported stale", func() error {
+		if w := tokenWarnings(t, env, api.WarnTokensStale); len(w) != 1 || !strings.Contains(w[0], fileA) {
+			return fmt.Errorf("warnings %q", w)
+		}
+		return nil
+	})
+
+	// A fixed (ta removed meanwhile): ta is revoked, the state clears.
+	writeTokenLines(t, fileA)
+	env.Eventually("A loads again", func() error {
+		if r := callAs(t, env, ta, "GET", "/api/v1/zones", nil); r.status != http.StatusUnauthorized {
+			return fmt.Errorf("ta: status %d", r.status)
+		}
+		if w := tokenWarnings(t, env, "admin_tokens"); len(w) != 0 {
+			return fmt.Errorf("warnings %q", w)
+		}
+		return nil
+	})
+
+	_, entries := readAuditEntries(t, env, auditPath)
+	failed := 0
+	for _, e := range entries {
+		if e.Kind == api.AuditTokenReloadFailed {
+			failed++
+			if !strings.Contains(e.Reason, fileA) {
+				t.Errorf("token_reload_failed %q does not name %s", e.Reason, fileA)
+			}
+		}
+	}
+	if failed != 1 {
+		t.Errorf("%d token_reload_failed entries, want 1 (the damage, not every poll)", failed)
+	}
+	raw, _ := os.ReadFile(auditPath)
+	for _, secret := range []string{ta, tb, tc} {
+		if bytes.Contains(raw, []byte(secret)) {
+			t.Fatal("the audit log holds a token")
+		}
+	}
+}
+
+// TestAdminAuthTokenFilesWithoutToken: token files that parse but hold no
+// token start the control plane (a restart after every token was revoked
+// is no outage): every call with a file token gets 401, GET
+// /api/v1/config/status says admin_tokens_empty, and a token added to a
+// file works at the next poll.
+func TestAdminAuthTokenFilesWithoutToken(t *testing.T) {
+	tokenFile := filepath.Join(t.TempDir(), "tokens.jsonl")
+	writeTokenLines(t, tokenFile, "# every token revoked")
+	env := testenv.Start(t, testenv.Options{AdminAuth: func(c *assemble.ControlConfig) {
+		c.AdminTokenFiles = []string{tokenFile}
+		c.TokenReload = 20 * time.Millisecond
+	}})
+	if w := tokenWarnings(t, env, api.WarnTokensEmpty); len(w) != 1 {
+		t.Fatalf("warnings %q, want admin_tokens_empty", w)
+	}
+	tok, line := newScopedToken(t, "ops", api.RoleViewer)
+	if r := callAs(t, env, tok, "GET", "/api/v1/zones", nil); r.status != http.StatusUnauthorized {
+		t.Fatalf("a token not in the file: %d", r.status)
+	}
+	writeTokenLines(t, tokenFile, line)
+	env.Eventually("the added token works", func() error {
+		if r := callAs(t, env, tok, "GET", "/api/v1/zones", nil); r.status != http.StatusOK {
+			return fmt.Errorf("status %d", r.status)
+		}
+		return nil
+	})
+	if w := tokenWarnings(t, env, "admin_tokens"); len(w) != 0 {
+		t.Fatalf("warnings %q after a token was added", w)
+	}
+}
+
+// TestAdminAuthFailureEntriesBounded: refusals an unauthenticated caller
+// causes through the control plane's listener, with a method of 3000 '&'
+// and a path of 400 '&' (once a 14 KB line each), are audit lines of at
+// most 1 KiB with the method "OTHER", and the log verifies.
+func TestAdminAuthFailureEntriesBounded(t *testing.T) {
+	auditPath := filepath.Join(t.TempDir(), "audit.jsonl")
+	env := testenv.Start(t, testenv.Options{AdminAuth: func(c *assemble.ControlConfig) { c.AuditLog = auditPath }})
+	method := strings.Repeat("&", 3000)
+	if r := callAs(t, env, "guess", method, "/api/v1/"+strings.Repeat("&", 400), nil); r.status != http.StatusUnauthorized {
+		t.Fatalf("API: %d", r.status)
+	}
+	if r := callAs(t, env, "guess", method, "/edge/v1/enroll?"+strings.Repeat("&", 3000), nil); r.status != http.StatusMethodNotAllowed {
+		t.Fatalf("enroll: %d", r.status)
+	}
+	lines, entries := readAuditEntries(t, env, auditPath)
+	refusals := 0
+	for i, e := range entries {
+		if e.Kind != api.AuditAuthFailure {
+			continue
+		}
+		refusals++
+		if len(lines[i]) > 1024 || e.Method != "OTHER" {
+			t.Errorf("auth_failure line of %d bytes, method %.20q: %.200s", len(lines[i]), e.Method, lines[i])
+		}
+	}
+	if refusals != 2 {
+		t.Fatalf("%d auth_failure entries, want 2", refusals)
+	}
+}
