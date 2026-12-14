@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 
+	"github.com/Praximations/cloudflare/internal/control"
 	"github.com/Praximations/cloudflare/internal/model"
 	"github.com/Praximations/cloudflare/internal/store"
 )
@@ -56,13 +57,22 @@ func (s *server) listZones(w http.ResponseWriter, r *http.Request) {
 	writeList(w, zones)
 }
 
+// zoneResponse is the GET /zones/{zone_id} and PATCH
+// /zones/{zone_id}/settings response: the zone plus, when there are any,
+// its warnings (control.ZoneWarnings, e.g. origin_unverified on ssl_mode
+// full).
+type zoneResponse struct {
+	*model.Zone
+	Warnings []control.ZoneWarning `json:"warnings,omitempty"`
+}
+
 func (s *server) getZone(w http.ResponseWriter, r *http.Request) {
 	z, err := s.svc.GetZone(r.Context(), r.PathValue("zone_id"))
 	if err != nil {
 		s.fail(w, r, err)
 		return
 	}
-	writeObject(w, http.StatusOK, z.Version, z)
+	writeObject(w, http.StatusOK, z.Version, zoneResponse{Zone: z, Warnings: s.svc.ZoneWarnings(z)})
 }
 
 func (s *server) deleteZone(w http.ResponseWriter, r *http.Request) {
@@ -117,7 +127,7 @@ func (s *server) patchZoneSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	setRevision(w, rev)
-	writeObject(w, http.StatusOK, out.Version, out)
+	writeObject(w, http.StatusOK, out.Version, zoneResponse{Zone: out, Warnings: s.svc.ZoneWarnings(out)})
 }
 
 func (s *server) checkActivation(w http.ResponseWriter, r *http.Request) {

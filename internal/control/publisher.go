@@ -176,6 +176,7 @@ func (s *Service) ConfigStatus(ctx context.Context) (ConfigStatus, error) {
 	default:
 		st.Warnings = append(st.Warnings, certWarnings...)
 	}
+	st.Warnings = append(st.Warnings, originUnverifiedWarnings(s.hub.Current())...) // origin_ca.go
 	ro := s.rolloutState()
 	st.Rollout = &ro
 	return st, nil

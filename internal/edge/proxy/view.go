@@ -89,6 +89,7 @@ type View struct {
 	certWild   map[string][]*certEntry // "*.parent" SANs by parent
 	challenges map[string]string       // host + "\x00" + token -> key authorization
 	pools      map[string]*poolView
+	poolCAs    map[string]originCA // by pool ID (originca.go)
 
 	warnings []string
 
@@ -141,6 +142,7 @@ type poolView struct {
 	minHealthy int
 	outlier    edgeconfig.Outlier
 	origins    []*originView
+	ca         originCA // origin CA bundle (originca.go); zero = process-wide roots
 
 	rrMu      sync.Mutex
 	rrCurrent []int // smooth weighted round robin state, by origin index
@@ -188,6 +190,7 @@ func (rt *Runtime) Build(cfg *edgeconfig.Config) (*View, error) {
 	if err := v.buildZones(cfg.Zones); err != nil {
 		return nil, err
 	}
+	v.buildOriginCAs(cfg.Pools) // originca.go
 	keep, err := v.buildPools(cfg.Pools)
 	if err != nil {
 		return nil, err
@@ -282,6 +285,7 @@ func (v *View) buildPools(pools []edgeconfig.Pool) (map[string]struct{}, error) 
 			v.warnf("pool %s: unknown strategy %q, using round_robin", p.ID, p.Strategy)
 		}
 		pv := &poolView{id: p.ID, strategy: strat, minHealthy: max(p.MinHealthy, 1), outlier: p.Outlier}
+		pv.ca = v.poolCAs[p.ID]
 		origins := p.Origins
 		if len(origins) > maxPoolOrigins {
 			v.warnf("pool %s: %d origins exceed the limit of %d; extra origins ignored", p.ID, len(origins), maxPoolOrigins)

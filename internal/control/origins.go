@@ -60,12 +60,13 @@ const maxEdgeOriginCIDRs = 1024
 
 // OriginWarning is a pool origin that was saved but that edges refuse to
 // dial unless their EdgeOption allows it: requests routed to it fail
-// (502) on edges without that option.
+// (502) on edges without that option. Kind WarnOriginCAUnused (origin_ca.go)
+// is a pool-level warning: Field "origin_ca_pem", no Address or EdgeOption.
 type OriginWarning struct {
-	Kind       string `json:"kind"`        // WarnOriginLoopback or WarnOriginPrivate
-	Field      string `json:"field"`       // e.g. "origins[0].address"
-	Address    string `json:"address"`     // the origin's address
-	EdgeOption string `json:"edge_option"` // the edge option that allows it
+	Kind       string `json:"kind"`                  // WarnOriginLoopback, WarnOriginPrivate or WarnOriginCAUnused
+	Field      string `json:"field"`                 // e.g. "origins[0].address"
+	Address    string `json:"address,omitempty"`     // the origin's address
+	EdgeOption string `json:"edge_option,omitempty"` // the edge option that allows it
 	Message    string `json:"message"`
 }
 
@@ -164,7 +165,9 @@ func (s *Service) checkPoolOrigins(p *model.Pool) error {
 // PoolWarnings returns p's origins that edges refuse unless an option
 // allows them (loopback, private), per Options.EdgeOrigins. They do not
 // stop a save: CreatePool and UpdatePool refuse only origins no edge will
-// ever dial. Hostname and tunnel origins never warn.
+// ever dial. Hostname and tunnel origins never warn. A pool whose origin
+// CA bundle no zone in ssl_mode strict uses also gets WarnOriginCAUnused
+// (origin_ca.go).
 func (s *Service) PoolWarnings(p *model.Pool) []OriginWarning {
 	if p == nil {
 		return nil
@@ -182,6 +185,9 @@ func (s *Service) PoolWarnings(p *model.Pool) []OriginWarning {
 					o.Address, v.why, v.option),
 			})
 		}
+	}
+	if w, ok := s.originCAUnused(p); ok { // origin_ca.go
+		out = append(out, w)
 	}
 	return out
 }

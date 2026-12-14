@@ -101,6 +101,10 @@ func newProber(key string, s spec, o Options) *prober {
 			InsecureSkipVerify: s.check.SkipVerify, //nolint:gosec // explicit per-check opt-in
 			MinVersion:         tls.VersionTLS12,
 		}
+		if s.caPEM != "" {
+			// The pool's own origin CA bundle, and only it (originca.go).
+			p.tr.TLSClientConfig.RootCAs, p.initErr = originCARoots(s.caPEM)
+		}
 	}
 	p.client = &http.Client{
 		Transport: p.tr,

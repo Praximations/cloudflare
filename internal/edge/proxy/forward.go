@@ -10,7 +10,9 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/http/httputil"
+	"strings"
 	"sync/atomic"
 
 	"github.com/Praximations/cloudflare/internal/edge/egress"
@@ -57,6 +59,10 @@ type attempt struct {
 	retry      bool  // set by errorHandler: retry on another origin
 	err        error // transport error that triggered the retry
 	abort      bool  // set by errorHandler: the visitor failed; abort the response
+
+	// hs records the TLS handshake outcome of the attempt's new origin
+	// connections (https origins only; nil otherwise), for classifyError.
+	hs *handshakeTrace
 
 	// bodyFailed is set when reading the visitor's request body failed
 	// (see visitorBody). The body may be read by a transport goroutine.
@@ -110,12 +116,20 @@ func (f *forwarder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		st.scheme = "http"
 	}
 	noBody := r.Body == nil || r.Body == http.NoBody || r.ContentLength == 0
-	r = r.WithContext(context.WithValue(r.Context(), attemptKey{}, st))
+	ctx := context.WithValue(r.Context(), attemptKey{}, st)
+	if st.scheme == "https" {
+		// One trace per request, reset per attempt: it tells a TLS
+		// handshake failure from an unreachable origin (classifyError).
+		st.hs = newHandshakeTrace()
+		ctx = httptrace.WithClientTrace(ctx, &st.hs.trace)
+	}
+	r = r.WithContext(ctx)
 
 	for try := 0; ; try++ {
 		st.sel = sel
 		st.allowRetry = try == 0 && noBody
 		st.retry, st.err = false, nil
+		st.hs.reset()
 		info.PoolID, info.OriginKey = sel.pool.id, sel.origin.key
 
 		f.serveAttempt(w, r, sel.origin)
@@ -259,13 +273,22 @@ func (f *forwarder) rewrite(pr *httputil.ProxyRequest) {
 		out.Body = &visitorBody{ReadCloser: out.Body, st: st}
 	}
 
-	deleteEdgeHeaders(out.Header)
+	deleteVisitorEdgeHeaders(out.Header)
 	if prior := pr.In.Header["X-Forwarded-For"]; len(prior) > 0 {
 		out.Header["X-Forwarded-For"] = append([]string(nil), prior...)
 	}
 	pr.SetXForwarded()
 	if st.info.ClientIP.IsValid() {
-		out.Header.Set(headerEdgeClientIP, st.info.ClientIP.String())
+		ip := st.info.ClientIP.String()
+		out.Header.Set(headerEdgeClientIP, ip)
+		// Origins that trust the conventional client-IP headers must see
+		// the socket address, never a value the visitor chose: both are
+		// always overwritten (there is no passthrough option).
+		out.Header.Set(headerRealIP, ip)
+		out.Header.Set(headerTrueClientIP, ip)
+	} else {
+		out.Header.Del(headerRealIP)
+		out.Header.Del(headerTrueClientIP)
 	}
 	if st.info.ID != "" {
 		out.Header.Set(headerEdgeRequestID, st.info.ID)
@@ -323,7 +346,15 @@ func (f *forwarder) roundTrip(req *http.Request) (*http.Response, error) {
 		}
 		return rt.RoundTrip(req)
 	}
-	return f.v.rt.transport(transportKey{scheme: st.scheme, sni: st.sni, verify: st.verify}).RoundTrip(req)
+	k := transportKey{scheme: st.scheme, sni: st.sni, verify: st.verify}
+	var caRoots *x509.CertPool
+	if ca := st.sel.pool.ca; st.verify && ca.key != "" {
+		// The pool's own origin CA bundle (originca.go); its key (the
+		// bundle's full SHA-256) keeps the transports (and their pooled
+		// connections) of different bundles apart.
+		k.ca, caRoots = ca.key, ca.roots
+	}
+	return f.v.rt.transport(k, caRoots).RoundTrip(req)
 }
 
 func (f *forwarder) modifyResponse(res *http.Response) error {
@@ -369,7 +400,12 @@ func (f *forwarder) errorHandler(w http.ResponseWriter, r *http.Request, err err
 
 // fail answers with the edge error matching err.
 func (f *forwarder) fail(w http.ResponseWriter, r *http.Request, st *attempt, err error) {
-	status, code := classifyError(err, st.sel.origin.tunnelID != "")
+	tunnel := st.sel.origin.tunnelID != ""
+	var hsErr error
+	if !tunnel {
+		hsErr = st.hs.failed()
+	}
+	status, code := classifyError(err, tunnel, hsErr)
 	f.v.rt.log.Warn("origin request failed",
 		"request_id", st.info.ID, "pool", st.sel.pool.id, "origin", st.sel.origin.key,
 		"edge_error", code, "error", errString(err))
@@ -396,13 +432,30 @@ func errString(err error) string {
 // because only the proxy produces it.
 const ErrOriginForbidden = "origin_forbidden"
 
-// classifyError maps a transport error to an edge status and code. For a
-// tunnel origin, a dial-type error means nothing reached a connector (none
-// connected, or none could take the request): 502 tunnel_unavailable. It
-// stays a 502, as for any origin that cannot be reached (and as before the
-// code existed); the code tells the two apart. A dial the origin dial
-// policy refused is 502 origin_forbidden.
-func classifyError(err error, tunnel bool) (int, string) {
+// classifyError maps a transport error to an edge status and code. hsErr
+// is the TLS handshake error the attempt's trace recorded (https origins;
+// nil if none). The first matching case wins, in this order:
+//
+//  1. the origin dial policy refused the address: 502 origin_forbidden;
+//  2. a tunnel origin and a dial-type error, meaning nothing reached a
+//     connector (none connected, or none could take the request): 502
+//     tunnel_unavailable (a 502 as for any origin that cannot be reached;
+//     the code tells the two apart);
+//  3. the origin's certificate failed verification: 502 origin_tls_invalid;
+//  4. a timeout: 504 origin_timeout. This comes before the TLS handshake
+//     classes on purpose: a handshake that timed out (the origin accepted
+//     the connection and never answered) stays a timeout;
+//  5. a failed TLS handshake (hsErr), a TLS alert from the origin
+//     (*net.OpError with Op "remote error": no common key-exchange group or
+//     protocol version, a required client certificate, ...) or a reply that
+//     is not TLS (tls.RecordHeaderError: plain HTTP on the HTTPS port): 502
+//     origin_tls_invalid;
+//  6. anything else, e.g. a failed dial (refused, unreachable, DNS) or a
+//     connection reset mid-response: 502 origin_unreachable.
+//
+// The code never changes the decision to retry (errorHandler retries dial
+// errors only, which never reach cases 3-5).
+func classifyError(err error, tunnel bool, hsErr error) (int, string) {
 	switch {
 	case egress.IsForbidden(err):
 		return http.StatusBadGateway, ErrOriginForbidden
@@ -410,11 +463,29 @@ func classifyError(err error, tunnel bool) (int, string) {
 		return http.StatusBadGateway, reqctx.ErrTunnelUnavailable
 	case isTLSVerifyError(err):
 		return http.StatusBadGateway, reqctx.ErrOriginTLSInvalid
-	case isTimeout(err):
+	case isTimeout(err) || (hsErr != nil && isTimeout(hsErr)):
 		return http.StatusGatewayTimeout, reqctx.ErrOriginTimeout
+	case hsErr != nil || isTLSHandshakeError(err):
+		return http.StatusBadGateway, reqctx.ErrOriginTLSInvalid
 	default:
 		return http.StatusBadGateway, reqctx.ErrOriginUnreachable
 	}
+}
+
+// isTLSHandshakeError reports a TLS failure seen without the trace: an
+// alert the origin sent (Go reports it as a *net.OpError with Op "remote
+// error"; in TLS 1.3 a server rejects a client certificate after the
+// client finished its handshake, so the alert arrives on the first read)
+// or a reply that is not TLS at all.
+func isTLSHandshakeError(err error) bool {
+	var (
+		rhe tls.RecordHeaderError
+		oe  *net.OpError
+	)
+	if errors.As(err, &rhe) {
+		return true
+	}
+	return errors.As(err, &oe) && oe.Op == "remote error"
 }
 
 func isTLSVerifyError(err error) bool {
@@ -433,6 +504,114 @@ func isTimeout(err error) bool {
 	}
 	var ne net.Error
 	return errors.As(err, &ne) && ne.Timeout()
+}
+
+// headerRealIP and headerTrueClientIP are the conventional client-IP
+// request headers (X-Real-IP, True-Client-IP). The forwarder sets both to
+// the socket client IP (the value of X-Edge-Client-IP), whatever the
+// visitor sent. They are spelled in Go's canonical form so that setting
+// them allocates no canonicalised key per request.
+const (
+	headerRealIP       = "X-Real-Ip"
+	headerTrueClientIP = "True-Client-Ip"
+)
+
+// deleteVisitorEdgeHeaders removes from an outbound request every X-Edge-*
+// header (deleteEdgeHeaders) and every header whose name, read with "_" as
+// "-" and ignoring case, is X-Edge-*, X-Real-IP, True-Client-IP or
+// X-Forwarded-For/-Host/-Proto: the headers the edge sets for the origin.
+// CGI-style origin servers map both spellings to one variable
+// (HTTP_X_REAL_IP), so a visitor's "X_Real_IP" would otherwise reach the
+// origin beside the edge's value and, with last-wins or joining semantics,
+// replace or pollute it (Go writes headers sorted, and "_" sorts after
+// "-"). Other headers with underscores pass. It allocates nothing:
+// names without "_" cost one byte scan.
+func deleteVisitorEdgeHeaders(h http.Header) {
+	for k := range h {
+		if hasEdgePrefix(k) || (strings.IndexByte(k, '_') >= 0 && edgeHeaderAlias(k)) {
+			delete(h, k)
+		}
+	}
+}
+
+// edgeSetHeaders are the lowercase names, other than X-Edge-*, of the
+// headers the edge sets on requests to origins.
+var edgeSetHeaders = [...]string{"x-real-ip", "true-client-ip", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto"}
+
+// edgeHeaderAlias reports whether header name k, read with "_" as "-" and
+// ignoring ASCII case, starts with "x-edge-" or is one of edgeSetHeaders.
+func edgeHeaderAlias(k string) bool {
+	if foldDashPrefix(k, "x-edge-") {
+		return true
+	}
+	for _, name := range edgeSetHeaders {
+		if len(k) == len(name) && foldDashPrefix(k, name) {
+			return true
+		}
+	}
+	return false
+}
+
+// foldDashPrefix reports whether k starts with lower (lowercase ASCII),
+// reading "_" in k as "-" and ignoring ASCII case.
+func foldDashPrefix(k, lower string) bool {
+	if len(k) < len(lower) {
+		return false
+	}
+	for i := 0; i < len(lower); i++ {
+		c := k[i]
+		switch {
+		case c == '_':
+			c = '-'
+		case 'A' <= c && c <= 'Z':
+			c += 'a' - 'A'
+		}
+		if c != lower[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// handshakeTrace records the TLS handshake error of new origin connections
+// through httptrace's TLSHandshakeDone, which reports every handshake
+// failure, including those Go detects locally (no common group, an
+// unsupported version) as plain errors. The transport calls it from its
+// dial goroutine, which can outlive the request that started the dial,
+// hence the atomic. A nil *handshakeTrace records nothing.
+type handshakeTrace struct {
+	trace httptrace.ClientTrace
+	err   atomic.Pointer[error]
+}
+
+func newHandshakeTrace() *handshakeTrace {
+	h := &handshakeTrace{}
+	h.trace.TLSHandshakeDone = h.done
+	return h
+}
+
+func (h *handshakeTrace) done(_ tls.ConnectionState, err error) {
+	if err != nil {
+		h.err.Store(&err)
+	}
+}
+
+// reset forgets the error of a previous attempt.
+func (h *handshakeTrace) reset() {
+	if h != nil {
+		h.err.Store(nil)
+	}
+}
+
+// failed returns the recorded handshake error, or nil.
+func (h *handshakeTrace) failed() error {
+	if h == nil {
+		return nil
+	}
+	if p := h.err.Load(); p != nil {
+		return *p
+	}
+	return nil
 }
 
 // isDialError reports whether err happened before anything was sent: a

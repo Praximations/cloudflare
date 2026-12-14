@@ -1,6 +1,8 @@
 package compile
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"maps"
 	"slices"
@@ -12,7 +14,7 @@ import (
 
 // compilePool compiles pool p under ID id: disabled origins are dropped and
 // defaults are applied to the strategy, min_healthy, health check and
-// outlier detection.
+// outlier detection. An origin CA bundle is copied with its OriginCAID.
 func compilePool(id string, p *model.Pool) (edgeconfig.Pool, error) {
 	origins := make([]edgeconfig.Origin, 0, len(p.Origins))
 	for _, o := range p.Origins {
@@ -38,6 +40,13 @@ func compilePool(id string, p *model.Pool) (edgeconfig.Pool, error) {
 	if strategy == "" {
 		strategy = model.LBRoundRobin
 	}
+	// The bundle was parsed when the pool was saved (model.ParseOriginCAPEM)
+	// and is parsed again by every edge at load (an edge fails a pool whose
+	// bundle does not parse closed, alone); compiling it once per zone that
+	// routes to the pool only re-checks its size, which bounds the config.
+	if len(p.OriginCAPEM) > model.MaxOriginCABytes {
+		return edgeconfig.Pool{}, fmt.Errorf("pool %s: origin CA bundle of %d bytes exceeds the limit of %d", id, len(p.OriginCAPEM), model.MaxOriginCABytes)
+	}
 	return edgeconfig.Pool{
 		ID:          id,
 		Name:        p.Name,
@@ -46,7 +55,24 @@ func compilePool(id string, p *model.Pool) (edgeconfig.Pool, error) {
 		Origins:     origins,
 		HealthCheck: hc,
 		Outlier:     compileOutlier(p.Outlier),
+		OriginCAPEM: p.OriginCAPEM,
+		OriginCAID:  OriginCAID(p.OriginCAPEM),
 	}, nil
+}
+
+// OriginCAID identifies an origin CA bundle in compiled configs
+// (edgeconfig.Pool.OriginCAID): the hex of the first 8 bytes of
+// SHA-256(bundle), or "" without a bundle. The edge recomputes it and
+// fails the pool closed (its origins trust no root; the config loads with
+// a warning) when it does not match. It identifies the bundle for display
+// and that check only: the edge keys its CA pools and transports on the
+// bundle's full SHA-256.
+func OriginCAID(pemText string) string {
+	if pemText == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(pemText))
+	return hex.EncodeToString(sum[:8])
 }
 
 // compileHealthCheck applies defaults and resolves the expected status

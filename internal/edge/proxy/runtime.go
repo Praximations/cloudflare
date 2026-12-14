@@ -143,6 +143,10 @@ type Runtime struct {
 	// ticketSecret derives the per-zone session ticket keys of mTLS zones
 	// (see mtlsTicketKeys). Random per process.
 	ticketSecret [32]byte
+
+	// originCAs holds the origin CA pools of the latest Build by
+	// OriginCAID, reused by the next Build (originca.go).
+	originCAs atomic.Pointer[map[string]*x509.CertPool]
 }
 
 // NewRuntime returns a Runtime with defaults applied to o.
@@ -238,6 +242,7 @@ type transportKey struct {
 	scheme string // http | https
 	sni    string // TLS server name; "" = derive from the URL host
 	verify bool
+	ca     string // with verify: the pool's origin CA key (hex SHA-256 of its bundle, originca.go); "" = Options.OriginRootCAs
 }
 
 type transportEntry struct {
@@ -245,7 +250,10 @@ type transportEntry struct {
 	lastUse atomic.Int64 // unix seconds, for eviction
 }
 
-func (rt *Runtime) transport(k transportKey) *http.Transport {
+// transport returns the cached transport of k, creating it if needed.
+// caRoots are the roots of k.ca (only used to create the transport: the
+// same key, a full SHA-256, always means the same bundle).
+func (rt *Runtime) transport(k transportKey, caRoots *x509.CertPool) *http.Transport {
 	nowSec := time.Now().Unix()
 	if v, ok := rt.transports.Load(k); ok {
 		e := v.(*transportEntry)
@@ -262,7 +270,7 @@ func (rt *Runtime) transport(k transportKey) *http.Transport {
 	if rt.tcount >= maxTransports {
 		rt.evictLocked()
 	}
-	e := &transportEntry{t: rt.newTransport(k)}
+	e := &transportEntry{t: rt.newTransport(k, caRoots)}
 	e.lastUse.Store(nowSec)
 	rt.transports.Store(k, e)
 	rt.tcount++
@@ -293,7 +301,7 @@ func (rt *Runtime) evictLocked() {
 	}
 }
 
-func (rt *Runtime) newTransport(k transportKey) *http.Transport {
+func (rt *Runtime) newTransport(k transportKey, caRoots *x509.CertPool) *http.Transport {
 	d := &net.Dialer{Timeout: rt.opts.DialTimeout, KeepAlive: 30 * time.Second}
 	dial := d.DialContext
 	if g := rt.opts.OriginGuard; g != nil {
@@ -321,6 +329,9 @@ func (rt *Runtime) newTransport(k transportKey) *http.Transport {
 		}
 		if k.verify {
 			t.TLSClientConfig.RootCAs = rt.opts.OriginRootCAs
+			if k.ca != "" {
+				t.TLSClientConfig.RootCAs = poolRoots(caRoots) // the pool's bundle alone (originca.go)
+			}
 		}
 	}
 	return t

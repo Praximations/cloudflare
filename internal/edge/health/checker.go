@@ -75,6 +75,7 @@ type spec struct {
 	address string
 	port    uint16
 	check   edgeconfig.HealthCheck
+	caPEM   string // the pool's origin CA bundle (https checks verify against it); "" = Options.RootCAs
 }
 
 // target is the published state of one monitored origin.
@@ -136,7 +137,7 @@ func (c *Checker) Reconcile(pools []edgeconfig.Pool) {
 				c.log.Warn("duplicate origin key in health config; keeping the first", "origin", o.Key)
 				continue
 			}
-			desired[o.Key] = spec{address: o.Address, port: o.Port, check: *p.HealthCheck}
+			desired[o.Key] = spec{address: o.Address, port: o.Port, check: *p.HealthCheck, caPEM: p.OriginCAPEM}
 		}
 	}
 	if len(desired) > maxTargets {

@@ -134,7 +134,7 @@ func TestOriginGuardIgnoresTunnels(t *testing.T) {
 func TestClassifyForbidden(t *testing.T) {
 	fe := &egress.ForbiddenError{Addr: netip.MustParseAddr("127.0.0.1"), Reason: "loopback address"}
 	for _, err := range []error{fe, &net.OpError{Op: "dial", Err: fe}, fmt.Errorf("wrapped: %w", &net.OpError{Op: "dial", Err: fe})} {
-		if s, c := classifyError(err, false); s != http.StatusBadGateway || c != ErrOriginForbidden {
+		if s, c := classifyError(err, false, nil); s != http.StatusBadGateway || c != ErrOriginForbidden {
 			t.Errorf("%v: %d %s", err, s, c)
 		}
 	}

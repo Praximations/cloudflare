@@ -1,6 +1,10 @@
 package model
 
 import (
+	"bytes"
+	"crypto/x509"
+	"encoding/pem"
+	"errors"
 	"fmt"
 	"net/netip"
 	"strings"
@@ -103,6 +107,13 @@ type Pool struct {
 	MinHealthy  int               `json:"min_healthy"`            // default 1; the pool is "down" below this
 	HealthCheck *HealthCheck      `json:"health_check,omitempty"` // nil = no active checks (always healthy unless passively ejected)
 	Outlier     *OutlierDetection `json:"outlier,omitempty"`      // nil = platform defaults
+
+	// OriginCAPEM is an optional private CA bundle for the pool's origins:
+	// PEM CERTIFICATE blocks (see ParseOriginCAPEM for the limits). Zones in
+	// ssl_mode strict verify the pool's origins, and its https health
+	// checks, against it instead of the edges' process-wide roots; it has
+	// no effect under full, flexible or off. "" = no bundle.
+	OriginCAPEM string `json:"origin_ca_pem,omitempty"`
 }
 
 func (p *Pool) ScopeID() string { return "" }
@@ -303,6 +314,11 @@ func ValidateOriginAddress(a string) error {
 // Normalize applies defaults.
 func (p *Pool) Normalize() {
 	p.Name = strings.TrimSpace(p.Name)
+	if pemText := strings.TrimSpace(p.OriginCAPEM); pemText != "" {
+		p.OriginCAPEM = pemText + "\n"
+	} else {
+		p.OriginCAPEM = ""
+	}
 	if p.Strategy == "" {
 		p.Strategy = LBRoundRobin
 	}
@@ -365,5 +381,94 @@ func (p *Pool) Validate() error {
 	if p.Outlier != nil {
 		ve.Merge("outlier", p.Outlier.Validate())
 	}
+	if p.OriginCAPEM != "" {
+		if _, err := ParseOriginCAPEM(p.OriginCAPEM); err != nil {
+			ve.Add("origin_ca_pem", "%s: %s", InvalidOriginCA, err.Error())
+		}
+	}
 	return ve.Err()
+}
+
+// Limits of a pool's origin CA bundle (Pool.OriginCAPEM). The edge checks
+// them again when it loads a config.
+const (
+	MaxOriginCABytes = 64 << 10 // the whole bundle, PEM text
+	MaxOriginCACerts = 20
+)
+
+// InvalidOriginCA starts the message of the validation error of a pool
+// whose origin CA bundle is refused (field origin_ca_pem).
+const InvalidOriginCA = "invalid_origin_ca"
+
+// ParseOriginCAPEM checks an origin CA bundle and returns its certificates.
+// The bundle must be at most MaxOriginCABytes of PEM text holding 1 to
+// MaxOriginCACerts blocks of type CERTIFICATE, without PEM headers, each
+// parseable by x509.ParseCertificate, with nothing but whitespace around
+// them. Any other block type (a PRIVATE KEY in particular) is refused. A
+// certificate need not be a CA: a self-signed origin certificate can be
+// its own trust anchor. The error never quotes the bundle.
+func ParseOriginCAPEM(s string) ([]*x509.Certificate, error) {
+	if len(s) > MaxOriginCABytes {
+		return nil, fmt.Errorf("the bundle is %d bytes, more than the limit of %d", len(s), MaxOriginCABytes)
+	}
+	var certs []*x509.Certificate
+	rest := []byte(s)
+	for n := 1; ; n++ {
+		rest = bytes.TrimLeft(rest, " \t\r\n")
+		if len(rest) == 0 {
+			break
+		}
+		if !bytes.HasPrefix(rest, []byte("-----BEGIN ")) {
+			return nil, fmt.Errorf("block %d: not a PEM block (only PEM CERTIFICATE blocks and whitespace are allowed)", n)
+		}
+		// Decode exactly one BEGIN..END block: pem.Decode would skip a
+		// malformed block and decode the next, hiding whatever the
+		// skipped text was.
+		end := bytes.Index(rest, []byte("\n-----END "))
+		if end < 0 {
+			return nil, fmt.Errorf("block %d: malformed PEM (no END line)", n)
+		}
+		end++
+		if nl := bytes.IndexByte(rest[end:], '\n'); nl >= 0 {
+			end += nl + 1
+		} else {
+			end = len(rest)
+		}
+		chunk := rest[:end]
+		rest = rest[end:]
+		b, tail := pem.Decode(chunk)
+		switch {
+		case b == nil || bytes.Count(chunk, []byte("-----BEGIN")) != 1 || len(bytes.TrimSpace(tail)) > 0:
+			return nil, fmt.Errorf("block %d: malformed PEM", n)
+		case b.Type != "CERTIFICATE":
+			return nil, fmt.Errorf("block %d: PEM type %s is not allowed (only CERTIFICATE)", n, pemTypeName(b.Type))
+		case len(b.Headers) > 0:
+			return nil, fmt.Errorf("block %d: PEM headers are not allowed", n)
+		case n > MaxOriginCACerts:
+			return nil, fmt.Errorf("more than %d certificates", MaxOriginCACerts)
+		}
+		c, err := x509.ParseCertificate(b.Bytes)
+		if err != nil {
+			return nil, fmt.Errorf("block %d: not a valid certificate: %v", n, err)
+		}
+		certs = append(certs, c)
+	}
+	if len(certs) == 0 {
+		return nil, errors.New("no certificate")
+	}
+	return certs, nil
+}
+
+// pemTypeName quotes a PEM block type for an error message, if it is
+// short printable ASCII (e.g. "PRIVATE KEY").
+func pemTypeName(t string) string {
+	if len(t) > 32 {
+		return "(too long to show)"
+	}
+	for i := 0; i < len(t); i++ {
+		if t[i] < 0x20 || t[i] > 0x7e {
+			return "(unprintable)"
+		}
+	}
+	return fmt.Sprintf("%q", t)
 }

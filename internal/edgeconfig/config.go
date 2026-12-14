@@ -326,6 +326,21 @@ type Pool struct {
 	Origins     []Origin     `json:"origins"` // enabled origins only
 	HealthCheck *HealthCheck `json:"health_check,omitempty"`
 	Outlier     Outlier      `json:"outlier"`
+
+	// OriginCAPEM, if set, is the pool's private origin CA bundle (PEM
+	// CERTIFICATE blocks only): in ssl_mode strict the edge verifies the
+	// pool's origins against it instead of its process-wide roots, and the
+	// pool's verifying https health checks use it in every ssl_mode.
+	// OriginCAID is the hex of the first 8 bytes of SHA-256(OriginCAPEM),
+	// a consistency check (edges key the bundle on its full digest). Both
+	// are empty, and absent from the JSON, without a bundle. An edge that
+	// predates these fields does not ignore them: Decode recomputes the
+	// digest from the fields it knows, so such an edge rejects every config
+	// that carries a bundle (digest mismatch) and keeps its last good
+	// config for every tenant. Every edge must run a build that knows these
+	// fields before any pool gets a bundle (no schema bump).
+	OriginCAPEM string `json:"origin_ca_pem,omitempty"`
+	OriginCAID  string `json:"origin_ca_id,omitempty"`
 }
 
 // Origin is one upstream. Key ("<pool id>/<origin name>") is stable across

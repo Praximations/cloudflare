@@ -121,7 +121,7 @@ func TestSSLModes(t *testing.T) {
 		{name: "strict rejects an untrusted CA", mode: "strict", tlsOrigin: true, cert: certFor(otherCA, "www.example.com"), status: 502, code: "origin_tls_invalid"},
 		{name: "strict rejects a wrong name", mode: "strict", tlsOrigin: true, cert: certFor(originCA, "other.test"), status: 502, code: "origin_tls_invalid"},
 		{name: "strict rejects httptest self-signed", mode: "strict", tlsOrigin: true, status: 502, code: "origin_tls_invalid"},
-		{name: "full against a plaintext origin fails", mode: "full", tlsOrigin: false, status: 502, code: "origin_unreachable"},
+		{name: "full against a plaintext origin fails", mode: "full", tlsOrigin: false, status: 502, code: "origin_tls_invalid"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -700,16 +700,16 @@ func TestBalancingThroughTheEdge(t *testing.T) {
 func TestTransportCache(t *testing.T) {
 	rt := newRT(Options{})
 	k1 := transportKey{scheme: "https", sni: "a.test", verify: true}
-	if rt.transport(k1) != rt.transport(k1) {
+	if rt.transport(k1, nil) != rt.transport(k1, nil) {
 		t.Fatal("same key, different transports")
 	}
-	if rt.transport(k1) == rt.transport(transportKey{scheme: "https", sni: "b.test", verify: true}) {
+	if rt.transport(k1, nil) == rt.transport(transportKey{scheme: "https", sni: "b.test", verify: true}, nil) {
 		t.Fatal("different SNI shares a transport")
 	}
-	if rt.transport(k1) == rt.transport(transportKey{scheme: "https", sni: "a.test", verify: false}) {
+	if rt.transport(k1, nil) == rt.transport(transportKey{scheme: "https", sni: "a.test", verify: false}, nil) {
 		t.Fatal("verify and no-verify share a transport")
 	}
-	tr := rt.transport(k1)
+	tr := rt.transport(k1, nil)
 	if tr.TLSClientConfig.ServerName != "a.test" || tr.TLSClientConfig.InsecureSkipVerify || tr.TLSClientConfig.MinVersion != tls.VersionTLS12 {
 		t.Fatalf("tls config %+v", tr.TLSClientConfig)
 	}
@@ -719,7 +719,7 @@ func TestTransportCache(t *testing.T) {
 	// Bounded: a flood of distinct SNIs (e.g. via a wildcard host) cannot
 	// grow the cache without limit.
 	for i := 0; i < 3*maxTransports; i++ {
-		rt.transport(transportKey{scheme: "https", sni: fmt.Sprintf("h%d.test", i)})
+		rt.transport(transportKey{scheme: "https", sni: fmt.Sprintf("h%d.test", i)}, nil)
 	}
 	n := 0
 	rt.transports.Range(func(any, any) bool { n++; return true })
@@ -746,7 +746,7 @@ func TestClassifyError(t *testing.T) {
 		{io.ErrUnexpectedEOF, 502, "origin_unreachable"},
 	}
 	for _, tt := range tests {
-		if s, c := classifyError(tt.err, false); s != tt.status || c != tt.code {
+		if s, c := classifyError(tt.err, false, nil); s != tt.status || c != tt.code {
 			t.Errorf("%v: %d %s, want %d %s", tt.err, s, c, tt.status, tt.code)
 		}
 	}
@@ -764,7 +764,7 @@ func TestClassifyError(t *testing.T) {
 		{io.ErrUnexpectedEOF, 502, "origin_unreachable"},
 	}
 	for _, tt := range tunnelTests {
-		if s, c := classifyError(tt.err, true); s != tt.status || c != tt.code {
+		if s, c := classifyError(tt.err, true, nil); s != tt.status || c != tt.code {
 			t.Errorf("tunnel %v: %d %s, want %d %s", tt.err, s, c, tt.status, tt.code)
 		}
 	}
