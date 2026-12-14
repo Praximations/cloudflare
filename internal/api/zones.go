@@ -54,7 +54,7 @@ func (s *server) listZones(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
-	writeList(w, zones)
+	writeList(w, visibleZones(r.Context(), zones)) // a zone-scoped token sees its zones only
 }
 
 // zoneResponse is the GET /zones/{zone_id} and PATCH

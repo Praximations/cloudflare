@@ -129,6 +129,12 @@ type Options struct {
 	// their proxy). The dev CA stays the default issuer unless Control
 	// sets DefaultIssuer; zones pick "acme" with the cert_issuer setting.
 	ACME *assemble.ACMEConfig
+	// AdminAuth, if set, adjusts the control plane's admin authorization
+	// before it is built: it may set the ControlConfig fields
+	// AdminTokenFiles, TokenReload, AuditLog and AuditLogMaxBytes (scoped
+	// token files and the audit log, as `platform control` does). The
+	// admin token AdminToken stays valid.
+	AdminAuth func(*assemble.ControlConfig)
 }
 
 // Env is a running platform. Create it with Start.
@@ -213,14 +219,18 @@ func Start(t testing.TB, o Options) *Env {
 		o.Control(&opts)
 	}
 	ctx := context.Background()
-	ctl, err := assemble.NewControl(ctx, assemble.ControlConfig{
+	cc := assemble.ControlConfig{
 		Options:     opts,
 		Hub:         configsync.HubOptions{LiveWindow: o.LiveWindow},
 		AdminTokens: []string{token},
 		DevCA:       true,
 		ACME:        o.ACME,
 		Logger:      env.log,
-	})
+	}
+	if o.AdminAuth != nil {
+		o.AdminAuth(&cc)
+	}
+	ctl, err := assemble.NewControl(ctx, cc)
 	if err != nil {
 		t.Fatalf("testenv: control plane: %v", err)
 	}

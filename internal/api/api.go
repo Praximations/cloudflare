@@ -30,19 +30,34 @@ type Options struct {
 	Service *control.Service
 	// Hub, if set, serves edges at /edge/v1/ (its own edge token applies).
 	Hub *configsync.Hub
-	// Tokens are the admin bearer tokens accepted on /api. With none, every
-	// /api request is rejected with 401. Empty strings are ignored.
+	// Tokens are the admin bearer tokens accepted on /api, each with the
+	// admin role and named "token:<index>". Empty strings are ignored. With
+	// neither Tokens nor TokenStore, every /api request is rejected with
+	// 401.
 	Tokens []string
+	// TokenStore, if set, also authenticates /api requests: scoped,
+	// expiring tokens from token files (tokens.go). Both are accepted when
+	// both are set.
+	TokenStore *TokenStore
+	// Audit, if set, records every change, authentication failure,
+	// enrollment, rotation and token reload (audit.go). nil disables
+	// auditing (tests, embedded uses); `platform control` always sets it.
+	Audit *AuditLog
 	// Logger receives one access log line per request. Default
 	// slog.Default().
 	Logger *slog.Logger
 }
 
-// Principal identifies the caller of an authenticated request. It is the
-// hook for role-based access control.
+// Principal identifies the caller of an authenticated request: the token
+// that matched, its role and its zones (auth.go).
 type Principal struct {
-	// Name is "token:<index>" for the admin token that matched.
+	// Name is the token's name: "token:<index>" for a legacy token (an
+	// Options.Tokens entry, or a legacy token file at that index).
 	Name string
+	// Role is what the token may do.
+	Role Role
+	// Zones, when set, limit the token to these zone IDs.
+	Zones []string
 }
 
 type principalKey struct{}
@@ -58,6 +73,11 @@ type server struct {
 	svc    *control.Service
 	tokens [][sha256.Size]byte
 	log    *slog.Logger
+	store  *TokenStore // nil: Options.Tokens only
+	audit  *AuditLog   // nil: no audit
+	// registered lists every "METHOD PATTERN" handle registered, for the
+	// permission table's test.
+	registered []string
 }
 
 // New returns the HTTP handler of the control plane: the REST API under
@@ -69,7 +89,10 @@ func New(o Options) http.Handler {
 	if o.Logger == nil {
 		o.Logger = slog.Default()
 	}
-	s := &server{svc: o.Service, log: o.Logger.With("component", "api")}
+	s := &server{svc: o.Service, log: o.Logger.With("component", "api"), store: o.TokenStore, audit: o.Audit}
+	if o.TokenStore != nil && o.Audit != nil {
+		o.TokenStore.audit.Store(o.Audit)
+	}
 	for _, t := range o.Tokens {
 		if t != "" {
 			s.tokens = append(s.tokens, sha256.Sum256([]byte(t)))
@@ -143,7 +166,7 @@ func (s *server) routes(mux *http.ServeMux) {
 func (s *server) handle(mux *http.ServeMux, pattern string, ms methods) {
 	allowed := make([]string, 0, len(ms)+1)
 	for m, h := range ms {
-		mux.HandleFunc(m+" "+pattern, h)
+		mux.HandleFunc(m+" "+pattern, s.guard(m, pattern, h))
 		allowed = append(allowed, m)
 		if m == http.MethodGet {
 			allowed = append(allowed, http.MethodHead)
@@ -158,26 +181,49 @@ func (s *server) handle(mux *http.ServeMux, pattern string, ms methods) {
 }
 
 // authenticate requires a valid admin bearer token and stores the
-// Principal in the request context.
+// Principal in the request context. A missing, unknown or expired token is
+// 401 (code "token_expired" for an expired one) and an audited
+// authentication failure.
 func (s *server) authenticate(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		p, ok := s.principal(r)
-		if !ok {
-			w.Header().Set("WWW-Authenticate", `Bearer realm="api"`)
-			writeError(w, http.StatusUnauthorized, "unauthorized", "a valid bearer token is required", nil)
+		p, res := s.principal(r)
+		if res == authOK {
+			noteAccess(r, p.Name, p.Role)
+			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), principalKey{}, p)))
 			return
 		}
-		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), principalKey{}, p)))
+		noteAccess(r, p.Name, p.Role)
+		s.auditAuthFailure(w, r, p, http.StatusUnauthorized, string(res))
+		if res == authExpired {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="api", error="invalid_token"`)
+			writeError(w, http.StatusUnauthorized, "token_expired", "the token has expired", nil)
+			return
+		}
+		w.Header().Set("WWW-Authenticate", `Bearer realm="api"`)
+		writeError(w, http.StatusUnauthorized, "unauthorized", "a valid bearer token is required", nil)
 	})
 }
 
-// principal checks the Authorization header against every admin token.
-// Tokens are compared as SHA-256 digests in constant time, and every token
-// is compared, so timing reveals neither the token nor which one matched.
-func (s *server) principal(r *http.Request) (Principal, bool) {
+// authResult is the outcome of principal; a failure's value is the
+// reason written to the audit log.
+type authResult string
+
+const (
+	authOK      authResult = ""
+	authMissing authResult = "missing_token"
+	authInvalid authResult = "invalid_token"
+	authExpired authResult = "token_expired"
+)
+
+// principal checks the Authorization header against every admin token:
+// Options.Tokens and the TokenStore's. Tokens are compared as SHA-256
+// digests in constant time, and every token is compared, so timing reveals
+// neither the token nor which one matched. An expired token's Principal is
+// returned with authExpired.
+func (s *server) principal(r *http.Request) (Principal, authResult) {
 	scheme, token, ok := strings.Cut(r.Header.Get("Authorization"), " ")
 	if !ok || !strings.EqualFold(scheme, "Bearer") || token == "" {
-		return Principal{}, false
+		return Principal{}, authMissing
 	}
 	sum := sha256.Sum256([]byte(token))
 	match := -1
@@ -186,10 +232,40 @@ func (s *server) principal(r *http.Request) (Principal, bool) {
 			match = i
 		}
 	}
-	if match < 0 {
-		return Principal{}, false
+	var (
+		spec  TokenSpec
+		found bool
+	)
+	if s.store != nil {
+		spec, found = s.store.lookupSum(sum)
 	}
-	return Principal{Name: "token:" + strconv.Itoa(match)}, true
+	switch {
+	case match >= 0:
+		return Principal{Name: "token:" + strconv.Itoa(match), Role: RoleAdmin}, authOK
+	case !found:
+		return Principal{}, authInvalid
+	}
+	p := Principal{Name: spec.Name, Role: spec.Role, Zones: spec.Zones}
+	if s.store.Expired(spec) {
+		return p, authExpired
+	}
+	s.store.noteUse(spec, s.store.now())
+	return p, authOK
+}
+
+// accessNote carries the caller of a request to its access log line.
+type accessNote struct {
+	principal string
+	role      Role
+}
+
+type accessNoteKey struct{}
+
+// noteAccess records the caller for the access log line of r.
+func noteAccess(r *http.Request, principal string, role Role) {
+	if n, ok := r.Context().Value(accessNoteKey{}).(*accessNote); ok {
+		n.principal, n.role = principal, role
+	}
 }
 
 // accessLog writes one log line per request. Edge polls and health checks
@@ -198,6 +274,8 @@ func (s *server) accessLog(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		note := &accessNote{}
+		r = r.WithContext(context.WithValue(r.Context(), accessNoteKey{}, note))
 		next.ServeHTTP(rec, r)
 		level := slog.LevelInfo
 		if strings.HasPrefix(r.URL.Path, "/edge/") || r.URL.Path == "/healthz" {
@@ -210,6 +288,9 @@ func (s *server) accessLog(next http.Handler) http.Handler {
 			"bytes", rec.bytes,
 			"duration", time.Since(start),
 			"remote", r.RemoteAddr,
+			"principal", note.principal,
+			"role", string(note.role),
+			"request_id", rec.Header().Get("X-Request-ID"),
 		)
 	})
 }

@@ -70,8 +70,26 @@ type ControlConfig struct {
 	// NewControl installs the hooks (see EdgeToken).
 	Hub configsync.HubOptions
 	// AdminTokens are the bearer tokens of the REST API. At least one
-	// non-blank token is required.
+	// non-blank token is required, unless AdminTokenFiles is set.
 	AdminTokens []string
+	// AdminTokenFiles are admin token files, legacy (one admin token) or
+	// v2 (scoped, expiring tokens; api.ParseTokenFile), read by NewControl
+	// (an error is a start error) and polled by Run every TokenReload: a
+	// changed file is read again, and a bad one keeps the previous tokens.
+	AdminTokenFiles []string
+	// TokenReload is how often Run polls AdminTokenFiles. Default
+	// api.DefaultTokenReload (5s); negative disables reloading.
+	TokenReload time.Duration
+	// AuditLog, if set, is the audit log file (api.OpenAuditLog; created
+	// with mode 0600), opened by NewControl (an error is a start error)
+	// and closed by Close. Every API change, authentication failure,
+	// enrollment, rotation and token reload is recorded; a change whose
+	// record cannot be written is refused (503). Empty: no audit log.
+	AuditLog string
+	// AuditLogMaxBytes is the size at which the audit log is renamed to
+	// AuditLog+".1" and a new file continues the chain. Default
+	// api.DefaultAuditMaxBytes (256 MiB).
+	AuditLogMaxBytes int64
 	// EdgeToken, if set, enables shared-token mode next to per-node
 	// authentication: an edge presenting it may poll under any edge ID
 	// that is not an enrolled node's. Enrolled nodes always authenticate
@@ -139,6 +157,8 @@ type Control struct {
 	stateFile string
 	limits    serverLimits
 	ran       atomic.Bool
+	tokens    *api.TokenStore // nil without AdminTokenFiles
+	audit     *api.AuditLog   // nil without AuditLog
 }
 
 // NewControl builds a control stack: it opens the store, builds the Hub
@@ -154,7 +174,7 @@ func NewControl(ctx context.Context, cfg ControlConfig) (*Control, error) {
 	case cfg.Hub.Authorize != nil || cfg.Hub.Cohort != nil || cfg.Hub.Target != nil || cfg.Hub.EdgeToken != "":
 		return nil, errors.New("assemble: ControlConfig.Hub.Authorize, Cohort, Target and EdgeToken must be unset; NewControl installs them (use ControlConfig.EdgeToken)")
 	}
-	tokens, err := checkTokens(cfg.AdminTokens)
+	tokens, err := checkTokens(cfg.AdminTokens, len(cfg.AdminTokenFiles) > 0)
 	if err != nil {
 		return nil, err
 	}
@@ -251,14 +271,33 @@ func NewControl(ctx context.Context, cfg ControlConfig) (*Control, error) {
 		}
 		svc.RegisterIssuer(iss)
 	}
-	c.Handler = api.New(api.Options{Service: svc, Hub: hub, Tokens: tokens, Logger: log})
+	if len(cfg.AdminTokenFiles) > 0 {
+		reload := cfg.TokenReload
+		if reload == 0 {
+			reload = api.DefaultTokenReload
+		}
+		if c.tokens, err = api.NewTokenStore(cfg.AdminTokenFiles, reload, o.Now, log); err != nil {
+			return nil, fmt.Errorf("assemble: %w", err)
+		}
+	}
+	if cfg.AuditLog != "" {
+		if c.audit, err = api.OpenAuditLog(cfg.AuditLog, api.AuditOptions{MaxBytes: cfg.AuditLogMaxBytes, Now: o.Now, Logger: log}); err != nil {
+			return nil, fmt.Errorf("assemble: %w", err)
+		}
+		defer func() {
+			if !ok {
+				_ = c.audit.Close()
+			}
+		}()
+	}
+	c.Handler = api.New(api.Options{Service: svc, Hub: hub, Tokens: tokens, TokenStore: c.tokens, Audit: c.audit, Logger: log})
 	ok = true
 	return c, nil
 }
 
 // checkTokens returns the non-blank admin tokens, or an error if there are
-// none or one is oversized.
-func checkTokens(in []string) ([]string, error) {
+// none (and no token file: files) or one is oversized.
+func checkTokens(in []string, files bool) ([]string, error) {
 	var out []string
 	for _, t := range in {
 		if len(t) > maxTokenLen {
@@ -268,7 +307,7 @@ func checkTokens(in []string) ([]string, error) {
 			out = append(out, t)
 		}
 	}
-	if len(out) == 0 {
+	if len(out) == 0 && !files {
 		return nil, errors.New("assemble: at least one admin token is required")
 	}
 	return out, nil
@@ -326,6 +365,13 @@ func (c *Control) Run(ctx context.Context, ln net.Listener, tlsConfig *tls.Confi
 		defer close(watchDone)
 		c.watchSeedHold(runCtx)
 	}()
+	tokensDone := make(chan struct{})
+	go func() {
+		defer close(tokensDone)
+		if c.tokens != nil {
+			c.tokens.Run(runCtx) // reloads the admin token files
+		}
+	}()
 
 	var err error
 	if ln != nil {
@@ -335,12 +381,20 @@ func (c *Control) Run(ctx context.Context, ln net.Listener, tlsConfig *tls.Confi
 	}
 	cancel()
 	<-watchDone
+	<-tokensDone
 	<-svcDone
 	return err
 }
 
-// Close closes the store. Call it after Run returned (or instead of Run).
-func (c *Control) Close() error { return c.Store.Close() }
+// Close closes the store and the audit log. Call it after Run returned (or
+// instead of Run).
+func (c *Control) Close() error {
+	var aerr error
+	if c.audit != nil {
+		aerr = c.audit.Close()
+	}
+	return errors.Join(c.Store.Close(), aerr)
+}
 
 // ApproveSeedHold releases a rollout seed hold: when the stable revision
 // cannot be decided from the edges' reports (a first deployment, or a

@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Praximations/cloudflare/internal/api"
 	"github.com/Praximations/cloudflare/internal/assemble"
 	"github.com/Praximations/cloudflare/internal/certs"
 	"github.com/Praximations/cloudflare/internal/compile"
@@ -68,13 +69,24 @@ type controlFlags struct {
 	// The edges' origin dial policy, mirrored to judge pool origins at save time.
 	originAllowPrivate, originAllowLoopback bool
 	originAllow, originDeny                 prefixList
+
+	// Admin authorization: token file reload and the audit log.
+	adminTokenReload time.Duration
+	auditLog         string
+	auditLogMaxBytes int64
 }
+
+// minAuditLogMaxBytes is the smallest -audit-log-max-bytes.
+const minAuditLogMaxBytes = 1 << 20
 
 func (f *controlFlags) define(fs *flag.FlagSet) {
 	fs.StringVar(&f.listen, "listen", "127.0.0.1:8000", "`address` of the API and edge endpoints (a non-loopback address needs -tls-cert-file or -insecure-plaintext)")
 	fs.StringVar(&f.storeFile, "store-file", "", "JSON `file` holding the desired state (required; its directory must exist)")
 	fs.StringVar(&f.rolloutStateFile, "rollout-state-file", "", "`file` of the saved stable rollout revision, mode 0600 (default: the store file + \""+assemble.RolloutStateSuffix+"\")")
-	fs.Var(&f.adminTokenFiles, "admin-token-file", "`file` holding an API admin token (required; repeatable, for rotation)")
+	fs.Var(&f.adminTokenFiles, "admin-token-file", "`file` of API admin tokens: one legacy admin token, or v2 lines {name, sha256, role, zones, expires} (see platform token new) (required; repeatable; reloaded when it changes)")
+	fs.DurationVar(&f.adminTokenReload, "admin-token-reload", api.DefaultTokenReload, "how often the -admin-token-file files are checked for changes (0: never; a bad file keeps the previous tokens, a deleted one revokes its tokens)")
+	fs.StringVar(&f.auditLog, "audit-log", "", "hash-chained audit log `file` of every API change, authentication failure, enrollment and token reload, mode 0600 (default: "+api.AuditFileName+" next to -store-file; check it with platform audit verify)")
+	fs.Int64Var(&f.auditLogMaxBytes, "audit-log-max-bytes", api.DefaultAuditMaxBytes, "size in `bytes` at which the audit log is renamed to <file>.1 and a new file continues the chain; an existing <file>.1 is never replaced: archive it, or changes are refused once the file is full again")
 	fs.StringVar(&f.edgeTokenFile, "edge-token-file", "", "`file` holding a shared edge token (shared-token mode; optional when edges enroll with join tokens)")
 	fs.Var(&f.signingKeyFiles, "signing-key-file", "ed25519 private key `file` signing every config (repeatable for make-before-break rotation; see platform keygen)")
 	fs.StringVar(&f.tlsCert, "tls-cert-file", "", "PEM certificate chain `file` for the API listener")
@@ -145,6 +157,10 @@ func runControl(ctx context.Context, e *env, f *controlFlags) int {
 		return e.usageErr(cmd, "-acme-directory needs -acme-account-key-file")
 	case f.proxiedTTL > 1<<31-1:
 		return e.usageErr(cmd, "-proxied-ttl is out of range")
+	case f.adminTokenReload < 0:
+		return e.usageErr(cmd, "-admin-token-reload %s: must not be negative (0 disables reloading)", f.adminTokenReload)
+	case f.auditLogMaxBytes < minAuditLogMaxBytes:
+		return e.usageErr(cmd, "-audit-log-max-bytes %d: at least %d", f.auditLogMaxBytes, minAuditLogMaxBytes)
 	}
 	opts, err := f.options()
 	if err != nil {
@@ -154,12 +170,19 @@ func runControl(ctx context.Context, e *env, f *controlFlags) int {
 	if f.liveWindow > 0 {
 		cfg.Hub.LiveWindow = f.liveWindow
 	}
+	// The token files are read (and reloaded) by the API's token store:
+	// legacy files hold one admin token, v2 files the digests of scoped
+	// tokens (api.ParseTokenFile).
 	for _, p := range f.adminTokenFiles {
-		tok, err := readSecretFile(e.log, "admin-token-file", p)
-		if err != nil {
-			return e.fail(err)
-		}
-		cfg.AdminTokens = append(cfg.AdminTokens, tok)
+		warnIfShared(e.log, "admin-token-file", p)
+	}
+	cfg.AdminTokenFiles, cfg.TokenReload = f.adminTokenFiles, f.adminTokenReload
+	if f.adminTokenReload == 0 {
+		cfg.TokenReload = -1 // never
+	}
+	cfg.AuditLog, cfg.AuditLogMaxBytes = f.auditLog, f.auditLogMaxBytes
+	if cfg.AuditLog == "" {
+		cfg.AuditLog = filepath.Join(filepath.Dir(f.storeFile), api.AuditFileName)
 	}
 	if f.edgeTokenFile != "" {
 		if cfg.EdgeToken, err = readSecretFile(e.log, "edge-token-file", f.edgeTokenFile); err != nil {
@@ -212,7 +235,8 @@ func runControl(ctx context.Context, e *env, f *controlFlags) int {
 		keyIDs = append(keyIDs, edgeconfig.KeyID(k.Public().(ed25519.PublicKey)))
 	}
 	e.log.Info("control plane serving", "url", scheme+"://"+ln.Addr().String(), "store", f.storeFile,
-		"signing_keys", strings.Join(keyIDs, ","), "shared_edge_token", cfg.EdgeToken != "", "dev_ca", f.devCA, "acme", f.acmeDirectory != "")
+		"signing_keys", strings.Join(keyIDs, ","), "shared_edge_token", cfg.EdgeToken != "", "dev_ca", f.devCA, "acme", f.acmeDirectory != "",
+		"audit_log", cfg.AuditLog)
 	if len(keyIDs) == 0 {
 		e.log.Warn("configs are published unsigned: give edges no trusted keys, or set -signing-key-file (platform keygen)")
 	}

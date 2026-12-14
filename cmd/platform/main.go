@@ -7,6 +7,8 @@
 //	platform connector      a tunnel connector next to a private service
 //	platform keygen         a config signing key pair
 //	platform check-config   checks a config file as an edge would load it
+//	platform token new      a new admin API token and its token file line
+//	platform audit verify   checks the hash chain of an audit log
 //	platform version        version information
 //
 // Run `platform help <command>` for a command's flags. Exit codes: 0
@@ -65,6 +67,8 @@ func commands() []command {
 		{"connector", "run a tunnel connector next to a private service", setupConnector},
 		{"keygen", "write a new config signing key pair", setupKeygen},
 		{"check-config", "check a config file as an edge would load it", setupCheckConfig},
+		{"token new", "print a new admin API token and its token file line", setupTokenNew},
+		{"audit verify", "check the hash chain of an audit log", setupAuditVerify},
 		{"version", "print version information", setupVersion},
 	}
 }
@@ -91,6 +95,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	switch name {
 	case "help", "-h", "-help", "--help":
 		return help(rest, stdout, stderr)
+	}
+	if len(rest) > 0 { // two-word commands: token new, audit verify
+		if _, ok := lookup(name + " " + rest[0]); ok {
+			name, rest = name+" "+rest[0], rest[1:]
+		}
 	}
 	cmd, ok := lookup(name)
 	if !ok {
@@ -143,6 +152,11 @@ func newFlagSet(cmd command, out io.Writer) *flag.FlagSet {
 
 // help prints the overview, or one command's flags.
 func help(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 2 { // a two-word command: token new, audit verify
+		if _, ok := lookup(args[0] + " " + args[1]); ok {
+			args = []string{args[0] + " " + args[1]}
+		}
+	}
 	switch len(args) {
 	case 0:
 		usage(stdout)

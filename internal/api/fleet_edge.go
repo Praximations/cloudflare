@@ -30,8 +30,8 @@ func (s *server) edgeRoutes(root *http.ServeMux) {
 	if s.svc == nil {
 		return
 	}
-	root.HandleFunc(configsync.EnrollPath, s.edgeEnroll)
-	root.HandleFunc(configsync.RotatePath, s.edgeRotate)
+	root.HandleFunc(configsync.EnrollPath, s.auditEdge(AuditEnroll, s.edgeEnroll))
+	root.HandleFunc(configsync.RotatePath, s.auditEdge(AuditRotate, s.edgeRotate))
 }
 
 // edgeEnroll answers POST EnrollPath: 201 Identity.
@@ -44,11 +44,13 @@ func (s *server) edgeEnroll(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
+	noteEdge(r, joinPrincipal(req.JoinToken), "") // the join token's ID, never its secret
 	id, err := s.svc.Enroll(r.Context(), req, remoteIP(r))
 	if err != nil {
 		s.fleetFail(w, r, err)
 		return
 	}
+	noteEdge(r, "", id.NodeID)
 	writeJSON(w, http.StatusCreated, id)
 }
 
@@ -74,6 +76,7 @@ func (s *server) edgeRotate(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
+	noteEdge(r, nodePrincipal(req.EdgeID), "")
 	id, err := s.svc.RotateNodeTokenFor(r.Context(), req, token)
 	if err != nil {
 		s.fleetFail(w, r, err)
