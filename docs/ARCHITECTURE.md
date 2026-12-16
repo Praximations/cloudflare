@@ -181,6 +181,7 @@ internal/
   edge/health/             active health checker + passive outlier tracker (lock-free reads)
   edge/telemetry/          per-interval traffic summaries for reports
   connector/               the tunnel connector (ships to customer hosts)
+  tlskex/                  TLS key exchange: per-path measurement, start-up self-test, Require (§6i)
   testenv/                 in-process full stack on 127.0.0.1:0 for end-to-end tests
   e2e/, conformance/       end-to-end and cross-component tests
   replay/                  the incident replay harness (test-only)
@@ -191,15 +192,15 @@ internal/
 
 | Package | May import (internal) |
 |---|---|
-| `edgeconfig`, `edgeconfig/originaddr`, `policy`, `model`, `certs`, `connector` | nothing (leaves; `model` uses miekg/dns for RDATA parsing, `certs` x/crypto/acme) |
+| `edgeconfig`, `edgeconfig/originaddr`, `policy`, `model`, `certs`, `connector`, `tlskex` | nothing (leaves; `model` uses miekg/dns for RDATA parsing, `certs` x/crypto/acme; `tlskex` the standard library only) |
 | `store` | `model` |
 | `configsync` | `edgeconfig` |
 | `compile` | `model`, `edgeconfig`, `policy` |
 | `rollout` | `edgeconfig`, `configsync` |
 | `fleet` | `model`, `edgeconfig`, `configsync` |
 | `control` | `model`, `store`, `compile`, `configsync`, `certs`, `edgeconfig`, `policy`, `rollout`, `fleet` |
-| `api` | `control`, `model`, `store`, `configsync`, `edgeconfig`, `policy`, `rollout`, `fleet` |
-| `edge/...` | `edge/...`, `edgeconfig`, `configsync`, `policy`. **Never** `model`, `store`, `control`, `compile` or `api` |
+| `api` | `control`, `model`, `store`, `configsync`, `edgeconfig`, `policy`, `rollout`, `fleet`, `tlskex` |
+| `edge/...` | `edge/...`, `edgeconfig`, `configsync`, `policy`, `tlskex`. **Never** `model`, `store`, `control`, `compile` or `api` |
 | `cmd`, `assemble`, `testenv`, `e2e`, `conformance`, `replay` | anything (composition roots and tests) |
 
 The only third-party modules allowed are `miekg/dns`, `golang.org/x/crypto`
@@ -450,7 +451,10 @@ and a write-idle timeout around the whole handler chain.
    certificate index. Lookup tries the exact SAN first, then the wildcard.
    Among candidates it prefers priority (uploaded over managed), then the
    latest `NotAfter`, and requires `SupportsCertificate`. An expired
-   certificate is used only as a last resort.
+   certificate is used only as a last resort. The key exchange follows
+   Go's defaults (the post-quantum hybrids first; never enforced for
+   visitors) and is counted under path `visitor` once the handshake
+   completed (§6i).
 2. **Ingress.** Set the request ID, client IP (from the connection), host and
    zone. A URI or header block over its bound gets 414 or 431
    (`request_too_large`). A path that the WAF, the router and the origin
@@ -552,7 +556,10 @@ and a write-idle timeout around the whole handler chain.
      upload that keeps sending is never cut). Request headers must arrive
      within 10s.
    - **Passive health:** each origin outcome is recorded.
-6. **Access log.** One structured `slog` line per request.
+6. **Access log.** One structured `slog` line (`http`) per request when
+   `edge.Options.AccessLog` is set; it is off by default and no
+   `platform` flag sets it. Its `tls_kex` field is the key-exchange
+   label of the visitor's connection (§6i; `plaintext` for plain HTTP).
 
 Only `internal_error` and `policy_unavailable` count as edge faults
 (`edge_proxy_edge_errors_total`), which the watchdog acts on. The other
@@ -677,8 +684,9 @@ itself, and Pebble does not check CAA records.
    bumps the zone's `ContentRev` and commits revision N.
 2. The store's `Watch` fires. The single publisher goroutine compiles under a
    `View`, signs the config with every `Options.SigningKeys` key (after the
-   digest is final; unsigned in dev), checks its size and calls
-   `Hub.Publish(cfg)`. Then it proposes the revision to the staged-rollout
+   digest is final; unsigned without keys), checks the signed config as an
+   edge trusting exactly those keys would (§6j: a config that fails is not
+   published), checks its size and calls `Hub.Publish(cfg)`. Then it proposes the revision to the staged-rollout
    controller (`internal/rollout`, wired in `control/rollout.go`).
 3. **Guard and change budget.** `rollout.CheckWithBudget` compares the new
    config with the **stable** revision's config (the last one that
@@ -1052,6 +1060,17 @@ serving):
 | `dns_rrl_active` | DNS response rate limiting has been limiting responses for a minute, without a pause over 10s (a reflection attack, a random-subdomain flood, or a large resolver over its budget); clears a minute after the last limited response (§6b) |
 | `conn_limited:<listener>` | the listener (`http`, `https` or `tunnel`) refused connections in every second of the last minute (gaps of at most 2s; a wait at the global cap counts throughout); clears after a minute without a refusal; at most 3 (§6h) |
 | `admin_plaintext` | the admin listener serves plain HTTP on a non-loopback address without `-admin-insecure-plaintext` (§6h) |
+| `pq_unavailable` | the start-up key-exchange self-test failed: this process cannot negotiate a post-quantum hybrid, its defaults no longer pick one, or a GODEBUG forbids the self-test's ECDSA P-256 test certificate (`tlsauth=no256ecc` or `tlsauth=pq`, although the key exchange itself would be hybrid) (§6i) |
+| `control_link_classical` | the most recent recorded handshake with the control plane negotiated a classical group; clears when a later one is hybrid (§6i) |
+| `control_link_plaintext` | the control plane URL is `http://` to a host that is not loopback (§6i) |
+| `control_kex_refused` | with `-control-kex require`: the most recent control-plane request failed in the TLS handshake, or was not sent because the self-test failed (§6i) |
+| `tunnel_kex_classical:<tunnel_id>` | the most recent authenticated connector connection of that connected tunnel negotiated a classical group; at most 16 tunnels (§6i) |
+| `unsigned_config` | `platform edge -control` runs without `-trusted-key-file`, so config signatures are not checked (§6j) |
+| `lkg_untrusted` | the last-known-good config read at start fails verification with the trusted keys and is not served; clears when a verified config is installed (§6j) |
+
+The list is sorted and holds at most 64 alarms (`configsync.MaxAlarms`);
+the ID inside an alarm (certificate, zone, tunnel) is clipped to 128
+bytes.
 
 **Edge metrics** (admin `/metrics`, Prometheus text): config (`edge_config_rev`,
 `edge_config_age_seconds`, `edge_last_contact_age_seconds`, `edge_alarms`,
@@ -1078,15 +1097,59 @@ DNS defenses (§6b) add `edge_dns_rrl_dropped_total`,
 labels) and `edge_dns_cookies_total{result}` (`valid`, `invalid`, `new`,
 `malformed`; all four at 0 from start, absent with cookies off).
 
+Key exchange (§6i) adds `edge_tls_handshakes_total{path,group}` (counter;
+8 paths × 11 groups, at most 88 series; it includes the handshakes
+recorded before the edge registered it) and
+`edge_tunnel_kex_classical_untracked_total` (counter, no labels: classical
+tunnel connections not tracked for `tunnel_kex_classical` because 16
+tunnels already were).
+
 **Summaries and analytics.** The Hub queues each edge's telemetry summaries
-for one reader, the analytics collector: up to 4 per edge besides the
-newest, and at most 32 MiB in all, oldest evicted first. Every
-`-analytics-interval` (default 5s, at most 15s) the collector folds every
-summary that arrived since its last pass into a rolling window
-(`-analytics-window`, default 60m, at most 3h). Evicted summaries are
-counted (`ingestion.hub_evicted`) and show up as gaps and partial results.
+for one reader, the analytics collector. The collector declares itself
+when it is created (`Hub.QueueSummaries`, in `control.New`, before any
+edge can report), unless `-analytics-interval` is negative (collector
+off).
+- Queue bounds: up to 4 summaries per edge besides the newest, and at most
+  32 MiB of backlog over all edges, oldest dropped first. The newest
+  summary is the same bytes as the edge's status, so the Hub's summary
+  memory is at most `MaxEdges` × 64 KiB plus 32 MiB.
+- Without a reader the Hub keeps only each edge's newest summary.
+- A summary dropped unread (pushed out of the backlog, or replaced while
+  no reader is declared) is counted (`ingestion.hub_evicted`). The edge's
+  next summary carries the count (`dropped`) and `dropped_since`, a time
+  on the edge's clock before which none of the dropped ones ended, so the
+  collector sees a gap even for an edge it never saw before.
+
+Every `-analytics-interval` (default 5s, at most 15s) the collector folds
+every summary that arrived since its last pass into a rolling window
+(`-analytics-window`, default 60m, at most 3h). Gaps are counted
+(`ingestion.gaps`) and their minutes are marked partial:
+- a summary that starts later than the edge's last End;
+- for an edge with no End yet, a summary handed out after drops: the gap
+  reaches back to `dropped_since`, and at least as many intervals as
+  `dropped` of this summary's length (at most the window plus a minute);
+- for an edge with no End yet, drops before a summary that cannot be used
+  (a duplicate, or one that does not decode): one gap, from
+  `dropped_since`'s minute to the current one.
+
+Before this revision the Hub queued nothing until the collector's first
+pass (one interval after start), so an edge that sent two or more
+summaries in that time (a periodic report and a final one at a graceful
+stop, or a report interval shorter than the analytics interval) lost all
+but the last, with no gap and no eviction counted.
+
+On the edge, `telemetry.Collector.Rotate` waits for observations still in
+progress on the interval it ends (at most 250ms of real time). Past that
+the summary is marked truncated (the control plane shows its minute as
+partial) and the edge logs at warn `telemetry interval ended with an
+observation still in progress; its summary is marked truncated`. Before,
+an observation being written at the moment of a rotation could be lost
+or counted in the totals but not in its zone, silently. (A request is
+recorded when it completes, so a request still running at a rotation
+simply counts in the next interval.)
+
 `GET /api/v1/analytics` and `GET /api/v1/zones/{zone_id}/analytics` serve
-it (§7).
+the window (§7).
 
 ### 6h. Connection guard, tunnel pre-auth and the admin listener
 
@@ -1208,6 +1271,311 @@ The admin listener has no connection limiter, no write-idle timeout and
 no idle sweep; `/livez`, `/readyz` and `/metrics` stay open, `/status` and
 `/debug/*` need the admin token.
 
+### 6i. Post-quantum key exchange (`tlskex`)
+
+`tlskex` (a leaf, standard library only) measures the TLS key-exchange
+group of the platform's TLS links (the 8 paths below; not the edge admin
+listener or the connector's local origin) and, on request, enforces a
+post-quantum hybrid on the links whose both ends are the platform's
+(D30).
+
+**Go's defaults.** Go 1.27.5 already offers the hybrids first:
+`X25519MLKEM768`, `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`, then the
+classical P384, P521, X25519, P256 (`GODEBUG=tlsdemote256ecc=0` puts
+X25519 first among the classical ones). A link left at the defaults
+therefore negotiates a hybrid whenever both ends support one and the
+server side picks it. The default client sends key shares for
+`X25519MLKEM768` and P-384, and the server chooses: a Go server (every
+platform listener) always picks a hybrid the client offers, while a
+third-party server (an origin, a health-check target, an ACME CA) may
+prefer a classical group; that is measured (`origin`, `probe`, `acme`),
+never alarmed. Measured on go1.27.5 (`internal/tlskex/godebug_test.go`,
+subprocesses):
+
+| GODEBUG | Default configs | `require` configs |
+|---|---|---|
+| (none) | X25519MLKEM768 | X25519MLKEM768 |
+| `tlsmlkem=0` | classical (P384): the self-test returns `ErrDefaultClassical` | still X25519MLKEM768 |
+| `tlssecpmlkem=0` | X25519MLKEM768 (only the SecP hybrids go) | X25519MLKEM768 |
+| `fips140=on` | X25519MLKEM768 (no downgrade on 1.27) | X25519MLKEM768 |
+| `tlskex=pq` | X25519MLKEM768 | X25519MLKEM768 |
+| `tlsauth=no256ecc`, `tlsauth=pq` | the handshake fails: these settings forbid the self-test's ECDSA P-256 certificate, so the self-test returns `ErrPQUnavailable` (`a handshake restricted to the hybrid groups failed: remote error: tls: handshake failure`), `pq_unavailable` is raised and the `require` modes refuse to start (the edge's control gate holds every request), although the key exchange itself would be hybrid | fails the same way |
+
+The `tlsauth` row was measured by hand (`TLSKEX_SELFTEST_CHILD=1
+GODEBUG=tlsauth=... go test ./internal/tlskex -run
+'^TestSelfTestChild$' -v`); `godebug_test.go` has no `tlsauth` case.
+`tlsauth=no256ecc` allows RSA, ECDSA P-384/P-521 and ML-DSA certificates,
+`tlsauth=pq` only ML-DSA, so a platform under either needs operator
+certificates of those types: the dev CA and ACME issue ECDSA P-256.
+
+**Paths and labels.** Handshakes are counted per path (a fixed set of 8)
+and group label (a fixed set of 11):
+
+| Path | Link | Recorded |
+|---|---|---|
+| `visitor` | visitor → edge HTTPS listener, base or zone certificate | server side, completed handshakes |
+| `tunnel` | connector → edge tunnel listener | server side, completed handshakes |
+| `origin` | edge → origin (proxy transports); `http://` origins count as `plaintext` | client side |
+| `probe` | edge → origin active health checks; `http` probes count as `plaintext` | client side |
+| `control_client` | edge → control plane: poll, reports, enrollment and token rotation share one client; `http://` counts as `plaintext` | client side |
+| `control_server` | control plane API listener (edges and admin tools alike) | server side, completed handshakes |
+| `acme` | control plane → ACME CA; an `http://` directory counts as `plaintext` | client side |
+| `connector` | connector → edge, seen by the connector | logs only, no counter |
+
+Labels: the hybrids `X25519MLKEM768`, `SecP256r1MLKEM768`,
+`SecP384r1MLKEM1024`; the classical `X25519`, `P256`, `P384`, `P521`;
+`tls12` (TLS 1.2 or older, classical by definition; a client-side TLS 1.2
+handshake reports group 0 and is still `tls12`); `other` (any other TLS
+1.3 group, such as the standalone post-quantum `MLKEM1024`, which Go
+does not enable by default: not hybrid, so `Result.Classical` is true and
+it raises the classical alarms); `plaintext` (no TLS);
+`unknown`. A result is hybrid only for TLS 1.3 with one of the three
+hybrid groups.
+
+**When a handshake counts.** Measurement reads
+`tls.ConnectionState.CurveID`; there is no ClientHello parser.
+- Server paths count only completed handshakes (the client's Finished was
+  read and verified). A client that rejects the certificate, aborts after
+  the server's Finished or sends only a ClientHello is never counted, so
+  nobody can add counts to the tunnel port or the API without completing
+  a handshake, and only groups actually negotiated are recorded. A
+  completed handshake needs no secret (neither listener asks for a client
+  certificate), so anyone who can reach the port can still add counts,
+  one full handshake each. `visitor` and `control_server` use
+  `tlskex.ObserveServer` (chained `http.Server.ConnState`): once per
+  connection, at its first
+  HTTP/1 request bytes or HTTP/2 preface, or at close if it sent nothing.
+  `tunnel` uses `tlskex.RecordConn` right after the handshake, before the
+  hello; a connector that then fails authentication is counted but raises
+  no alarm.
+- Client paths use `tlskex.Observe` / `ObserveTransport`, a chained
+  `tls.Config.VerifyConnection`. Go calls it once the server's chain is
+  accepted, before the server's CertificateVerify and Finished are
+  checked, so a client handshake that fails after that point is still
+  counted (see Known limitations).
+
+**Where to look.** On an edge: `edge_tls_handshakes_total{path,group}` and
+`edge_tunnel_kex_classical_untracked_total` on the admin `/metrics`, and
+the alarms `pq_unavailable`, `control_link_classical`,
+`control_link_plaintext`, `control_kex_refused` and
+`tunnel_kex_classical:<tunnel_id>` (§6g). The counter replays what the
+monitor recorded before the edge registered it; a monitor holds at most 8
+subscribers, and an edge that finds it full logs at warn
+`edge_tls_handshakes_total stays empty: Options.TLSKex is shared by too
+many edges`. Tunnel alarms track at most 16 tunnels: when the set is
+full, tunnels no longer connected make room first, the rest are counted
+in `edge_tunnel_kex_classical_untracked_total`; an alarm clears when the
+tunnel's next connection is hybrid or it disconnects, and is raised with
+a warn `tunnel connector negotiated a classical key exchange (alarm
+tunnel_kex_classical:<tunnel>)` (attrs `tunnel`, `group`). On the control
+plane: `GET /api/v1/tls` (§7: `control_server` and `acme`). The
+connector logs every tunnel handshake as `tunnel key exchange` (attrs
+`edge`, `group`, `hybrid`): info when hybrid, warn when classical. The
+edge's optional access log (`edge.Options.AccessLog`, off, no flag) has a
+`tls_kex` field per request.
+
+**Self-test** (`tlskex.SelfTest`): two in-memory handshakes over a
+buffered 1 MiB in-process pipe (no sockets): a `require` pair must
+negotiate a hybrid (else `ErrPQUnavailable`), and a default pair must too
+(else `ErrDefaultClassical`, which also wraps `ErrPQUnavailable`). It is
+bounded by 5s and takes about 1.3 ms. `ErrDefaultClassical` alone does not
+stop a `require` mode (`tlskex.RequireWorks`): explicit preferences still
+negotiate the hybrid. It runs once per role (an edge, the control plane,
+a connector):
+- edge: in `Edge.Run` before the listeners open. Any failure raises
+  `pq_unavailable` and logs at error `post-quantum key exchange self-test
+  failed: TLS links left at the defaults may be classical (alarm
+  pq_unavailable)`; never fatal.
+- control plane: in `assemble.NewControl`. With `-kex require` a failure
+  other than `ErrDefaultClassical` stops the start (`assemble: KexRequire
+  (platform control -kex require): ...`, exit 1); otherwise it is an error
+  log line. The result is in `GET /api/v1/tls` `self_test` (`ran`, `ok`,
+  `error` clipped to 512 bytes, `at`).
+- connector: at start. With `-kex require` a failure other than
+  `ErrDefaultClassical` stops the start (`-kex require: this process
+  cannot negotiate a post-quantum key exchange: ...`); otherwise a warn.
+
+**prefer and require.** Four flags, each `prefer` (default) or `require`:
+`platform edge -control-kex`, `platform edge -tunnel-kex`, `platform
+control -kex`, `platform connector -kex`. `prefer` is Go's defaults,
+measured: a classical group is accepted and measured. On an edge it
+raises the alarms above (`control_link_classical`,
+`tunnel_kex_classical:<tunnel_id>`); on the control plane it shows only
+in `GET /api/v1/tls`; the connector logs `tunnel key exchange` at warn.
+`require` applies `tlskex.Require` to that config: TLS 1.3 minimum and
+`CurvePreferences` = the three hybrids only (a `GetConfigForClient` result
+is cloned per handshake and restricted the same way). A peer without a
+hybrid fails the TLS handshake; a client whose first key share is classical
+but that supports a hybrid gets a HelloRetryRequest.
+- `edge -control-kex require` needs an `https://` `-control` (usage
+  error, exit 2, otherwise). Every control-plane request goes through a
+  gate: if the self-test does not pass `RequireWorks`, no request is sent
+  (logged once at error `control plane not contacted: -control-kex
+  require and this process cannot negotiate a post-quantum key exchange;
+  the edge keeps serving its last-known-good config (alarm
+  control_kex_refused)`), and the error is not retried, enrollment
+  included. A request that fails in the handshake (other than on the
+  control plane's certificate) raises `control_kex_refused`; a successful
+  request, or one that fails for another reason (a certificate error, an
+  unreachable control plane), clears it; one whose context ended leaves
+  it as it was. With concurrent requests the most recent verdict wins.
+  The edge keeps serving its last-known-good config (fail static); an
+  edge that has a node identity (or a shared token) but no
+  last-known-good config stays not ready (`no configuration loaded`). An
+  edge that still has to enroll (a join token, no saved identity) enrolls
+  in `assemble.NewEdge`, before any listener is served: if the self-test
+  fails, the gate's error is final and `platform edge` exits 1 (`edge:
+  assemble: enrollment failed: ...`); if the control plane refuses the
+  hybrid handshake, that is a transport error (`*url.Error`), so
+  enrollment retries with backoff and the edge serves nothing (no
+  `/readyz`, admin metrics or alarm list) until a handshake succeeds.
+- `edge -tunnel-kex require`: the tunnel listener's TLS config (the
+  registry's own clone) is restricted; a classical connector fails the
+  handshake, logged at info `tunnel tls handshake failed` with
+  `kex_require=true`. Refused handshakes are not counted.
+- `control -kex require` needs TLS on the API listener (usage error
+  `-kex require needs TLS on the API listener: set -tls-cert-file and
+  -tls-key-file`; `assemble.Control.Run` refuses with `assemble:
+  ControlConfig.KexRequire needs a TLS listener`). Edges and admin tools
+  without a hybrid are refused at the handshake.
+- `connector -kex require`: TLS 1.3 with a hybrid only toward the edges.
+
+**What `require` protects, and what it does not.** It keeps the session
+keys of that link confidential against harvest-now-decrypt-later (the key
+exchange is hybrid ML-KEM + ECDH), and since it acts at the handshake no
+byte (a token, a config, a tunnel secret) crosses a classical link. It
+does not make authentication post-quantum: the certificates the platform
+issues (dev CA, ACME, the self-test) are ECDSA P-256, operator
+certificates (`-tls-cert-file`, `-tunnel-cert-file`, uploaded zone
+certificates) are whatever their files hold (`tls.X509KeyPair` accepts
+ECDSA, RSA, Ed25519 and, in Go 1.27, ML-DSA keys; typically ECDSA, RSA
+or Ed25519, and post-quantum certificates are untested here), and config
+signatures are Ed25519. So a future quantum attacker could impersonate a
+peer live, though not decrypt recorded traffic. Visitors, origins, health probes and ACME are
+never enforced (measured only): requiring ML-KEM there would refuse every
+client or server without it. The self-test checks local crypto only, not
+the peer.
+
+**Composition.** `assemble` gives the control plane and each edge a
+monitor of its own (a restarted edge gets a new one). The edge's
+control client: a caller-supplied `*http.Transport` is observed in place
+(it must not be shared between edges); without one the edge gets a
+private clone of the default transport (`MaxIdleConnsPerHost` 4 when no
+HTTP client is given); any other `RoundTripper` cannot be observed (warn
+`control-link key exchange cannot be observed: ...`, a start error with
+`require`). The control plane's ACME client and transport are cloned,
+never modified. The `control plane serving` and `connector starting` log
+lines carry `kex`.
+
+### 6j. Config signatures and the trust set
+
+The control plane signs every config it publishes with each
+`-signing-key-file` key; an edge with `-trusted-key-file` keys verifies a
+config before it loads it (`edgeconfig.Verify`). Without trusted keys
+verification is off.
+
+**Policy** (D31):
+- The digest must match and a config carries at most 8 signatures
+  (`MaxSignatures`), as before.
+- A signature by an unknown key ID is skipped, so an older edge ignores
+  signatures by keys of a new algorithm (no flag day).
+- A signature by a trusted key ID must use that key's algorithm
+  (`edgeconfig: signature by <id> has alg "<a>", but that key is trusted
+  for "<b>" (alg mismatch)`), an algorithm the build supports
+  (`... uses unsupported alg "<a>"`) and verify (`edgeconfig: invalid
+  signature by trusted key <id>`).
+- AND across algorithms: every algorithm of the trust set needs at least
+  one valid signature. OR within one: any trusted key of that algorithm
+  will do, which keeps make-before-break rotation. A missing algorithm
+  wraps `edgeconfig.ErrUnsigned`: `edgeconfig: no signature from a
+  trusted key (ed25519)` with one trusted algorithm, `edgeconfig: no
+  signature from a trusted key for <missing> (a config must carry a valid
+  signature for every trusted algorithm: <all>)` with several.
+- Strings from the config echoed in errors and reports (algorithm, digest,
+  key ID) are clipped to their first 64 bytes, followed by `...`.
+
+**Key IDs.** Ed25519 IDs are unchanged, hex(SHA-256(public key)[:8]), so
+existing IDs, signatures and trust files stay valid. Any other algorithm
+uses hex(SHA-256(alg ‖ 0x00 ‖ raw public key)[:8]), so the same bytes
+under two algorithms never collide.
+
+**Key files.** Only PKIX keys of a registered algorithm are accepted;
+today that is Ed25519 only, and `platform keygen` writes Ed25519 only.
+Each of these fails at start, never at the first config:
+`unsupported trusted key algorithm RSA` (or `ECDSA P-256`, `ML-DSA-65`),
+`unsupported or malformed trusted key (algorithm OID <oid>): ...` for a key
+Go cannot parse, `malformed trusted key: ...`, `no PEM block found`, and
+`this is a private key; give edges the public key (the .pub file keygen
+wrote)`. The same key given twice is one entry. Signing keys fail the same
+way (`unsupported signing key algorithm ... (configs are signed with
+ed25519 keys; use platform keygen)`).
+
+**Control-plane check.** `signer.sign` ends by verifying the signed
+config with the signing keys' public halves, under the same AND policy,
+as an edge trusting exactly those keys would. A config that fails (a
+faulty signer) is not published: `ConfigStatus.last_error` reads
+`control: revision <N> as signed does not verify with the signing keys:
+...` and the Hub keeps the last published config. The saved rollout state
+file is verified the same way before it is re-signed at restart; adding a
+signing key of a new algorithm makes an old state file unusable once (the
+error names the algorithm; the state is relearned from the edges).
+
+**Alarms.**
+- `unsigned_config`: `platform edge -control <url>` runs without
+  `-trusted-key-file` (the start warn `no -trusted-key-file: config
+  signatures are not checked` stays). Not raised for `-config-file`,
+  `platform dev` or tests.
+- `lkg_untrusted`: the last-known-good config read at start fails
+  verification (unsigned, a trusted algorithm without a valid signature,
+  an invalid signature, an algorithm mismatch or an empty digest). It is
+  not served and not reported as a rejection; the edge stays not ready
+  until a verified config arrives, which clears the alarm. Logged once at
+  warn `the last-known-good config fails verification with the trusted
+  keys and is not served (alarm lkg_untrusted); waiting for a verified
+  config from the source` with `path` and `err`, plus a `hint` naming the
+  recovery and the preflight below when the error is a missing signature
+  (none for an invalid signature); right after it, the same start logs at
+  error `ignoring a last-known-good config that does not load` with
+  `path`, `epoch`, `rev` and `err`, as for any LKG that does not load. A
+  file whose non-empty digest does not match is refused earlier as unreadable (error `ignoring an unreadable
+  last-known-good config`) and raises no alarm (Known limitations).
+- On the control plane, `ConfigStatus.warnings` holds `configs are
+  published unsigned: edges cannot verify them (unsigned_config)` when it
+  has no signing keys and at least one edge is known; before the first
+  edge polls, the start-up warn of `platform control` says so.
+
+**Changing the trust set.** Trust files are read only at start; an edge
+that is not restarted keeps its old set. The rule: sign with the new key
+or algorithm on the control plane first, and only then add the new public
+key to the edges' trust files (or remove an old key only after the
+control plane re-signed without it). An edge restarted with a trust set
+the control plane does not yet satisfy serves nothing: its LKG fails
+(`lkg_untrusted`, not ready), and every config from its source is
+rejected and reported (`Status.Rejected`, `Status.Error` naming the
+missing algorithm), until the control plane signs with the new keys or
+the edge is restarted with its previous trust files (the LKG is then
+served at once). Before restarting an edge with new trust files, run on
+that edge, as its user (`lkg.json` is mode 0600):
+`platform check-config -config-file <state-dir>/lkg.json -trusted-key-file
+<each new file>` and restart only on `"signature_policy": "accepted"`
+(exit 0). `check-config` reports `signatures` (`key_id`, `alg`, `trusted`,
+`valid`, for the first 8), `trusted_algorithms`, `signature_policy`
+(`accepted`, `rejected`, or `not_checked` without `-trusted-key-file`)
+and `missing_algorithms`; all four are absent when the file cannot be read
+(a digest mismatch included).
+
+**ML-DSA (planned).** Go 1.27.5 has `crypto/mldsa`, and `x509` parses
+ML-DSA PKIX keys. Adding ML-DSA-65 is additive: a registry entry in
+`internal/edgeconfig/trust.go` (key bytes checked by type and length,
+1952 bytes, never by `Parameters()`, which panics on a zero key), a
+`Signer`, and an ML-DSA path in `parseSigningKey`,
+`control.Options.SigningKeys` and `newSigner`. A dual signature fits in
+the 8 allowed. Under the FIPS 140-3 module v1.0.0 (`GOFIPS140=v1.0.0`)
+`crypto/mldsa` is unavailable (`mldsa.NewPublicKey` returns an error):
+an ML-DSA trusted key would fail to parse at start
+(`x509.ParsePKIXPublicKey` in `loadTrustedKeys`), so the edge would not
+start at all (untested).
+
 ---
 
 ## 7. Control-plane REST API (`/api/v1`)
@@ -1237,6 +1605,7 @@ POST                 /nodes/{node_id}/drain | undrain | rotate_token
 GET                  /fleet/feed           GET /fleet/plan
 GET                  /analytics?since=15m&until=0m&step=1m
 GET                  /zones/{zone_id}/analytics?since=15m&step=1m
+GET                  /tls                  the control plane's key-exchange report (§6i)
 GET    /healthz                            at the root, not under /api/v1; no auth
 ```
 
@@ -1290,8 +1659,12 @@ on `ssl_mode` full with a route to a pool holding a non-tunnel origin:
 `zone <name>: ssl_mode full does not verify the origin certificate
 (origin_unverified)`, in name order, at most 20, then `... and N more
 zones (origin_unverified)`. These lines follow the published config, so
-they change only when a revision is published. It carries no per-edge
-telemetry summary.
+they change only when a revision is published. Then `configs are
+published unsigned: edges cannot verify them (unsigned_config)` when the
+control plane has no signing keys and at least one edge is known (§6j),
+and the admin token file lines (`admin_tokens_stale`,
+`admin_tokens_conflict`, `admin_tokens_empty`; see "Reload." below). It
+carries no per-edge telemetry summary.
 `?wait_rev=N` waits until every live edge has applied N (`timeout` default
 30s, at most 60s; 504 `timeout`, 502 `config_rejected`).
 
@@ -1346,7 +1719,29 @@ zone 404. Results carry `window`, `partial` (a summary was truncated, a
 minute is still open, or ingestion dropped data), `edges_reporting` and,
 for the platform, the `ingestion` counters (`passes`, `summaries`,
 `duplicates`, `late`, `future`, `schema_rejected`, `malformed`,
-`oversize`, `sketch_errors`, `gaps`, `hub_evicted`, ...).
+`oversize`, `sketch_errors`, `gaps`, `hub_evicted`, ...). `gaps` counts
+summaries that start later than their edge's last End, and, for an edge
+the collector has no End for yet, summaries handed out after the Hub
+dropped some of the edge's summaries (§6g); `hub_evicted` counts every
+summary the Hub dropped unread, those replaced while no reader was
+declared included.
+
+**Key exchange** (`GET /tls`, read permission, global): the control
+plane's `tlskex` report, `Cache-Control: no-store`, for example:
+
+```json
+{"self_test":{"ran":true,"ok":true,"at":"2026-12-15T10:00:00Z"},
+ "paths":{"control_server":{"counts":{"X25519MLKEM768":12,"P384":1},"total":13,"hybrid":12,
+   "last":{"version":772,"group":4588,"label":"X25519MLKEM768"},"last_at":"2026-12-15T10:04:31Z"}}}
+```
+
+`self_test.error` (at most 512 bytes) appears when it failed. `paths`
+holds only paths with at least one recorded connection: `control_server`
+(completed handshakes, once per connection) and `acme` (client side).
+`version` is the TLS version number (772 = TLS 1.3) and `group` the IANA
+codepoint (4588 X25519MLKEM768, 4587 SecP256r1MLKEM768, 4589
+SecP384r1MLKEM1024). 404 `not_configured` without a monitor (the
+`platform` commands always set one).
 
 ### Authorization and the audit log
 
@@ -1368,7 +1763,9 @@ leading UTF-8 byte order mark is ignored):
   characters is warned about at every load. Blank lines around the token
   are allowed, comments are not: a `#` line next to the token is an error
   (`a legacy token file holds one line ...`), and a token that starts with
-  `#` makes the file read as comments only, a file with no token.
+  `#` makes the file read as comments only, a file with no token. An
+  empty or blank file holds no token too, so removing the legacy token
+  revokes it.
 - **v2** (that line starts with `{`): one JSON object per line, unknown
   fields rejected, `{"name","sha256","role","zones","expires"}`. `name`:
   1-64 characters of `[a-z0-9._-]`, unique across the files. `sha256`: the
@@ -1377,14 +1774,22 @@ leading UTF-8 byte order mark is ignored):
   editor only, at most 100 zone IDs without duplicates, required for an
   editor; a present but empty list is an error for every role (an empty
   selector never means all). `expires`: optional, RFC 3339. Errors name
-  the file and the line, never its content. A file of only comments holds
-  no token, which revokes the tokens it held.
-- At start the files must hold at least one token. A reload may leave
-  none (every line removed, every file deleted): it is accepted with WARN
-  `admin tokens reloaded: the token files hold no token; ...`, every API
-  call then gets 401, and the next start fails until a file holds a
-  token. A file is at most 1 MiB, and the files hold at most 1000 tokens
-  together.
+  the file and the line, never its content. A file that is empty, blank
+  (whitespace or a byte order mark only) or only comments holds no token,
+  which revokes the tokens it held.
+- Zero tokens is a state, at start as after a reload (D32): files that are
+  present and parse but hold no token start, with WARN `the admin token
+  files hold no token: every API call with a token from them gets 401
+  until a file holds one (admin_tokens_empty)` (`files`), and the status
+  line `the admin token files hold no token in use: every API call with a
+  token from them gets 401 (admin_tokens_empty)`; a token added later works
+  within one poll. Reading that status line itself needs a token, so the
+  WARN is the practical signal. Start still fails (exit 1, `assemble: api:
+  admin token file <path>: <err>`) on a missing, unreadable, malformed or
+  non-regular file (`not a regular file`), on a name or sha256 in two
+  files, and on more than 1000 tokens; without `-admin-token-file` it is a
+  usage error (exit 2). A file is at most 1 MiB, and the files hold at most
+  1000 tokens together.
 
 **Roles** (`api.Role.Allows`) grant permissions; zone scope is checked
 apart:
@@ -1398,7 +1803,7 @@ apart:
 | admin | yes | yes | yes | yes | yes, and routes missing from the table |
 
 **The permission table** (`routePermissions` in `internal/api/auth.go`):
-76 entries keyed `METHOD PATTERN` exactly as registered, each naming the
+77 entries keyed `METHOD PATTERN` exactly as registered, each naming the
 permission and the path parameter of its zone; HEAD follows GET. The
 route registration looks each route up and wraps it with the check, so no
 route is served without one; a route missing from the table needs admin
@@ -1410,7 +1815,7 @@ on an unmapped route and on an entry that is not registered.
   rulesets, access, service tokens, zone analytics) and `POST
   .../rulesets/{phase}` (it serves only `rulesets/test`, which changes
   nothing); the global reads (pools and their health, lists, tunnels,
-  managed rulesets, `dev_ca`, analytics, config status and rollout) and
+  managed rulesets, `dev_ca`, analytics, `tls`, config status and rollout) and
   `POST /config/preview` (it compiles and publishes nothing); `GET /zones`.
 - **zone_write:** zone settings, `activation_check` and `activate`,
   records, routes, certificates (create, delete, renew), ruleset PUT and
@@ -1442,18 +1847,63 @@ token expires soon; issue a new one (platform token new)` within 7 days,
 at most once per 24h per token name, at load, on use and at each poll;
 afterwards WARN `admin token has expired; remove it from its file`.
 
-**Reload.** Every `-admin-token-reload` (5s; 0: never) the files'
-modification times and sizes are checked. On a change every file is
-parsed again and the token set swapped atomically: INFO `admin tokens
-reloaded` (`tokens`, `per_role`) and an audit `token_reload` entry. A
-reload is all or nothing: a parse or read error in any file keeps the
-previous set of all files, including tokens just removed from another
-file: ERROR `admin token reload failed; the previous tokens stay in use`
-and an audit `token_reload_failed` entry, once per attempt. The next
-attempt comes when a file changes again, so a revocation takes effect
-only once every file parses. A deleted file revokes its tokens at the
-next poll (WARN `admin token file is gone: its tokens are revoked`); at
-start a missing file is still an error.
+**Reload** (D32). Every `-admin-token-reload` (5s; 0: never) each file's
+modification time and size are checked. A file is read again when they
+changed or while it is failing; the token set is swapped atomically. Each
+file is applied on its own, so one damaged file never holds back another
+file's changes, revocations included:
+- A file that reads and parses replaces its tokens; its removals take
+  effect at that poll. A file that loads but holds no token while it had
+  tokens in use logs WARN `admin token file holds no token: its tokens are
+  revoked` (`file`, `revoked`).
+- A deleted file revokes its tokens (WARN `admin token file is gone: its
+  tokens are revoked`); at start a missing file is still an error.
+- A file that cannot be read or parsed (a syntax error, a duplicate inside
+  it, over 1 MiB, or not a regular file: a FIFO, device or directory is
+  refused before it is opened) keeps exactly the tokens it had in use
+  (fail static) and is read again at every poll. When it starts failing,
+  or fails differently: ERROR `admin token file cannot be loaded: it
+  keeps the tokens it had in use and is read again at every poll
+  (admin_tokens_stale)` (`file`, `err`, never the content, `tokens_kept`),
+  an audit `token_reload_failed` entry (`api: admin token file <path>:
+  <err>`), and while it fails the status line `admin token file <path>
+  cannot be loaded since <time>: <err>; <n> of its tokens stay in use
+  until it loads (admin_tokens_stale)`. When it loads again: INFO `admin
+  token file loads again (admin_tokens_stale cleared)` (`file`, `tokens`,
+  `failed_for`).
+- A reload that changes the set logs INFO `admin tokens reloaded`
+  (`tokens`, `per_role`, `stale_files`, `refused`) with an audit
+  `token_reload` entry, and, when no token is left, WARN `admin tokens
+  reloaded: the token files hold no token in use; every API call with a
+  token from them gets 401 until a file holds one (admin_tokens_empty)`.
+  ERROR `admin token reload failed; the previous tokens stay in use` now
+  appears only if a reload panics.
+- Clashes. At a reload a token is refused (401) when another file holds
+  its name or sha256, unless that token already held that name or sha256
+  in the set in use: a token in use keeps working, a newcomer that clashes
+  with it is refused, and when no token in use holds it every token of
+  the clash is refused. A failing file, or one the limit holds back, still
+  claims every name and sha256 it listed when it last loaded, so its
+  damage never ends a clash. When the refused set changes: ERROR `admin
+  tokens refused: another token file holds their name or sha256; they get
+  401 until only one file does (admin_tokens_conflict)` (`refused`), an
+  audit `token_reload_failed` entry, and status lines `admin token "<name>"
+  of <file> is refused: its name|sha256 is also held by <file>
+  (admin_tokens_conflict)` (at most 10, then `... and N more admin tokens
+  refused (admin_tokens_conflict)`); when it clears, INFO `admin token
+  conflict resolved: no token is refused (admin_tokens_conflict
+  cleared)`. Nothing is ever granted on a name or sha256 two files claim.
+- Limit. A reload that would take the files past 1000 tokens applies, for
+  each file that loaded, only the tokens it had in use and still lists
+  (its removals are revoked, its additions wait); that file is reported
+  stale with `the admin token files would hold more than 1000 tokens: the
+  tokens this file adds wait until the total allows them (those it
+  removed are revoked)` and retried every poll.
+
+The status lines are in `GET /config/status` `warnings`, readable by
+global readers; they carry file paths and token names, never digests or
+file content. The stale and conflict state is in memory only: a restart
+while a file is broken fails (start has no tokens in use to keep).
 
 **Audit log** (`api.AuditLog`; `-audit-log`, default `audit.jsonl` next
 to `-store-file`, mode 0600). `platform control` always has one;
@@ -1480,21 +1930,33 @@ chain starts at `seq` 1 with `prev` 64 zeros. What is written:
   `token_expired`, `forbidden`, `enroll_refused`, `rotate_refused`): one
   token bucket of 10 a second, burst 20, for everyone; failures beyond it
   are counted in `dropped` of the next entry of any kind. Since anyone can
-  cause them, they keep only the escaped path without its query, at most
-  256 bytes; the method is kept like any entry string, up to 2048 bytes.
-  JSON escaping writes `&` (legal in a method and in a path) as `\u0026`,
-  so one such line can reach about 14 KB (measured: 14,144 bytes; 605
-  with an ordinary method and path). At 10 a second that is up to about
-  140 KB/s: a 256 MiB file fills in about half an hour of sustained
-  refusals, and the fill after that refuses changes unless `.1` was
-  archived (rotation, below).
+  cause them, their strings have tight caps measured as written
+  (JSON-encoded, without quotes, the `...(truncated)` marker included):
+  principal 80 bytes, role 16, path 256 (the escaped path without its
+  query), remote 64, request ID 32, node 80, reason 32; they carry no
+  `counts`. The method of every entry is a standard one (`GET`, `HEAD`,
+  `POST`, `PUT`, `PATCH`, `DELETE`, `CONNECT`, `OPTIONS`, `TRACE`) or
+  `OTHER` (D33). A whole refusal line, newline included, stays within
+  1 KiB for any request (the worst case, every field at its cap, measures
+  883 bytes). At 10 a second that is at most about 8.8 KB/s: a 256 MiB
+  file fills in about 8.4 hours of sustained refusals, and the fill after
+  that refuses changes unless `.1` was archived (rotation, below). Before
+  this revision the method was kept up to 2048 raw bytes and JSON escaping
+  (`&` as `\u0026`) grew a line to about 14 KB, which filled a file in
+  about half an hour.
 - **Edges:** `enroll` (principal `join:<join token id>`, `node` the new
   node ID) and `rotate` (principal `node:<edge id>`). A failed audit write
   is logged; the edge is not refused.
 - **Token reloads:** `token_reload` (tokens per role) and
-  `token_reload_failed` (the error).
-- Strings are capped at 2048 bytes and made valid UTF-8; lines read back
-  are capped at 1 MiB.
+  `token_reload_failed` (a file that cannot be loaded, or tokens refused
+  for a clash).
+- Every string of every entry is capped at 2048 bytes as written
+  (JSON-encoded, the `...(truncated)` marker inside the bound; heavily
+  escaped queries are cut earlier than raw bytes would be), cut at a rune
+  boundary and made valid UTF-8 (a run of invalid bytes becomes `?`);
+  lines read back are capped at 1 MiB. The canonical form is unchanged:
+  `platform audit verify` accepts a log written before this revision and
+  one that continues its chain.
 
 **Rotation.** When a write would take the file past
 `-audit-log-max-bytes` (256 MiB, at least 1 MiB), the file is renamed to
@@ -1832,6 +2294,25 @@ create/rotate responses — never in GET or list responses, and never in logs.
   name, and representative zones (every security, access and cache
   feature; a phase at the cost limit) build in the edge security and cache
   runtimes without warnings, with the managed WAF corpus run through them.
+- **Key exchange (§6i):** `testenv.Options.ControlTLS` serves the
+  control plane over TLS with a dev-CA certificate for `localhost` (it
+  needs `HTTPSync`), `ControlTLSConfig` adjusts its TLS config (for
+  example `tlskex.Require`, or classical-only preferences), and
+  `env.ControlKex()` / `env.EdgeKex(i)` return the monitors.
+  `internal/e2e/pq_kex_test.go` checks the `visitor`, `origin`, `probe`,
+  `tunnel`, `control_client`, `control_server` and `connector` paths end
+  to end (`TestPQKex`: hybrid, plus a classical X25519-only origin; the
+  `acme` path has unit tests only, in `tlskex` and `assemble`), a
+  classical control plane (`TestPQKexClassicalControlLink`:
+  `control_link_classical`, and with `require` `control_kex_refused` with
+  the edge failing static) and `TestPQKexTunnelRequire`. Unit tests in
+  `tlskex`, `edge`, `edge/tunnel` and `assemble` pin that server paths
+  count completed handshakes only. `internal/tlskex/godebug_test.go`
+  measures the GODEBUG settings in subprocesses.
+- **Analytics ingestion:** the e2e helper `flushAnalytics` fails a test
+  when any of `gaps`, `hub_evicted`, `late`, `future`, `schema_rejected`,
+  `malformed`, `oversize`, `edges_overflow` or `panics` is not 0, so an
+  analytics assertion failure names where the data went.
 - **ACME against a real CA:** `internal/e2e/acme_pebble_test.go` runs the
   control plane, edges and Pebble together (§6d). It needs a Pebble binary
   in `PLATFORM_PEBBLE` and is skipped otherwise.
@@ -1874,8 +2355,8 @@ create/rotate responses — never in GET or list responses, and never in logs.
 | DNS rate limiting (edge, §6b) | 20 UDP responses a second per client prefix (/24, /56) and class, 200 per prefix in all (rate at most 10,000); slip 2; 65,536 buckets; at most 1,000 exempt prefixes (the DNS server itself takes 1,024) |
 | DNS UDP in flight (edge) | 4,096 queries |
 | DNS cookies | 8 bytes (client cookie only) or 16 to 40 bytes; valid up to 1h old (and up to 5m in the future); refreshed after 30 min; secret rotated hourly |
-| Admin token files | 1 MiB per file, 1,000 tokens in all, 100 zones per token, names of 1-64 characters, legacy tokens at most 4,096 bytes (a warning under 32); checked every 5s |
-| Audit log | 256 MiB per file (at least 1 MiB), then `.1`; about 2 x that on disk; refusals recorded at 10 a second, burst 20; entry strings 2,048 bytes; refusal paths 256 bytes (a refusal line up to about 14 KB); lines read back 1 MiB |
+| Admin token files | 1 MiB per file, 1,000 tokens in all, 100 zones per token, names of 1-64 characters, legacy tokens at most 4,096 bytes (a warning under 32); checked every 5s (a failing file re-read every poll); at most 10 refused-token status lines |
+| Audit log | 256 MiB per file (at least 1 MiB), then `.1`; about 2 x that on disk; refusals recorded at 10 a second, burst 20; entry strings 2,048 bytes as written; refusal lines at most 1 KiB (883 bytes measured worst case); lines read back 1 MiB |
 | Pool origin CA | 1 to 20 certificates, 64 KiB |
 | DNS steering (edge) | at most 50% of a family withheld; at least 2 answers; at most 8 addresses per answer; feed stale after 5m |
 | Rollout guard | shrink > 20% (sections or artifacts of 10+ items); grow ≥ 2x (sections ≥ 1 MiB; artifacts ≥ 50 rows or 64 KiB); change budget over 1h |
@@ -1883,8 +2364,11 @@ create/rotate responses — never in GET or list responses, and never in logs.
 | Rollout gate | 5xx delta 0.02 over the control group, from 200 requests per group; apply timeout 2m |
 | Node tokens | 720h lifetime, rotation at half-life, previous token valid up to 24h after a rotation |
 | ACME issuance | 16 in flight, 30 min each, retries from 1m to 24h; 64 challenges per batch |
-| Edge summaries queued at the Hub | 4 per edge besides the newest, 32 MiB in all |
+| Edge summaries queued at the Hub | 4 per edge besides the newest, 32 MiB in all; none without a reader |
 | Analytics window | 60m (at most 3h), collected every 5s (at most 15s) |
+| Telemetry interval rotation (edge) | waits at most 250ms for observations in progress, then marks the summary truncated |
+| Key exchange (§6i) | `edge_tls_handshakes_total` 8 paths × 11 groups (88 series); 8 subscribers per monitor; 16 tunnels tracked for `tunnel_kex_classical`; self-test at most 5s (about 1.3 ms measured), 1 MiB in-memory pipe, its error kept up to 512 bytes; alarm IDs 128 bytes |
+| Config signatures (§6j) | 8 signatures per config; reported strings 64 bytes |
 
 ---
 
@@ -1902,7 +2386,9 @@ contract). Status at this revision:
 | Caching / CDN | Built: a `cache` stage between the router and the forwarder; purges travel in the snapshot as data (rollout latency; a fast purge channel is future work) |
 | WAF, rate limiting, bot, access | Built: a small, typed, cost-bounded policy language (`internal/policy`) shared by the CP (validation, cost) and the edge (evaluation, budgets). Modules contribute **signals** (bot score, identity) and **actions**; rules make the **decisions**. The managed WAF is small (51 rules) |
 | Secure tunnels | Built: outbound-only connectors (`platform connector`); `tunnel:<id>` origins dispatched over multiplexed HTTP/2 |
-| Traffic analytics | Built: mergeable per-edge summaries in `Status`, folded into a rolling window on the CP (§6g, §7) |
+| Traffic analytics | Built: mergeable per-edge summaries in `Status`, folded into a rolling window on the CP; losses are prevented where possible and counted otherwise (§6g, §7) |
+| Post-quantum key exchange | Built: hybrid ML-KEM offered first on every TLS link (Go's defaults), measured per path; `require` per platform-owned link (§6i). Authentication stays classical |
+| Config signatures | Built: Ed25519, AND across algorithms, ready for a second algorithm (ML-DSA-65 planned, §6j); unsigned configs are still accepted with `unsigned_config` |
 | Distributed fleet | Built: node registry, enrollment and identity with safe rotation, staged config rollout with guard and change budget, health feed with steering floors, drain (§6e, §6f). Scaling plans are a dry run only |
 | Control plane | One process with a JSON file store. No high availability yet: a store lease and a database backend (`store.Store`) are the extension points |
 | DDoS absorption | Not built beyond per-rule rate limiting, per-zone CPU shares, per-client connection caps (§6h) and DNS response rate limiting (§6b). These bound what one client or prefix holds or reflects; nothing absorbs a flood that fills the link |
@@ -1962,8 +2448,28 @@ oversight.
     changes. Nothing is erased and the entries name the token, but once
     `.1` exists and the current file is full, every change is 503
     `audit_unavailable` until `.1` is archived. There is no per-token
-    limit on changes and no metric or alarm for `audit_unavailable`,
-    rotation or token reload failures (logs and audit entries only).
+    limit on changes and no metric or alarm for `audit_unavailable` or
+    rotation (logs and audit entries only). Token files that fail or clash
+    show in `GET /config/status` `warnings` (`admin_tokens_stale`,
+    `admin_tokens_conflict`); with zero tokens that status needs a token,
+    so the WARN log line is the signal.
+  - Refusals can still fill the log, now slowly: at the worst case (883
+    bytes a line) about 8.4 h per 256 MiB.
+  - The API's `http request` access log and its error logs write the
+    client's method and path raw and without a rate limit (bounded only by
+    the HTTP header limit); a 405 body echoes the method. Only the audit
+    log is bounded.
+  - A token file replaced by a FIFO between a poll's `stat` and `open`
+    (this needs write access to the token directory) blocks that poll in
+    `open` until a writer opens the FIFO. Every later poll waits behind
+    it (`reloadMu`), so no token file is reloaded, and no revocation takes
+    effect, until then; the tokens already loaded keep working. A restart
+    with the FIFO still in place fails (a start refuses it: `not a regular
+    file`).
+  - An editor that rewrites a token file in place can expose a momentarily
+    empty file to a poll: its tokens get 401 until the next poll.
+  - The stale and conflict state is in memory: a restart while a file is
+    broken fails.
   - Failed authentications are recorded through one global bucket (10 a
     second, burst 20), not one per source; under a flood most are only
     counted in the next entry's `dropped`.
@@ -1973,6 +2479,53 @@ oversight.
   - Unknown `/api` paths (404) and wrong methods (405) are answered to any
     valid token: they show that a route exists, never an object.
   - `platform dev` runs without token files or an audit log.
+- **Post-quantum key exchange (§6i).**
+  - Authentication stays classical (ECDSA P-256 certificates from the dev
+    CA and ACME, operator certificates of whatever type their files hold,
+    Ed25519 config signatures); `require` protects session-key
+    confidentiality only.
+  - Visitors, origins, health probes and ACME are measured, never
+    enforced. The edge admin listener, DNS and the connector's link to its
+    local origin are not measured; the connector logs its tunnel key
+    exchange but exposes no counter.
+  - Client-side records (`origin`, `probe`, `control_client`, `acme`)
+    happen when the server's chain is accepted, before its signature and
+    Finished are checked: an on-path party replaying the public chain
+    without the key can add one record and raise `control_link_classical`
+    until the next real handshake.
+  - `control_kex_refused` reflects the most recent of concurrent requests.
+  - Through `HTTPS_PROXY`, the handshake with the control plane inside
+    the CONNECT tunnel is observed (and, with `require`, restricted) as
+    `control_client`. With an `https://` proxy, the handshake with the
+    proxy itself uses the same TLS config (net/http clones
+    `TLSClientConfig` for it): it is counted as `control_client` too (and
+    can set or clear `control_link_classical`), is restricted to the
+    hybrids under `require`, and is verified against the control client's
+    roots (the `-control-ca-file` pool when set). A caller-supplied edge
+    `*http.Transport` is observed in place and must not be shared.
+  - The self-test checks local crypto only, not the peer, and its ECDSA
+    P-256 certificate fails it under `GODEBUG=tlsauth=no256ecc` or
+    `tlsauth=pq` (§6i). A standalone ML-KEM group (`MLKEM1024`, not
+    enabled by Go's defaults) counts as `other`: not hybrid, and classical
+    for the alarms. A client-side TLS 1.2 handshake reports no group.
+- **Config signatures (§6j).**
+  - Unsigned configs are still accepted by default; `unsigned_config` only
+    warns. The control-plane warning appears only once an edge is known.
+  - A last-known-good file whose non-empty digest does not match its
+    content is treated as unreadable: an error log line, no
+    `lkg_untrusted` alarm.
+  - Trust files are read only at start; a trust set tightened before the
+    control plane signs takes every restarted edge offline (preflight with
+    `check-config`, §6j).
+  - Only Ed25519 today; `keygen` writes Ed25519 only. No ML-DSA yet.
+- **Analytics losses not counted.** An edge's summary lost in transport
+  before the collector has an End for it (typically its first summary
+  after a control-plane start, replaced in the edge's sender after a
+  failed report-only request), and a final report at a graceful stop that
+  is not delivered within 2s (only the edge's warn `final status report
+  not delivered` records it), show no gap: the minute reads complete. The
+  extent of a gap for an edge the collector has not seen yet is an
+  estimate.
 - **Origins.** A pool's bundle is not checked for expiry or CA flags at
   save: such a bundle fails at handshake as `origin_tls_invalid`. The
   `origin_unverified` zone warning appears on GET and PATCH settings, not

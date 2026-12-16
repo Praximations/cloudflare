@@ -35,8 +35,13 @@ tested:
 - config distribution by HTTP long-poll, node enrollment with join tokens
   and per-node tokens that rotate safely, staged rollouts with health
   gates, change-size guards and a change budget over time, config
-  signatures, fail static and last-known-good restarts, and traffic
-  analytics;
+  signatures (every trusted algorithm must sign; see
+  [Config signatures and trust](#config-signatures-and-trust)), fail
+  static and last-known-good restarts, and traffic analytics;
+- post-quantum hybrid key exchange (ML-KEM) offered first on every TLS
+  link, measured on 8 paths (not on the edge admin listener or the
+  connector's local origin) and enforceable on the platform's own links
+  (see [Post-quantum key exchange](#post-quantum-key-exchange));
 - defenses at the edge and the control plane: per-client connection caps,
   HTTP/2 stream limits and a write-stall timeout, bounded tunnel
   handshakes, an admin listener that can serve TLS, DNS response rate
@@ -415,34 +420,73 @@ A missing or unknown token gets 401 `unauthorized`, an expired one 401
   are allowed, comments are not (a `#` line next to the token is an
   error). A legacy token must not start with `#`: the file would read as
   comments only, a file with no token.
-- At start the files must hold at least one token, and a malformed file
-  stops the control plane.
+- A file that is empty, blank or only comments holds no token; that is not
+  an error.
+- At start, a missing, unreadable, malformed or non-regular file (a FIFO,
+  a device, a directory: `not a regular file`), a name or sha256 in two
+  files, or more than 1000 tokens stops the control plane (exit 1,
+  `assemble: api: admin token file <path>: <error>` for a file).
+- Zero tokens is a state, not an error: files that hold no token start,
+  with a WARN `the admin token files hold no token: every API call with a
+  token from them gets 401 until a file holds one (admin_tokens_empty)`.
+  Every call with a token from the files then gets 401; a token added
+  later works within one poll.
 
-The files are checked every `-admin-token-reload` (default 5s; 0: never)
-and re-read, all of them, when one changes. A reload is all or nothing:
-if any file fails to parse or read, the whole reload is refused and every
-file keeps its previous tokens, including tokens just removed from
-another file. The control plane logs an ERROR `admin token reload failed;
-the previous tokens stay in use` (once per attempt), and the next attempt
-comes when a file changes again; nothing changes until all files parse.
-So, without a restart:
+The files are checked every `-admin-token-reload` (default 5s; 0: never):
+a file is read again when its modification time or size changed, and at
+every poll while it fails. **Each file is applied on its own**, so a
+damaged file never holds back another file's changes:
+
+- a file that parses replaces its tokens at that poll (log `admin tokens
+  reloaded`, audit `token_reload`);
+- a file that cannot be read or parsed **keeps the tokens it had in use**
+  until it parses again (fail static). The control plane logs once an
+  ERROR `admin token file cannot be loaded: it keeps the tokens it had in
+  use and is read again at every poll (admin_tokens_stale)` with the file
+  and the error (never its content), audits `token_reload_failed`, and
+  lists the file in the `warnings` of `GET /api/v1/config/status` until it
+  loads (then INFO `admin token file loads again (admin_tokens_stale
+  cleared)`);
+- a deleted file revokes its tokens (WARN `admin token file is gone: its
+  tokens are revoked`).
+
+Names and sha256 digests are unique across the files. At a reload, a
+token whose name or sha256 another file holds is refused (401) unless it
+was already in use with it: the token in use keeps working, the newcomer
+is refused, and when neither was in use both are. A damaged file keeps
+its names and digests reserved, so the clash stays refused until that
+file loads without them or is deleted. Refusals are logged at ERROR
+(`admin tokens refused: ... (admin_tokens_conflict)`), audited, and listed
+in `config/status` (at most 10 lines, then one `... and N more admin
+tokens refused` line); the log says `admin token conflict
+resolved` when they end. A reload that would take the files past 1000
+tokens applies only removals in the files that add tokens; their
+additions wait (`admin_tokens_stale`). So, without a restart:
 
 - **rotate** a token: add a line for the new token under a new name (for
-  example `ci-deploy-2`; names are unique across the files), wait one poll
-  and check the log for `admin tokens reloaded`, hand out the new token,
-  then remove the old line. A legacy file holds one token, so it cannot
-  hold the old and the new one at once: move to a v2 file first;
-- **revoke** a token: remove or comment out its line (a file of only
-  comments holds no token), then check the log for `admin tokens
-  reloaded`: the revocation takes effect only once every file parses;
-- **revoke a file**: delete it; its tokens are revoked at the next poll.
-  Remove its `-admin-token-file` flag before the next restart, which
-  otherwise fails.
+  example `ci-deploy-2`), wait one poll and check the log for `admin
+  tokens reloaded`, hand out the new token, then remove the old line. A
+  legacy file holds one token, so it cannot hold the old and the new one
+  at once: move to a v2 file first;
+- **revoke** a token: remove or comment out its line; the revocation takes
+  effect at the next poll, whatever the other files' state. Emptying a
+  legacy file (or removing a v2 file's last line) revokes too;
+- **revoke a file**: empty it, comment out every line, or delete it; its
+  tokens are revoked at the next poll. An emptied file starts as a file
+  with no token; a deleted one makes the next start fail until its
+  `-admin-token-file` flag is removed.
 
-A reload may leave no token at all (every line removed, or every file
-deleted). It is accepted with a WARN `admin tokens reloaded: the token
-files hold no token; ...`; the API then refuses every call with 401,
-and the control plane will not start again until the files hold a token.
+A reload may leave no token at all: WARN `admin tokens reloaded: the
+token files hold no token in use; ... (admin_tokens_empty)`, and every
+call with a token from the files gets 401 until a file holds one. A
+restart in that state starts only if every file exists and loads, holding
+no token (empty, blank or comments only). If the zero came from a deleted
+file, a file that cannot be loaded, or a name or sha256 held in two
+files, the restart fails: a start treats those as errors (see above).
+Reading `config/status` needs a
+token, so with zero tokens the WARN log line is the signal. An editor
+that rewrites a file in place can show a poll a momentarily empty file:
+its tokens get 401 until the next poll (fail closed).
 
 Tokens are logged as expiring within 7 days of `expires`, at most once a
 day each.
@@ -456,7 +500,10 @@ when that fails (full disk, broken file), the call gets 503
 `audit_unavailable` and changes nothing; reads keep working. Request
 bodies and tokens are never written. Refused calls are recorded at most
 10 a second (bursts of 20); the rest are counted in the next entry's
-`dropped`.
+`dropped`. A refused call's line stays within 1 KiB whatever the request
+(its fields are capped as written, and an unusual method is recorded as
+`OTHER`), so sustained refusals take about 8.4 hours to fill 256 MiB;
+other entries' strings are capped at 2048 bytes as written.
 
 When a write would take the file past `-audit-log-max-bytes` (default
 256 MiB, at least 1 MiB), it is renamed to `audit.jsonl.1` and a new file
@@ -587,7 +634,221 @@ for every tenant, and reports the rejection, which halts a staged
 rollout. A bundle enters the published config as soon as an enabled route
 targets its pool.
 
-### Upgrade notes for this revision
+## Post-quantum key exchange
+
+Every TLS link of the platform runs Go 1.27.5's defaults, which offer the
+post-quantum hybrid key exchanges first (`X25519MLKEM768`, then
+`SecP256r1MLKEM768` and `SecP384r1MLKEM1024`, then the classical groups).
+A link therefore negotiates a hybrid whenever both ends support one and
+the server side picks it: Go servers, every platform listener included,
+always pick a hybrid the client offers, but a third-party origin,
+health-check target or ACME CA may still choose a classical group
+(counted, not alarmed). The platform measures what its TLS links
+negotiate and, on the links whose both ends are its own, can require a
+hybrid. Each flag below is `prefer` (default) or `require`; any other
+value is a usage error (`must be "prefer" or "require"`):
+
+| Flag | Link | With `require` |
+|---|---|---|
+| `platform edge -control-kex` | edge → control plane | needs an `https://` `-control` (usage error `-control-kex require needs an https:// -control` otherwise). A refused handshake raises `control_kex_refused`; the edge keeps serving its last-known-good config, and an edge that has an identity but no such config stays not ready (`no configuration loaded`). An edge that still has to enroll (a join token, no saved identity) cannot: if the self-test fails it exits 1 (`enrollment failed`); if the control plane refuses the hybrid handshake it retries enrollment with backoff and serves nothing (no `/readyz`, metrics or alarms) until a handshake succeeds |
+| `platform edge -tunnel-kex` | connectors → the edge's tunnel listener | a classical connector fails the handshake (logged at info with `kex_require=true`) |
+| `platform control -kex` | the API listener: edges and admin tools | needs `-tls-cert-file` and `-tls-key-file` (usage error otherwise) and a passing self-test. A client without a hybrid is refused at the handshake, `/healthz` included |
+| `platform connector -kex` | connector → edges | TLS 1.3 with a hybrid group only; the self-test must pass |
+
+`require` means TLS 1.3 and the three hybrid groups only. Turn it on for a
+link once both of its ends run this revision, and check your admin tools
+first: curl built with OpenSSL 3.0, for example, has no hybrid and gets
+`curl: (35) ... sslv3 alert handshake failure` from a control plane on
+`-kex require`.
+
+**Self-test.** Each process runs two in-memory handshakes at start (about
+a millisecond): one restricted to the hybrids and one with the defaults,
+and both must negotiate a hybrid. When it fails, the edge raises
+`pq_unavailable` and logs an error; the control plane logs an error; the
+connector warns. With `require`, the control plane and the connector do
+not start, and an edge on `-control-kex require` does not contact the
+control plane at all (it raises `control_kex_refused` and keeps serving
+its last-known-good config; an edge that still has to enroll exits 1).
+One case still lets `require` run: `GODEBUG=tlsmlkem=0` removes the
+hybrids from the defaults only, so `prefer` links go classical (and
+alarm) while `require` links keep negotiating `X25519MLKEM768`. Two
+settings fail the self-test although the key exchange is not at fault:
+`GODEBUG=tlsauth=no256ecc` and `tlsauth=pq` forbid the self-test's ECDSA
+P-256 certificate, so `pq_unavailable` is raised and the `require` modes
+refuse to start (or, on the edge, to contact the control plane), even
+where the links' own certificates are allowed and would negotiate a
+hybrid.
+
+**What to look at.**
+- Edges: the counter `edge_tls_handshakes_total{path,group}` on the admin
+  `/metrics`. `path` is `visitor`, `tunnel`, `origin`, `probe` or
+  `control_client`; `group` is a hybrid (`X25519MLKEM768`,
+  `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`), a classical group (`X25519`,
+  `P256`, `P384`, `P521`, `tls12`), `other` (a TLS 1.3 group outside this
+  list, such as the standalone post-quantum `MLKEM1024`, which Go does not
+  enable by default; counted as not hybrid, so it raises the classical
+  alarms), `plaintext` (an `http://` origin, probe or control plane) or
+  `unknown`. The visitor and tunnel listeners count only completed
+  handshakes, once per connection. And these alarms:
+
+  | Alarm | Raised when |
+  |---|---|
+  | `pq_unavailable` | the start-up self-test failed |
+  | `control_link_classical` | the most recent handshake with the control plane was classical (a TLS-terminating proxy in front of it, for example) |
+  | `control_link_plaintext` | `-control` is `http://` to a host that is not loopback |
+  | `control_kex_refused` | with `-control-kex require`: the most recent control-plane request failed in the handshake, or was not sent because the self-test failed |
+  | `tunnel_kex_classical:<tunnel_id>` | that tunnel's most recent connector connection was classical (at most 16 tunnels; more are counted in `edge_tunnel_kex_classical_untracked_total`) |
+
+- The control plane: `GET /api/v1/tls` (any global reader), for its API
+  listener (`control_server`) and its ACME client (`acme`). A control
+  plane with TLS, after two requests from curl with OpenSSL 3.0:
+
+  ```json
+  {"self_test":{"ran":true,"ok":true,"at":"2026-12-15T05:21:23.081278015Z"},
+   "paths":{"control_server":{"counts":{"X25519":2},"total":2,"hybrid":0,
+     "last":{"version":772,"group":29,"label":"X25519"},"last_at":"2026-12-15T05:21:23.097408459Z"}}}
+  ```
+
+  `version` 772 is TLS 1.3; `group` is the IANA number (4588 for
+  `X25519MLKEM768`). A listener without TLS records nothing (`"paths":{}`).
+- Connectors log each tunnel handshake as `tunnel key exchange` with
+  `edge`, `group` and `hybrid`: at info when hybrid, at warn when
+  classical.
+
+**What it does not do.** `require` keeps that link's session keys safe
+from traffic recorded now and decrypted later; it does not make
+authentication post-quantum. The certificates the platform issues (dev
+CA, ACME) are ECDSA P-256, operator certificates are whatever their files
+hold (typically ECDSA, RSA or Ed25519; post-quantum certificates are
+untested), and config signatures are Ed25519: none of these is
+quantum-safe. Visitors, origins, health checks and the ACME CA are
+measured but never forced: a hybrid-only rule there would refuse every
+client or server without one. The edge's admin listener, DNS and the
+connector's connections to its local origin are not measured. The
+self-test checks this process, not its peers. See
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §6i.
+
+## Config signatures and trust
+
+The control plane signs every config with each `-signing-key-file` key
+(`platform keygen` writes Ed25519 keys); an edge given
+`-trusted-key-file` keys checks the signatures before it loads a config.
+`platform keygen` now names the algorithm on its key ID line (scripts
+that read that line need updating):
+
+```
+public key: DhO+GGvujMjzxKjJkbUoiliBRSmlGCyP/4KBUOKyCbk=
+key id:     3bee542bc42752b4 (ed25519)
+```
+
+The rule: a config needs a valid signature for **every algorithm** among
+the trusted keys (today only `ed25519`), and within one algorithm any
+trusted key will do, which is how a key is rotated without downtime.
+Signatures by keys an edge does not trust are ignored. A trusted key file
+that is not an Ed25519 public key stops the edge at start (for example
+`unsupported trusted key algorithm RSA`, `no PEM block found`, or `this
+is a private key; give edges the public key (the .pub file keygen
+wrote)`); signing keys are checked the same way. The control plane checks
+every config it signs as an edge trusting its signing keys would, and
+does not publish one that fails (`last_error` in
+`GET /api/v1/config/status`).
+
+Alarms:
+- `unsigned_config`: `platform edge -control` runs without
+  `-trusted-key-file`, so the edge loads configs without checking any
+  signature. Unsigned configs are still accepted in this revision;
+  the alarm, the start-up warning and, once an edge is known, the control
+  plane's status line `configs are published unsigned: edges cannot verify
+  them (unsigned_config)` say so.
+- `lkg_untrusted`: the last-known-good config saved on disk fails
+  verification at start. The edge does not serve it and stays not ready
+  until a verified config arrives; the warn line names the file, the
+  error and, for a missing signature, how to recover.
+
+**Changing the trust set.** Edges read their trust files only at start.
+Sign with the new key on the control plane first; add it to the edges'
+trust files only after that (and remove an old key from them only after
+the control plane stopped needing it). An edge restarted with a trust set
+the control plane does not yet satisfy serves nothing: its saved config
+fails (`lkg_untrusted`), and every config it receives is rejected
+(`rejected` and `error` of that edge in `GET /api/v1/config/status`),
+until the control plane signs with the new keys or the edge is restarted
+with its previous trust files. **Before restarting an edge with new trust
+files, check its saved config with them**, on that edge and as its user
+(the file is mode 0600):
+
+```sh
+$PLATFORM check-config -config-file <state-dir>/lkg.json \
+  -trusted-key-file new-1.pub -trusted-key-file new-2.pub
+```
+
+Restart only if the report says `"signature_policy": "accepted"` (exit
+0). With a key the config is not signed by, it reads (abridged: the
+report also has `epoch`, `rev`, `digest`, `schema`, `signature_key_ids`,
+`verified` and `sections`):
+
+```json
+{"ok": false, "error": "edgeconfig: no signature from a trusted key (ed25519)",
+ "signatures": [{"key_id": "65b60673d6ed884b", "alg": "ed25519", "trusted": false, "valid": false}],
+ "trusted_algorithms": ["ed25519"], "signature_policy": "rejected", "missing_algorithms": ["ed25519"]}
+```
+
+(exit 1). `signature_policy` is `not_checked` without `-trusted-key-file`.
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §6j and D31.
+
+## Analytics
+
+`GET /api/v1/analytics` (and per zone, `GET
+/api/v1/zones/{zone_id}/analytics`) returns `partial` for results with
+missing data and, for the platform, `ingestion` counters. In this
+revision the control plane queues every edge summary from its start: an
+edge that reported twice in its first seconds (for example a periodic
+report and the final report of a graceful stop) used to lose all but the
+last, silently. When the control plane does drop summaries (a stalled
+collector), `hub_evicted` and `gaps` count them and the affected minutes
+read `partial`. A negative `-analytics-interval` disables analytics
+instead: summaries are not queued, nothing is counted, and queries return
+an empty window (every minute `partial`, as no collector pass covers it).
+Edges also no longer silently lose an observation that is being recorded
+at the moment they end a telemetry interval (at every periodic report,
+15s by default, and at the final one): rotation waits up to 250ms for
+writes in progress (a request is recorded when it completes, so one
+still running simply counts in the next interval); a summary whose
+interval could not settle within 250ms is marked truncated and the edge
+warns `telemetry interval ended with an observation still in progress;
+its summary is marked truncated`. Two losses are still not counted: an
+edge's first summary lost in transport after a control-plane start, and
+a final report at a graceful stop that does not get through within 2s
+(the edge then warns `final status report not delivered`).
+
+## Upgrade notes
+
+### For this revision
+
+- The admin token files changed behaviour (see
+  [Admin tokens and the audit log](#admin-tokens-and-the-audit-log)): a
+  file that does not parse now keeps only its own tokens and no longer
+  holds back other files' changes; an empty or blank file holds no token
+  instead of failing; files with no token start; and a name or sha256 in
+  two files refuses the newcomer at a reload. Alert on the ERROR lines
+  ending in `(admin_tokens_stale)` and `(admin_tokens_conflict)`, and on
+  the WARN ending in `(admin_tokens_empty)`.
+- `GET /api/v1/config/status` `warnings` can hold admin token file lines
+  (paths and token names, never secrets) and `unsigned_config`.
+- Audit refusal entries: a method that is not a standard one is written
+  as `OTHER`, and every field is capped as written; `platform audit
+  verify` accepts logs written before.
+- `platform keygen` prints `key id: <id> (ed25519)`.
+- Edges with `-control` and without `-trusted-key-file` raise
+  `unsigned_config`. Follow the trust-set order above before restarting
+  edges with new trust files.
+- New flags `-control-kex` and `-tunnel-kex` (edge), `-kex` (control,
+  connector), all `prefer` by default: nothing is refused until you set
+  `require`. New edge metrics `edge_tls_handshakes_total` and
+  `edge_tunnel_kex_classical_untracked_total`, new endpoint
+  `GET /api/v1/tls`, and the key-exchange alarms above.
+
+### For the earlier wave 1 revisions and the Go 1.27.5 move
 
 - Edges cap connections per client by default (above): exempt load
   balancers and NATs first. Tunnel connectors behind one NAT also share
@@ -601,9 +862,9 @@ targets its pool.
   legacy token starting with `#` reads as a comment, so its file holds no
   token. Re-issue other tokens with `platform token new`.
 - Admin token files are re-read within `-admin-token-reload` (5s) of a
-  change; deleting one revokes its tokens. A file that does not parse
-  holds back the whole reload, revocations in other files included
-  (above).
+  change; deleting one revokes its tokens. (Then a file that did not
+  parse held back the whole reload; now each file is applied on its own,
+  above.)
 - `platform control` now keeps a hash-chained audit log, `audit.jsonl`
   next to `-store-file` (`-audit-log`). The control plane does not start
   when it cannot open that file, and its directory must stay writable for
@@ -718,6 +979,7 @@ internal/
   policy/              the typed, cost-bounded rule language
   edge/                the data plane: DNS server, proxy, cache, security, health, tunnels, telemetry
   connector/           the tunnel connector
+  tlskex/              TLS key exchange: per-link measurement, start-up self-test, post-quantum require
   testenv/             an in-process platform for end-to-end tests
   e2e/                 end-to-end tests
   conformance/         cross-component tests (control plane and edge agree)
@@ -730,7 +992,7 @@ docs/                  architecture, decisions, research
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): how it works: the planes,
   packages and their import rules, the data model, flows, the API, limits.
-- [docs/DECISIONS.md](docs/DECISIONS.md): the decision log (D1-D29).
+- [docs/DECISIONS.md](docs/DECISIONS.md): the decision log (D1-D34).
 - [docs/research/](docs/research/): the capability map with its contracts
   (and what was built against each), opportunities and research notes
   behind the roadmap.

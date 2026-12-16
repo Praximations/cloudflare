@@ -441,6 +441,15 @@ has no aggregate cap.
 
 ### 4.2 pq-kex (wave 1)
 
+Status 2026-12-15: implemented (commits 349ef27, 7020f4e): the
+platform's TLS links measured (8 paths), `require` on the platform's own
+links, a start-up self-test.
+Open: authentication stays classical; visitors, origins, health probes
+and ACME are measured, never enforced; client-side records happen before
+the server's signature is checked, so an on-path party can briefly raise
+`control_link_classical`; the edge admin listener, DNS and the
+connector's local origin are not measured.
+
 - **Attack stopped.**
   - Harvest-now decryption after a silent downgrade: `GODEBUG=tlsmlkem=0`,
     Go 1.24 FIPS mode, or a classical TLS proxy inserted between edge and
@@ -703,6 +712,14 @@ lands, so every edge must be upgraded first.
   - the warning appears and disappears.
 
 ### 4.6 sig-trust (wave 1)
+
+Status 2026-12-15: implemented (commits 349ef27, 4b07790) for Ed25519,
+with the AND policy and namespaced key IDs ready for ML-DSA-65 (wave 2).
+Open: unsigned configs are still accepted (`unsigned_config` only
+warns); a last-known-good file whose digest does not match raises no
+`lkg_untrusted`; trust files are read only at start, so a trust set
+tightened before the control plane signs takes restarted edges offline
+(the `check-config` preflight guards it).
 
 - **Attack stopped.**
   - Two attacks prepared for the future: stripping an ML-DSA signature

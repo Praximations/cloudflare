@@ -110,17 +110,17 @@ platform does (`docs/ARCHITECTURE.md` describes it); these notes say how.
 
 | ID | Built | Differs from the plan |
 |---|---|---|
-| C1 | One signed JSON config per revision: schema version, epoch, revision, digest, ed25519 signatures, `max_stale`, every section the edge consumes | No content-addressed chunks yet; cohort targeting is done by the control plane's Hub (`Target`), not carried in the snapshot |
+| C1 | One signed JSON config per revision: schema version, epoch, revision, digest, signatures (at most 8; today ed25519; a valid one needed for every trusted algorithm, DECISIONS D31), `max_stale`, every section the edge consumes | No content-addressed chunks yet; cohort targeting is done by the control plane's Hub (`Target`), not carried in the snapshot; no TUF roles or expiry; unsigned configs still accepted (alarm `unsigned_config`) |
 | C2 | `configsync.Status`: applied and rejected versions with the error, gate counters since the applied revision (requests, 5xx, edge errors, panics), alarms, watchdog reverts, unhealthy origins, connected tunnels, the telemetry summary, `summary_dropped` | One applied revision for the whole config, not one per artifact; no CPU, p99 or saturation fields (CPU is in the edge's metrics) |
 | C3 | Join token (single use by default; `max_uses` up to 1000, with a TTL); the node gets a bearer token (32 random bytes, 720h), rotated at half-life with a grace window bound to a request ID (DECISIONS D16); expiry blocks fetch and report only | Bearer tokens over TLS instead of a CSR and short-lived certificates from a CP CA |
 | C4 | One feed type (node health: the nodes the control plane does not see as live), with epoch, sequence, `max_stale` (5m) and a heartbeat; edges enforce floors | Floors are per answer (at most 50% removed, at least 2 kept, all-down ignored); the per-interval cap is on the control plane, which adds at most 34% of the steered nodes (at least one) to the down list per minute |
-| C5 | Per-interval summaries (per-zone counts by status, cache result and decision; top hosts, paths and client IPs; an HLL of visitors) with their sample rate; request-log records (every terminating decision and edge error, plus a 1% sample) carry their sample rate and decisions; drops counted (`dropped`, `summary_dropped`, `hub_evicted`) | Only the summaries travel to the control plane (in status reports); there is no log pipeline |
+| C5 | Per-interval summaries (per-zone counts by status, cache result and decision; top hosts, paths and client IPs; an HLL of visitors) with their sample rate; request-log records (every terminating decision and edge error, plus a 1% sample) carry their sample rate and decisions; drops counted (`dropped`, `summary_dropped`, `hub_evicted`, `gaps`; the Hub queues summaries from the control plane's start, within its bounds, and a summary dropped there carries `dropped` and `dropped_since` to the next one, DECISIONS D34) | Only the summaries travel to the control plane (in status reports); there is no log pipeline; a summary lost in transport before the collector knows the edge, and an undelivered final report, are not counted |
 | C6 | `internal/policy`: typed fields, phases, actions, static cost per rule and phase, edge budgets, rule IDs, `rulesets/test` trace | Two cost classes: tenant rules (750,000 units, equal to the edge budget) and managed rules (12M/100M), costed apart (DECISIONS D11) |
 | C7 | Signals with an explicit unknown (`bot.score`, identity claims) | No confidence field |
 | C8, C9 | Not built | |
-| C10 | HTTP/2 multiplexed streams; connectors attach to several edges (`-edge`, repeatable); the edge bounds connections before authentication (256 in all, 4 per address or /64, 16 per IPv6 /48, 5s to finish the handshake and hello) | Connectors authenticate with a per-tunnel secret, not a C3 identity; no QUIC; the shared pre-auth pool can still be held by many sources (`docs/ARCHITECTURE.md` §11) |
+| C10 | HTTP/2 multiplexed streams; connectors attach to several edges (`-edge`, repeatable); the edge bounds connections before authentication (256 in all, 4 per address or /64, 16 per IPv6 /48, 5s to finish the handshake and hello); the key exchange is measured per connection and a post-quantum hybrid can be required on both sides (`-tunnel-kex`, connector `-kex`; DECISIONS D30) | Connectors authenticate with a per-tunnel secret, not a C3 identity; no QUIC; the shared pre-auth pool can still be held by many sources (`docs/ARCHITECTURE.md` §11); authentication stays classical |
 | C11 | `fleet.Provider` (static, exec); `fleet.Plan` with guards; `GET /fleet/plan` | Dry run only: plans are not executed |
-| C12 | Explicit selectors (empty never means "all"); `?dry_run=true` on rulesets and lists; `POST /config/preview` (section stats, guard and budget violations, lane); change budgets over 1h; holds approved with `POST /config/rollout/approve`; scoped, expiring admin tokens (five roles, zone allow-lists; DECISIONS D24, D25); a hash-chained audit log of every change (DECISIONS D26) | Approval is an API call that needs the rollout permission (the approver or admin role): no separate approval tokens and no two-person approval yet |
+| C12 | Explicit selectors (empty never means "all"); `?dry_run=true` on rulesets and lists; `POST /config/preview` (section stats, guard and budget violations, lane); change budgets over 1h; holds approved with `POST /config/rollout/approve`; scoped, expiring admin tokens (five roles, zone allow-lists; each token file applied on its own, fail static; DECISIONS D24, D25, D32); a hash-chained audit log of every change, refusal lines bounded to 1 KiB (DECISIONS D26, D33) | Approval is an API call that needs the rollout permission (the approver or admin role): no separate approval tokens and no two-person approval yet |
 
 ### Defense status (2026-12-14)
 
@@ -143,6 +143,27 @@ per-client connection caps (512 per address or /64, 2048 per IPv6 /48,
 timeout (DECISIONS D19-D21). Not changed: DDoS absorption. These limits
 bound what one client or prefix holds or reflects; nothing absorbs a
 flood that fills the link.
+
+### Defense status (2026-12-15)
+
+The second batch of the first wave (`modern-defenses.md` sections 4.2 and
+4.6, plus two defect fixes) changed these capabilities; §6g, §6i, §6j,
+§7 and §11 of `docs/ARCHITECTURE.md` describe the result.
+
+| # | Capability | Change |
+|---|---|---|
+| 1, 2, 4 | Caching, load balancing, health monitoring | Origin and health-check handshakes are counted by key-exchange group (`edge_tls_handshakes_total`, paths `origin` and `probe`); measured only, never enforced |
+| 10 | Secure tunnels | Tunnel key exchange measured, alarm `tunnel_kex_classical:<tunnel_id>`, hybrid-only on request; see C10 above |
+| 11 | Traffic monitoring | Metrics `edge_tls_handshakes_total{path,group}` and `edge_tunnel_kex_classical_untracked_total`; alarms `pq_unavailable`, `control_link_classical`, `control_link_plaintext`, `control_kex_refused`, `tunnel_kex_classical:<tunnel_id>`, `unsigned_config`, `lkg_untrusted`; edge telemetry no longer silently loses an observation being recorded at an interval rotation (it waits up to 250ms, then marks the summary truncated and warns) |
+| 13 | Config sync | Signature policy: AND across algorithms, OR within one, unknown key IDs skipped (DECISIONS D31); the control plane verifies what it signs before publishing; an untrusted last-known-good config is not served; the edge → control link can require a post-quantum hybrid (`-control-kex require`, failing static) |
+| 21 | Network analytics | Summaries queued from the control plane's start (within the Hub's bounds); drops counted as gaps with partial minutes (DECISIONS D34); see C5 above |
+| 22 | Automation | Admin token files fail static per file; refusal audit lines bounded; `GET /api/v1/tls`; see C12 above |
+
+Not changed: authentication on every link stays classical (ECDSA P-256
+certificates from the dev CA and ACME, operator certificates of whatever
+type their files hold, typically ECDSA, RSA or Ed25519, with post-quantum
+certificates untested; Ed25519 config signatures); ML-DSA signatures are
+planned, not built.
 
 **Dependency-tier rule.** Enforce it in `internal/archtest` and with runtime egress allowlists.
 

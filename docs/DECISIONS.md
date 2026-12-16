@@ -639,7 +639,7 @@ meant total control, and nothing recorded what a token did.
 **Decision.** Five roles (viewer, editor, operator, approver, admin) over
 five permissions (read, zone_write, global_write, rollout, fleet). One
 table in `internal/api/auth.go` names the permission and zone parameter
-of every route (76 entries); route registration wraps each route with its
+of every route (76 entries then, 77 with `GET /tls`); route registration wraps each route with its
 check, and a route missing from the table needs admin.
 `TestRoutePermissionTableComplete` fails on a gap either way. Zone scope
 is an allow-list of zone IDs, required for an editor; an empty selector
@@ -657,7 +657,8 @@ admin token is not contained until two-person approval exists.
 
 ## D25. Admin token files fail closed
 
-**Status:** adopted (admin-auth)
+**Status:** adopted (admin-auth); the reload rule (all or nothing) and
+the zero-token start rule are superseded by D32
 
 **Context.** A legacy token file is one token: the whole file, trimmed.
 Read as legacy, a damaged v2 file, or a file of only comments, would
@@ -668,15 +669,14 @@ the format. A legacy token must be one line of printable ASCII without
 spaces, quotes, braces or brackets, so a damaged v2 file is an error,
 never a legacy token. A file of only comments holds no token and revokes
 the tokens it held; a deleted file revokes its tokens at the next poll.
-A file that does not parse at reload keeps the previous set of all files
-and logs an error: a reload is all or nothing.
+A file that does not parse at reload kept the previous set of all files
+and logged an error: a reload was all or nothing (replaced by D32: each
+file on its own).
 
 **Consequences.** Revoking a token is removing its line, effective within
-one poll (5s by default), provided every token file parses: one damaged
-file holds back every change, revocations in other files included, until
-all files parse again (check the log for `admin tokens reloaded`). A
-reload may leave no token, which locks the API until a file holds one
-again, and the next start fails meanwhile. A legacy token outside the
+one poll (5s by default). Under the all-or-nothing rule one damaged file
+held back every change, revocations in other files included, and a reload
+to zero tokens made the next start fail; D32 removes both. A legacy token outside the
 character set no longer starts (README, upgrade notes). A deleted file
 makes the next start fail until its flag is removed, and a
 delete-and-recreate edit can revoke briefly.
@@ -795,3 +795,214 @@ never alarms.
 **Consequences.** Existing deployments keep starting and are told,
 instead of failing at upgrade. The admin listener has no connection
 limiter, write-idle timeout or idle sweep (ARCHITECTURE §6h).
+
+---
+
+## D30. Post-quantum key exchange is enforced only at the handshake, only on platform-owned links
+
+**Status:** adopted (pq-kex, `docs/research/modern-defenses.md` §4.2)
+
+**Context.** Traffic recorded today can be decrypted later by a quantum
+computer unless its session keys came from a post-quantum key exchange.
+Go 1.27.5 already offers the ML-KEM hybrids first on every link left at
+its defaults, but nothing showed which links actually negotiated one, and
+nothing stopped a platform link from falling back to a classical group.
+
+**Decision.** Measure the platform's TLS links (`tlskex`: 8 paths,
+`visitor`, `tunnel`, `origin`, `probe`, `control_client`,
+`control_server`, `connector` and `acme`, not the edge admin listener or
+the connector's local origin; 11 group labels, the edge metric `edge_tls_handshakes_total{path,group}`, `GET /api/v1/tls`
+on the control plane, alarms on the edge) and let the operator require a
+hybrid per link, but only on links whose both ends are the platform's:
+edge → control plane (`-control-kex`), connector → edge (`-tunnel-kex`,
+connector `-kex`) and the control API listener (control `-kex`).
+`require` acts at the TLS handshake (`tlskex.Require`: TLS 1.3 and the
+three hybrid groups only). Every process runs a start-up self-test so
+that one that cannot negotiate a hybrid fails loudly (an alarm, an error
+log, or with `require` a refused start), not silently. On server paths a
+handshake counts only once the client's Finished is verified; client
+paths count when the server's chain is accepted (Go's `VerifyConnection`).
+
+**Alternatives considered.**
+- Enforce after the handshake, for example an HTTP 403 from a handler
+  that inspects the group. Rejected: it runs after the request, when its
+  bearer token or tunnel secret has already crossed the classical link,
+  so it protects nothing against harvest-now-decrypt-later. Only refusing
+  the handshake keeps the bytes off a classical channel.
+- Require a hybrid from visitors, origins and ACME CAs too. Rejected: it
+  would refuse every client or server without ML-KEM. Those links are
+  measured (metric, and the access log's `tls_kex` field) and left on the
+  defaults, which already prefer the hybrids.
+- Count a handshake at the server's `VerifyConnection` or from the
+  ClientHello. Rejected for server paths: a handshake that never
+  completes (a bare ClientHello) would add counts, for groups never
+  negotiated, at almost no cost. Counting completed handshakes records
+  only real outcomes. It does not stop anyone who can reach the tunnel
+  port or the API from adding counts without a secret (neither listener
+  asks for a client certificate), but each count costs a full handshake.
+
+**Consequences.** `require` protects the confidentiality of a link's
+session keys only; authentication stays classical (the certificates the
+platform issues, from the dev CA or ACME, are ECDSA P-256; operator
+certificates are whatever their files hold, typically ECDSA, RSA or
+Ed25519, and post-quantum certificates are untested; config signatures
+are Ed25519), so a future quantum attacker could still impersonate a
+peer live. Admin tools on a control plane with `-kex require` need a TLS
+stack with ML-KEM (curl on OpenSSL 3.0 is refused, `/healthz` included).
+`GODEBUG=tlsmlkem=0` turns `prefer` links classical (alarmed) but leaves
+`require` links working, so the self-test's `ErrDefaultClassical` alone
+does not stop a `require` mode. Client-side records happen before the
+server's signature is checked: an on-path party can add one record and
+raise `control_link_classical` until the next real handshake.
+
+---
+
+## D31. Hybrid signatures: AND across algorithms; sign before trusting; no automatic fallback
+
+**Status:** adopted (sig-trust, `docs/research/modern-defenses.md` §4.6)
+
+**Context.** Configs are signed with Ed25519. A second, post-quantum
+algorithm (ML-DSA-65) is planned, and the verifier had to decide what a
+config signed by two algorithms proves, how a trust set changes without a
+flag day, and what an edge does with a saved config the new trust set
+does not accept.
+
+**Decision.** An edge requires a valid signature for every algorithm of
+its trust set (AND across algorithms) and accepts any trusted key within
+one algorithm (OR), which keeps make-before-break rotation. Signatures by
+unknown key IDs are skipped, so older edges accept dual-signed configs
+(`legacyVerify` in `internal/edgeconfig/compat_test.go`). Key IDs of other
+algorithms are namespaced by the algorithm name; Ed25519 IDs are
+unchanged. There is no fallback to "any valid signature". The control
+plane verifies every config it signs, under the same rule with its own
+keys, before publishing it. A saved last-known-good config that fails the
+trust set is not served (`lkg_untrusted`).
+
+**Alternatives considered.**
+- OR across algorithms (any valid signature from a trusted key).
+  Rejected: an attacker who can forge one algorithm, for example Ed25519
+  with a future quantum computer, strips the other signature.
+- Show the control plane's `unsigned_config` warning whenever it has no
+  signing keys. Not done: three existing exact-list tests assume no
+  warning in setups without edges, so the warning appears once an edge is
+  known, and the start-up warn line covers the time before.
+
+**Consequences.** The order of a change matters: sign with the new key or
+algorithm on the control plane first, then add it to the edges' trust
+files. Trust files are read only at start, so a trust set tightened too
+early takes every restarted edge offline (`lkg_untrusted`, not ready,
+every config rejected) until the control plane signs or the edge gets its
+previous trust files back; `platform check-config` against the edge's
+`lkg.json` is the required preflight, and the warning carries a recovery
+hint. Unsigned configs are still accepted by default (`unsigned_config`
+warns); refusing them is left to the next release. `platform keygen` and
+the control plane's signing keys stay Ed25519-only until ML-DSA lands.
+
+---
+
+## D32. Admin token files: each file applied on its own, fail static; zero tokens is a state
+
+**Status:** adopted (admin-reload); supersedes D25's reload rule
+
+**Context.** Under D25 a reload was all or nothing: one damaged file held
+back every change in every other file, revocations included, until all
+files parsed, and a reload to zero tokens made the next start fail. An
+empty file was an error, so emptying a legacy file did not revoke its
+token.
+
+**Decision.** Each file is applied on its own at every poll. A file that
+parses replaces its tokens; a deleted file revokes them; a file that
+cannot be read or parsed, or is not a regular file, keeps exactly the
+tokens it had in use (fail static), is read again at every poll, and is
+reported (ERROR, an audit `token_reload_failed` entry, an
+`admin_tokens_stale` line in `GET /config/status`). An empty, blank or
+comments-only file holds no token. Zero tokens is accepted at start as
+after a reload (`admin_tokens_empty`). Names and digests stay unique
+across files: at a reload the token in use keeps a clashing name or
+digest and the newcomer is refused; with no token in use, all are; a
+failing file still claims what it listed, so its damage never grants
+another file's token (`admin_tokens_conflict`). More than 1000 tokens at a
+reload applies removals and holds additions back.
+
+**Alternatives considered.**
+- Refuse the token in use as well on a clash. Rejected: an edit in a
+  healthy file could then silently revoke a token a broken file keeps,
+  and keeping it grants nothing that was not already granted.
+- Treat an empty file as a load failure (an editor writing in place can
+  leave one for a moment). Rejected: emptying a file must revoke; the cost
+  is a token that gets 401 for at most one poll.
+
+**Consequences.** A revocation takes effect at the next poll whatever the
+other files' state. A damaged file keeps old tokens working until it is
+fixed or deleted, which is visible (ERROR once, a status line) but not an
+alarm. At start a name or digest in two files is still an error, since
+there is no token in use to prefer, and so is a damaged file: the stale
+state is in memory only. With zero tokens the status endpoint itself
+needs a token, so the WARN log line is the operator's signal.
+
+---
+
+## D33. Audit entries are bounded by their encoded size; a refusal line is at most 1 KiB
+
+**Status:** adopted (admin-reload)
+
+**Context.** Anyone can cause an `auth_failure` entry. Its strings were
+capped in raw bytes, but JSON escaping writes `&` as `\u0026`, so a
+refusal with a 3000-byte method and a 400-byte path of `&` reached about
+14 KB per line and,
+at the 10-a-second refusal rate, filled a 256 MiB log in about half an
+hour.
+
+**Decision.** Every string of every entry is capped by its size as
+written (JSON-encoded, the truncation marker inside the bound) and made
+valid UTF-8. The method of every entry is a standard one or `OTHER`.
+`auth_failure` entries have per-field caps (principal 80, role 16, path
+256, remote 64, request ID 32, node 80, reason 32 bytes) and no `counts`,
+so a whole line stays within 1 KiB. The canonical form is unchanged, so
+older logs still verify.
+
+**Consequences.** The worst refusal line measures 883 bytes, about
+8.8 KB/s at the refusal rate, or about 8.4 hours per 256 MiB: refusals
+can still fill the log, slowly, and archiving `.1` is still the
+operator's job. Authenticated entries with heavily escaped queries are
+cut earlier than before. The API's stderr access log is not bounded the
+same way (ARCHITECTURE §11).
+
+---
+
+## D34. Analytics losses are prevented where the control plane can, and counted where it cannot
+
+**Status:** adopted (analytics-loss)
+
+**Context.** The Hub queued edge summaries for analytics only after the
+collector's first pass, one analytics interval after start. Until then it
+kept each edge's newest summary only, so an edge that sent two summaries
+in that time lost all but the last, with no gap, no eviction counted and
+the minute reported complete. It surfaced as rare end-to-end test
+failures (estimated at 1 to 2% of runs). Separately, `telemetry.Collector.Rotate` lost or tore
+observations in flight at every interval rotation.
+
+**Decision.** The collector declares itself the Hub's reader when it is
+created, in `control.New`, before any edge can report. A summary the Hub
+drops anyway (backlog full, or no reader declared) is counted and the
+edge's next summary carries the count and a time bound
+(`dropped`, `dropped_since`), so the collector marks a gap and partial
+minutes even for an edge it has never seen. `Rotate` waits for
+observations in progress, at most 250ms, after which the summary is
+marked truncated.
+
+**Alternatives considered.**
+- Also count an edge's first summary lost in transport and an undelivered
+  final report now. Deferred: it needs edge-side state (an interval
+  sequence and a final flag in the summary, set by the edge), a decision
+  still to make.
+
+**Consequences.** Every summary the control plane receives after it
+starts reaches analytics or is counted (`hub_evicted`, `edges_overflow`,
+or a rejection counter such as `late` or `malformed`). A summary lost
+before it arrives is counted only as a gap (`gaps`), once a later
+summary of the same edge arrives and the collector already has an End
+for that edge. Two losses stay silent (ARCHITECTURE §11): an edge's summary lost in transport before the collector has an End
+for it, and a final report not delivered at a graceful stop. A gap for an
+edge seen for the first time is an estimate. The Hub's memory bound is
+unchanged (one summary per edge plus 32 MiB of backlog).
