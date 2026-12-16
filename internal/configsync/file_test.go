@@ -183,9 +183,11 @@ func TestFileSource(t *testing.T) {
 	// one is reported once as a *RejectError (finding F6).
 	ch = next(Of(c1))
 	assertPending(t, ch)
-	if err := os.WriteFile(path, []byte("{garbage"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	// Replace the file atomically: os.WriteFile truncates first, and a
+	// writer descheduled for two polls between truncate and write shows
+	// the source an unchanged empty file, which it rightly reports
+	// before reporting the garbage too.
+	writeAtomic(t, path, []byte("{garbage"))
 	r := await(t, ch, 5*time.Second)
 	var rej *RejectError
 	if !errors.As(r.err, &rej) || r.v != nil || rej.Version != (Version{}) {
