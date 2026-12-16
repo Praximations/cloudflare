@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -249,6 +250,89 @@ func TestControlKexRequire(t *testing.T) {
 	}
 }
 
+// TestControlKexRefusedCancelled: a request cancelled in flight gives no
+// verdict: after a refused handshake raised control_kex_refused, a request
+// whose context ends while it waits for the control plane keeps the alarm
+// (it neither sets nor clears it).
+func TestControlKexRefusedCancelled(t *testing.T) {
+	cert := httptest.NewTLSServer(http.NotFoundHandler()) // only for its certificate
+	cert.Close()
+	pool := x509.NewCertPool()
+	pool.AddCert(cert.Certificate())
+	classical := &tls.Config{Certificates: cert.TLS.Certificates, CurvePreferences: []tls.CurveID{tls.X25519, tls.CurveP256}}
+	// The control plane's address: it refuses the handshake as a
+	// classical-only server until hang is set, then accepts connections
+	// and never answers.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hang atomic.Bool
+	held := make(chan net.Conn, 16)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			if hang.Load() {
+				held <- c
+				continue
+			}
+			go func() {
+				_ = tls.Server(c, classical).Handshake()
+				_ = c.Close()
+			}()
+		}
+	}()
+	t.Cleanup(func() {
+		_ = ln.Close()
+		for {
+			select {
+			case c := <-held:
+				_ = c.Close()
+			default:
+				return
+			}
+		}
+	})
+
+	e, err := NewEdge(context.Background(), EdgeConfig{EdgeID: "e", ControlURL: "https://" + ln.Addr().String(), Token: "t", Logger: quiet(),
+		ControlKexRequire: true, KexSelfTest: func(context.Context) error { return nil },
+		HTTPClient: &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = e.Close() })
+	if err := report(t, e); !tlskex.HandshakeFailed(err) || !hasAlarm(e, edge.AlarmControlKexRefused) {
+		t.Fatalf("refused handshake: %v, alarms %v", err, e.Edge.Status().Alarms)
+	}
+
+	hang.Store(true)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		c := <-held // the request reached the control plane's address: cancel it there
+		held <- c
+		cancel()
+	}()
+	if err := e.HTTPSource.Flush(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled report: %v, want context.Canceled", err)
+	}
+	if !hasAlarm(e, edge.AlarmControlKexRefused) {
+		t.Fatalf("a cancelled request cleared %s: alarms %v", edge.AlarmControlKexRefused, e.Edge.Status().Alarms)
+	}
+}
+
+// closeOnRead is a client connection that closes itself at its first
+// Read: the client sends its ClientHello and goes away.
+type closeOnRead struct{ net.Conn }
+
+func (c closeOnRead) Read([]byte) (int, error) {
+	_ = c.Conn.Close()
+	return 0, io.EOF
+}
+
 // TestControlKexRequireSelfTest: with ControlKexRequire and a self-test
 // that fails (beyond only the defaults being classical), nothing is sent
 // to the control plane: requests fail at once (alarm control_kex_refused,
@@ -381,6 +465,46 @@ func TestControlServerKex(t *testing.T) {
 		}
 		if !m.SelfTest().OK {
 			t.Fatalf("self-test %+v", m.SelfTest())
+		}
+	})
+	t.Run("aborted handshakes", func(t *testing.T) {
+		// Clients that reject the certificate (they abort after the
+		// server's Finished) or send only a ClientHello are not counted:
+		// only completed handshakes are.
+		var logs syncBuffer
+		cfg := base()
+		cfg.Logger = slog.New(slog.NewTextHandler(&logs, nil))
+		ctl, url := serve(t, cfg)
+		addr := strings.TrimPrefix(url, "https://")
+		const rejecting = 3
+		for range rejecting {
+			if _, err := tls.Dial("tcp", addr, &tls.Config{RootCAs: x509.NewCertPool(), CurvePreferences: []tls.CurveID{tls.CurveP256}}); err == nil {
+				t.Fatal("a client without the CA completed the handshake")
+			}
+		}
+		raw, err := net.Dial("tcp", addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = tls.Client(closeOnRead{raw}, &tls.Config{InsecureSkipVerify: true}).Handshake() //nolint:gosec // never completes
+		_ = raw.Close()
+		deadline := time.Now().Add(5 * time.Second)
+		for strings.Count(logs.String(), "TLS handshake error") < rejecting+1 {
+			if time.Now().After(deadline) {
+				t.Fatalf("the server's handshake errors were not logged:\n%s", logs.String())
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		if got := ctl.TLSKex.Snapshot().Paths[tlskex.PathControlServer]; got.Total != 0 {
+			t.Fatalf("aborted handshakes counted: %+v", got)
+		}
+		resp, err := get(clientFor(), url)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if got := ctl.TLSKex.Snapshot().Paths[tlskex.PathControlServer]; got.Total != 1 || got.Hybrid != 1 {
+			t.Fatalf("control_server %+v, want one hybrid handshake", got)
 		}
 	})
 	t.Run("require", func(t *testing.T) {

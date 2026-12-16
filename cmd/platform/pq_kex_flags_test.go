@@ -2,13 +2,16 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/Praximations/cloudflare/internal/connector"
 	"github.com/Praximations/cloudflare/internal/tlskex"
 )
 
@@ -93,4 +96,49 @@ func TestControlKexRequireSelfTest(t *testing.T) {
 	if code != exitFail || !strings.Contains(stderr, "KexRequire") || strings.Contains(stderr, "control plane serving") {
 		t.Fatalf("exit %d, want %d naming KexRequire, before serving; stderr:\n%s", code, exitFail, stderr)
 	}
+}
+
+// TestConnectorLogsTunnelKex: platform connector logs the key exchange of
+// each connection to an edge: at info "tunnel key exchange" with the
+// hybrid group and hybrid=true, at warn with the classical group and
+// hybrid=false.
+func TestConnectorLogsTunnelKex(t *testing.T) {
+	certPEM, keyPEM, _ := loopbackCert(t)
+	cert, err := tls.X509KeyPair([]byte(certPEM), []byte(keyPEM))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	ca := writeFile(t, filepath.Join(dir, "ca.pem"), certPEM, 0o644)
+	secret := writeFile(t, filepath.Join(dir, "secret"), "s3cret\n", 0o600)
+	// An edge here completes the TLS handshake (tunnel ALPN) and hangs up.
+	edgeAt := func(groups ...tls.CurveID) string {
+		ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}, NextProtos: []string{connector.ALPN}, CurvePreferences: groups})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				go func() {
+					_ = c.(*tls.Conn).Handshake()
+					_ = c.Close()
+				}()
+			}
+		}()
+		return ln.Addr().String()
+	}
+	hybrid, classical := edgeAt(), edgeAt(tls.X25519)
+	p := start(t, "connector", "-edge", hybrid, "-edge", classical, "-ca-file", ca, "-tunnel-id", "t", "-secret-file", secret, "-origin", "http://127.0.0.1:1")
+	for _, want := range []string{
+		`level=INFO msg="tunnel key exchange" edge=` + regexp.QuoteMeta(hybrid) + ` group=X25519MLKEM768 hybrid=true`,
+		`level=WARN msg="tunnel key exchange" edge=` + regexp.QuoteMeta(classical) + ` group=X25519 hybrid=false`,
+	} {
+		p.waitFor(p.err, regexp.MustCompile(want))
+	}
+	p.stop()
 }

@@ -127,20 +127,28 @@ var pairs = []pair{
 // returns the client's and the server's connection states.
 func handshake(t *testing.T, p pair, cli, srv *tls.Config) (tls.ConnectionState, tls.ConnectionState, error) {
 	t.Helper()
+	c, s, err := handshakeConns(t, p, cli, srv)
+	if err != nil {
+		return tls.ConnectionState{}, tls.ConnectionState{}, err
+	}
+	return c.ConnectionState(), s.ConnectionState(), nil
+}
+
+// handshakeConns is handshake returning the (closed) connections, also
+// after a failure: the client's error and the server's are joined.
+func handshakeConns(t *testing.T, p pair, cli, srv *tls.Config) (c, s *tls.Conn, err error) {
+	t.Helper()
 	cc, sc := p.conn(t)
 	defer cc.Close()
 	defer sc.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	c, s := tls.Client(cc, cli), tls.Server(sc, srv)
+	c, s = tls.Client(cc, cli), tls.Server(sc, srv)
 	errc := make(chan error, 1)
 	go func() { errc <- s.HandshakeContext(ctx) }()
 	cerr := cliHandshake(ctx, c, cc)
 	serr := <-errc
-	if err := errors.Join(cerr, serr); err != nil {
-		return tls.ConnectionState{}, tls.ConnectionState{}, err
-	}
-	return c.ConnectionState(), s.ConnectionState(), nil
+	return c, s, errors.Join(cerr, serr)
 }
 
 func cliHandshake(ctx context.Context, c *tls.Conn, raw net.Conn) error {
@@ -161,9 +169,10 @@ func testConfigs(t *testing.T) (cli, srv *tls.Config) {
 }
 
 // TestObserveMatrix: over a matrix of client groups x server groups x TLS
-// versions, on an in-memory pipe and on TCP, what Observe records on each
-// side equals what the connection negotiated (ConnectionState.CurveID),
-// and the label is the expected one.
+// versions, on an in-memory pipe and on TCP, what is recorded on each side
+// (Observe on the client, RecordConn on the server after its Handshake)
+// equals what the connection negotiated (ConnectionState.CurveID), and the
+// label is the expected one. A failed handshake records nothing.
 func TestObserveMatrix(t *testing.T) {
 	groups := map[string][]tls.CurveID{
 		"default":   nil,
@@ -191,8 +200,10 @@ func TestObserveMatrix(t *testing.T) {
 						cli.MaxVersion, srv.MaxVersion = maxV, maxV
 						mc, ms := NewMonitor(nil), NewMonitor(nil)
 						Observe(cli, PathOrigin, mc)
-						Observe(srv, PathVisitor, ms)
-						ccs, scs, err := handshake(t, p, cli, srv)
+						c, s, err := handshakeConns(t, p, cli, srv)
+						if recorded := RecordConn(s, PathVisitor, ms); recorded == (err != nil) {
+							t.Errorf("RecordConn after a handshake with error %v: %v", err, recorded)
+						}
 						if err != nil {
 							if got := mc.Snapshot().Paths; len(got) != 0 {
 								t.Errorf("failed handshake (%v) recorded %v", err, got)
@@ -202,7 +213,8 @@ func TestObserveMatrix(t *testing.T) {
 							}
 							return
 						}
-						truth := ResultOf(ccs)
+						scs := s.ConnectionState()
+						truth := ResultOf(c.ConnectionState())
 						if ResultOf(scs) != truth {
 							t.Fatalf("client %+v, server %+v", truth, ResultOf(scs))
 						}

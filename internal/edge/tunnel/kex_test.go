@@ -3,7 +3,10 @@ package tunnel
 import (
 	"bytes"
 	"crypto/tls"
+	"crypto/x509"
+	"io"
 	"log/slog"
+	"net"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -130,4 +133,65 @@ func TestKexPreferRecordsClassicalConnector(t *testing.T) {
 	if mon.Count(tlskex.PathTunnel, tlskex.LabelX25519) == 0 {
 		t.Errorf("tunnel path recorded %+v", mon.Snapshot().Paths[tlskex.PathTunnel])
 	}
+}
+
+// TestKexRecordsCompletedHandshakesOnly: the tunnel path counts a
+// handshake only once the client's Finished was verified. Clients that
+// offer only P-256 and reject the edge's certificate (they abort after
+// the edge's Finished) and a client that sends only its ClientHello are
+// not counted and not reported; a client that completes the handshake but
+// fails authentication is counted (not reported); a connector is both.
+func TestKexRecordsCompletedHandshakesOnly(t *testing.T) {
+	var logs lockedBuffer
+	mon := tlskex.NewMonitor(nil)
+	var rec kexRecorder
+	e := startEdge(t, Options{
+		TLSKex: mon, OnHandshake: rec.add,
+		Logger: slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
+	}, tun("t1", "s1"))
+
+	const rejecting = 5
+	for range rejecting {
+		_, err := tls.Dial("tcp", e.addr, &tls.Config{
+			ServerName: edgeName, RootCAs: x509.NewCertPool(), NextProtos: []string{ALPN},
+			CurvePreferences: []tls.CurveID{tls.CurveP256},
+		})
+		if err == nil {
+			t.Fatal("a client without the edge's CA completed the handshake")
+		}
+	}
+	raw, err := net.Dial("tcp", e.addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = tls.Client(closeOnRead{raw}, &tls.Config{ServerName: edgeName, NextProtos: []string{ALPN}}).Handshake()
+	_ = raw.Close()
+	waitFor(t, "the edge's failed handshakes", func() bool {
+		return strings.Count(logs.String(), "tunnel tls handshake failed") >= rejecting+1
+	})
+	if got := mon.Snapshot().Paths[tlskex.PathTunnel]; got.Total != 0 {
+		t.Fatalf("aborted handshakes counted: %+v", got)
+	}
+
+	// A completed handshake whose hello fails authentication: counted.
+	if reply, _ := rawHello(t, e.addr, helloLine("t1", "wrong")); !strings.Contains(reply, `"ok":false`) {
+		t.Fatalf("a wrong secret was not rejected: %q", reply)
+	}
+	startConnector(t, connector.Options{Edges: []string{e.addr}, TunnelID: "t1", Secret: "s1", Service: "http://127.0.0.1:1"})
+	waitFor(t, "the connector connected", connected(e, "t1"))
+	if got := mon.Snapshot().Paths[tlskex.PathTunnel]; got.Total != 2 || got.Hybrid != 2 {
+		t.Errorf("tunnel path %+v, want 2 hybrid handshakes (the rejected hello and the connector)", got)
+	}
+	if r, ok := rec.get("t1"); !ok || !r.Hybrid() {
+		t.Errorf("OnHandshake(t1) = %+v, %v", r, ok)
+	}
+}
+
+// closeOnRead is a client connection that closes itself at its first
+// Read: the client sends its ClientHello and goes away.
+type closeOnRead struct{ net.Conn }
+
+func (c closeOnRead) Read([]byte) (int, error) {
+	_ = c.Conn.Close()
+	return 0, io.EOF
 }

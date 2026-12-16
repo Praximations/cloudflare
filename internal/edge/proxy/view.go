@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/Praximations/cloudflare/internal/edgeconfig"
-	"github.com/Praximations/cloudflare/internal/tlskex"
 )
 
 // Limits enforced at Build (see docs/ARCHITECTURE.md §10). Exceeding one is a
@@ -256,9 +255,6 @@ func (v *View) buildZones(zones []edgeconfig.Zone) error {
 		if z.Access != nil && strings.TrimSpace(z.Access.ClientCAs) != "" {
 			v.enableMTLS(zv, z.Access.ClientCAs)
 		}
-		// GetConfigForClient returns zv.tls: the listener's base config
-		// never sees these handshakes, so each zone config is observed.
-		tlskex.Observe(zv.tls, tlskex.PathVisitor, v.rt.opts.TLSKex)
 		v.zones[name] = zv
 	}
 	return nil

@@ -121,7 +121,9 @@ type Options struct {
 	Now func() time.Time
 
 	// TLSKex, if set, records the key exchange of every completed TLS
-	// handshake of the listener (path tunnel; kex.go).
+	// handshake of the listener (path tunnel; kex.go), once the client's
+	// Finished was verified and before its hello is read: connectors that
+	// then fail authentication are counted too.
 	TLSKex *tlskex.Monitor
 	// OnHandshake, if set, is called with the tunnel ID and the key
 	// exchange of every connection once it is authenticated and
@@ -533,6 +535,7 @@ func (r *Registry) handshake(nc net.Conn) (*conn, error) {
 		r.log.Log(context.Background(), lvl, "tunnel tls handshake failed", "remote", remote, "error", err, "kex_require", r.o.KexRequire)
 		return fail(err)
 	}
+	r.recordKex(tc) // kex.go
 	if tc.ConnectionState().NegotiatedProtocol != ALPN {
 		r.log.Info("tunnel connection rejected", "remote", remote, "reason", "alpn not negotiated")
 		reject(tc, rejALPN)

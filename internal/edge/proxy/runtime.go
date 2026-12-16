@@ -75,10 +75,10 @@ type Options struct {
 	Now       func() time.Time // default time.Now
 	AccessLog bool             // one slog line per request (with tls_kex, the visitor connection's key exchange)
 
-	// TLSKex, if set, records the key exchange of every visitor handshake
-	// with a zone's TLS config (path visitor, view.go) and of every origin
-	// connection (path origin: the group of https origins, "plaintext"
-	// for http ones; tunnel origins are covered by the tunnel path).
+	// TLSKex, if set, records the key exchange of every origin connection
+	// (path origin: the group of https origins, "plaintext" for http
+	// ones; tunnel origins are covered by the tunnel path). Visitor
+	// handshakes are recorded by the edge's HTTPS server, not here.
 	TLSKex *tlskex.Monitor
 
 	// OnComplete, if set, is called exactly once for every request that

@@ -238,10 +238,11 @@ func observeACME(a *ACMEConfig, mon *tlskex.Monitor) *ACMEConfig {
 }
 
 // kexServerConfig returns the API listener's TLS config for Run: a clone
-// of in, Require'd with ControlConfig.KexRequire, whose handshakes (and
-// those of the configs its GetConfigForClient returns, cloned per
-// handshake) are recorded under path control_server. nil stays nil (plain
-// HTTP, recorded nowhere).
+// of in, Require'd with ControlConfig.KexRequire (the configs its
+// GetConfigForClient returns too, cloned per handshake). nil stays nil
+// (plain HTTP). Handshakes are recorded by observeKexServer, not by the
+// config: a server's VerifyConnection runs before the client's Finished is
+// read (tlskex.Observe).
 func (c *Control) kexServerConfig(in *tls.Config) *tls.Config {
 	if in == nil {
 		return nil
@@ -250,17 +251,13 @@ func (c *Control) kexServerConfig(in *tls.Config) *tls.Config {
 	if c.kexRequire {
 		tlskex.Require(out)
 	}
-	tlskex.Observe(out, tlskex.PathControlServer, c.TLSKex)
-	if get := out.GetConfigForClient; get != nil {
-		out.GetConfigForClient = func(hi *tls.ClientHelloInfo) (*tls.Config, error) {
-			cc, err := get(hi)
-			if cc == nil || err != nil {
-				return cc, err
-			}
-			cc = cc.Clone()
-			tlskex.Observe(cc, tlskex.PathControlServer, c.TLSKex)
-			return cc, nil
-		}
-	}
 	return out
+}
+
+// observeKexServer records the API server's TLS connections under path
+// control_server once their handshake completed (tlskex.ObserveServer): a
+// client that rejects the certificate or aborts the handshake is never
+// counted. serveHTTP calls it on the server it builds.
+func (c *Control) observeKexServer(srv *http.Server) {
+	tlskex.ObserveServer(srv, tlskex.PathControlServer, c.TLSKex)
 }

@@ -9,10 +9,13 @@
 // SecP384r1MLKEM1024. Nothing in crypto/tls logs or counts a handshake
 // that ends classical. This package:
 //
-//   - records the negotiated group of every handshake of a path (Observe,
-//     a chained tls.Config.VerifyConnection reading ConnectionState.CurveID;
-//     ObserveTransport for an http.Transport; PlaintextDial for links that
-//     have no TLS at all) in a Monitor with fixed-size counters;
+//   - records the negotiated group of every handshake of a path in a
+//     Monitor with fixed-size counters: on clients Observe (a chained
+//     tls.Config.VerifyConnection reading ConnectionState.CurveID) and
+//     ObserveTransport for an http.Transport; on servers, only once the
+//     handshake completed, ObserveServer for an http.Server and RecordConn
+//     after tls.Conn.Handshake; PlaintextDial for links that have no TLS
+//     at all;
 //   - runs a start-up self-test (SelfTest) that turns a silent downgrade
 //     of the process's defaults into an error;
 //   - offers Require, which restricts a tls.Config to TLS 1.3 and the
@@ -22,7 +25,8 @@
 //
 // Observation never changes a handshake: Observe calls the previous
 // VerifyConnection first and only records when it accepted the
-// connection. Require does change it, which is why it is opt-in.
+// connection; ObserveServer and RecordConn only read the state of a
+// completed one. Require does change it, which is why it is opt-in.
 //
 // The package uses the standard library only; it is a leaf (archtest).
 package tlskex

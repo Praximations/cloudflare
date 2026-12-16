@@ -120,8 +120,8 @@ type ControlConfig struct {
 	// DefaultMaxConns.
 	MaxConns int
 	// Post-quantum key exchange (package tlskex; controlkex.go). TLSKex
-	// records the key exchange of the API listener's handshakes (path
-	// control_server: edges and admin clients) and of the ACME client
+	// records the key exchange of the API listener's completed handshakes
+	// (path control_server: edges and admin clients) and of the ACME client
 	// (path acme); GET /api/v1/tls serves it. nil creates one
 	// (Control.TLSKex). NewControl runs the self-test (KexSelfTest, nil
 	// means tlskex.SelfTest) and records it there: a failure is an error
@@ -403,8 +403,8 @@ func (c *Control) Run(ctx context.Context, ln net.Listener, tlsConfig *tls.Confi
 
 	var err error
 	if ln != nil {
-		tlsConfig = c.kexServerConfig(tlsConfig) // controlkex.go: observe (and require) control_server
-		err = serveHTTP(runCtx, ln, c.Handler, tlsConfig, c.limits, c.log)
+		tlsConfig = c.kexServerConfig(tlsConfig) // controlkex.go: KexRequire
+		err = serveHTTP(runCtx, ln, c.Handler, tlsConfig, c.limits, c.log, c.observeKexServer)
 	} else {
 		<-runCtx.Done()
 	}
@@ -511,8 +511,9 @@ type serverLimits struct {
 // is left is closed after lim.shutdown. While it serves, at most
 // lim.maxConns connections are open and a request (header and body) must
 // arrive within lim.readTimeout. It returns nil after ctx ended, or the
-// error that stopped the server.
-func serveHTTP(ctx context.Context, ln net.Listener, h http.Handler, tlsConfig *tls.Config, lim serverLimits, log *slog.Logger) error {
+// error that stopped the server. Each of configure is called on the
+// server before it serves.
+func serveHTTP(ctx context.Context, ln net.Listener, h http.Handler, tlsConfig *tls.Config, lim serverLimits, log *slog.Logger, configure ...func(*http.Server)) error {
 	base, cancelBase := context.WithCancel(context.Background())
 	defer cancelBase()
 	if lim.maxConns > 0 {
@@ -530,6 +531,9 @@ func serveHTTP(ctx context.Context, ln net.Listener, h http.Handler, tlsConfig *
 		MaxHeaderBytes:    64 << 10,
 		BaseContext:       func(net.Listener) context.Context { return base },
 		ErrorLog:          slog.NewLogLogger(log.Handler(), slog.LevelWarn),
+	}
+	for _, f := range configure {
+		f(srv)
 	}
 	errc := make(chan error, 1)
 	go func() {

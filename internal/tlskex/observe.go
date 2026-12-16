@@ -7,19 +7,31 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 )
 
-// Observe makes every handshake completed with c (or with a clone of it,
-// such as the clone an http.Transport or http.Server makes) recorded in m
-// under path p. It chains c.VerifyConnection: the previous one runs first,
-// and the handshake is recorded only when it accepted the connection
-// (VerifyConnection runs on every completed handshake, resumptions
-// included, on clients and servers alike; in TLS 1.3 Go resumes with
-// psk_dhe_ke only, so a resumption also negotiates a group). Observe never
-// fails or alters a handshake. Configs returned by c.GetConfigForClient are
-// not observed: observe them where they are built. A nil c or m is a
-// no-op. Observing a config twice counts its handshakes twice.
+// Observe makes the handshakes of the client config c (or of a clone of
+// it, such as the clone an http.Transport makes per connection) recorded
+// in m under path p. It chains c.VerifyConnection: the previous one runs
+// first, and the handshake is recorded only when it accepted the
+// connection. VerifyConnection runs on every handshake that gets that
+// far, resumptions included (in TLS 1.3 Go resumes with psk_dhe_ke only,
+// so a resumption also negotiates a group).
+//
+// On a client, Go calls VerifyConnection once the server's certificate
+// chain is accepted, before the server's CertificateVerify signature and
+// Finished are checked: a handshake that fails after that point is still
+// recorded (an on-path party that replays the server's public chain
+// without its key can add one record). On a server Go calls it right after
+// sending its own Finished, before reading the client's: a client that
+// aborts there (or that rejects the server's certificate) would be
+// recorded, so servers use ObserveServer or RecordConn instead, which
+// record completed handshakes only.
+//
+// Observe never fails or alters a handshake. Configs returned by
+// c.GetConfigForClient are not observed. A nil c or m is a no-op.
+// Observing a config twice counts its handshakes twice.
 func Observe(c *tls.Config, p Path, m *Monitor) {
 	if c == nil || m == nil {
 		return
@@ -106,6 +118,63 @@ func keepAutoHTTP2(t *http.Transport, change func()) {
 	change()
 	if auto {
 		t.ForceAttemptHTTP2 = true
+	}
+}
+
+// RecordConn records the key exchange of c's completed handshake in m
+// under path p and reports whether it did: nothing is recorded before the
+// handshake completed (on a server: before the client's Finished was
+// read and verified) or with a nil c or m. A server that runs the
+// handshake itself (tls.Server, then Handshake) calls it once Handshake
+// returned nil.
+func RecordConn(c *tls.Conn, p Path, m *Monitor) bool {
+	if m == nil {
+		return false
+	}
+	r, ok := ConnGroup(c)
+	if ok {
+		m.Record(p, r)
+	}
+	return ok
+}
+
+// ObserveServer records in m, under path p, the key exchange of every TLS
+// connection of srv whose handshake completed (RecordConn), once per
+// connection: when net/http first reports it active or idle (the first
+// bytes of an HTTP/1 request; for HTTP/2, the client's connection
+// preface), or when it is closed or hijacked if it never got that far (a
+// client that completed the handshake and sent nothing). Handshakes that
+// did not complete (the client rejected the certificate, sent only a
+// ClientHello, or aborted after the server's Finished) are never recorded.
+// It chains srv.ConnState (the previous one runs first); call it before
+// srv serves. Connections that are not *tls.Conn (plain HTTP) are
+// ignored. It keeps one entry per open connection that it recorded,
+// removed when the connection is closed or hijacked. A nil srv or m is a
+// no-op.
+func ObserveServer(srv *http.Server, p Path, m *Monitor) {
+	if srv == nil || m == nil {
+		return
+	}
+	var recorded sync.Map // net.Conn -> struct{}: open connections already recorded
+	prev := srv.ConnState
+	srv.ConnState = func(nc net.Conn, st http.ConnState) {
+		if prev != nil {
+			prev(nc, st)
+		}
+		tc, ok := nc.(*tls.Conn)
+		if !ok {
+			return
+		}
+		switch st {
+		case http.StateActive, http.StateIdle: // reported only after a completed handshake
+			if _, seen := recorded.LoadOrStore(nc, struct{}{}); !seen {
+				RecordConn(tc, p, m)
+			}
+		case http.StateClosed, http.StateHijacked:
+			if _, seen := recorded.LoadAndDelete(nc); !seen {
+				RecordConn(tc, p, m) // completed and closed before any request: recorded now
+			}
+		}
 	}
 }
 

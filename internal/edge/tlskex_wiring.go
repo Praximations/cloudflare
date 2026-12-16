@@ -2,7 +2,7 @@ package edge
 
 import (
 	"context"
-	"crypto/tls"
+	"net/http"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -75,6 +75,21 @@ type kexState struct {
 	classical map[string]tlskex.Result // tunnels whose most recent connection was classical
 
 	overflow *telemetry.Counter // set by registerKexMetrics
+
+	// connected, if set, replaces e.tunnels.Connected (tests).
+	connected func() []string
+}
+
+// connectedTunnels returns the IDs of the connected tunnels, sorted; ok is
+// false without a tunnel registry.
+func (k *kexState) connectedTunnels() (ids []string, ok bool) {
+	if k.connected != nil {
+		return k.connected(), true
+	}
+	if k.e.tunnels == nil {
+		return nil, false
+	}
+	return k.e.tunnels.Connected(), true
 }
 
 // newKex creates e's key-exchange state from e.o.
@@ -126,10 +141,12 @@ func (k *kexState) runSelfTest(ctx context.Context) {
 	k.e.log.Debug("post-quantum key exchange self-test passed")
 }
 
-// observeVisitor observes the visitor listener's base config (the per-zone
-// configs its GetConfigForClient returns are observed by the proxy).
-func (k *kexState) observeVisitor(c *tls.Config) {
-	tlskex.Observe(c, tlskex.PathVisitor, k.mon)
+// observeVisitor records the visitor HTTPS server's connections (path
+// visitor) once their handshake completed, whichever config (the base or
+// a zone's) served it: tlskex.ObserveServer, so a client that aborts the
+// handshake or rejects the certificate is not counted.
+func (k *kexState) observeVisitor(srv *http.Server) {
+	tlskex.ObserveServer(srv, tlskex.PathVisitor, k.mon)
 }
 
 // tunnelOptions adds the key-exchange fields to the tunnel registry's
@@ -152,11 +169,12 @@ func (k *kexState) onTunnel(id string, r tlskex.Result) {
 		return
 	}
 	if _, ok := k.classical[id]; !ok {
-		if len(k.classical) >= MaxTunnelKexAlarms && k.e.tunnels != nil {
-			connected := k.e.tunnels.Connected()
-			for t := range k.classical {
-				if _, found := slices.BinarySearch(connected, t); !found {
-					delete(k.classical, t)
+		if len(k.classical) >= MaxTunnelKexAlarms {
+			if connected, ok := k.connectedTunnels(); ok {
+				for t := range k.classical {
+					if _, found := slices.BinarySearch(connected, t); !found {
+						delete(k.classical, t)
+					}
 				}
 			}
 		}
@@ -192,8 +210,7 @@ func (e *Edge) kexAlarms(room int) []string {
 	if ck.Require && ck.Refused != nil && ck.Refused() {
 		out = append(out, AlarmControlKexRefused)
 	}
-	if e.tunnels != nil {
-		connected := e.tunnels.Connected() // sorted
+	if connected, ok := k.connectedTunnels(); ok { // sorted
 		k.mu.Lock()
 		var ids []string
 		for id := range k.classical {

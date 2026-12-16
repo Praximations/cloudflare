@@ -109,7 +109,7 @@ func (e *Edge) Run(ctx context.Context) error {
 			NextProtos:         []string{"h2", "http/1.1"},
 			GetConfigForClient: e.getConfigForClient,
 		}
-		e.kex.observeVisitor(srv.TLSConfig) // the zones' configs are observed by the proxy
+		e.kex.observeVisitor(srv) // tlskex_wiring.go: completed handshakes, every zone's config included
 		e.cg.guardVisitor(srv)
 		httpServers = append(httpServers, srv)
 		ln := e.cg.listener("https", lns.HTTPS)

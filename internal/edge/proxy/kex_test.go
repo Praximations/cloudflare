@@ -9,13 +9,14 @@ import (
 	"github.com/Praximations/cloudflare/internal/tlskex"
 )
 
-// TestKexVisitorOriginAndAccessLog: the per-zone visitor configs
-// (view.go) and the origin transports (runtime.go) record their key
-// exchange in Options.TLSKex, and the access log names the visitor
-// connection's (ingress.go): the hybrid over TLS, "plaintext" over HTTP.
-// An origin restricted to X25519 is recorded as classical, an http://
-// origin as plaintext.
-func TestKexVisitorOriginAndAccessLog(t *testing.T) {
+// TestKexOriginAndAccessLog: the origin transports (runtime.go) record
+// their key exchange in Options.TLSKex, and the access log names the
+// visitor connection's (ingress.go): the hybrid over TLS, "plaintext"
+// over HTTP. An origin restricted to X25519 is recorded as classical, an
+// http:// origin as plaintext. Visitor handshakes are not the proxy's to
+// record (the edge's HTTPS server records them once complete:
+// internal/edge TestKexVisitorCompletedHandshakesOnly).
+func TestKexOriginAndAccessLog(t *testing.T) {
 	ca := newTestCA(t, "edge ca")
 	tlsOrigin := newTLSOriginWith(t, "tls", &tls.Config{CurvePreferences: []tls.CurveID{tls.X25519}})
 	plainOrigin := newEchoOrigin(t, "plain")
@@ -41,7 +42,6 @@ func TestKexVisitorOriginAndAccessLog(t *testing.T) {
 		p     tlskex.Path
 		label string
 	}{
-		{tlskex.PathVisitor, tlskex.LabelX25519MLKEM768},
 		{tlskex.PathOrigin, tlskex.LabelX25519},
 		{tlskex.PathOrigin, tlskex.LabelPlaintext},
 	} {
@@ -49,8 +49,8 @@ func TestKexVisitorOriginAndAccessLog(t *testing.T) {
 			t.Errorf("%s %s: %d handshakes recorded, want 1 (report %+v)", c.p, c.label, n, mon.Snapshot().Paths)
 		}
 	}
-	if last, ok := mon.Last(tlskex.PathVisitor); !ok || !last.Hybrid() {
-		t.Errorf("last visitor handshake %+v (%v), want a hybrid", last, ok)
+	if got := mon.Snapshot().Paths[tlskex.PathVisitor]; got.Total != 0 {
+		t.Errorf("the proxy recorded visitor handshakes: %+v", got)
 	}
 
 	lines := accessLines(t, logs.String())
