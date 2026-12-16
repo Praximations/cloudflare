@@ -350,10 +350,11 @@ func TestTokenReloadLimit(t *testing.T) {
 }
 
 // TestTokenStoreStartWithoutTokens: one rule at start and at reload. Files
-// that are present and parse but hold no token start the store (WARN,
-// admin_tokens_empty), as a reload to zero is accepted; so a restart after
-// every token was revoked does not turn the lockout into an outage. A
-// missing, empty or malformed file and no file at all still fail the start.
+// that are present and parse but hold no token (comments only, blank or
+// empty) start the store (WARN, admin_tokens_empty), as a reload to zero is
+// accepted; so a restart after every token was revoked does not turn the
+// lockout into an outage. A missing, malformed or non-regular file and no
+// file at all still fail the start.
 func TestTokenStoreStartWithoutTokens(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "tokens")
@@ -393,9 +394,19 @@ func TestTokenStoreStartWithoutTokens(t *testing.T) {
 		t.Fatalf("restart: %d tokens, warnings %q", again.Len(), again.warnings())
 	}
 
+	// An empty and a blank file hold no token either.
+	empty, blank := filepath.Join(dir, "empty"), filepath.Join(dir, "blank")
+	_ = os.WriteFile(empty, nil, 0o600)
+	_ = os.WriteFile(blank, []byte(" \n\n"), 0o600)
+	again, err = NewTokenStore([]string{path, empty, blank}, 0, nil, quietLogger())
+	if err != nil {
+		t.Fatalf("start on comments-only, empty and blank files: %v", err)
+	}
+	if again.Len() != 0 || len(again.warnings()) != 1 || !strings.Contains(again.warnings()[0], WarnTokensEmpty) {
+		t.Fatalf("start on empty files: %d tokens, warnings %q", again.Len(), again.warnings())
+	}
+
 	// What still fails a start.
-	blank := filepath.Join(dir, "blank")
-	_ = os.WriteFile(blank, nil, 0o600)
 	bad := filepath.Join(dir, "bad")
 	_ = os.WriteFile(bad, []byte(`{"name":"x"}`+"\n"), 0o600)
 	for _, c := range []struct {
@@ -404,7 +415,6 @@ func TestTokenStoreStartWithoutTokens(t *testing.T) {
 	}{
 		{nil, "no admin token file"},
 		{[]string{path, filepath.Join(dir, "missing")}, "no such file"},
-		{[]string{path, blank}, "the file is empty"},
 		{[]string{path, bad}, "line 1"},
 		{[]string{dir}, "not a regular file"},
 	} {
@@ -452,5 +462,191 @@ func TestTokenWarningsInConfigStatus(t *testing.T) {
 	}
 	if len(stale) != 1 || !strings.Contains(stale[0], a) || strings.Contains(stale[0], "SuperSecret") {
 		t.Fatalf("status warnings %q, want one admin_tokens_stale line naming %s without the file's content", stale, a)
+	}
+}
+
+// TestTokenReloadEmptiedFileRevokes: removing the only token of a file
+// revokes it at the next poll, whatever the file's format, as commenting it
+// out does: a v2 file of one line and no header (as `platform token new`
+// prints it) left blank, and a legacy file truncated to 0 bytes. Neither
+// is a load failure (no admin_tokens_stale): an empty file holds no token.
+// A restart on those files starts, and a token written back works again.
+func TestTokenReloadEmptiedFileRevokes(t *testing.T) {
+	dir := t.TempDir()
+	line, err := TokenLine("ops", "secret-ops", RoleAdmin, nil, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	v2 := filepath.Join(dir, "v2.jsonl")
+	legacy := filepath.Join(dir, "legacy")
+	const legacyTok = "plt_0123456789abcdef0123456789abcdef"
+	other := writeTokenFile(t, filepath.Join(dir, "other.jsonl"), tokDef{name: "o", secret: "secret-o", role: RoleViewer})
+	write := func(path string, data []byte) {
+		t.Helper()
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(v2, append(line, '\n'))
+	write(legacy, []byte(legacyTok+"\n"))
+	f := newReloadFixture(t, v2, legacy, other)
+	if !f.valid("secret-ops") || !f.valid(legacyTok) || f.store.Len() != 3 {
+		t.Fatalf("start: %d tokens", f.store.Len())
+	}
+
+	write(v2, []byte("\n"))
+	write(legacy, nil)
+	f.poll()
+	if f.valid("secret-ops") || f.valid(legacyTok) {
+		t.Fatalf("one poll after their only line was removed: v2 ops valid %v, legacy valid %v; want both revoked",
+			f.valid("secret-ops"), f.valid(legacyTok))
+	}
+	if !f.valid("secret-o") || f.store.Len() != 1 {
+		t.Fatalf("the other file's token: valid %v, %d tokens", f.valid("secret-o"), f.store.Len())
+	}
+	if w := f.store.warnings(); len(w) != 0 {
+		t.Fatalf("status lines %q, want none (an empty file is no failure, and a token is in use)", w)
+	}
+	if n := f.count(staleError); n != 0 {
+		t.Fatalf("an emptied file was reported as failing:\n%s", f.logs.String())
+	}
+	for _, path := range []string{v2, legacy} {
+		warned := slices.ContainsFunc(strings.Split(f.logs.String(), "\n"), func(l string) bool {
+			return strings.Contains(l, `level=WARN msg="admin token file holds no token: its tokens are revoked"`) &&
+				strings.Contains(l, "file="+path+" revoked=1")
+		})
+		if !warned {
+			t.Errorf("no revocation WARN for %s:\n%s", path, f.logs.String())
+		}
+	}
+	if got := strings.Join(f.auditKinds(), " "); got != "token_reload" {
+		t.Fatalf("audit kinds %q, want the reload", got)
+	}
+
+	// A restart on the same files starts; without the other file it starts
+	// with no token (admin_tokens_empty).
+	again, err := NewTokenStore([]string{v2, legacy, other}, 0, nil, quietLogger())
+	if err != nil {
+		t.Fatalf("restart on the emptied files: %v", err)
+	}
+	if again.Len() != 1 {
+		t.Fatalf("restart: %d tokens", again.Len())
+	}
+	empty, err := NewTokenStore([]string{v2, legacy}, 0, nil, quietLogger())
+	if err != nil {
+		t.Fatalf("restart on the emptied files alone: %v", err)
+	}
+	if empty.Len() != 0 || len(empty.warnings()) != 1 || !strings.Contains(empty.warnings()[0], WarnTokensEmpty) {
+		t.Fatalf("restart on the emptied files alone: %d tokens, warnings %q", empty.Len(), empty.warnings())
+	}
+
+	// Written back: valid at the next poll.
+	write(v2, append(line, '\n'))
+	write(legacy, []byte(legacyTok))
+	f.poll()
+	if !f.valid("secret-ops") || !f.valid(legacyTok) {
+		t.Fatalf("written back: v2 ops valid %v, legacy valid %v", f.valid("secret-ops"), f.valid(legacyTok))
+	}
+	if spec := f.as(legacyTok); spec.Name != "token:1" || spec.Role != RoleAdmin {
+		t.Fatalf("the legacy token is %+v", spec)
+	}
+}
+
+// TestTokenReloadClashOutlivesDamage: a name or digest that two files claim
+// stays refused while one of them fails to load or is held back by the
+// limit: such a file still claims what it listed when it last loaded, so
+// its damage never grants the other file's token (here an admin token
+// whose name or secret a viewer token of the other file also has). The
+// clash is not reported as resolved, nor logged again; it stays refused
+// when the file loads again still listing it, and ends only when the file
+// drops it.
+func TestTokenReloadClashOutlivesDamage(t *testing.T) {
+	many := func(prefix string, n int) []tokDef {
+		out := make([]tokDef, n)
+		for i := range out {
+			out[i] = tokDef{name: fmt.Sprintf("%s%d", prefix, i), secret: fmt.Sprintf("secret-%s%d", prefix, i), role: RoleViewer}
+		}
+		return out
+	}
+	for _, how := range []string{"damaged", "over the limit"} {
+		for _, what := range []string{"name", "sha256"} {
+			t.Run(how+"/"+what, func(t *testing.T) {
+				dir := t.TempDir()
+				aToks := []tokDef{{name: "ta", secret: "secret-ta", role: RoleViewer}}
+				bToks := []tokDef{{name: "tb", secret: "secret-tb", role: RoleViewer}}
+				if how == "over the limit" {
+					aToks, bToks = many("a", 600), many("b", 390)
+				}
+				// twinA (viewer) and twinB (admin) share a name, or a secret.
+				twinA := tokDef{name: "twin", secret: "secret-twin-a", role: RoleViewer}
+				twinB := tokDef{name: "twin", secret: "secret-twin-b", role: RoleAdmin}
+				if what == "sha256" {
+					twinA = tokDef{name: "s-viewer", secret: "secret-shared", role: RoleViewer}
+					twinB = tokDef{name: "s-admin", secret: "secret-shared", role: RoleAdmin}
+				}
+				a := writeTokenFile(t, filepath.Join(dir, "a.jsonl"), aToks...)
+				b := writeTokenFile(t, filepath.Join(dir, "b.jsonl"), bToks...)
+				f := newReloadFixture(t, a, b)
+				withTwin := append(slices.Clone(aToks), twinA)
+				writeTokenFile(t, a, withTwin...)
+				writeTokenFile(t, b, append(slices.Clone(bToks), twinB)...)
+				f.poll()
+				refusedB := `"` + twinB.name + `" of ` + b + " is refused: its " + what + " is also held by " + a
+				check := func(when string) {
+					t.Helper()
+					if f.valid(twinB.secret) {
+						spec := f.as(twinB.secret)
+						t.Fatalf("%s: B's %s authenticates as %s (%s): a %s two files claim was granted", when, twinB.secret, spec.Name, spec.Role, what)
+					}
+					if f.valid(twinA.secret) {
+						t.Fatalf("%s: A's %s is valid", when, twinA.secret)
+					}
+					if !slices.ContainsFunc(f.warning(WarnTokensConflict), func(w string) bool { return strings.Contains(w, refusedB) }) {
+						t.Fatalf("%s: conflict lines %q, want one with %q", when, f.warning(WarnTokensConflict), refusedB)
+					}
+					if !f.valid(aToks[0].secret) || !f.valid(bToks[0].secret) {
+						t.Fatalf("%s: a token without a clash is not valid", when)
+					}
+				}
+				check("both files list it")
+
+				if how == "damaged" {
+					breakFile(t, a)
+				} else {
+					writeTokenFile(t, a, append(slices.Clone(withTwin), many("n", 20)...)...) // 1012 tokens
+				}
+				f.poll()
+				check("A " + how)
+				if w := f.warning(WarnTokensStale); len(w) != 1 || !strings.Contains(w[0], a) {
+					t.Fatalf("stale lines %q, want A", w)
+				}
+				if f.count("admin token conflict resolved") != 0 {
+					t.Fatalf("the clash was reported resolved while A is %s:\n%s", how, f.logs.String())
+				}
+				if n := f.count(`level=ERROR msg="admin tokens refused`); n != 1 {
+					t.Fatalf("%d refusal ERROR lines, want 1 (the refusals did not change):\n%s", n, f.logs.String())
+				}
+				f.poll()
+				check("A still " + how)
+
+				// A loads again, still listing its twin: still refused.
+				writeTokenFile(t, a, withTwin...)
+				f.poll()
+				check("A loads again")
+				if len(f.warning(WarnTokensStale)) != 0 {
+					t.Fatalf("stale lines %q after A loaded", f.warning(WarnTokensStale))
+				}
+
+				// A drops it: B's token is no longer in a clash.
+				writeTokenFile(t, a, aToks...)
+				f.poll()
+				if spec := f.as(twinB.secret); spec.Name != twinB.name || spec.Role != RoleAdmin {
+					t.Fatalf("after A dropped its twin, B's authenticates as %+v", spec)
+				}
+				if len(f.store.warnings()) != 0 || f.count("admin token conflict resolved") != 1 {
+					t.Fatalf("warnings %q after the clash ended\n%s", f.store.warnings(), f.logs.String())
+				}
+			})
+		}
 	}
 }

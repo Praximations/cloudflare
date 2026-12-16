@@ -98,7 +98,10 @@ func TestParseTokenFile(t *testing.T) {
 					Expires: time.Date(2027, 6, 30, 0, 0, 0, 0, time.UTC)},
 			}},
 		{name: "comments only: no token", file: "# all revoked\n# ci-deploy\n", want: []TokenSpec{}},
-		{name: "empty", file: " \n\n", err: "empty"},
+		// No token line: no token (removing a file's last line revokes it).
+		{name: "blank: no token", file: " \n\n", want: []TokenSpec{}},
+		{name: "empty: no token", file: "", want: []TokenSpec{}},
+		{name: "byte order mark only: no token", file: utf8BOM + "\n", want: []TokenSpec{}},
 		{name: "legacy two lines", file: "abc\ndef\n", err: "one line", secrets: []string{"abc", "def"}},
 		{name: "legacy too long", file: strings.Repeat("x", MaxLegacyTokenLen+1), err: "exceeds"},
 		{name: "too large", file: strings.Repeat("#", MaxTokenFileBytes+1), err: "exceeds"},
@@ -333,13 +336,11 @@ func TestTokenStoreNames(t *testing.T) {
 		t.Errorf("only the short token is warned about:\n%s", logs.String())
 	}
 
-	// Start errors: no file, a missing file, a malformed one, an empty
-	// one, a name or digest in two files. Files without a token start
-	// (TestTokenStoreStartWithoutTokens).
+	// Start errors: no file, a missing file, a malformed one, a name or
+	// digest in two files, a directory. Files without a token (empty,
+	// blank or comments only) start (TestTokenStoreStartWithoutTokens).
 	dup := writeTokenFile(t, filepath.Join(dir, "dup"), tokDef{name: "ci", secret: "other", role: RoleViewer})
 	sameSum := writeTokenFile(t, filepath.Join(dir, "same"), tokDef{name: "other", secret: "ci-secret", role: RoleViewer})
-	empty := filepath.Join(dir, "empty")
-	_ = os.WriteFile(empty, []byte(" \n\n"), 0o600)
 	bad := filepath.Join(dir, "bad")
 	_ = os.WriteFile(bad, []byte(`{"name":"x"}`), 0o600)
 	for _, c := range []struct {
@@ -351,7 +352,6 @@ func TestTokenStoreNames(t *testing.T) {
 		{[]string{bad}, "line 1"},
 		{[]string{v2, dup}, `the name "ci" is also used in`},
 		{[]string{v2, sameSum}, "same sha256"},
-		{[]string{empty}, "the file is empty"},
 		{[]string{dir}, "not a regular file"},
 	} {
 		if _, err := NewTokenStore(c.files, 0, nil, quietLogger()); err == nil || !strings.Contains(err.Error(), c.err) {

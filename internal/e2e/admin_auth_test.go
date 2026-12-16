@@ -430,3 +430,51 @@ func TestAdminAuthFailureEntriesBounded(t *testing.T) {
 		t.Fatalf("%d auth_failure entries, want 2", refusals)
 	}
 }
+
+// TestAdminAuthEmptiedTokenFile: removing the only token of a file revokes
+// it within a poll, whatever the file's format: a legacy file truncated to
+// 0 bytes and a v2 file of one line (as `platform token new` prints it, no
+// header) left blank. An empty file holds no token: it is not reported as
+// failing (admin_tokens_stale), and with no token left the status says
+// admin_tokens_empty.
+func TestAdminAuthEmptiedTokenFile(t *testing.T) {
+	dir := t.TempDir()
+	legacy, v2 := filepath.Join(dir, "legacy"), filepath.Join(dir, "v2.jsonl")
+	legacyTok, _ := newScopedToken(t, "unused", api.RoleViewer)
+	tok, line := newScopedToken(t, "ops", api.RoleAdmin)
+	for path, data := range map[string]string{legacy: legacyTok + "\n", v2: line + "\n"} {
+		if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	env := testenv.Start(t, testenv.Options{AdminAuth: func(c *assemble.ControlConfig) {
+		c.AdminTokenFiles = []string{legacy, v2}
+		c.TokenReload = 20 * time.Millisecond
+	}})
+	for _, secret := range []string{legacyTok, tok} {
+		if r := callAs(t, env, secret, "GET", "/api/v1/zones", nil); r.status != http.StatusOK {
+			t.Fatalf("at start: %d %s", r.status, r.body)
+		}
+	}
+
+	if err := os.WriteFile(legacy, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(v2, []byte("\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env.Eventually("both tokens are revoked", func() error {
+		for name, secret := range map[string]string{"the legacy token": legacyTok, "ops": tok} {
+			if r := callAs(t, env, secret, "GET", "/api/v1/zones", nil); r.status != http.StatusUnauthorized {
+				return fmt.Errorf("%s: status %d", name, r.status)
+			}
+		}
+		return nil
+	})
+	if w := tokenWarnings(t, env, api.WarnTokensStale); len(w) != 0 {
+		t.Fatalf("an emptied file is reported as failing: %q", w)
+	}
+	if w := tokenWarnings(t, env, api.WarnTokensEmpty); len(w) != 1 {
+		t.Fatalf("warnings %q, want admin_tokens_empty", tokenWarnings(t, env, "admin_tokens"))
+	}
+}

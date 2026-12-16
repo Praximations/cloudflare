@@ -34,9 +34,10 @@ import (
 //
 //     {"name":"ci-deploy","sha256":"<64 lowercase hex>","role":"editor","zones":["zn_..."],"expires":"2027-06-30T00:00:00Z"}
 //
-//     The file holds only the SHA-256 of each token, never the token. A
-//     file of comments only is a v2 file with no token (the way to revoke
-//     every token of a file); an empty file is an error.
+//     The file holds only the SHA-256 of each token, never the token.
+//
+// A file with no such line (empty, blank or comments only) holds no token:
+// removing a legacy file's token, or a v2 file's last line, revokes it.
 //
 // The detection fails closed: a UTF-8 byte order mark at the start of a
 // file is ignored (it would hide a v2 file's '{'), and a legacy token must
@@ -192,7 +193,9 @@ func TokenLine(name, token string, role Role, zones []string, expires time.Time)
 //     never means "all": a global viewer leaves zones out);
 //   - expires: optional, RFC 3339.
 //
-// A file holds at most MaxTokenFileBytes and MaxTokens tokens.
+// A file holds at most MaxTokenFileBytes and MaxTokens tokens. A file
+// without a token line (empty, blank or comments only) holds no token: it
+// is not an error.
 func ParseTokenFile(data []byte) ([]TokenSpec, error) {
 	specs, _, err := parseTokenFile(data)
 	return specs, err
@@ -207,23 +210,21 @@ func parseTokenFile(data []byte) ([]TokenSpec, int, error) {
 	// A UTF-8 byte order mark (some Windows editors write one) is not
 	// content: left in place it would hide a v2 file's '{'.
 	data = bytes.TrimPrefix(data, []byte(utf8BOM))
-	first, blank := "", true // the first line that is neither blank nor a comment
+	first := "" // the first line that is neither blank nor a comment
 	for _, line := range strings.Split(string(data), "\n") {
 		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		blank = false
-		if !strings.HasPrefix(line, "#") {
+		if line != "" && !strings.HasPrefix(line, "#") {
 			first = line
 			break
 		}
 	}
-	switch {
-	case blank:
-		return nil, 0, errors.New("the file is empty")
-	case first == "":
-		return nil, 0, nil // comments only: a v2 file without tokens
+	if first == "" {
+		// Empty, blank or comments only: no token. Removing the last token
+		// of a file (a legacy file's only line, a v2 file's last line)
+		// leaves it so, and that revocation must apply. A file caught
+		// empty in the middle of a rewrite fails closed until the next
+		// poll reads its new content.
+		return nil, 0, nil
 	}
 	if !strings.HasPrefix(first, "{") { // legacy
 		tok := strings.TrimSpace(string(data))
@@ -384,14 +385,15 @@ func validTokenName(s string) bool {
 // them). Lookups are lock-free: a reload swaps the whole set atomically.
 //
 // Each file is loaded on its own. A file that reads and parses replaces its
-// tokens; a deleted file holds none (its tokens are revoked); a file that
-// cannot be read or parsed keeps exactly the tokens it had in use (fail
-// static), is read again at every poll until it loads or is deleted, and
-// is reported: ERROR when it starts failing (or fails differently), INFO
-// when it loads again, a token_reload_failed audit entry, and an
-// admin_tokens_stale line in GET /api/v1/config/status (warnings). So one
-// damaged file never holds back another file's changes, revocations
-// included.
+// tokens (an empty or blank file holds none, as one of comments only); a
+// deleted file holds none (its tokens are revoked); a file that cannot be
+// read or parsed (or is not a regular file) keeps exactly the tokens it had
+// in use (fail static), is read again at every poll until it loads or is
+// deleted, and is reported: ERROR when it starts failing (or fails
+// differently), INFO when it loads again, a token_reload_failed audit
+// entry, and an admin_tokens_stale line in GET /api/v1/config/status
+// (warnings). So one damaged file never holds back another file's changes,
+// revocations included.
 //
 // Names and digests are unique across the files. At start a name or
 // digest in two files is an error. At a reload a token is refused (left
@@ -400,7 +402,10 @@ func validTokenName(s string) bool {
 // working, a newcomer that clashes with it is refused until the clash is
 // gone, and when no token in use holds the name or digest every token of
 // the clash is refused. Nothing is ever granted on a name or digest that
-// two files claim (admin_tokens_conflict, logged at ERROR and audited).
+// two files claim (admin_tokens_conflict, logged at ERROR and audited). A
+// file that fails, or is held back by the limit below, still claims every
+// name and digest it listed when it last loaded (fileState.claims): its
+// damage never ends a clash, so it never grants another file's token.
 //
 // The files hold at most MaxTokens tokens together. A reload that would
 // take them past it applies, for each file that loaded, only the tokens it
@@ -408,11 +413,11 @@ func validTokenName(s string) bool {
 // waits (the file is reported stale) until the total allows it.
 //
 // Zero tokens is a state, at start as after a reload: files that are
-// present and parse but hold no token (only comments) are accepted, with a
-// WARN and admin_tokens_empty in the status; every API call presenting a
-// token of the files then gets 401. At start a missing, unreadable or
-// malformed file, a name or digest in two files and more than MaxTokens
-// tokens are errors (there are no previous tokens to keep).
+// present and parse but hold no token (empty, blank or only comments) are
+// accepted, with a WARN and admin_tokens_empty in the status; every API
+// call presenting a token of the files then gets 401. At start a missing,
+// unreadable or malformed file, a name or digest in two files and more
+// than MaxTokens tokens are errors (there are no previous tokens to keep).
 type TokenStore struct {
 	files  []string
 	reload time.Duration
@@ -434,11 +439,19 @@ type fileState struct {
 	stat fileStat // as last read
 	// specs are the tokens the file offers: those of its last load, or,
 	// while it fails (err), the tokens it had in use when it started
-	// failing.
+	// failing, or, while the limit holds it back, the tokens it had in use
+	// and still lists.
 	specs []TokenSpec
-	err   string    // why it cannot be loaded (never its content); "": it loaded
-	since time.Time // when it started failing with err
-	gone  bool      // it did not exist at the last read: it holds no token
+	// claims are the tokens the file lists but does not offer: while it
+	// fails, those of its last load that were not in use (refused for a
+	// clash, or held back by the limit); while the limit holds it back,
+	// the tokens it adds. They are never granted, but their names and
+	// digests clash with other files' tokens (build) as if the file had
+	// loaded: so a file's damage never grants another file's token.
+	claims []TokenSpec
+	err    string    // why it cannot be loaded (never its content); "": it loaded
+	since  time.Time // when it started failing with err
+	gone   bool      // it did not exist at the last read: it holds no token
 }
 
 // tokenSet is one loaded set of tokens, every one named.
@@ -484,8 +497,9 @@ const (
 // NewTokenStore reads the token files (legacy or v2, see ParseTokenFile)
 // and returns their tokens. Names are unique across files and so are
 // digests; together the files hold at most MaxTokens tokens, and possibly
-// none (logged at WARN: admin_tokens_empty). A missing, unreadable or
-// malformed file is an error. reload is how often Run polls the files'
+// none (logged at WARN: admin_tokens_empty; an empty, blank or comments-only
+// file holds none). A missing, unreadable, malformed or non-regular file is
+// an error. reload is how often Run polls the files'
 // modification times and sizes (0 or negative: Run returns at once). now
 // is the clock of expiry checks (default time.Now); log defaults to
 // slog.Default().
@@ -625,9 +639,14 @@ func (s *TokenStore) poll() {
 		case errors.Is(err, fs.ErrNotExist):
 			next[i] = fileState{stat: st, gone: true}
 		case err != nil:
-			n := fileState{stat: st, specs: old.specs, err: err.Error(), since: old.since}
-			if old.err == "" { // starts failing: keep what it has in use
+			n := fileState{stat: st, specs: old.specs, claims: old.claims, err: err.Error(), since: old.since}
+			if old.err == "" {
+				// Starts failing: it keeps what it has in use, and the rest
+				// of its last load (tokens refused for a clash) still
+				// claims its names and digests, so the clash outlives the
+				// damage.
 				n.specs, n.since = prev.of(i), now
+				n.claims = subtractSpecs(old.specs, n.specs)
 			}
 			next[i] = n
 		default:
@@ -647,7 +666,8 @@ func (s *TokenStore) poll() {
 			if len(kept) == len(next[i].specs) {
 				continue // it adds nothing
 			}
-			n := fileState{stat: next[i].stat, specs: kept, err: limit, since: now}
+			// What it adds waits, but still claims its names and digests.
+			n := fileState{stat: next[i].stat, specs: kept, claims: subtractSpecs(next[i].specs, kept), err: limit, since: now}
 			if old := s.state[i]; old.err != "" {
 				n.since = old.since
 			}
@@ -689,6 +709,11 @@ func (s *TokenStore) report(old, next []fileState, prev, set *tokenSet, loaded [
 		case n.err == "" && o.err != "" && !n.gone:
 			s.log.Info("admin token file loads again ("+WarnTokensStale+" cleared)", "file", path, "tokens", len(n.specs),
 				"failed_for", now.Sub(o.since).Round(time.Second))
+		}
+		if loaded[i] && len(n.specs) == 0 {
+			if inUse := len(prev.of(i)); inUse > 0 {
+				s.log.Warn("admin token file holds no token: its tokens are revoked", "file", path, "revoked", inUse)
+			}
 		}
 	}
 	if !sameRefusals(prev.refused, set.refused) {
@@ -776,23 +801,31 @@ func (s *TokenStore) loadFile(i int) ([]TokenSpec, error) {
 }
 
 // build makes the set of state, the files' tokens in file order. A token
-// whose name or digest another file also holds is refused unless its file
-// held that name (or digest) in prev, the set in use (nil at start, where
-// clashes are errors before build). Its warnings describe state and the
-// refusals.
+// whose name or digest another file also holds or claims is refused unless
+// its file held that name (or digest) in prev, the set in use (nil at
+// start, where clashes are errors before build). A file's claims clash as
+// its tokens do but are never granted; a claim that clashes is listed as
+// refused. Its warnings describe state and the refusals.
 func (s *TokenStore) build(state []fileState, prev *tokenSet) *tokenSet {
 	type cand struct {
-		file int
-		spec TokenSpec
+		file  int
+		spec  TokenSpec
+		claim bool // listed but not offered (fileState.claims): never granted
 	}
 	var cands []cand
 	byName := map[string][]int{}
 	bySum := map[[sha256.Size]byte][]int{}
+	add := func(c cand) {
+		byName[c.spec.Name] = append(byName[c.spec.Name], len(cands))
+		bySum[c.spec.SHA256] = append(bySum[c.spec.SHA256], len(cands))
+		cands = append(cands, c)
+	}
 	for i := range state {
 		for _, sp := range state[i].specs {
-			byName[sp.Name] = append(byName[sp.Name], len(cands))
-			bySum[sp.SHA256] = append(bySum[sp.SHA256], len(cands))
-			cands = append(cands, cand{file: i, spec: sp})
+			add(cand{file: i, spec: sp})
+		}
+		for _, sp := range state[i].claims {
+			add(cand{file: i, spec: sp, claim: true})
 		}
 	}
 	heldName, heldSum := map[string]int{}, map[[sha256.Size]byte]int{}
@@ -836,6 +869,9 @@ func (s *TokenStore) build(state []fileState, prev *tokenSet) *tokenSet {
 			set.refused = append(set.refused, refusal{file: c.file, other: other, name: c.spec.Name, what: what})
 			continue
 		}
+		if c.claim {
+			continue // waits for its file to load (and the limit)
+		}
 		set.specs = append(set.specs, c.spec)
 		set.file = append(set.file, c.file)
 	}
@@ -873,8 +909,17 @@ func (s *TokenStore) describeRefused(refused []refusal) string {
 	return strings.Join(parts, "; ")
 }
 
-// readTokenFile reads a regular file of at most MaxTokenFileBytes.
+// readTokenFile reads a regular file of at most MaxTokenFileBytes. Anything
+// else is refused before it is opened: opening a FIFO for reading blocks
+// until a writer comes, which would stall the start, or a poll and every
+// later one (reloadMu), so that no file's revocation would apply. The open
+// file is checked again (it may have been replaced in between).
 func readTokenFile(path string) ([]byte, error) {
+	if fi, err := os.Stat(path); err != nil {
+		return nil, err
+	} else if !fi.Mode().IsRegular() {
+		return nil, errors.New("not a regular file")
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -1009,7 +1054,23 @@ func sameSpecs(a, b []TokenSpec) bool {
 // sameFileState reports whether a reload leaves a file's state as it was
 // (its stat aside).
 func sameFileState(a, b fileState) bool {
-	return a.err == b.err && a.gone == b.gone && sameSpecs(a.specs, b.specs)
+	return a.err == b.err && a.gone == b.gone && sameSpecs(a.specs, b.specs) && sameSpecs(a.claims, b.claims)
+}
+
+// subtractSpecs returns the tokens of all that offered does not hold as
+// they are (same name, digest, role, zones and expiry), in all's order.
+func subtractSpecs(all, offered []TokenSpec) []TokenSpec {
+	bySum := make(map[[sha256.Size]byte]TokenSpec, len(offered))
+	for _, o := range offered {
+		bySum[o.SHA256] = o
+	}
+	var out []TokenSpec
+	for _, a := range all {
+		if o, ok := bySum[a.SHA256]; !ok || !sameSpec(o, a) {
+			out = append(out, a)
+		}
+	}
+	return out
 }
 
 // sameRefusals reports whether a and b refuse the same tokens.
