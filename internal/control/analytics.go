@@ -45,7 +45,10 @@ import (
 //     summary.) A summary the Hub hands out after dropping some of the
 //     edge's (configsync.EdgeSummary.Dropped) is a gap too, also when
 //     analytics has not seen the edge before (no End to measure from:
-//     the dropped intervals are taken to be as long as this one).
+//     the gap reaches back to EdgeSummary.DroppedSince, before which none
+//     of the dropped intervals ended, and at least Dropped intervals as
+//     long as this one; when this one is a duplicate or cannot be
+//     decoded, from DroppedSince to the current minute).
 //     (Until the collector declared itself the Hub's reader when it was
 //     created, the Hub kept only each edge's newest summary until the
 //     first pass: every summary an edge sent before it but the last was
@@ -403,8 +406,9 @@ func (a *analytics) fault(where string, p any) {
 type ingestJob struct {
 	edgeID  string
 	hash    uint64
-	dup     bool   // its encoding matches a summary seen before
-	dropped uint64 // the edge's summaries the Hub dropped just before it
+	dup     bool      // its encoding matches a summary seen before
+	dropped uint64    // the edge's summaries the Hub dropped just before it
+	since   time.Time // when dropped > 0: none of them ended before (configsync.EdgeSummary.DroppedSince)
 	sd      *summaryData
 	fail    decodeFailure
 }
@@ -431,7 +435,7 @@ func (a *analytics) passLocked(ctx context.Context, live map[string]bool, batch 
 			return cursor
 		}
 		if len(sum.Summary) > 0 {
-			j := ingestJob{edgeID: sum.EdgeID, hash: hashBytes(sum.Summary), dropped: sum.Dropped}
+			j := ingestJob{edgeID: sum.EdgeID, hash: hashBytes(sum.Summary), dropped: sum.Dropped, since: sum.DroppedSince}
 			if ent := a.edges[sum.EdgeID]; ent != nil && ent.seenHash(j.hash) {
 				j.dup = true
 			} else {
@@ -486,6 +490,7 @@ func (a *analytics) ingestLocked(j *ingestJob, cur int64) {
 	}
 	if j.dup {
 		a.stats.Duplicates++
+		a.droppedUnchainedLocked(ent, j, cur)
 		return
 	}
 	key := sumKey{hash: j.hash}
@@ -494,6 +499,7 @@ func (a *analytics) ingestLocked(j *ingestJob, cur int64) {
 		if ent.seenInterval(key.start, key.end) {
 			ent.remember(key)
 			a.stats.Duplicates++
+			a.droppedUnchainedLocked(ent, j, cur)
 			return
 		}
 	}
@@ -511,9 +517,10 @@ func (a *analytics) ingestLocked(j *ingestJob, cur int64) {
 	}
 	if j.fail != decodeOK {
 		a.markLossyLocked(cur) // most likely data of the last minute
+		a.droppedUnchainedLocked(ent, j, cur)
 		return
 	}
-	a.chainLocked(ent, j.sd, j.dropped, cur)
+	a.chainLocked(ent, j.sd, j.dropped, j.since, cur)
 	minute := minuteOf(j.sd.end)
 	switch {
 	case minute < cur-a.window+1:
@@ -536,27 +543,57 @@ func (a *analytics) ingestLocked(j *ingestJob, cur int64) {
 // reached analytics. Such a gap is counted and the minutes their Ends fall
 // in (within the window) are marked lossy. Before analytics has an End of
 // the edge, dropped (the edge's summaries the Hub dropped just before sd)
-// tells of a gap ending at sd's Start, taken to span dropped intervals as
-// long as sd's. (Once there is an End, the chain shows every gap the Hub's
-// drops make.)
-func (a *analytics) chainLocked(ent *anEdge, sd *summaryData, dropped uint64, cur int64) {
+// tells of a gap ending at sd's Start, reaching back to since (none of
+// them ended before it, configsync.EdgeSummary.DroppedSince), and at least
+// dropped intervals as long as sd's. (Once there is an End, the chain
+// shows every gap the Hub's drops make.)
+func (a *analytics) chainLocked(ent *anEdge, sd *summaryData, dropped uint64, since time.Time, cur int64) {
 	gap, from := false, time.Time{} // from: where the gap starts
 	switch {
 	case !ent.lastEnd.IsZero():
 		gap, from = sd.start.Sub(ent.lastEnd) > analyticsGapTolerance, ent.lastEnd
 	case dropped > 0:
 		gap, from = true, sd.start.Add(-droppedSpan(sd.end.Sub(sd.start), dropped, time.Duration(a.window+1)*time.Minute))
+		if !since.IsZero() && since.Before(from) {
+			from = since
+		}
 	}
 	if gap {
 		a.stats.Gaps++
-		lo := max(minuteOf(from), cur-a.window+1)
-		hi := min(minuteOf(sd.start), cur+analyticsFutureMinutes)
-		for m := lo; m <= hi; m++ {
-			a.markLossyLocked(m)
-		}
+		a.markLossyRangeLocked(minuteOf(from), minuteOf(sd.start), cur)
 	}
 	if sd.end.After(ent.lastEnd) {
 		ent.lastEnd = sd.end
+	}
+}
+
+// droppedUnchainedLocked handles the summaries the Hub dropped just before
+// j when j cannot continue ent's chain (it is a duplicate or could not be
+// decoded, so it has no interval to measure from). With an End of the
+// edge there is nothing to do: the edge's next summary shows the gap. With
+// none, they are a gap of their own, counted now, its minutes those from
+// j.since (configsync.EdgeSummary.DroppedSince) to the current one
+// (lossy). a.mu held.
+func (a *analytics) droppedUnchainedLocked(ent *anEdge, j *ingestJob, cur int64) {
+	if j.dropped == 0 || !ent.lastEnd.IsZero() {
+		return
+	}
+	a.stats.Gaps++
+	lo := cur
+	if !j.since.IsZero() {
+		lo = minuteOf(j.since)
+	}
+	a.markLossyRangeLocked(lo, max(lo, cur), cur)
+}
+
+// markLossyRangeLocked marks the minutes lo to hi lossy, those within the
+// window and at most analyticsFutureMinutes ahead (cur is the current
+// minute). a.mu held.
+func (a *analytics) markLossyRangeLocked(lo, hi, cur int64) {
+	lo = max(lo, cur-a.window+1)
+	hi = min(hi, cur+analyticsFutureMinutes)
+	for m := lo; m <= hi; m++ {
+		a.markLossyLocked(m)
 	}
 }
 

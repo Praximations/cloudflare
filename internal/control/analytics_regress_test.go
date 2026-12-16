@@ -212,6 +212,114 @@ func TestAnalyticsDroppedBeforeAnyReaderIsAGap(t *testing.T) {
 	}
 }
 
+// Summaries the Hub dropped before a short one (the final report of a
+// graceful stop) of an edge analytics never saw keep their minutes
+// partial: the gap reaches back to EdgeSummary.DroppedSince, not only
+// as many intervals as long as the short one. It reached back 8 × 0.2s,
+// so the minute three dropped 15s intervals ended in read complete, with
+// none of their 30 requests.
+func TestAnalyticsDroppedBeforeAShortSummaryKeepTheirMinutes(t *testing.T) {
+	clk := &fakeClock{t: base}
+	svc, hub := newHubService(t, clk, func(o *Options) { o.AnalyticsInterval = -1 }) // no reader: the Hub keeps each edge's newest
+	ctx := context.Background()
+	report := func(start, end time.Time, requests uint64) {
+		t.Helper()
+		setClock(clk, end.Sub(base)) // a periodic report reads the clock as it ends the interval
+		s := sum(start, end, zn("z1", map[string]uint64{"2xx": requests}))
+		if err := hub.Report(ctx, configsync.Status{EdgeID: "e1", Reported: clk.Now(), Summary: encode(t, s)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range 8 { // [10:00:00, 10:02:00): 8 intervals of 15s, 10 requests each
+		report(base.Add(time.Duration(i)*15*time.Second), base.Add(time.Duration(i+1)*15*time.Second), 10)
+	}
+	report(base.Add(2*time.Minute), base.Add(2*time.Minute+200*time.Millisecond), 1) // the final report
+	svc.CollectAnalytics()
+	setClock(clk, 6*time.Minute)
+	svc.CollectAnalytics() // the minutes have closed
+	// 10:00 to 10:02.
+	res, err := svc.Analytics(ctx, AnalyticsQuery{Since: 7 * time.Minute, Until: 4 * time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Totals.Requests != 1 || res.Ingestion.HubEvicted != 8 || res.Ingestion.Gaps != 1 {
+		t.Fatalf("requests %d, ingestion %+v; want the final summary, 8 evicted and a gap", res.Totals.Requests, res.Ingestion)
+	}
+	if len(res.Series) != 3 {
+		t.Fatalf("series %+v; want 10:00 to 10:02", res.Series)
+	}
+	for _, p := range res.Series { // the dropped intervals end in 10:00 and 10:01, the final one in 10:02
+		if !p.Partial {
+			t.Fatalf("minute %s (requests %d) reads complete; dropped summaries end in it or the gap covers it (ingestion %+v)",
+				p.Start.Format("15:04"), p.Requests, res.Ingestion)
+		}
+	}
+}
+
+// Summaries the Hub dropped before one analytics cannot chain (it does not
+// decode, or it is a duplicate) of an edge analytics never saw are a gap
+// all the same, their minutes partial from EdgeSummary.DroppedSince. The
+// count the Hub passed along was ignored: no gap, the minutes complete.
+func TestAnalyticsDroppedBeforeAnUnusableSummaryIsAGap(t *testing.T) {
+	pass := func(a *analytics, now time.Time, sums ...configsync.EdgeSummary) {
+		t.Helper()
+		var b configsync.SummaryBatch
+		for i := range sums {
+			b.Summaries = append(b.Summaries, sums[i])
+			b.Cursor = sums[i].Seq
+			b.Evicted += sums[i].Dropped
+		}
+		a.passMu.Lock()
+		defer a.passMu.Unlock()
+		a.passLocked(bg, map[string]bool{"e1": true}, b, now, 0)
+	}
+	unknown := []byte(`{"schema":99}`) // from an edge of a later build
+	check := func(t *testing.T, a *analytics, want []bool, schema uint64) {
+		t.Helper()
+		later := base.Add(10 * time.Minute)
+		pass(a, later)
+		// 10:00 to 10:03.
+		res := mustPlatform(t, a, AnalyticsQuery{Since: 11 * time.Minute, Until: 7 * time.Minute}, later)
+		if res.Ingestion.Gaps != 1 || res.Ingestion.SchemaRejected != schema {
+			t.Fatalf("ingestion %+v; want a gap", res.Ingestion)
+		}
+		if len(res.Series) != len(want) {
+			t.Fatalf("series %+v", res.Series)
+		}
+		for i, p := range res.Series {
+			if p.Partial != want[i] {
+				t.Fatalf("minute %s: partial %v, want %v (ingestion %+v)", p.Start.Format("15:04"), p.Partial, want[i], res.Ingestion)
+			}
+		}
+	}
+	t.Run("does not decode", func(t *testing.T) {
+		a := newTestAnalytics(t, 15*time.Minute)
+		// Three 15s intervals from 10:00:15 dropped, then one that does
+		// not decode, read at 10:01:30.
+		pass(a, base.Add(90*time.Second), configsync.EdgeSummary{EdgeID: "e1", Summary: unknown, Seq: 4, Dropped: 3, DroppedSince: base.Add(15 * time.Second)})
+		check(t, a, []bool{true, true, false, false}, 1) // 10:00 to 10:03
+	})
+	t.Run("duplicate", func(t *testing.T) {
+		a := newTestAnalytics(t, 15*time.Minute)
+		pass(a, base.Add(10*time.Second), configsync.EdgeSummary{EdgeID: "e1", Summary: unknown, Seq: 1})
+		// The same bytes again, after two dropped since 10:01:10.
+		pass(a, base.Add(2*time.Minute+30*time.Second), configsync.EdgeSummary{EdgeID: "e1", Summary: unknown, Seq: 4, Dropped: 2, DroppedSince: base.Add(70 * time.Second)})
+		check(t, a, []bool{true, true, true, false}, 1) // 10:00 (the first, rejected), 10:01 to 10:02 (the gap)
+	})
+	t.Run("with an End", func(t *testing.T) {
+		// With an End of the edge the next summary that continues the
+		// chain shows the gap: counted once.
+		a := newTestAnalytics(t, 15*time.Minute)
+		good := func(from, to time.Duration) []byte {
+			return encode(t, sum(base.Add(from), base.Add(to), zn("z1", map[string]uint64{"2xx": 1})))
+		}
+		pass(a, base.Add(15*time.Second), configsync.EdgeSummary{EdgeID: "e1", Summary: good(0, 15*time.Second), Seq: 1})
+		pass(a, base.Add(90*time.Second), configsync.EdgeSummary{EdgeID: "e1", Summary: unknown, Seq: 4, Dropped: 2, DroppedSince: base.Add(15 * time.Second)})
+		pass(a, base.Add(2*time.Minute+15*time.Second), configsync.EdgeSummary{EdgeID: "e1", Summary: good(2*time.Minute, 2*time.Minute+15*time.Second), Seq: 5})
+		check(t, a, []bool{true, true, true, false}, 1)
+	})
+}
+
 func TestAnalyticsGapMinutes(t *testing.T) {
 	a := newTestAnalytics(t, 15*time.Minute)
 	s := func(from, to time.Duration) []byte {

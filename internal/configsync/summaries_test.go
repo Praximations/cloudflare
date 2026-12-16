@@ -49,6 +49,11 @@ func checkBacklog(t *testing.T, h *Hub) {
 				t.Fatalf("edge %s queue out of order", id)
 			}
 		}
+		// The newest is not counted: the status holds the same bytes.
+		if n := len(rec.sums); n > 0 && len(rec.st.Summary) > 0 && string(rec.st.Summary) == string(rec.sums[n-1].raw) &&
+			&rec.st.Summary[0] != &rec.sums[n-1].raw[0] {
+			t.Fatalf("edge %s holds its newest summary twice: its status's copy and the queue's", id)
+		}
 	}
 	if bytes != h.backlogBytes || h.backlogBytes > h.maxBacklogBytes || h.backlogBytes < 0 {
 		t.Fatalf("backlog accounting %d, queues hold %d (bound %d)", h.backlogBytes, bytes, h.maxBacklogBytes)
@@ -318,6 +323,118 @@ func TestHubSummariesDroppedAreCountedPerEdge(t *testing.T) {
 		for _, s := range b.Summaries[1:] {
 			if s.Dropped != 0 {
 				t.Fatalf("summary %s claims %d dropped before it", s.Summary, s.Dropped)
+			}
+		}
+	})
+}
+
+// TestHubResentSummaryIsHeldOnce: an edge re-sends its latest summary with
+// every state report and poll, also after a status without one; the Hub
+// keeps one copy of it (the newest queued summary is the status's bytes,
+// which the backlog bound does not count), with a reader or without. It
+// kept a second copy for every re-send until the reader released the
+// summary, up to MaxSummaryBytes more per edge than the bound says.
+func TestHubResentSummaryIsHeldOnce(t *testing.T) {
+	for _, reader := range []bool{false, true} {
+		h, _ := newTestHub(HubOptions{})
+		if reader {
+			h.QueueSummaries()
+		}
+		shared := func(when string) {
+			t.Helper()
+			checkBacklog(t, h)
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			rec := h.edges["a"]
+			n := len(rec.sums)
+			if n == 0 || len(rec.st.Summary) == 0 || &rec.sums[n-1].raw[0] != &rec.st.Summary[0] {
+				t.Fatalf("reader %v, %s: the newest queued summary is not the status's bytes (%d queued)", reader, when, n)
+			}
+		}
+		reportSummary(t, h, "a", 0)
+		shared("first report")
+		reportSummary(t, h, "a", 0)
+		shared("re-sent by a poll")
+		mustReport(t, h, applied("a", "e1", 1)) // a status without a summary
+		reportSummary(t, h, "a", 0)
+		shared("re-sent after a status without a summary")
+		reportSummary(t, h, "a", 1)
+		reportSummary(t, h, "a", 1)
+		shared("a new one, re-sent")
+		h.mu.Lock()
+		backlog := h.backlogBytes
+		h.mu.Unlock()
+		if want := map[bool]int{false: 0, true: len(sumOf("a", 0))}[reader]; backlog != want {
+			t.Fatalf("reader %v: backlog of %d bytes, want %d", reader, backlog, want)
+		}
+		if b := h.SummariesSince(0); len(b.Summaries) != map[bool]int{false: 1, true: 2}[reader] {
+			t.Fatalf("reader %v: %q", reader, summaryNames(b))
+		}
+	}
+}
+
+// TestHubDroppedSinceIsBeforeTheDroppedIntervals: a summary handed out
+// after some of its edge's were dropped tells a time before which none of
+// them ended (EdgeSummary.DroppedSince): the Reported of the edge's status
+// before the one that brought the oldest of them (that status was built
+// before the interval ended), or of that one if the edge had none. A
+// reader that never saw the edge measures the gap from it: a guess from
+// the newest summary's own length misses the minutes of long dropped
+// intervals when the newest is short (the final report at a stop).
+func TestHubDroppedSinceIsBeforeTheDroppedIntervals(t *testing.T) {
+	t.Run("before a reader", func(t *testing.T) {
+		h, _ := newTestHub(HubOptions{})
+		report := func(id string, i int, reported int64) {
+			t.Helper()
+			st := applied(id, "e1", 1)
+			st.Reported = time.Unix(reported, 0)
+			if i >= 0 {
+				st.Summary = sumOf(id, i)
+			}
+			mustReport(t, h, st)
+		}
+		report("a", 0, 1015) // the edge's first status: no status before
+		report("a", 1, 1030)
+		report("a", 2, 1030)  // the final report at a stop, 0.2s long
+		report("b", -1, 1003) // started: a status before its first summary
+		report("b", 0, 1015)
+		report("b", 1, 1030)
+		b := h.SummariesSince(0)
+		got := map[string]EdgeSummary{}
+		for _, s := range b.Summaries {
+			got[s.EdgeID] = s
+		}
+		if a := got["a"]; a.Dropped != 2 || !a.DroppedSince.Equal(time.Unix(1015, 0)) {
+			t.Fatalf("a: dropped %d since %v; want 2 since the Reported of the first", a.Dropped, a.DroppedSince)
+		}
+		if b := got["b"]; b.Dropped != 1 || !b.DroppedSince.Equal(time.Unix(1003, 0)) {
+			t.Fatalf("b: dropped %d since %v; want 1 since the Reported of the status before it", b.Dropped, b.DroppedSince)
+		}
+	})
+	t.Run("full backlog", func(t *testing.T) {
+		h, _ := newTestHub(HubOptions{})
+		cur := h.SummariesSince(0).Cursor
+		const n = maxEdgeSummaryBacklog + 4
+		for i := range n {
+			reportSummary(t, h, "a", i) // Reported 1000+i
+		}
+		b := h.SummariesSince(cur)
+		lost := n - maxEdgeSummaryBacklog - 1
+		// The oldest dropped is a/0, the edge's first status.
+		if s := b.Summaries[0]; s.Dropped != uint64(lost) || !s.DroppedSince.Equal(time.Unix(1000, 0)) {
+			t.Fatalf("first handed out: dropped %d since %v; want %d since %v", s.Dropped, s.DroppedSince, lost, time.Unix(1000, 0))
+		}
+		// Later drops: from the status before the oldest of them.
+		for i := n; i < 2*n; i++ {
+			reportSummary(t, h, "a", i)
+		}
+		b = h.SummariesSince(b.Cursor)
+		if s := b.Summaries[0]; s.Dropped != uint64(n-maxEdgeSummaryBacklog-1) || !s.DroppedSince.Equal(time.Unix(int64(1000+n-1), 0)) {
+			t.Fatalf("second: dropped %d since %v; want %d since %v", s.Dropped, s.DroppedSince, n-maxEdgeSummaryBacklog-1, time.Unix(int64(1000+n-1), 0))
+		}
+		for _, s := range b.Summaries[1:] {
+			if s.Dropped != 0 || !s.DroppedSince.IsZero() {
+				t.Fatalf("summary %s claims %d dropped since %v", s.Summary, s.Dropped, s.DroppedSince)
 			}
 		}
 	})

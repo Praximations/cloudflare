@@ -66,6 +66,15 @@ type EdgeSummary struct {
 	// before a reader was declared); each is also in SummaryBatch.Evicted.
 	// The intervals they covered end where this one starts.
 	Dropped uint64 `json:"dropped,omitempty"`
+	// DroppedSince is, when Dropped is not 0, a time on the edge's clock
+	// before which none of them ended: the Reported of the edge's status
+	// the Hub held when the oldest of them arrived, or, if it had none
+	// (or a later one), of the status that brought it. An edge builds
+	// every status after ending an interval with that interval's summary,
+	// so the status before the first that carries it was built before the
+	// interval ended; and a periodic report reads the clock just before
+	// it ends the interval it carries.
+	DroppedSince time.Time `json:"dropped_since,omitzero"`
 }
 
 // SummaryBatch is what SummariesSince returns.
@@ -91,8 +100,10 @@ type SummaryBatch struct {
 type queuedSummary struct {
 	seq      uint64
 	reported time.Time
-	raw      json.RawMessage // shared with the status that carried it; never modified
+	after    time.Time       // the Reported of the edge's status before the one that brought it (zero if none)
+	raw      json.RawMessage // shared with the edge's status while it carries the same summary; never modified
 	dropped  uint64          // the edge's summaries dropped unread just before this one
+	since    time.Time       // when dropped > 0: EdgeSummary.DroppedSince
 }
 
 // QueueSummaries declares the Hub's summary reader: from now on the Hub
@@ -125,7 +136,8 @@ func (h *Hub) SummariesSince(cursor uint64) SummaryBatch {
 		h.releaseLocked(rec, cursor)
 		for _, q := range rec.sums {
 			if q.seq > cursor {
-				out = append(out, EdgeSummary{EdgeID: id, Reported: q.reported, Summary: slices.Clone(q.raw), Seq: q.seq, Dropped: q.dropped})
+				out = append(out, EdgeSummary{EdgeID: id, Reported: q.reported, Summary: slices.Clone(q.raw), Seq: q.seq,
+					Dropped: q.dropped, DroppedSince: q.since})
 			}
 		}
 	}
@@ -143,24 +155,32 @@ func (h *Hub) SummariesSince(cursor uint64) SummaryBatch {
 }
 
 // queueSummaryLocked queues st's summary for the reader, unless st carries
-// none or it is the summary prev (the edge's previous status) or the
-// edge's newest queued one already carried (an edge re-sends its latest
-// summary with every state report and poll). Until a reader is declared
+// none or it is the summary the edge's newest queued one or prev (the
+// edge's previous status) already carried (an edge re-sends its latest
+// summary with every state report and poll). A re-sent summary is not
+// kept twice: st takes the bytes already held, so the newest queued
+// summary stays the same bytes as the status that is about to hold it
+// (the memory bound above counts it once). Until a reader is declared
 // only the edge's newest is kept: the one it replaces is dropped and
 // counted. h.mu held.
 func (h *Hub) queueSummaryLocked(rec *edgeRecord, prev, st *Status) {
-	if len(st.Summary) == 0 || bytes.Equal(st.Summary, prev.Summary) {
+	if len(st.Summary) == 0 {
 		return
 	}
 	n := len(rec.sums)
 	if n > 0 && bytes.Equal(st.Summary, rec.sums[n-1].raw) {
-		return // re-sent after a status without a summary
+		st.Summary = rec.sums[n-1].raw // re-sent, also after a status without a summary
+		return
+	}
+	if bytes.Equal(st.Summary, prev.Summary) {
+		st.Summary = prev.Summary // re-sent, already read
+		return
 	}
 	if n > 0 {
 		h.backlogBytes += len(rec.sums[n-1].raw) // the newest so far joins the backlog
 	}
 	h.sumSeq++
-	rec.sums = append(rec.sums, queuedSummary{seq: h.sumSeq, reported: st.Reported, raw: st.Summary})
+	rec.sums = append(rec.sums, queuedSummary{seq: h.sumSeq, reported: st.Reported, after: prev.Reported, raw: st.Summary})
 	backlog := 0
 	if h.sumReader {
 		backlog = maxEdgeSummaryBacklog
@@ -173,7 +193,18 @@ func (h *Hub) queueSummaryLocked(rec *edgeRecord, prev, st *Status) {
 		h.backlogBytes -= len(old.raw)
 		if old.seq > h.sumHanded { // never handed out: lost to the reader
 			h.sumEvicted++
-			rec.sums[1].dropped += old.dropped + 1
+			next := &rec.sums[1]
+			since := old.reported // before it ended at the latest; or before the status before it
+			if !old.after.IsZero() && old.after.Before(since) {
+				since = old.after
+			}
+			if old.dropped > 0 {
+				since = old.since // older ones dropped before it
+			}
+			if next.dropped == 0 || since.Before(next.since) {
+				next.since = since
+			}
+			next.dropped += old.dropped + 1
 		}
 		rec.sums[0] = queuedSummary{}
 		rec.sums = rec.sums[1:]
