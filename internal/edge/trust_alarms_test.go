@@ -1,13 +1,16 @@
 package edge
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -193,5 +196,119 @@ func TestConfigMissingTrustedAlgorithmRejected(t *testing.T) {
 	}
 	if slices.Contains(st.Alarms, AlarmLKGUntrusted) {
 		t.Fatal("a rejected source config raised lkg_untrusted")
+	}
+}
+
+// The migration order reversed: a new algorithm trusted before the
+// control plane signs with it. Trust files are read at start only, so the
+// tightened trust set takes effect at a restart, and the restarted edge
+// serves nothing (there is no config of the previous run to fail static
+// on): its LKG fails verification (lkg_untrusted, not ready) and the
+// source's config, though reachable, is rejected and reported, naming the
+// missing algorithm. Restarted with the previous trust set it serves its
+// LKG at once. (The preflight that catches this before a restart is
+// cmd/platform's TestCheckConfigPreflightOnLKG.)
+func TestRestartWithTightenedTrustSetServesNothing(t *testing.T) {
+	origin := newOrigin(t, "a")
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	dir := t.TempDir()
+	sign := func(c *edgeconfig.Config) *edgeconfig.Config {
+		if err := edgeconfig.Sign(c, priv); err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	lkg := sign(testConfig(t, 5, origin.URL))
+	if err := configsync.WriteFile(filepath.Join(dir, lkgFile), lkg); err != nil {
+		t.Fatal(err)
+	}
+	next := sign(testConfig(t, 6, origin.URL)) // the control plane still signs with ed25519 only
+	src := &fakeSource{next: func(ctx context.Context, have configsync.Version) (*edgeconfig.Config, error) {
+		if have.Rev >= next.Rev {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		return next, nil
+	}}
+	tightened := edgeconfig.NewKeys(pub)
+	tightened["0b0b0b0b0b0b0b0b"] = edgeconfig.TrustedKey{Alg: "second-alg", Pub: []byte("k")}
+
+	e := newTestEdge(t, Options{Source: src, StateDir: dir, TrustedKeys: tightened, Listeners: Listeners{HTTP: listen(t)}})
+	stop := runEdge(t, e)
+	waitFor(t, 5*time.Second, "the source's config reported rejected", func() bool {
+		r, ok := src.lastReport()
+		return ok && r.Rejected != nil && r.Rejected.Rev == next.Rev
+	})
+	st := e.Status()
+	if e.Ready() || st.Applied.Rev != 0 || !slices.Contains(st.Alarms, AlarmLKGUntrusted) ||
+		st.Rejected == nil || st.Rejected.Rev != next.Rev || !strings.Contains(st.Error, "second-alg") {
+		t.Fatalf("restarted with a tightened trust set: ready %v, status %+v; want not ready, nothing applied, lkg_untrusted, rev %d rejected naming second-alg",
+			e.Ready(), st, next.Rev)
+	}
+	if err := stop(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Rolled back to the previous trust file: the LKG is served at once.
+	back := newTestEdge(t, Options{StateDir: dir, TrustedKeys: edgeconfig.NewKeys(pub), Listeners: Listeners{HTTP: listen(t)}})
+	runEdge(t, back)
+	waitFor(t, 5*time.Second, "the LKG served", back.Ready)
+	if st := back.Status(); st.Applied.Rev != lkg.Rev || slices.Contains(st.Alarms, AlarmLKGUntrusted) {
+		t.Fatalf("restarted with the previous trust set: %+v, want rev %d and no lkg_untrusted", st, lkg.Rev)
+	}
+}
+
+// The lkg_untrusted warning names the file and, when a trusted algorithm
+// lacks a valid signature (trust tightened before the control plane
+// signed), how to recover and the check-config preflight; not for a
+// tampered signature, which is no migration mistake.
+func TestLKGUntrustedWarningHint(t *testing.T) {
+	origin := newOrigin(t, "a")
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	_, otherPriv, _ := ed25519.GenerateKey(rand.Reader)
+	tightened := edgeconfig.NewKeys(pub)
+	tightened["0b0b0b0b0b0b0b0b"] = edgeconfig.TrustedKey{Alg: "second-alg", Pub: []byte("k")}
+	signed := func(k ed25519.PrivateKey, mod func(*edgeconfig.Config)) *edgeconfig.Config {
+		c := testConfig(t, 5, origin.URL)
+		if err := edgeconfig.Sign(c, k); err != nil {
+			t.Fatal(err)
+		}
+		if mod != nil {
+			mod(c)
+		}
+		return c
+	}
+	for _, tc := range []struct {
+		name string
+		keys edgeconfig.Keys
+		lkg  *edgeconfig.Config
+		hint bool
+	}{
+		{"new algorithm trusted first", tightened, signed(priv, nil), true},
+		{"new key trusted, old one removed, first", edgeconfig.NewKeys(pub), signed(otherPriv, nil), true},
+		{"invalid signature by a trusted key", edgeconfig.NewKeys(pub), signed(priv, func(c *edgeconfig.Config) { c.Rev = 6 }), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, lkgFile)
+			writeRaw(t, path, tc.lkg)
+			var logs bytes.Buffer
+			e := newTestEdge(t, Options{StateDir: dir, TrustedKeys: tc.keys, Logger: slog.New(slog.NewTextHandler(&logs, nil))})
+			if _, ok := e.loadLKG(); ok {
+				t.Fatal("the LKG loaded")
+			}
+			var line string
+			for l := range strings.Lines(logs.String()) {
+				if strings.Contains(l, "alarm="+AlarmLKGUntrusted) {
+					line = l
+				}
+			}
+			if line == "" || !strings.Contains(line, "path="+path) {
+				t.Fatalf("no lkg_untrusted warning naming %s in:\n%s", path, logs.String())
+			}
+			if got := strings.Contains(line, "platform check-config -config-file <path>"); got != tc.hint {
+				t.Fatalf("recovery hint %v, want %v: %s", got, tc.hint, line)
+			}
+		})
 	}
 }

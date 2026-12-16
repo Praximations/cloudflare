@@ -14,12 +14,14 @@ import (
 	"encoding/pem"
 	"net"
 	"net/http"
+	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/Praximations/cloudflare/internal/configsync"
 	"github.com/Praximations/cloudflare/internal/edge"
 	"github.com/Praximations/cloudflare/internal/edgeconfig"
 )
@@ -252,6 +254,67 @@ func TestCheckConfigSignatureReport(t *testing.T) {
 	_, stdout, _ := runCmd("check-config", "-config-file", filepath.Join(dir, "missing.json"), "-trusted-key-file", pub)
 	if strings.Contains(stdout, "signature_policy") {
 		t.Fatalf("signature report for a missing file:\n%s", stdout)
+	}
+}
+
+// The preflight documented for changing trust files (and named by the
+// edge's lkg_untrusted warning): before an edge restarts with new trust
+// files, check-config against its last-known-good file (<state-dir>/
+// lkg.json, written like any config file) with every new file must report
+// signature_policy "accepted". A trust set the LKG cannot satisfy is
+// rejected, naming the missing algorithm, with exit 1: an edge restarted
+// with it would serve nothing (lkg_untrusted) until the control plane
+// signs with the new keys.
+func TestCheckConfigPreflightOnLKG(t *testing.T) {
+	dir := t.TempDir()
+	oldPriv, _, oldPEM, err := generateSigningKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, newPEM, err := generateSigningKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldPub := writeFile(t, filepath.Join(dir, "old.pub"), string(oldPEM), 0o644)
+	newPub := writeFile(t, filepath.Join(dir, "new.pub"), string(newPEM), 0o644)
+	cfg, err := configsync.ReadFile(publishedConfig(t, []ed25519.PrivateKey{oldPriv}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "state"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	lkg := filepath.Join(dir, "state", "lkg.json") // edge.Options.StateDir's last-known-good file
+	if err := configsync.WriteFile(lkg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name    string
+		trust   []string
+		code    int
+		policy  string
+		missing []string
+	}{
+		{"key added, old key kept (make-before-break)", []string{oldPub, newPub}, exitOK, policyAccepted, nil},
+		{"old key removed before the control plane signs with the new one", []string{newPub}, exitFail, policyRejected, []string{edgeconfig.AlgEd25519}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			args := []string{"check-config", "-config-file", lkg}
+			for _, f := range tc.trust {
+				args = append(args, "-trusted-key-file", f)
+			}
+			code, stdout, stderr := runCmd(args...)
+			var got struct {
+				SignaturePolicy   string   `json:"signature_policy"`
+				MissingAlgorithms []string `json:"missing_algorithms"`
+			}
+			if err := json.Unmarshal([]byte(stdout), &got); err != nil {
+				t.Fatalf("not a JSON report: %v\n%s%s", err, stdout, stderr)
+			}
+			if code != tc.code || got.SignaturePolicy != tc.policy || !slices.Equal(got.MissingAlgorithms, tc.missing) {
+				t.Fatalf("exit %d, %+v; want exit %d, policy %s, missing %v\n%s", code, got, tc.code, tc.policy, tc.missing, stdout)
+			}
+		})
 	}
 }
 

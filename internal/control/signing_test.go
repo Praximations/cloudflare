@@ -185,3 +185,71 @@ func TestConfigStatusUnsignedWarning(t *testing.T) {
 		})
 	}
 }
+
+// badSignature is a Signer of a registered algorithm that signs wrongly:
+// its signatures do not verify with its public key.
+type badSignature struct{ edgeconfig.Signer }
+
+func (badSignature) Sign([]byte) ([]byte, error) { return make([]byte, ed25519.SignatureSize), nil }
+
+// otherPublic signs with its embedded key but reports another key's public
+// half (and that key's id).
+type otherPublic struct {
+	edgeconfig.Signer
+	pub ed25519.PublicKey
+}
+
+func (s otherPublic) Public() crypto.PublicKey { return s.pub }
+func (s otherPublic) KeyID() string            { return edgeconfig.KeyID(s.pub) }
+
+// A signer whose signature its own public key does not verify passes
+// signerOf's checks (algorithm, key id, no repeats) but stops the publish:
+// the control plane never hands edges a config that every edge trusting
+// that key would reject (invalid signature by a trusted key).
+func TestPublishRefusesSignaturesItsKeysDoNotVerify(t *testing.T) {
+	_, priv, _ := ed25519.GenerateKey(nil)
+	_, priv2, _ := ed25519.GenerateKey(nil)
+	otherPub, _, _ := ed25519.GenerateKey(nil)
+	ed, err := edgeconfig.NewEd25519Signer(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ed2, err := edgeconfig.NewEd25519Signer(priv2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name    string
+		signers []edgeconfig.Signer
+		bad     string // key id of the signature that does not verify
+	}{
+		{"invalid signature", []edgeconfig.Signer{badSignature{ed}}, ed.KeyID()},
+		{"public key of another key", []edgeconfig.Signer{otherPublic{ed, otherPub}}, edgeconfig.KeyID(otherPub)},
+		{"one of two keys signs wrongly", []edgeconfig.Signer{ed2, badSignature{ed}}, ed.KeyID()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g, err := signerOf(tc.signers)
+			if err != nil {
+				t.Fatalf("signerOf: %v", err)
+			}
+			want := "invalid signature by trusted key " + tc.bad
+			c := edgeconfig.Empty()
+			c.Epoch, c.Rev = "e", 3
+			if err := g.sign(c); err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("sign = %v, want an error containing %q", err, want)
+			}
+
+			e := newRolloutEnv(t, nil)
+			e.svc.signer = g
+			e.zone(t, "example.com")
+			e.svc.publish(context.Background())
+			cs, err := e.svc.ConfigStatus(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(cs.LastError, want) || e.hub.Current() != nil {
+				t.Fatalf("publish with a signer its key does not verify: last error %q, current %v", cs.LastError, e.hub.Current() != nil)
+			}
+		})
+	}
+}

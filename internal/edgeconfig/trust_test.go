@@ -240,7 +240,7 @@ func TestKeyIDFor(t *testing.T) {
 		pub  any
 		want string
 	}{
-		{"unknown algorithm", "ml-dsa-65", raw, "unsupported signature algorithm"},
+		{"unknown algorithm", "ml-dsa-99", raw, "unsupported signature algorithm"},
 		{"empty algorithm", "", raw, "unsupported signature algorithm"},
 		{"wrong key type", AlgEd25519, testHMACKey(raw), "is not a valid ed25519 public key"},
 		{"short ed25519 key", AlgEd25519, ed25519.PublicKey(raw[:31]), "is not a valid ed25519 public key"},
@@ -346,7 +346,7 @@ func TestSignWith(t *testing.T) {
 		{"nil signer", nil, "nil signer"},
 		{"signer error", testHMACSigner{key: b, err: errTestSigner}, "test signer failed"},
 		{"wrong key id", testHMACSigner{key: b, id: idA}, "is not the id of its test-hmac-sha256 public key"},
-		{"unregistered algorithm", testHMACSigner{key: b, alg: "ml-dsa-65"}, "unsupported signature algorithm"},
+		{"unregistered algorithm", testHMACSigner{key: b, alg: "ml-dsa-99"}, "unsupported signature algorithm"},
 		{"key of another algorithm", testHMACSigner{key: b, alg: AlgEd25519}, "is not a valid ed25519 public key"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

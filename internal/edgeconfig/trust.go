@@ -149,7 +149,11 @@ type algorithm struct {
 // Tests of this package add a fake second algorithm (export_test.go). It
 // is never written after init, so it is read without a lock. A new
 // algorithm is one entry here plus a Signer; its name must not contain a
-// NUL byte (KeyIDFor's namespacing relies on it).
+// NUL byte (KeyIDFor's namespacing relies on it). AlgorithmOf runs every
+// entry's keyBytes on any key, so an entry must refuse nil, zero and
+// foreign keys before calling their methods (a nil or zero
+// *mldsa.PublicKey panics in Parameters: check nil and the length of
+// Bytes instead); TestRegistryNeverPanics drives every entry that way.
 var algorithms = map[string]algorithm{
 	AlgEd25519: {keyBytes: ed25519KeyBytes, verify: ed25519Verify},
 }

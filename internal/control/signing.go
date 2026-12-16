@@ -80,12 +80,19 @@ func signerOf(ss []edgeconfig.Signer) (signer, error) {
 // (edgeconfig.SignWith recomputes it). Without keys c is left unsigned. If
 // any key fails to sign, the error stops the publish: a config missing
 // one algorithm's signature would be refused by every edge that trusts it.
+// The result is then checked with verify, as an edge trusting exactly the
+// signing keys would check it, so a Signer whose signature its own public
+// key does not verify (a faulty signer, a public key that is not its
+// private key's) stops the publish too instead of reaching the edges.
 func (g signer) sign(c *edgeconfig.Config) error {
 	c.Signatures = nil
 	for i, s := range g.signers {
 		if err := edgeconfig.SignWith(c, s); err != nil {
 			return fmt.Errorf("control: signing revision %d with key %s: %w", c.Rev, g.ids[i], err)
 		}
+	}
+	if err := g.verify(c); err != nil {
+		return fmt.Errorf("control: revision %d as signed does not verify with the signing keys: %w", c.Rev, err)
 	}
 	return nil
 }
@@ -95,7 +102,8 @@ func (g signer) sign(c *edgeconfig.Config) error {
 // valid signature for every algorithm of the signing keys, by any key of
 // that algorithm (AND across algorithms, OR within one; an invalid
 // signature by one of them is an error too). Without keys there is
-// nothing to check against and every config passes.
+// nothing to check against and every config passes. sign ends with it, and
+// the saved rollout state file is checked with it before it is re-signed.
 func (g signer) verify(c *edgeconfig.Config) error {
 	if len(g.signers) == 0 {
 		return nil
