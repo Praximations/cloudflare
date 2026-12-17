@@ -114,6 +114,14 @@ import (
 //     revision, which then reaches every edge at once as a first revision
 //     does. A first deployment without a state file needs that approval.
 //
+// So no stage starts after a restart before that report round (the bounded
+// wait for the edges to reconnect and report) is over, and every stage
+// starts from the edges live at that moment (observeFleetLocked), not from
+// those of the loop's last run: the canary is chosen by the controller's
+// rule (the canary cohort, or else the first edge by rollout order), never
+// by the order in which the edges reconnected. An edge that reports after
+// the round counts from its first report, as a new edge does.
+//
 // Approvals are not saved: a candidate approved before a restart is held
 // again. A halt is saved and stays sticky, and so is the change budget's
 // history, with its hold (a candidate the budget held stays held across a
@@ -674,6 +682,9 @@ func (s *Service) proposeLocked(next *edgeconfig.Config) {
 	a := s.assessLocked(next, r.materials[next])
 	r.candidate, r.deferred = next, nil
 	r.addViewLocked(next.Rev) // servable before the controller can target it
+	if len(a.Violations) == 0 {
+		s.observeFleetLocked() // its first stage is built from every edge live now (N1)
+	}
 	r.ctrl.Propose(next.Epoch, next.Rev, a.Lane, a.Violations)
 	s.noteBudgetHoldLocked(next, a.Violations)
 }
@@ -1020,6 +1031,31 @@ func (s *Service) observedLocked(edges []configsync.EdgeState) []configsync.Stat
 		r.lastSilent = silent
 	}
 	return obs
+}
+
+// observeFleetLocked feeds the edges the Hub knows now to the controller
+// right before a stage may start (the Propose of a candidate nothing holds,
+// Approve). The controller builds a stage's members (the canary first)
+// from the edges and cohorts of its last Observe, and the rollout loop
+// feeds it only every RolloutTick (or when woken): without this, a stage
+// started between two runs of the loop is built from the edges live at the
+// last run. After a restart those are the edges that had reconnected by
+// then, so the canary was whichever edge came back first instead of the
+// canary cohort's (finding N1: a non-canary edge was offered the candidate
+// first; the Hub's long-polls are woken at once, so it was served before
+// the next run moved the canary stage to the canary). With every live edge
+// observed, the canary is chosen by the controller's rule alone: the
+// canary cohort, or the first edge by rollout order. A rolling candidate is
+// not observed here (Observe would advance or halt it: that is the loop's
+// job); a stage starts while one rolls only for a revert to the stable
+// content (the immediate lane: every edge at once) or a new epoch
+// (complete at once), neither of which has a canary.
+func (s *Service) observeFleetLocked() {
+	r := s.rollout
+	if r.ctrl.State().Phase == rollout.PhaseRolling {
+		return
+	}
+	r.ctrl.Observe(s.observedLocked(s.hub.EdgesWithoutSummary()), s.now())
 }
 
 // advanceDeferredLocked proposes the deferred revision once the candidate it
@@ -1409,6 +1445,7 @@ func (s *Service) ApproveRollout(ctx context.Context, rev uint64) (RolloutState,
 	if c := r.candidate; c != nil && c.Rev == rev && c.Epoch == st.Epoch {
 		r.addViewLocked(rev)
 	}
+	s.observeFleetLocked() // the canary stage is built from every edge live now (N1)
 	if err := r.ctrl.Approve(rev); err != nil {
 		return RolloutState{}, fmt.Errorf("%w: %v", ErrRolloutConflict, err)
 	}

@@ -2,6 +2,8 @@ package telemetry
 
 import (
 	"context"
+	crand "crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"log/slog"
 	"math"
@@ -136,6 +138,14 @@ type Collector struct {
 
 	cur atomic.Pointer[interval]
 
+	// Summary numbering (Summary.Boot, Summary.Seq): boot is fixed at
+	// creation; seq is the number of the last interval ended (Rotate,
+	// Reset), guarded by rotMu, which also makes ending an interval and
+	// numbering it one step.
+	boot  string
+	rotMu sync.Mutex
+	seq   uint64
+
 	requests    *CounterVec
 	duration    *Histogram
 	respBytes   *CounterVec
@@ -182,6 +192,7 @@ func NewCollector(o Options) *Collector {
 		rate:   normalizeRate(o.SampleRate),
 		now:    o.Now,
 		rnd:    o.Rand,
+		boot:   newBootID(),
 		sink:   o.LogSink,
 		queue:  make(chan Record, o.QueueSize),
 		done:   make(chan struct{}),
@@ -213,6 +224,13 @@ func NewCollector(o Options) *Collector {
 	return c
 }
 
+// newBootID returns a random Summary.Boot: 64 bits, 16 hex digits.
+func newBootID() string {
+	var b [8]byte
+	_, _ = crand.Read(b[:]) // crypto/rand.Read does not fail
+	return hex.EncodeToString(b[:])
+}
+
 func normalizeRate(r float64) float64 {
 	switch {
 	case math.IsNaN(r) || r == 0:
@@ -239,6 +257,14 @@ func (c *Collector) SampleRate() float64 {
 		return 0
 	}
 	return c.rate
+}
+
+// Boot returns the collector's Summary.Boot ("" for a nil collector).
+func (c *Collector) Boot() string {
+	if c == nil {
+		return ""
+	}
+	return c.boot
 }
 
 // Dropped returns the number of records this collector dropped since it was
@@ -431,27 +457,38 @@ func (c *Collector) Summary() Summary {
 	return c.summarize(c.cur.Load(), c.now())
 }
 
-// Reset starts a new summary interval. Metrics are cumulative and unaffected.
+// Reset starts a new summary interval, discarding the current one. Metrics
+// are cumulative and unaffected. The discarded interval uses up its
+// Summary.Seq, so a receiver sees its summary missing.
 func (c *Collector) Reset() {
 	if c == nil {
 		return
 	}
+	c.rotMu.Lock()
+	defer c.rotMu.Unlock()
 	c.cur.Store(newInterval(c.now()))
+	c.seq++
 }
 
 // Rotate starts a new summary interval and returns the summary of the one
 // it ends, so no observation falls between a Summary and a Reset: every
 // observation counts in exactly one interval. It waits for the
 // observations in progress on the interval it ends (at most
-// rotateSettleTimeout; past it the summary is marked Truncated).
+// rotateSettleTimeout; past it the summary is marked Truncated). The
+// summary carries the collector's Boot and the interval's Seq (one more
+// than the last interval ended).
 func (c *Collector) Rotate() Summary {
 	if c == nil {
 		return Summary{Schema: SummarySchema}
 	}
+	c.rotMu.Lock()
+	defer c.rotMu.Unlock()
 	now := c.now()
 	old := c.cur.Swap(newInterval(now))
+	c.seq++
 	settled := old.settle(rotateSettleTimeout)
 	s := c.summarize(old, now)
+	s.Boot, s.Seq = c.boot, c.seq
 	if !settled {
 		s.Truncated = true
 		c.log.Warn("telemetry interval ended with an observation still in progress; its summary is marked truncated", "waited", rotateSettleTimeout)

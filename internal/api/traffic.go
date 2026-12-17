@@ -119,6 +119,7 @@ func (s *server) getPool(w http.ResponseWriter, r *http.Request) {
 	writeObject(w, http.StatusOK, p.Version, p)
 }
 
+// putPool replaces a pool; "zones" absent (or null) keeps its sharing.
 func (s *server) putPool(w http.ResponseWriter, r *http.Request) {
 	want, err := ifMatch(r)
 	if err != nil {
@@ -132,6 +133,29 @@ func (s *server) putPool(w http.ResponseWriter, r *http.Request) {
 	}
 	p.ID, p.Version = r.PathValue("pool_id"), want
 	out, rev, err := s.svc.UpdatePool(r.Context(), &p)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	setRevision(w, rev)
+	writeObject(w, http.StatusOK, out.Version, poolResponse{Pool: out, Warnings: s.svc.PoolWarnings(out)})
+}
+
+// patchPool changes a pool's sharing ({"zones": [...]}, as PATCH
+// /lists/{list_id}); If-Match applies to the pool. Unsharing a zone whose
+// routes use the pool is 409 in_use naming the zones.
+func (s *server) patchPool(w http.ResponseWriter, r *http.Request) {
+	want, err := ifMatch(r)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	var req sharingRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	out, rev, err := s.svc.SetPoolSharing(r.Context(), r.PathValue("pool_id"), req.Zones, want)
 	if err != nil {
 		s.fail(w, r, err)
 		return

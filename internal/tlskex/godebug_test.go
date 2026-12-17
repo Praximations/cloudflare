@@ -41,10 +41,11 @@ func TestSelfTestChild(t *testing.T) {
 			Require(srv)
 		}
 		m := NewMonitor(nil)
-		Observe(srv, PathVisitor, m)
-		if _, _, err := handshake(t, pairs[1], cli, srv); err != nil {
+		_, s, err := handshakeConns(t, pairs[1], cli, srv)
+		if err != nil {
 			return "error"
 		}
+		RecordConn(s, PathVisitor, m)
 		r, _ := m.Last(PathVisitor)
 		return r.Label
 	}
@@ -53,7 +54,7 @@ func TestSelfTestChild(t *testing.T) {
 
 // TestSelfTestGODEBUG re-executes the test binary under the GODEBUG
 // settings that change the key exchange and checks the self-test's verdict
-// and what Observe records for a default handshake (measured on go1.27.5):
+// and what RecordConn records for a default handshake (measured on go1.27.5):
 //
 //   - tlsmlkem=0 removes the hybrids from the defaults only: the default
 //     handshake is classical (P384 first in Go 1.27's classical order), a

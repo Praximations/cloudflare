@@ -394,7 +394,7 @@ func TestConnRefusalLogged(t *testing.T) {
 	})
 	runEdge(t, e)
 	waitFor(t, 5*time.Second, "serving", e.serving.Load)
-	if got := logs.lines("connection limits"); len(got) != 1 || !strings.Contains(got[0], "max_conns=32768 max_conns_per_ip=1 max_conns_per_ipv6_48=4") || !strings.Contains(got[0], "tunnel_preauth_max=256 tunnel_preauth_per_ip=4") {
+	if got := logs.lines("connection limits"); len(got) != 1 || !strings.Contains(got[0], "max_conns=32768 max_conns_per_ip=1 max_conns_per_ipv6_48=4") || !strings.Contains(got[0], "tunnel_preauth_max=1024 tunnel_preauth_per_ip=4") {
 		t.Fatalf("limits logged at start: %q", got)
 	}
 	held, err := net.DialTimeout("tcp", httpLn.Addr().String(), 5*time.Second)

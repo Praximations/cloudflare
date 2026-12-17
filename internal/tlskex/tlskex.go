@@ -10,12 +10,12 @@
 // that ends classical. This package:
 //
 //   - records the negotiated group of every handshake of a path in a
-//     Monitor with fixed-size counters: on clients Observe (a chained
-//     tls.Config.VerifyConnection reading ConnectionState.CurveID) and
-//     ObserveTransport for an http.Transport; on servers, only once the
-//     handshake completed, ObserveServer for an http.Server and RecordConn
-//     after tls.Conn.Handshake; PlaintextDial for links that have no TLS
-//     at all;
+//     Monitor with fixed-size counters, only once the handshake completed
+//     (ConnectionState.CurveID): on clients TraceHandshakes (net/http's
+//     TLSHandshakeDone with no error) and ObservedTransport for an
+//     http.Transport; on servers ObserveServer for an http.Server; on
+//     either RecordConn after tls.Conn.Handshake; PlaintextDial for links
+//     that have no TLS at all;
 //   - runs a start-up self-test (SelfTest) that turns a silent downgrade
 //     of the process's defaults into an error;
 //   - offers Require, which restricts a tls.Config to TLS 1.3 and the
@@ -23,10 +23,11 @@
 //     peer without the hybrid fails the handshake, before any request (and
 //     its bearer token) crosses the link.
 //
-// Observation never changes a handshake: Observe calls the previous
-// VerifyConnection first and only records when it accepted the
-// connection; ObserveServer and RecordConn only read the state of a
-// completed one. Require does change it, which is why it is opt-in.
+// Observation never changes a handshake: TraceHandshakes, ObserveServer
+// and RecordConn only read the state of a completed one, so a handshake
+// that fails at any point (a bad server signature after an accepted
+// certificate chain included) is never counted. Require does change it,
+// which is why it is opt-in.
 //
 // The package uses the standard library only; it is a leaf (archtest).
 package tlskex

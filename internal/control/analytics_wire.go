@@ -49,6 +49,9 @@ const (
 	maxAnalyticsKey = 256
 	// maxErrorCodeLen bounds an edge error code.
 	maxErrorCodeLen = 64
+	// maxBootLen bounds a summary's boot ID (the edge sends 16 hex
+	// digits); a longer one is clipped.
+	maxBootLen = 64
 	// maxSummaryTopItems bounds the entries read from each top list of one
 	// summary (the edge sends at most 10).
 	maxSummaryTopItems = 64
@@ -100,6 +103,9 @@ type wireSummary struct {
 	Schema         int               `json:"schema"`
 	Start          time.Time         `json:"start"`
 	End            time.Time         `json:"end"`
+	Boot           string            `json:"boot"`  // telemetry.Summary.Boot ("" from older edges)
+	Seq            uint64            `json:"seq"`   // telemetry.Summary.Seq (0 from older edges)
+	Final          bool              `json:"final"` // telemetry.Summary.Final
 	Requests       uint64            `json:"requests"`
 	Bytes          uint64            `json:"bytes"`
 	Dropped        uint64            `json:"dropped"`
@@ -142,6 +148,9 @@ type wireDNS struct {
 // summaryData is a decoded, validated and normalised summary.
 type summaryData struct {
 	start, end     time.Time
+	boot           string // with seq > 0: the edge numbers its summaries (telemetry Summary.Boot, Seq)
+	seq            uint64 // with boot != "": the summary's number in its boot
+	final          bool   // the last summary of its boot (telemetry Summary.Final)
 	requests       uint64
 	bytes          uint64
 	dropped        uint64 // telemetry records the edge dropped (not traffic)
@@ -202,6 +211,7 @@ func decodeSummary(raw []byte) (*summaryData, decodeFailure) {
 	sd := &summaryData{
 		start:          w.Start,
 		end:            w.End,
+		final:          w.Final,
 		requests:       w.Requests,
 		bytes:          w.Bytes,
 		dropped:        w.Dropped,
@@ -212,6 +222,9 @@ func decodeSummary(raw []byte) (*summaryData, decodeFailure) {
 		hosts:          normItems(w.TopHosts),
 		paths:          normItems(w.TopPaths),
 		ips:            normItems(w.TopClientIPs),
+	}
+	if w.Boot != "" && w.Seq > 0 { // otherwise unnumbered, as from older edges
+		sd.boot, sd.seq = clipKey(w.Boot, maxBootLen), w.Seq
 	}
 	if len(w.Errors) > 0 {
 		sd.errors = make(map[string]uint64, len(w.Errors))

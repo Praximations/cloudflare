@@ -909,29 +909,33 @@ func (s *TokenStore) describeRefused(refused []refusal) string {
 	return strings.Join(parts, "; ")
 }
 
+// errNotRegular refuses a token path that is not a regular file.
+var errNotRegular = errors.New("not a regular file")
+
+// afterTokenStat, if set (tests), runs between readTokenFile's Stat and
+// its open, where a FIFO can be swapped in.
+var afterTokenStat atomic.Pointer[func(path string)]
+
 // readTokenFile reads a regular file of at most MaxTokenFileBytes. Anything
 // else is refused before it is opened: opening a FIFO for reading blocks
 // until a writer comes, which would stall the start, or a poll and every
-// later one (reloadMu), so that no file's revocation would apply. The open
-// file is checked again (it may have been replaced in between).
+// later one (reloadMu), so that no file's revocation would apply. A file
+// replaced after that check is caught by openTokenFile, which does not
+// block on a FIFO (O_NONBLOCK on unix) and checks the open file again.
 func readTokenFile(path string) ([]byte, error) {
 	if fi, err := os.Stat(path); err != nil {
 		return nil, err
 	} else if !fi.Mode().IsRegular() {
-		return nil, errors.New("not a regular file")
+		return nil, errNotRegular
 	}
-	f, err := os.Open(path)
+	if hook := afterTokenStat.Load(); hook != nil {
+		(*hook)(path)
+	}
+	f, err := openTokenFile(path) // tokens_open_*.go
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	fi, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if !fi.Mode().IsRegular() {
-		return nil, errors.New("not a regular file")
-	}
 	var b bytes.Buffer
 	if _, err := b.ReadFrom(io.LimitReader(f, MaxTokenFileBytes+1)); err != nil {
 		return nil, err

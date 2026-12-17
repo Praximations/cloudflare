@@ -22,7 +22,8 @@ type OriginHealth struct {
 
 // CreatePool creates pool p. Its Meta is ignored. An origin no edge will
 // ever dial is refused (origins.go); PoolWarnings lists those the edges
-// refuse by default.
+// refuse by default. It is shared with the zones p.Zones names (sharing.go;
+// each must exist), with none when nil.
 func (s *Service) CreatePool(ctx context.Context, p *model.Pool) (*model.Pool, model.Rev, error) {
 	if p == nil {
 		return nil, 0, model.Invalid("", "pool is required")
@@ -32,8 +33,15 @@ func (s *Service) CreatePool(ctx context.Context, p *model.Pool) (*model.Pool, m
 	rev, err := s.store.Update(ctx, func(tx store.Tx) error {
 		pl := clonePool(p)
 		pl.Meta = model.Meta{ID: id}
+		if pl.Zones == nil {
+			pl.Zones = []string{}
+		}
 		pl.Normalize()
 		if err := pl.Validate(); err != nil {
+			return err
+		}
+		var err error
+		if pl.Zones, err = nextShare(tx, nil, pl.Zones, nil, ""); err != nil {
 			return err
 		}
 		if err := s.checkPoolOrigins(pl); err != nil { // origins.go
@@ -78,7 +86,8 @@ func (s *Service) ListPools(ctx context.Context) ([]*model.Pool, error) {
 
 // UpdatePool replaces pool p.ID with p. p.Version is the expected version
 // (0 = unconditional); other Meta fields are ignored. Every zone with a
-// route using the pool must still compile.
+// route using the pool must still compile. p.Zones nil keeps the pool's
+// sharing; otherwise it replaces it as SetPoolSharing does (sharing.go).
 func (s *Service) UpdatePool(ctx context.Context, p *model.Pool) (*model.Pool, model.Rev, error) {
 	if p == nil {
 		return nil, 0, model.Invalid("", "pool is required")
@@ -102,6 +111,13 @@ func (s *Service) UpdatePool(ctx context.Context, p *model.Pool) (*model.Pool, m
 			return err
 		}
 		if err := checkPoolTunnels(tx, pl); err != nil { // tunnels.go
+			return err
+		}
+		routes, err := poolRoutes(tx, pl.ID)
+		if err != nil {
+			return err
+		}
+		if pl.Zones, err = nextShare(tx, cur.Zones, pl.Zones, routeZones(routes), poolWhat(cur)); err != nil {
 			return err
 		}
 		if err := store.Update(tx, model.KindPool, pl); err != nil {
@@ -203,6 +219,7 @@ func (s *Service) PoolHealth(ctx context.Context, id string) ([]OriginHealth, er
 // clonePool returns a deep copy of p.
 func clonePool(p *model.Pool) *model.Pool {
 	cp := *p
+	cp.Zones = slices.Clone(p.Zones)
 	cp.Origins = slices.Clone(p.Origins)
 	if p.HealthCheck != nil {
 		hc := *p.HealthCheck

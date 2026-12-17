@@ -24,7 +24,9 @@ func (e *Edge) lkgPath() string {
 // loadLKG loads the last-known-good config from StateDir, if any, before
 // the first poll, so the edge serves at once even when the control plane is
 // unreachable (fail static). A missing, corrupt, unverifiable or unloadable
-// file is logged and ignored. It returns the version loaded.
+// file is logged and ignored; a corrupt one (it exists but cannot be read
+// back intact) raises lkg_corrupt, an unverifiable one lkg_untrusted. It
+// returns the version loaded.
 func (e *Edge) loadLKG() (configsync.Version, bool) {
 	path := e.lkgPath()
 	if path == "" {
@@ -35,7 +37,7 @@ func (e *Edge) loadLKG() (configsync.Version, bool) {
 		if errors.Is(err, fs.ErrNotExist) {
 			e.log.Info("no last-known-good config yet", "path", path)
 		} else {
-			e.log.Error("ignoring an unreadable last-known-good config", "path", path, "err", err)
+			e.noteLKGCorrupt(path, err) // trust_alarms.go: alarm lkg_corrupt, logged at error
 		}
 		return configsync.Version{}, false
 	}
@@ -62,6 +64,7 @@ func (e *Edge) writeLKG(gen *generation) {
 		e.log.Error("writing the last-known-good config failed", "path", path, "rev", gen.ver.Rev, "err", err)
 		return
 	}
+	e.noteLKGWritten() // trust_alarms.go: clears lkg_corrupt
 	e.log.Info("last-known-good config written", "path", path, "epoch", gen.ver.Epoch, "rev", gen.ver.Rev)
 }
 

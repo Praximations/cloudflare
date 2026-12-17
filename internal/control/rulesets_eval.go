@@ -113,7 +113,9 @@ type TerminatingRule struct {
 // TestRules evaluates req against the compiled rules of zone zoneID. It is
 // read-only. Rate-limit rules report whether they would count the request;
 // whether a counter is over its limit cannot be known here, so they never
-// terminate.
+// terminate. For a zone-scoped call (WithZoneScope) a list not shared with
+// the zone is unknown: a rule naming one evaluates to unknown with the
+// compiler's "unknown list" error, whatever the request (sharing.go).
 func (s *Service) TestRules(ctx context.Context, zoneID string, req RuleTestRequest) (*RuleTestResult, error) {
 	var (
 		pol   *edgeconfig.Policy
@@ -131,7 +133,13 @@ func (s *Service) TestRules(ctx context.Context, zoneID string, req RuleTestRequ
 			return err
 		}
 		pol, kinds = cz.Policy, f.ListKinds
-		sets, err = policySets(tx, pol, kinds)
+		scoped := zoneScoped(ctx)
+		if scoped {
+			if kinds, err = sharedListKinds(tx, z.ID, kinds); err != nil {
+				return err
+			}
+		}
+		sets, err = policySets(tx, pol, kinds, scoped)
 		return err
 	})
 	if err != nil {
@@ -269,8 +277,10 @@ func (ev *testEvaluator) eval(expr string) (policy.Tri, error) {
 }
 
 // policySets loads the lists a compiled policy references and builds their
-// sets.
-func policySets(tx store.Tx, pol *edgeconfig.Policy, kinds map[string]string) (policy.Sets, error) {
+// sets. A rule that does not compile with kinds fails it, unless skip: the
+// rule then names a list kinds leaves out (a zone-scoped test), and its
+// evaluation reports the error.
+func policySets(tx store.Tx, pol *edgeconfig.Policy, kinds map[string]string, skip bool) (policy.Sets, error) {
 	sets := policy.Sets{}
 	if pol == nil {
 		return sets, nil
@@ -282,6 +292,9 @@ func policySets(tx store.Tx, pol *edgeconfig.Policy, kinds map[string]string) (p
 				continue
 			}
 			prog, err := policy.Compile(r.Expression, policy.Options{Lists: kinds, Stored: true})
+			if err != nil && skip {
+				continue
+			}
 			if err != nil {
 				return nil, compileError(err)
 			}

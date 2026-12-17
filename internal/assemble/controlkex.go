@@ -22,10 +22,11 @@ import (
 // (EdgeConfig.ControlURL). Every request to it (poll, report, enrollment,
 // rotation) goes through one client whose transport records the key
 // exchange of each new connection in the edge's tlskex.Monitor, path
-// control_client: tlskex.ObserveTransport for https://, PlaintextTransport
-// for http://. With ControlKexRequire its TLS config is also Require'd
-// (TLS 1.3, hybrid groups only), and nothing is sent while the self-test
-// says this process cannot do a hybrid key exchange.
+// control_client: tlskex.ObservedTransport for https:// (once the
+// handshake completed), PlaintextTransport for http://. With
+// ControlKexRequire its TLS config is also Require'd (TLS 1.3, hybrid
+// groups only), and nothing is sent while the self-test says this process
+// cannot do a hybrid key exchange.
 
 // errControlKexGated is wrapped by the error of every request to the
 // control plane that ControlKexRequire held back because the post-quantum
@@ -102,9 +103,9 @@ func (e *Edge) observeControl(cfg *EdgeConfig, mon *tlskex.Monitor, selfTest fun
 	}
 	if tr != nil {
 		if secure {
-			tlskex.ObserveTransport(tr, tlskex.PathControlClient, mon)
+			c.Transport = tlskex.ObservedTransport(tr, tlskex.PathControlClient, mon)
 			if cfg.ControlKexRequire {
-				tlskex.Require(tr.TLSClientConfig)
+				tlskex.RequireTransport(tr)
 			}
 		} else {
 			tlskex.PlaintextTransport(tr, tlskex.PathControlClient, mon)
@@ -232,7 +233,7 @@ func observeACME(a *ACMEConfig, mon *tlskex.Monitor) *ACMEConfig {
 	if u, err := url.Parse(cp.DirectoryURL); err == nil && strings.EqualFold(u.Scheme, "http") {
 		tlskex.PlaintextTransport(tr, tlskex.PathACME, mon)
 	} else {
-		tlskex.ObserveTransport(tr, tlskex.PathACME, mon)
+		c.Transport = tlskex.ObservedTransport(tr, tlskex.PathACME, mon)
 	}
 	return &cp
 }
@@ -242,7 +243,7 @@ func observeACME(a *ACMEConfig, mon *tlskex.Monitor) *ACMEConfig {
 // GetConfigForClient returns too, cloned per handshake). nil stays nil
 // (plain HTTP). Handshakes are recorded by observeKexServer, not by the
 // config: a server's VerifyConnection runs before the client's Finished is
-// read (tlskex.Observe).
+// read.
 func (c *Control) kexServerConfig(in *tls.Config) *tls.Config {
 	if in == nil {
 		return nil

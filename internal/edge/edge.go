@@ -62,6 +62,16 @@ type Options struct {
 	// (development); otherwise unsigned or wrongly signed configs are
 	// rejected, from the source and from StateDir alike.
 	TrustedKeys edgeconfig.Keys
+	// RequiredSigAlgs are the signature algorithms a config must carry a
+	// valid signature of (edgeconfig.TrustPolicy); nil or empty means
+	// edgeconfig.DefaultRequired (ed25519) when TrustedKeys is set.
+	// Trusting a key of an algorithm that is not required never rejects a
+	// config: its signatures are checked and reported (the sig_alg_*
+	// alarms) only. Each required algorithm needs a key in TrustedKeys,
+	// or New fails. Require an algorithm only once every config is signed
+	// with it (alarm sig_alg_requirable:<alg>); from then on a config
+	// without its valid signature is rejected.
+	RequiredSigAlgs []string
 	// WarnUnsignedConfig raises the unsigned_config alarm while
 	// TrustedKeys is empty. Set it when the edge syncs from a remote
 	// control plane (platform edge -control without -trusted-key-file):
@@ -202,10 +212,12 @@ type Options struct {
 	// connection. Default DefaultHTTP2MaxStreams (100); 1..1000.
 	HTTP2MaxStreams int
 	// TunnelPreAuthMax and TunnelPreAuthPerIP bound the tunnel connections
-	// not yet authenticated, overall (default DefaultTunnelPreAuthMax, 256)
-	// and per client address (default DefaultTunnelPreAuthPerIP, 4; 4
-	// times that per IPv6 /48); a connection beyond them is reset at once.
-	// Negative is an error.
+	// not yet authenticated, overall (default DefaultTunnelPreAuthMax,
+	// 1024) and per client address (default DefaultTunnelPreAuthPerIP, 4;
+	// 4 times that per IPv6 /48); a connection beyond them is reset at
+	// once, except that with every TunnelPreAuthMax slot taken it evicts
+	// the oldest pre-auth connection of the client group holding the most
+	// (package tunnel, fair eviction). Negative is an error.
 	TunnelPreAuthMax, TunnelPreAuthPerIP int
 	// AdminTLS, if set, serves the admin listener over TLS (1.2 at least).
 	// Without it, an admin listener on a non-loopback address raises
@@ -449,6 +461,10 @@ func New(o Options) (*Edge, error) {
 	if err := checkConnGuard(o); err != nil {
 		return nil, err
 	}
+	trustPolicy, err := edgeconfig.NewTrustPolicy(o.TrustedKeys, o.RequiredSigAlgs) // trust_alarms.go
+	if err != nil {
+		return nil, fmt.Errorf("edge: %w", err)
+	}
 	o.Watchdog = o.Watchdog.withDefaults()
 	o.Labels = maps.Clone(o.Labels)
 	o.TrustedKeys = maps.Clone(o.TrustedKeys)
@@ -522,6 +538,7 @@ func New(o Options) (*Edge, error) {
 		UDPInFlight: dnsDef.udpInFlight,
 	})
 	e.registerMetrics()
+	e.initTrust(trustPolicy) // trust_alarms.go
 	return e, nil
 }
 
@@ -703,8 +720,8 @@ func (e *Edge) verifyAndBuild(cfg *edgeconfig.Config) (*generation, error) {
 	if err := checkSchema(cfg); err != nil {
 		return nil, err
 	}
-	if err := edgeconfig.Verify(cfg, e.o.TrustedKeys); err != nil {
-		return nil, &untrustedError{err} // trust_alarms.go
+	if err := e.verifyTrust(cfg); err != nil { // trust_alarms.go: an *untrustedError
+		return nil, err
 	}
 	return buildGeneration(e.rts, cfg, e.o.Chaos)
 }

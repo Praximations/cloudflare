@@ -33,8 +33,12 @@ const (
 	// reportTimeout bounds one Source.Report call.
 	reportTimeout = 5 * time.Second
 	// finalReportTimeout bounds the report sent at shutdown, its delivery
-	// (configsync.Flusher) included.
-	finalReportTimeout = 2 * time.Second
+	// (configsync.Flusher) and the retries of its delivery included.
+	finalReportTimeout = 3 * time.Second
+	// finalRetryMin and finalRetryMax bound the wait between two
+	// delivery attempts of the final report (doubling).
+	finalRetryMin = 50 * time.Millisecond
+	finalRetryMax = 500 * time.Millisecond
 )
 
 // Alarm names (Status.Alarms). Alarms never stop serving.
@@ -393,6 +397,19 @@ func (e *Edge) reportState(ctx context.Context) {
 }
 
 func (e *Edge) report(ctx context.Context, timeout time.Duration, rotate bool) {
+	if _, _, err := e.send(ctx, timeout, rotate, false); err != nil {
+		e.reportErrors.Inc()
+		e.log.Debug("status report failed; retrying at the next interval", "err", err)
+	}
+}
+
+// send builds a status and hands it to the source (Source.Report, bounded
+// by timeout as reportContext describes). With rotate it ends the
+// telemetry interval and carries its summary, marked final
+// (telemetry.Summary.Final) with final; otherwise it carries the summary
+// of the last interval ended again. It returns the status, the summary of
+// the interval it ended (zero without rotate) and Report's error.
+func (e *Edge) send(ctx context.Context, timeout time.Duration, rotate, final bool) (configsync.Status, telemetry.Summary, error) {
 	e.reportMu.Lock()
 	defer e.reportMu.Unlock()
 	// This report carries every change poked so far.
@@ -404,8 +421,11 @@ func (e *Edge) report(ctx context.Context, timeout time.Duration, rotate bool) {
 	if truncated {
 		e.statusTruncations.Inc()
 	}
+	var sum telemetry.Summary
 	if rotate {
-		b, ok := e.encodeSummary(e.collector.Rotate())
+		sum = e.collector.Rotate()
+		sum.Final = final
+		b, ok := e.encodeSummary(sum)
 		if !ok {
 			e.summaryDrops.Inc()
 			st.SummaryDropped = e.summaryDrops.Value()
@@ -416,8 +436,46 @@ func (e *Edge) report(ctx context.Context, timeout time.Duration, rotate bool) {
 	st.Summary = e.lastSummary
 	rctx, cancel := reportContext(ctx, timeout, e.finalReportTimeout)
 	defer cancel()
-	if err := e.o.Source.Report(rctx, st); err != nil {
-		e.reportErrors.Inc()
-		e.log.Debug("status report failed; retrying at the next interval", "err", err)
+	return st, sum, e.o.Source.Report(rctx, st)
+}
+
+// finalReport sends the last report at shutdown, with the summary of the
+// last telemetry interval marked final (telemetry.Summary.Final: the
+// control plane then knows this boot ended cleanly), and delivers it:
+// for a source that is a configsync.Flusher (HTTPSource, which otherwise
+// sends a status with its next poll, and no poll follows) by Flush, for
+// any other by Report. A delivery that fails is retried, after
+// finalRetryMin doubling up to finalRetryMax, until it succeeds or
+// finalReportTimeout has passed since the final report began; shutdown
+// never waits longer. If it cannot be delivered, a Warn names the
+// interval and its request count: that traffic is missing from the
+// control plane's analytics (which shows the missing summary as a gap
+// once the edge reports again, under a new boot).
+func (e *Edge) finalReport() {
+	ctx, cancel := context.WithTimeout(context.Background(), e.finalReportTimeout)
+	defer cancel()
+	st, sum, err := e.send(ctx, e.finalReportTimeout, true, true)
+	f, flusher := e.o.Source.(configsync.Flusher)
+	deliver := func() error {
+		if flusher {
+			return f.Flush(ctx)
+		}
+		return e.o.Source.Report(ctx, st)
 	}
+	attempts := 1
+	if flusher {
+		err = f.Flush(ctx) // Report may have left it to the next poll
+	}
+	for wait := finalRetryMin; err != nil && sleepCtx(ctx, wait); wait = min(2*wait, finalRetryMax) {
+		attempts++
+		err = deliver()
+	}
+	if err == nil {
+		return
+	}
+	e.reportErrors.Inc()
+	e.log.Warn("final status report not delivered; the traffic of the last telemetry interval is missing from the control plane's analytics",
+		"err", err, "attempts", attempts, "within", e.finalReportTimeout,
+		"interval_start", sum.Start, "interval_end", sum.End, "requests", sum.Requests, "dns_queries", sum.DNS.Queries,
+		"boot", sum.Boot, "seq", sum.Seq)
 }

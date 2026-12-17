@@ -475,7 +475,7 @@ func Decode(r io.Reader) (*Config, error) {
 	}
 	if c.Digest != "" {
 		if d := ComputeDigest(&c); d != c.Digest {
-			return nil, fmt.Errorf("edgeconfig: digest mismatch (have %s, computed %s)", c.Digest, d)
+			return nil, fmt.Errorf("%w (have %s, computed %s)", ErrDigestMismatch, c.Digest, d)
 		}
 	}
 	return &c, nil

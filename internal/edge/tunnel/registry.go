@@ -28,18 +28,32 @@
 // # Before authentication
 //
 // A connection is accepted at once; it then holds a pre-auth slot until
-// its hello is answered: TLS handshake plus hello within PreAuthTimeout
-// (default 5s), at most PreAuthMax such connections (default 256), at
-// most PreAuthPerIP from one client address (default 4; IPv4 /32, IPv6
-// /64) and at most 4 times that from one IPv6 /48 (16: so one IPv6
-// subscriber cannot take every slot with 64 of its /64s). Addresses in
-// PreAuthExempt (connectors behind one NAT) skip the per-address and
-// per-/48 bounds, never PreAuthMax. A connection that finds no slot is
-// closed (reset) at once, so idle or slow connections from a few
-// addresses cannot keep a connector from attaching; its connector
-// retries. PreAuthMax still bounds what many addresses together hold: 64
-// IPv4 addresses (or 16 IPv6 /48s) that keep 256 idle connections open,
-// each redialled within PreAuthTimeout, keep new connectors out.
+// its hello is authenticated: TLS handshake plus hello within
+// PreAuthTimeout (default 5s), at most PreAuthMax such connections
+// (default 1024), at most PreAuthPerIP from one client address (default
+// 4; IPv4 /32, IPv6 /64) and at most 4 times that from one IPv6 /48 (16:
+// so one IPv6 subscriber cannot take every slot with 64 of its /64s).
+// Addresses in PreAuthExempt (connectors behind one NAT) skip the
+// per-address and per-/48 bounds, never PreAuthMax. A connection over the
+// per-address or per-/48 bound is closed (reset) at once, so idle or slow
+// connections from a few addresses cannot keep a connector from
+// attaching; its connector retries.
+//
+// When all PreAuthMax slots are taken, a new connection whose client group
+// (IPv4 address, IPv6 /48) holds n slots takes the oldest slot of the group
+// holding the most, if that one holds at least n+2 (fair eviction; the
+// evicted connection is reset), and is reset otherwise. So 64 IPv4
+// addresses (or 16 IPv6 /48s) that keep every slot with idle connections
+// redialled at once no longer keep a connector out: it takes one of their
+// slots on arrival. Clients holding one slot each (a reconnect storm after
+// an edge restart) are never evicted, so a storm still completes
+// handshakes. Exempt connections are never evicted. The bound left:
+// PreAuthMax distinct groups (1024 IPv4 addresses or IPv6 /48s by default)
+// each holding one idle connection, redialled within PreAuthTimeout, keep
+// new connectors out. One pre-auth connection costs about 11 KiB of Go
+// heap and stack idle and at most about 30 KiB in its TLS handshake
+// (go1.27.5, amd64), so 1024 slots stay within about 30 MiB, plus kernel
+// socket buffers.
 //
 // # Failure behaviour
 //
@@ -94,7 +108,10 @@ type Options struct {
 	// Deprecated: use PreAuthTimeout. When both are set the larger wins.
 	HandshakeTimeout time.Duration
 	// PreAuthMax bounds the connections not yet authenticated (in their
-	// TLS handshake or hello); one more is closed at once. Default 256.
+	// TLS handshake or hello). One more takes the oldest slot of the
+	// client group (IPv4 address, IPv6 /48) holding the most, if that
+	// holds at least two more than its own group; else it is closed at
+	// once (see the package doc). Default 1024.
 	PreAuthMax int
 	// PreAuthPerIP bounds them per client address (IPv4 /32, IPv6 /64).
 	// Default 4. The addresses of one IPv6 /48 share PreAuthPerIP times
@@ -108,7 +125,10 @@ type Options struct {
 	// RefusedPreAuthPerIP or RefusedPreAuthPerPrefix for each connection
 	// closed by those bounds, and the client key that was over (the
 	// address's connguard.Key, its /48 for RefusedPreAuthPerPrefix; the
-	// client's key for RefusedPreAuthGlobal). It must not block.
+	// client's key for RefusedPreAuthGlobal); and with
+	// RefusedPreAuthEvicted for each connection closed by fair eviction,
+	// with the group it belonged to (its IPv4 /32 or IPv6 /48). It is
+	// called before the connection is reset. It must not block.
 	OnRefuse func(reason string, key netip.Prefix)
 	// PingInterval is how often each connection is pinged. Default 15s. A
 	// ping that is not answered within min(max(PingInterval, 1s), 15s)
@@ -140,14 +160,23 @@ type Options struct {
 // Pre-auth bounds (Options).
 const (
 	DefaultPreAuthTimeout = 5 * time.Second
-	DefaultPreAuthMax     = 256
+	DefaultPreAuthMax     = 1024
 	DefaultPreAuthPerIP   = 4
 
-	// Reasons given to Options.OnRefuse.
+	// Reasons given to Options.OnRefuse (RefusalReasons lists them).
 	RefusedPreAuthGlobal    = "preauth_global"
 	RefusedPreAuthPerIP     = "preauth_per_ip"
 	RefusedPreAuthPerPrefix = "preauth_per_prefix"
+	// RefusedPreAuthEvicted: a pre-auth connection was closed to give its
+	// slot to a new one (fair eviction).
+	RefusedPreAuthEvicted = "preauth_evicted"
 )
+
+// RefusalReasons returns every reason Options.OnRefuse is given, in a
+// fixed order: a metric label built from them stays within this set.
+func RefusalReasons() []string {
+	return []string{RefusedPreAuthGlobal, RefusedPreAuthPerIP, RefusedPreAuthPerPrefix, RefusedPreAuthEvicted}
+}
 
 const (
 	defaultPingInterval      = 15 * time.Second
@@ -180,6 +209,12 @@ type Registry struct {
 	preByKey    map[netip.Prefix]int // pre-auth connections per client address
 	preByPrefix map[netip.Prefix]int // pre-auth connections per IPv6 /48
 	preExempt   connguard.PrefixSet  // Options.PreAuthExempt
+	// Fair eviction (preauth.go): the counted slots per client group, and
+	// the groups by how many slots they hold (preLevels[n]; preTop is the
+	// highest n in use).
+	preGroups map[netip.Prefix]*preGroup
+	preLevels []map[*preGroup]struct{}
+	preTop    int
 
 	pingTimeout   time.Duration
 	headerTimeout time.Duration // response header timeout per request
@@ -243,6 +278,7 @@ func NewRegistry(o Options) *Registry {
 		hsSem:         make(chan struct{}, o.PreAuthMax),
 		preByKey:      map[netip.Prefix]int{},
 		preByPrefix:   map[netip.Prefix]int{},
+		preGroups:     map[netip.Prefix]*preGroup{},
 		preExempt:     connguard.NewPrefixSet(o.PreAuthExempt),
 		pingTimeout:   min(max(o.PingInterval, time.Second), 15*time.Second),
 		headerTimeout: defaultResponseHeaderTimeout,
@@ -416,89 +452,14 @@ func (r *Registry) Serve(ln net.Listener) error {
 	}
 }
 
-// preAuth is a pre-auth slot: the client key and /48 it counts against
-// (invalid when not counted: an exempt or non-IP address, IPv4 for the
-// /48).
-type preAuth struct{ key, prefix netip.Prefix }
-
-// admit takes a pre-auth slot for nc: one of its client address's
-// PreAuthPerIP, one of its /48's PreAuthPerIP*connguard.PrefixFactor
-// (unless exempt), then one of PreAuthMax. Without one, nc is reset at
-// once and OnRefuse told; admit returns false.
-func (r *Registry) admit(nc net.Conn) (preAuth, bool) {
-	a := connguard.AddrOf(nc.RemoteAddr())
-	var pa preAuth
-	if !r.preExempt.Contains(a) {
-		pa.key = connguard.Key(a)
-		pa.prefix = connguard.Aggregate(pa.key)
-	}
-	reason, over := "", pa.key
-	r.preMu.Lock()
-	switch {
-	case pa.key.IsValid() && r.preByKey[pa.key] >= r.o.PreAuthPerIP:
-		reason = RefusedPreAuthPerIP
-	case pa.prefix.IsValid() && r.preByPrefix[pa.prefix] >= r.o.PreAuthPerIP*connguard.PrefixFactor:
-		reason, over = RefusedPreAuthPerPrefix, pa.prefix
-	default:
-		select {
-		case r.hsSem <- struct{}{}:
-			if pa.key.IsValid() {
-				r.preByKey[pa.key]++
-			}
-			if pa.prefix.IsValid() {
-				r.preByPrefix[pa.prefix]++
-			}
-		default:
-			reason, over = RefusedPreAuthGlobal, connguard.Key(a)
-		}
-	}
-	r.preMu.Unlock()
-	if reason == "" {
-		return pa, true
-	}
-	connguard.Reject(nc)
-	if f := r.o.OnRefuse; f != nil {
-		func() {
-			defer func() { _ = recover() }() // a metrics hook must not stop Serve
-			f(reason, over)
-		}()
-	}
-	return pa, false
-}
-
-// leave gives back the pre-auth slot admit took.
-func (r *Registry) leave(pa preAuth) {
-	r.preMu.Lock()
-	uncount(r.preByKey, pa.key)
-	uncount(r.preByPrefix, pa.prefix)
-	<-r.hsSem
-	r.preMu.Unlock()
-}
-
-// uncount counts one less for k (if valid) in m, deleting it at zero.
-func uncount(m map[netip.Prefix]int, k netip.Prefix) {
-	if !k.IsValid() {
-		return
-	}
-	if m[k]--; m[k] <= 0 {
-		delete(m, k)
-	}
-}
-
 // serveConn owns one accepted connection for its whole life: handshake,
 // registration, then the ping loop. Its pre-auth slot pa is given back
-// once the handshake ends. It recovers panics (D6): a fault on one
+// once the hello is authenticated, or when the handshake ends otherwise
+// (unless it was evicted). It recovers panics (D6): a fault on one
 // connection closes that connection only.
-func (r *Registry) serveConn(nc net.Conn, pa preAuth) {
+func (r *Registry) serveConn(nc net.Conn, pa *preAuth) {
 	defer r.wg.Done()
-	released := false
-	release := func() {
-		if !released {
-			released = true
-			r.leave(pa)
-		}
-	}
-	defer release()
+	defer r.leave(pa)
 	defer func() {
 		if p := recover(); p != nil {
 			r.log.Error("tunnel connection panicked; closing it", "panic", fmt.Sprint(p), "remote", nc.RemoteAddr().String())
@@ -506,17 +467,18 @@ func (r *Registry) serveConn(nc net.Conn, pa preAuth) {
 		}
 	}()
 
-	c, err := r.handshake(nc)
-	release()
+	c, err := r.handshake(nc, pa)
+	r.leave(pa) // given back at authentication unless the handshake failed first
 	if err != nil {
 		return
 	}
 	r.run(c)
 }
 
-// handshake runs TLS and the hello exchange, then creates the HTTP/2 client
+// handshake runs TLS and the hello exchange, gives back the pre-auth slot
+// pa once the hello is authenticated, then creates the HTTP/2 client
 // connection and registers it. On error nc is closed and the cause logged.
-func (r *Registry) handshake(nc net.Conn) (*conn, error) {
+func (r *Registry) handshake(nc net.Conn, pa *preAuth) (*conn, error) {
 	remote := nc.RemoteAddr().String()
 	stop := context.AfterFunc(r.ctx, func() { _ = nc.Close() }) // Close aborts handshakes
 	fail := func(err error) (*conn, error) {
@@ -570,6 +532,12 @@ func (r *Registry) handshake(nc net.Conn) (*conn, error) {
 			r.unreserve(h.TunnelID)
 		}
 	}()
+	// Authenticated: the pre-auth slot is no longer needed, nor can it be
+	// evicted from now on. One evicted meanwhile has been reset already.
+	if !r.leave(pa) {
+		log.Info("tunnel connection rejected", "reason", "pre-auth slot evicted")
+		return fail(errEvicted)
+	}
 	if err := writeLine(tc, reply{OK: true}); err != nil {
 		log.Info("tunnel hello reply failed", "error", err)
 		return fail(err)

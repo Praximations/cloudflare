@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"slices"
 
+	"github.com/Praximations/cloudflare/internal/control"
 	"github.com/Praximations/cloudflare/internal/model"
 )
 
@@ -25,6 +26,13 @@ import (
 // other tenants. A refusal is 403 "forbidden" before the handler runs, so
 // it does not reveal whether the object exists; 401 stays for a missing,
 // unknown or expired token.
+//
+// Global lists and pools are shared with zones (their "zones" field, set
+// by global writes: PATCH /lists/{id}, PATCH /pools/{id}, or in POST and
+// PUT). guard marks the calls of zone-scoped tokens (control.WithZoneScope):
+// their rules, routes and rule tests see only the lists and pools shared
+// with the zone, and any other one is answered exactly as one that does
+// not exist (control/sharing.go).
 
 // routeRule is what one route needs.
 type routeRule struct {
@@ -104,12 +112,14 @@ var routePermissions = map[string]routeRule{
 	"POST /api/v1/pools":                             globalWrite,
 	"GET /api/v1/pools/{pool_id}":                    globalRead,
 	"PUT /api/v1/pools/{pool_id}":                    globalWrite,
+	"PATCH /api/v1/pools/{pool_id}":                  globalWrite, // sharing
 	"DELETE /api/v1/pools/{pool_id}":                 globalWrite,
 	"GET /api/v1/pools/{pool_id}/health":             globalRead,
 	"GET /api/v1/lists":                              globalRead,
 	"POST /api/v1/lists":                             globalWrite,
 	"GET /api/v1/lists/{list_id}":                    globalRead,
 	"PUT /api/v1/lists/{list_id}":                    globalWrite,
+	"PATCH /api/v1/lists/{list_id}":                  globalWrite, // sharing
 	"DELETE /api/v1/lists/{list_id}":                 globalWrite,
 	"POST /api/v1/lists/{list_id}/items":             globalWrite,
 	"GET /api/v1/tunnels":                            globalRead,
@@ -162,9 +172,11 @@ func (p Principal) allows(rule routeRule, r *http.Request) bool {
 }
 
 // guard returns h behind the authorization check of "method pattern" (the
-// permission table), and records the route for the table's test. Calls
-// that change something are audited: an intent entry before h runs (none
-// written: 503, h does not run) and an outcome entry after. A call changes
+// permission table), and records the route for the table's test. The
+// calls of zone-scoped tokens run with control.WithZoneScope (lists and
+// pools shared with the zone only). Calls that change something are
+// audited: an intent entry before h runs (none written: 503, h does not
+// run) and an outcome entry after. A call changes
 // something when its permission is not read and its method is not GET (nor
 // HEAD, served by GET): the fleet reads (GET nodes, join_tokens, fleet/feed,
 // fleet/plan) need the fleet permission but are reads, so they are not
@@ -184,6 +196,9 @@ func (s *server) guard(method, pattern string, h http.HandlerFunc) http.HandlerF
 		if !ok || !p.allows(rule, r) {
 			s.forbid(w, r, p)
 			return
+		}
+		if p.zoneScoped() {
+			r = r.WithContext(control.WithZoneScope(r.Context()))
 		}
 		if rule.perm == PermRead || method == http.MethodGet {
 			h(w, r)

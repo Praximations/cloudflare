@@ -12,6 +12,7 @@ import (
 	"encoding/asn1"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
 	"net"
 	"net/http"
 	"os"
@@ -382,4 +383,161 @@ func readFileT(t *testing.T, path string) []byte {
 		t.Fatal(err)
 	}
 	return b
+}
+
+// The test-only second signature algorithm stands for a new algorithm
+// (ML-DSA) in the trust policy tests below.
+func init() { edgeconfig.RegisterTestAlgorithm() }
+
+// check-config's trust policy report: per trusted algorithm whether it is
+// required, signed and verified, and for one that is not required whether
+// the config would still be accepted if it were; signature_policy
+// decides with the required algorithms only (default ed25519), so a new
+// algorithm's key never turns it to rejected (GOAL 1 preflight).
+func TestCheckConfigAlgorithmReport(t *testing.T) {
+	priv, _, _, err := generateSigningKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := configsync.ReadFile(publishedConfig(t, []ed25519.PrivateKey{priv}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	testKey := edgeconfig.TestHMACKey("second algorithm")
+	keys := edgeconfig.NewKeys(priv.Public().(ed25519.PublicKey))
+	if _, err := keys.Add(edgeconfig.AlgTestHMAC, testKey); err != nil {
+		t.Fatal(err)
+	}
+	dual := *cfg
+	dual.Signatures = slices.Clone(cfg.Signatures)
+	if err := edgeconfig.SignWith(&dual, edgeconfig.NewTestHMACSigner(testKey)); err != nil {
+		t.Fatal(err)
+	}
+	yes, no := true, false
+	ed := func(req, ok bool) sigAlgReport {
+		r := sigAlgReport{AlgCheck: edgeconfig.AlgCheck{Alg: edgeconfig.AlgEd25519, Required: req, Signed: true, Verified: ok}}
+		if !req {
+			r.AcceptedIfRequired = &ok
+		}
+		return r
+	}
+	tst := func(req, signed bool, ifRequired *bool) sigAlgReport {
+		return sigAlgReport{AlgCheck: edgeconfig.AlgCheck{Alg: edgeconfig.AlgTestHMAC, Required: req, Signed: signed, Verified: signed}, AcceptedIfRequired: ifRequired}
+	}
+	for _, tc := range []struct {
+		name     string
+		cfg      *edgeconfig.Config
+		required []string
+		policy   string
+		missing  []string
+		algs     []sigAlgReport
+	}{
+		{"new algorithm trusted, not signed yet", cfg, nil, policyAccepted, []string{edgeconfig.AlgTestHMAC},
+			[]sigAlgReport{ed(true, true), tst(false, false, &no)}},
+		{"new algorithm trusted, dual-signed", &dual, nil, policyAccepted, nil,
+			[]sigAlgReport{ed(true, true), tst(false, true, &yes)}},
+		{"new algorithm required, not signed yet", cfg, []string{edgeconfig.AlgEd25519, edgeconfig.AlgTestHMAC}, policyRejected, []string{edgeconfig.AlgTestHMAC},
+			[]sigAlgReport{ed(true, true), tst(true, false, nil)}},
+		{"new algorithm required, dual-signed", &dual, []string{edgeconfig.AlgEd25519, edgeconfig.AlgTestHMAC}, policyAccepted, nil,
+			[]sigAlgReport{ed(true, true), tst(true, true, nil)}},
+		{"only the new algorithm required, ed25519 trusted", &dual, []string{edgeconfig.AlgTestHMAC}, policyAccepted, nil,
+			[]sigAlgReport{ed(false, true), tst(true, true, nil)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := edgeconfig.NewTrustPolicy(keys, tc.required)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var res checkResult
+			verr := res.checkSignatures(tc.cfg, p)
+			if res.SignaturePolicy != tc.policy || (verr == nil) != (tc.policy == policyAccepted) || !slices.Equal(res.MissingAlgorithms, tc.missing) ||
+				!slices.Equal(res.RequiredAlgorithms, p.Required) || len(res.Algorithms) != len(tc.algs) {
+				t.Fatalf("policy %s (%v), missing %v, required %v, %d algorithms; want %s, %v",
+					res.SignaturePolicy, verr, res.MissingAlgorithms, res.RequiredAlgorithms, len(res.Algorithms), tc.policy, tc.missing)
+			}
+			for i, got := range res.Algorithms {
+				want := tc.algs[i]
+				if got.AlgCheck != want.AlgCheck || (got.AcceptedIfRequired == nil) != (want.AcceptedIfRequired == nil) ||
+					(got.AcceptedIfRequired != nil && *got.AcceptedIfRequired != *want.AcceptedIfRequired) {
+					t.Fatalf("algorithm %d: %+v (if required %v), want %+v (if required %v)", i, got.AlgCheck, ptrBool(got.AcceptedIfRequired), want.AlgCheck, ptrBool(want.AcceptedIfRequired))
+				}
+			}
+			// The JSON names the fields as documented.
+			b, err := json.Marshal(res.Algorithms[1])
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, k := range []string{`"alg":`, `"required":`, `"signed":`, `"verified":`} {
+				if !strings.Contains(string(b), k) {
+					t.Fatalf("algorithm JSON %s lacks %s", b, k)
+				}
+			}
+			if strings.Contains(string(b), "accepted_if_required") != (tc.algs[1].AcceptedIfRequired != nil) {
+				t.Fatalf("algorithm JSON %s", b)
+			}
+		})
+	}
+}
+
+func ptrBool(b *bool) string {
+	if b == nil {
+		return "unset"
+	}
+	return fmt.Sprint(*b)
+}
+
+// -require-sig-alg: check-config reports with it; an algorithm without a
+// trusted key, an unknown one, or any without -trusted-key-file is an
+// error of check-config and of `platform edge` alike, at start (the edge
+// never contacts its control plane).
+func TestRequireSigAlgFlag(t *testing.T) {
+	dir := t.TempDir()
+	priv, _, pubPEM, err := generateSigningKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub := writeFile(t, filepath.Join(dir, "k.pub"), string(pubPEM), 0o644)
+	signed := publishedConfig(t, []ed25519.PrivateKey{priv})
+	code, stdout, stderr := runCmd("check-config", "-config-file", signed, "-trusted-key-file", pub, "-require-sig-alg", "ed25519")
+	var rep struct {
+		SignaturePolicy    string         `json:"signature_policy"`
+		RequiredAlgorithms []string       `json:"required_algorithms"`
+		Algorithms         []sigAlgReport `json:"algorithms"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &rep); err != nil || code != exitOK || rep.SignaturePolicy != policyAccepted ||
+		!slices.Equal(rep.RequiredAlgorithms, []string{edgeconfig.AlgEd25519}) || len(rep.Algorithms) != 1 || !rep.Algorithms[0].Verified {
+		t.Fatalf("check-config -require-sig-alg ed25519: exit %d, %+v, %v\n%s%s", code, rep, err, stdout, stderr)
+	}
+	token := writeFile(t, filepath.Join(dir, "token"), "edge-token\n", 0o600)
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"required algorithm without a trusted key", []string{"-trusted-key-file", pub, "-require-sig-alg", edgeconfig.AlgTestHMAC},
+			"-require-sig-alg: edgeconfig: algorithm test-hmac-sha256 is required, but no test-hmac-sha256 key is trusted (trusted: ed25519)"},
+		{"unknown algorithm", []string{"-trusted-key-file", pub, "-require-sig-alg", "rsa"}, `rsa\": unsupported signature algorithm`},
+		{"no trusted keys", []string{"-require-sig-alg", "ed25519"}, "algorithm ed25519 is required, but no key is trusted"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			code, _, stderr := runCmd(append([]string{"check-config", "-config-file", signed}, tc.args...)...)
+			if code == exitOK || !strings.Contains(stderr, tc.want) {
+				t.Fatalf("check-config: exit %d\n%s", code, stderr)
+			}
+			code, _, stderr = runCmd(append([]string{"edge", "-control", "http://127.0.0.1:1", "-token-file", token, "-edge-id", "e1", "-state-dir", filepath.Join(dir, "state"),
+				"-http", "", "-https", "", "-dns", "", "-tunnel", "", "-admin", ""}, tc.args...)...)
+			if code != exitFail || !strings.Contains(stderr, tc.want) {
+				t.Fatalf("edge: exit %d\n%s", code, stderr)
+			}
+		})
+	}
+	// requiredSigAlgs: none means the default (nil, for edge.Options);
+	// given ones come back sorted and distinct.
+	keys := edgeconfig.NewKeys(priv.Public().(ed25519.PublicKey))
+	if got, err := requiredSigAlgs(keys, nil); err != nil || got != nil {
+		t.Fatalf("requiredSigAlgs(none) = %v, %v", got, err)
+	}
+	if got, err := requiredSigAlgs(keys, []string{"ed25519", "ed25519"}); err != nil || !slices.Equal(got, []string{"ed25519"}) {
+		t.Fatalf("requiredSigAlgs(ed25519 twice) = %v, %v", got, err)
+	}
 }

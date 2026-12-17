@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -662,8 +663,15 @@ func TestFleetNodesAndDrain(t *testing.T) {
 	if got := edgeIPs(cfg); !reflect.DeepEqual(got, []string{"192.0.2.1", "192.0.2.2", "2001:db8::1", "2001:db8::2"}) {
 		t.Fatalf("all draining: edge addrs = %v", got)
 	}
+	// Without signing keys the unsigned_config warning shows at all times
+	// (signing.go); the drain warning is the other one.
 	configStatus := func() (st control.ConfigStatus) {
 		e.do(t, "GET", "/api/v1/config/status", nil).want(t, http.StatusOK).decode(t, &st)
+		all := slices.Clone(st.Warnings)
+		st.Warnings = slices.DeleteFunc(st.Warnings, func(w string) bool { return strings.HasSuffix(w, "(unsigned_config)") })
+		if len(st.Warnings) != len(all)-1 {
+			t.Fatalf("warnings %q, want exactly one unsigned_config warning among them", all)
+		}
 		return st
 	}
 	if st := configStatus(); len(st.Warnings) != 1 || !strings.Contains(st.Warnings[0], "draining") {

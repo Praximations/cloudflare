@@ -2,6 +2,9 @@ package tlskex
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
@@ -11,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -32,32 +36,28 @@ func (c helloOnly) Read([]byte) (int, error) {
 // abort after the server's flight (its Finished included), the last one
 // right after its ClientHello.
 var aborts = []struct {
-	name       string
-	cli        func(cli *tls.Config)
-	afterFlush bool // the server's flight was sent in full
-	helloOnly  bool
+	name      string
+	cli       func(cli *tls.Config)
+	helloOnly bool
 }{
-	{"rejects the certificate", func(cli *tls.Config) { cli.RootCAs = x509.NewCertPool() }, true, false},
+	{"rejects the certificate", func(cli *tls.Config) { cli.RootCAs = x509.NewCertPool() }, false},
 	{"VerifyConnection refuses", func(cli *tls.Config) {
 		cli.VerifyConnection = func(tls.ConnectionState) error { return errors.New("refused") }
-	}, true, false},
-	{"ClientHello only", func(*tls.Config) {}, false, true},
+	}, false},
+	{"ClientHello only", func(*tls.Config) {}, true},
 }
 
 // TestRecordConnAbortedHandshakes: on a server, RecordConn records only a
 // completed handshake: a client that aborts after the server's flight
 // (rejecting the certificate) or after its ClientHello records nothing,
-// on a pipe and on TCP. Observe on a server config, by contrast, records
-// the first kind (its VerifyConnection runs before the client's Finished
-// is read), which is why the platform's servers do not use it.
+// on a pipe and on TCP.
 func TestRecordConnAbortedHandshakes(t *testing.T) {
 	for _, p := range pairs {
 		for _, a := range aborts {
 			t.Run(p.name+"/"+a.name, func(t *testing.T) {
 				cli, srv := testConfigs(t)
 				a.cli(cli)
-				early, m := NewMonitor(nil), NewMonitor(nil)
-				Observe(srv, PathTunnel, early)
+				m := NewMonitor(nil)
 				cc, sc := p.conn(t)
 				defer cc.Close()
 				defer sc.Close()
@@ -80,9 +80,6 @@ func TestRecordConnAbortedHandshakes(t *testing.T) {
 				}
 				if got := m.Snapshot().Paths; len(got) != 0 {
 					t.Errorf("recorded %+v", got)
-				}
-				if a.afterFlush && early.Count(PathTunnel, LabelX25519MLKEM768) != 1 {
-					t.Errorf("Observe on the server config: %+v (the documented early record did not happen)", early.Snapshot().Paths)
 				}
 			})
 		}
@@ -234,4 +231,124 @@ func TestObserveServer(t *testing.T) {
 	if got := pm.Snapshot().Paths; len(got) != 0 {
 		t.Errorf("plain HTTP recorded %+v", got)
 	}
+}
+
+// badSignatureServer is an HTTPS server whose certificate chain the
+// client trusts but whose handshake signature does not verify: it signs
+// with another key, as an on-path party replaying the server's public
+// chain would. maxV bounds its TLS version.
+func badSignatureServer(t *testing.T, maxV uint16) *httptest.Server {
+	t.Helper()
+	cert, _, err := selfTestCert()
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewUnstartedServer(http.NotFoundHandler())
+	srv.Config.ErrorLog = discardLog()
+	srv.TLS = &tls.Config{Certificates: []tls.Certificate{{Certificate: cert.Certificate, PrivateKey: other}}, MaxVersion: maxV}
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// TestObservedTransport: an http.Transport observed with ObservedTransport
+// records a client handshake only once it completed: a server whose
+// certificate chain is accepted but whose signature does not verify is
+// never counted (TLS 1.3 and 1.2); a good handshake is counted exactly
+// once however many requests reuse its connection, over HTTP/1.1 and
+// HTTP/2, and once per connection without keep-alives; the client's count
+// equals the server's (ObserveServer). A trace the request already
+// carries still runs.
+func TestObservedTransport(t *testing.T) {
+	cli, scfg := testConfigs(t)
+	dialTo := func(addr string) func(context.Context, string, string) (net.Conn, error) {
+		return func(ctx context.Context, network, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, network, addr)
+		}
+	}
+	url := "https://" + selfTestName + "/"
+
+	for _, maxV := range []uint16{tls.VersionTLS13, tls.VersionTLS12} {
+		bad := badSignatureServer(t, maxV)
+		m := NewMonitor(nil)
+		c := &http.Client{Transport: ObservedTransport(&http.Transport{DialContext: dialTo(bad.Listener.Addr().String()), TLSClientConfig: cli.Clone()}, PathOrigin, m)}
+		_, err := c.Get(url)
+		if err == nil || !strings.Contains(err.Error(), "invalid signature by the server certificate") {
+			t.Fatalf("TLS %x: error %v, want an invalid signature", maxV, err)
+		}
+		if got := m.Snapshot().Paths; len(got) != 0 {
+			t.Errorf("TLS %x: a handshake that failed its signature check was recorded: %+v", maxV, got)
+		}
+	}
+
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "ok") }))
+	srv.EnableHTTP2 = true
+	srv.TLS = scfg
+	srvMon := NewMonitor(nil)
+	ObserveServer(srv.Config, PathVisitor, srvMon)
+	srv.StartTLS()
+	defer srv.Close()
+	m := NewMonitor(nil)
+	var traced atomic.Int32 // a trace of the caller's
+	get := func(c *http.Client, n, proto int) {
+		t.Helper()
+		var wg sync.WaitGroup
+		errs := make(chan error, n)
+		for range n {
+			wg.Go(func() {
+				ctx := httptrace.WithClientTrace(context.Background(), &httptrace.ClientTrace{
+					TLSHandshakeDone: func(tls.ConnectionState, error) { traced.Add(1) },
+				})
+				req, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+				resp, err := c.Do(req)
+				if err != nil {
+					errs <- err
+					return
+				}
+				_, _ = io.Copy(io.Discard, resp.Body)
+				_ = resp.Body.Close()
+				if resp.ProtoMajor != proto {
+					errs <- fmt.Errorf("%s, want HTTP/%d", resp.Proto, proto)
+				}
+			})
+		}
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			t.Fatal(err)
+		}
+	}
+	expect := func(what string, n uint64) {
+		t.Helper()
+		if got := m.Count(PathOrigin, LabelX25519MLKEM768); got != n || m.Snapshot().Paths[PathOrigin].Total != n {
+			t.Fatalf("%s: %d handshakes recorded, want %d (%+v)", what, got, n, m.Snapshot().Paths)
+		}
+		waitUntil(t, "the server's records", func() bool { return srvMon.Count(PathVisitor, LabelX25519MLKEM768) == n })
+		if uint64(traced.Load()) != n {
+			t.Fatalf("%s: the caller's trace saw %d handshakes, want %d", what, traced.Load(), n)
+		}
+	}
+	addr := srv.Listener.Addr().String()
+	h1 := &http.Client{Transport: ObservedTransport(&http.Transport{DialContext: dialTo(addr), TLSClientConfig: cli.Clone()}, PathOrigin, m)}
+	get(h1, 1, 1)
+	get(h1, 1, 1)
+	get(h1, 1, 1)
+	expect("HTTP/1.1 keep-alive, three requests", 1)
+	h2 := &http.Client{Transport: ObservedTransport(&http.Transport{DialContext: dialTo(addr), TLSClientConfig: cli.Clone(), ForceAttemptHTTP2: true}, PathOrigin, m)}
+	get(h2, 1, 2)
+	get(h2, 5, 2) // five streams on the same connection
+	expect("HTTP/2, six requests", 2)
+	h2.CloseIdleConnections() // the observed transport passes it on
+	get(h2, 1, 2)
+	expect("HTTP/2 after CloseIdleConnections", 3)
+	fresh := &http.Client{Transport: ObservedTransport(&http.Transport{DialContext: dialTo(addr), TLSClientConfig: cli.Clone(), DisableKeepAlives: true}, PathOrigin, m)}
+	get(fresh, 1, 1)
+	get(fresh, 1, 1)
+	expect("without keep-alives, two requests", 5)
+	h1.CloseIdleConnections()
 }

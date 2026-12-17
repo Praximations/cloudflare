@@ -199,7 +199,7 @@ func flushAnalytics(t *testing.T, env *testenv.Env) {
 	}
 	in := pa.Ingestion
 	t.Logf("analytics after the flush: %d summaries, %d requests; ingestion %+v", pa.Totals.Summaries, pa.Totals.Requests, in)
-	if in.Gaps+in.HubEvicted+in.Late+in.Future+in.SchemaRejected+in.Malformed+in.Oversize+in.EdgesOverflow+in.Panics != 0 {
+	if in.Gaps+in.MissingSummaries+in.UnplacedGaps+in.HubEvicted+in.Late+in.Future+in.SchemaRejected+in.Malformed+in.Oversize+in.EdgesOverflow+in.Panics != 0 {
 		t.Errorf("analytics lost edge summaries on the way: ingestion %+v", in)
 	}
 }

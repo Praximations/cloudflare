@@ -150,8 +150,10 @@ type wrongID struct{ edgeconfig.Signer }
 
 func (wrongID) KeyID() string { return "ffffffffffffffff" }
 
-// ConfigStatus warns when configs are published unsigned while edges take
-// them; not with signing keys, and not before any edge polls.
+// ConfigStatus warns whenever configs are published unsigned (PD-sig-
+// trust-2): before any edge polls as well as once edges take them; never
+// with signing keys. (It used to wait for the first edge, so a fresh
+// control plane checked before enrolling edges did not say it.)
 func TestConfigStatusUnsignedWarning(t *testing.T) {
 	ctx := context.Background()
 	_, priv, _ := ed25519.GenerateKey(nil)
@@ -173,8 +175,8 @@ func TestConfigStatusUnsignedWarning(t *testing.T) {
 				}
 				return slices.Contains(st.Warnings, unsignedWarning)
 			}
-			if has() {
-				t.Fatal("warning before any edge")
+			if got := has(); got != tc.want {
+				t.Fatalf("warning %v before any edge, want %v", got, tc.want)
 			}
 			if err := e.hub.Report(ctx, configsync.Status{EdgeID: "edge-1"}); err != nil {
 				t.Fatal(err)
@@ -252,4 +254,16 @@ func TestPublishRefusesSignaturesItsKeysDoNotVerify(t *testing.T) {
 			}
 		})
 	}
+}
+
+// withoutUnsigned returns ws without the unsigned_config warning, which a
+// control plane without signing keys always shows: it fails the test
+// unless ws holds it exactly once.
+func withoutUnsigned(t *testing.T, ws []string) []string {
+	t.Helper()
+	out := slices.DeleteFunc(slices.Clone(ws), func(w string) bool { return w == unsignedWarning })
+	if len(out) != len(ws)-1 {
+		t.Fatalf("warnings %q, want the unsigned_config warning exactly once", ws)
+	}
+	return out
 }

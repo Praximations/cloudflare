@@ -10,7 +10,7 @@ import (
 // (never to the caller's Options.TLSConfig): Require restricts c and the
 // configs its GetConfigForClient returns. Handshakes are recorded by
 // recordKex, not by c: a server's VerifyConnection runs before the
-// client's Finished is read (tlskex.Observe).
+// client's Finished is read.
 func kexConfig(c *tls.Config, o Options) {
 	if o.KexRequire {
 		tlskex.Require(c)

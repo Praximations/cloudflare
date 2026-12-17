@@ -133,7 +133,7 @@ func testR2(t *testing.T, res *Result) {
 	res.KeyMetric("edges that received the held change before approval", "%d of 5", len(builtWhileHeld))
 	res.Check("change held by the guard", "held (grow)", heldOK && st.Phase == rollout.PhaseHeld, "phase %s, %s", st.Phase, held(st))
 	res.Check("edges that built the held revision before approval", "0", len(builtWhileHeld) == 0, "%v (observed %s)", builtWhileHeld, ms(observe))
-	res.Check("edges targeted with the held revision before approval", "0", targetedWhileHeld == 0, "%d", targetedWhileHeld)
+	res.Check("edges targeted with the held revision after "+ms(observe)+" held (before approval)", "0", targetedWhileHeld == 0, "%d", targetedWhileHeld)
 	res.StopIfGap(t)
 
 	approveAt := time.Now()
@@ -207,16 +207,24 @@ func r2Double(t *testing.T, res *Result, env *testenv.Env, gens *Generations, la
 	rev := putList(env, id, name, items)
 	st := waitProposed(t, env, rev)
 	isHeld := st.Phase == rollout.PhaseHeld
+	// Counted when the proposal is seen, before the harness approves a held
+	// candidate (a candidate that is not held reaches the edges unapproved).
+	builtAtProposal := gens.Edges(func(g *GenStats) bool { return g.Rev >= st.Candidate })
 	if isHeld {
 		env.Call("POST", "/api/v1/config/rollout/approve", map[string]any{"rev": st.Candidate}, nil)
 	}
 	env.WaitApplied(st.Candidate)
 	reached := gens.Edges(func(g *GenStats) bool { return g.Rev >= st.Candidate })
 	next := env.Control.Hub.Retained(env.Edge(0).Status().Applied)
-	res.KeyMetric(label, "held=%t, edges reached before any approval: %d of 5", isHeld, map[bool]int{true: 0, false: len(reached)}[isHeld])
+	if isHeld {
+		res.KeyMetric(label, "held; edges that built it before the approval: %d of 5", len(builtAtProposal))
+	} else {
+		res.KeyMetric(label, "not held; edges that built it without an approval: %d of 5", len(reached))
+	}
 	res.Metric(label+": guard sections", "%s", sectionGrowth(prev, next, "lists", "list_items", "total"))
 	res.Metric(label+": guard with strict limits (x1.5, no byte floor) on the same change", "%s", strictVerdict(prev, next))
-	res.Check("doubling held: "+label, "held before any edge receives it", isHeld, "phase %s (%s); %d of 5 edges applied it", st.Phase, held(st), len(reached))
+	res.Check("doubling held: "+label, "held when proposed; built by no edge before the approval", isHeld && len(builtAtProposal) == 0,
+		"phase %s (%s); edges that had built it before the approval: %d of 5", st.Phase, held(st), len(builtAtProposal))
 	res.Check("held by the grow rule on the list itself: "+label, "a grow violation of list "+name, heldFor(st, rollout.RuleGrow, name),
 		"%s", held(st))
 }

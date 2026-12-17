@@ -126,13 +126,14 @@ func (g signer) keyIDs() []string {
 }
 
 // warnings returns the ConfigStatus warnings of the signing setup: one
-// line when configs are published unsigned while edges (the number the Hub
-// knows) take them. An edge that trusts keys then rejects every config,
-// and one that trusts none accepts whatever its control link serves (its
-// unsigned_config alarm). Before any edge polls, the control plane's
-// start-up log line says it.
-func (g signer) warnings(edges int) []string {
-	if len(g.signers) == 0 && edges > 0 {
+// line whenever configs are published unsigned (no signing keys), whether
+// or not an edge is known yet (edges, the number the Hub knows, no longer
+// matters: an operator checking a fresh control plane before enrolling
+// edges must see it too). An edge that trusts keys rejects every such
+// config, and one that trusts none accepts whatever its control link
+// serves (its unsigned_config alarm).
+func (g signer) warnings(_ int) []string {
+	if len(g.signers) == 0 {
 		return []string{unsignedWarning}
 	}
 	return nil

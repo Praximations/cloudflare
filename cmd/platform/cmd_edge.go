@@ -31,6 +31,7 @@ type edgeFlags struct {
 	configFile            string
 	stateDir              string
 	trustedKeys           stringList
+	requireSigAlgs        stringList
 
 	http, https, dns, tunnel, admin string
 	tunnelCert, tunnelKey           string
@@ -71,6 +72,8 @@ func (f *edgeFlags) define(fs *flag.FlagSet) {
 	fs.StringVar(&f.configFile, "config-file", "", "serve this config `file` (standalone or air-gapped edge; excludes -control)")
 	fs.StringVar(&f.stateDir, "state-dir", ".platform-edge", "`directory` of the last-known-good config and the node identity (mode 0700)")
 	fs.Var(&f.trustedKeys, "trusted-key-file", "public key `file` that verifies config signatures (repeatable; none: signatures are not checked)")
+	fs.Var(&f.requireSigAlgs, "require-sig-alg", "signature `algorithm` every config must be validly signed with (repeatable; default ed25519 when -trusted-key-file is set). "+
+		"Trusting a key of another algorithm never rejects a config; require it only once the edge reports alarm sig_alg_requirable:<alg>")
 
 	fs.StringVar(&f.http, "http", ":80", "HTTP listen `address` (empty: disabled)")
 	fs.StringVar(&f.https, "https", ":443", "HTTPS listen `address` (empty: disabled)")
@@ -103,7 +106,7 @@ func (f *edgeFlags) define(fs *flag.FlagSet) {
 	fs.Var(&f.connLimitExempt, "conn-limit-exempt", fmt.Sprintf("client `CIDR` exempt from -max-conns-per-ip (and its /48 cap) and from -tunnel-preauth-per-ip, e.g. a CGNAT range, a load balancer or connectors behind one NAT (repeatable, at most %d)", edge.MaxConnLimitExempt))
 	fs.DurationVar(&f.writeIdleTimeout, "response-write-idle-timeout", edge.DefaultResponseWriteIdleTimeout, "fail a response whose write to the client stalls this `long` (slow read, HTTP/2 zero window); idle time between writes is not counted (0: off)")
 	fs.IntVar(&f.http2MaxStreams, "http2-max-streams", edge.DefaultHTTP2MaxStreams, fmt.Sprintf("concurrent `streams` per HTTP/2 connection (1 to %d)", edge.MaxHTTP2MaxStreams))
-	fs.IntVar(&f.tunnelPreAuthMax, "tunnel-preauth-max", edge.DefaultTunnelPreAuthMax, "tunnel `connections` in their TLS handshake or hello at once; more are reset")
+	fs.IntVar(&f.tunnelPreAuthMax, "tunnel-preauth-max", edge.DefaultTunnelPreAuthMax, "tunnel `connections` in their TLS handshake or hello at once; one more takes the oldest slot of the client IPv4 address or IPv6 /48 holding the most (if it holds 2 more than the newcomer's), else it is reset")
 	fs.IntVar(&f.tunnelPreAuthIP, "tunnel-preauth-per-ip", edge.DefaultTunnelPreAuthPerIP, "tunnel `connections` in their TLS handshake or hello per client IPv4 address or IPv6 /64 (an IPv6 /48 gets 4 times it); more are reset")
 	fs.StringVar(&f.adminCert, "admin-cert-file", "", "PEM certificate chain `file`: serve the admin listener over TLS (with -admin-key-file)")
 	fs.StringVar(&f.adminKey, "admin-key-file", "", "PEM private key `file` of the admin listener")
@@ -182,6 +185,9 @@ func runEdge(ctx context.Context, e *env, f *edgeFlags) int {
 	cfg.ControlKexRequire, cfg.TunnelKexRequire, cfg.KexSelfTest = f.controlKex.require(), f.tunnelKex.require(), kexSelfTest
 	var err error
 	if cfg.TrustedKeys, err = loadTrustedKeys(f.trustedKeys); err != nil {
+		return e.fail(err)
+	}
+	if cfg.RequiredSigAlgs, err = requiredSigAlgs(cfg.TrustedKeys, f.requireSigAlgs); err != nil { // secrets.go
 		return e.fail(err)
 	}
 	if len(cfg.TrustedKeys) == 0 {

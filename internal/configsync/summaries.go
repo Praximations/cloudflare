@@ -57,7 +57,12 @@ const (
 type EdgeSummary struct {
 	EdgeID string `json:"edge_id"`
 	// Reported is the Status.Reported of the status that carried it.
-	Reported time.Time       `json:"reported"`
+	Reported time.Time `json:"reported"`
+	// Received is when the Hub received it, on the Hub's clock (HubOptions.Now):
+	// with Reported, on the edge's clock, it bounds the edge's clock
+	// offset (Reported - Received is at most the offset, lower by the
+	// time the status took to arrive).
+	Received time.Time       `json:"received"`
 	Summary  json.RawMessage `json:"summary"`
 	// Seq orders the summaries the Hub received (1, 2, …).
 	Seq uint64 `json:"seq"`
@@ -100,6 +105,7 @@ type SummaryBatch struct {
 type queuedSummary struct {
 	seq      uint64
 	reported time.Time
+	received time.Time       // EdgeSummary.Received
 	after    time.Time       // the Reported of the edge's status before the one that brought it (zero if none)
 	raw      json.RawMessage // shared with the edge's status while it carries the same summary; never modified
 	dropped  uint64          // the edge's summaries dropped unread just before this one
@@ -136,7 +142,7 @@ func (h *Hub) SummariesSince(cursor uint64) SummaryBatch {
 		h.releaseLocked(rec, cursor)
 		for _, q := range rec.sums {
 			if q.seq > cursor {
-				out = append(out, EdgeSummary{EdgeID: id, Reported: q.reported, Summary: slices.Clone(q.raw), Seq: q.seq,
+				out = append(out, EdgeSummary{EdgeID: id, Reported: q.reported, Received: q.received, Summary: slices.Clone(q.raw), Seq: q.seq,
 					Dropped: q.dropped, DroppedSince: q.since})
 			}
 		}
@@ -180,7 +186,7 @@ func (h *Hub) queueSummaryLocked(rec *edgeRecord, prev, st *Status) {
 		h.backlogBytes += len(rec.sums[n-1].raw) // the newest so far joins the backlog
 	}
 	h.sumSeq++
-	rec.sums = append(rec.sums, queuedSummary{seq: h.sumSeq, reported: st.Reported, after: prev.Reported, raw: st.Summary})
+	rec.sums = append(rec.sums, queuedSummary{seq: h.sumSeq, reported: st.Reported, received: h.now(), after: prev.Reported, raw: st.Summary})
 	backlog := 0
 	if h.sumReader {
 		backlog = maxEdgeSummaryBacklog

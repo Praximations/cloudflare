@@ -2,40 +2,24 @@ package edgeconfig
 
 import (
 	"crypto"
-	"crypto/hmac"
-	"crypto/sha256"
 	"errors"
 )
 
-// algTestHMAC is a test-only second signature algorithm, registered for
-// this package's tests (never in the non-test API): its "public key" is an
-// HMAC-SHA256 key, so both sides hold the same secret. It exists to prove
-// the multi-algorithm rules (AND across algorithms, namespaced key ids,
-// what an older edge does with a new algorithm's signature) before a real
-// second algorithm (ML-DSA) is registered.
-const algTestHMAC = "test-hmac-sha256"
+// algTestHMAC is the test-only second signature algorithm (AlgTestHMAC,
+// testalg.go), registered for this package's tests: its "public key" is
+// an HMAC-SHA256 key, so both sides hold the same secret. It exists to
+// prove the multi-algorithm rules (AND across algorithms, namespaced key
+// ids, what an older edge does with a new algorithm's signature, trusted
+// versus required algorithms) before a real second algorithm (ML-DSA) is
+// registered.
+const algTestHMAC = AlgTestHMAC
 
 // testHMACKey is algTestHMAC's key type.
-type testHMACKey []byte
+type testHMACKey = TestHMACKey
 
-func init() {
-	algorithms[algTestHMAC] = algorithm{
-		keyBytes: func(pub crypto.PublicKey) ([]byte, bool) {
-			k, ok := pub.(testHMACKey)
-			return k, ok && len(k) > 0
-		},
-		verify: func(pub crypto.PublicKey, msg, sig []byte) bool {
-			k, ok := pub.(testHMACKey)
-			return ok && len(k) > 0 && hmac.Equal(testHMAC(k, msg), sig)
-		},
-	}
-}
+func init() { RegisterTestAlgorithm() }
 
-func testHMAC(k testHMACKey, msg []byte) []byte {
-	m := hmac.New(sha256.New, k)
-	m.Write(msg)
-	return m.Sum(nil)
-}
+func testHMAC(k testHMACKey, msg []byte) []byte { return hmacTestSum(k, msg) }
 
 // testHMACSigner signs with algTestHMAC. Alg and ID override what the
 // signer reports (zero: the real ones), to test SignWith's checks.

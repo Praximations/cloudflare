@@ -36,12 +36,30 @@ const (
 // plain JSON-encodable data; its encoding is at most MaxSummaryBytes, and
 // Truncated reports that detail was folded or dropped to stay within it.
 type Summary struct {
-	Schema     int       `json:"schema"`
-	Start      time.Time `json:"start"`
-	End        time.Time `json:"end"`
-	SampleRate float64   `json:"sample_rate"`
-	Requests   uint64    `json:"requests"`
-	Bytes      uint64    `json:"bytes"`
+	Schema int       `json:"schema"`
+	Start  time.Time `json:"start"`
+	End    time.Time `json:"end"`
+	// Boot identifies the Collector that produced the summary: random,
+	// new for every Collector (every edge process, and an edge restarted
+	// within one). Seq numbers that Collector's intervals 1, 2, … in the
+	// order they ended (Rotate; Reset ends one without a summary and
+	// uses its number too). A receiver that sees Seq skip within a Boot
+	// knows how many summaries never reached it, and one that sees a new
+	// Boot knows the edge restarted. Rotate sets both; a snapshot of the
+	// current interval (Collector.Summary) has neither. Older edges send
+	// neither.
+	Boot string `json:"boot,omitempty"`
+	Seq  uint64 `json:"seq,omitempty"`
+	// Final marks the last summary of a Boot: the edge sets it on the
+	// report it sends at shutdown. A receiver holding a Boot's final
+	// summary knows that Boot ended cleanly; one whose last summary of a
+	// Boot is not final when a new Boot appears knows the old Boot's last
+	// interval is lost (the final report was not delivered, or the edge
+	// crashed).
+	Final      bool    `json:"final,omitempty"`
+	SampleRate float64 `json:"sample_rate"`
+	Requests   uint64  `json:"requests"`
+	Bytes      uint64  `json:"bytes"`
 	// Dropped counts telemetry records dropped in this interval.
 	Dropped uint64 `json:"dropped"`
 	// Errors counts edge-generated responses by error code.

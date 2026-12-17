@@ -215,10 +215,11 @@ func testR3c(t *testing.T, res *Result) {
 	env, gens, ids, _ := r3Env(t, edges, n, bake)
 	baseZones := minZonesApplied(env, gens)
 	start := time.Now()
-	heldAfter := 0
+	heldAfter, made := 0, 0
 	var heldSt control.RolloutStatus
 	for i, id := range ids[:steps] {
 		rev := env.Call("DELETE", "/api/v1/zones/"+id, nil, nil)
+		made++
 		st := waitProposed(t, env, rev)
 		if st.Phase == rollout.PhaseHeld {
 			heldAfter, heldSt = i+1, st
@@ -230,7 +231,7 @@ func testR3c(t *testing.T, res *Result) {
 	remaining := minZonesApplied(env, gens)
 	lost := baseZones - remaining
 	res.KeyMetric("zones lost by every edge without a hold", "%d of %d (%s)", lost, baseZones, pct(float64(lost), float64(baseZones)))
-	res.Metric("paced deletions", "%d in %s (held after deletion %d; 0 = never)", steps, ms(took), heldAfter)
+	res.Metric("paced deletions made", "%d of up to %d in %s (held after deletion %d; 0 = never)", made, steps, ms(took), heldAfter)
 	outcome := "never held"
 	if heldAfter > 0 {
 		outcome = fmt.Sprintf("held at deletion %d", heldAfter)

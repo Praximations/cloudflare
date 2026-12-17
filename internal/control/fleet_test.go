@@ -884,7 +884,9 @@ func TestPublisherSteeringInputs(t *testing.T) {
 	if got := edgeAddrIPs(cfg); !reflect.DeepEqual(got, []string{"192.0.2.1", "2001:db8::1"}) {
 		t.Fatalf("after drain: edge addrs = %v", got)
 	}
-	if st, _ := e.svc.ConfigStatus(ctx); len(st.Warnings) != 0 {
+	// Without signing keys the unsigned_config warning shows at all times
+	// (signing.go): withoutUnsigned checks it and drops it.
+	if st, _ := e.svc.ConfigStatus(ctx); len(withoutUnsigned(t, st.Warnings)) != 0 {
 		t.Fatalf("unexpected warnings %v", st.Warnings)
 	}
 
@@ -898,7 +900,7 @@ func TestPublisherSteeringInputs(t *testing.T) {
 		t.Fatalf("all draining: edge addrs = %v, want the draining nodes kept", got)
 	}
 	st, err := e.svc.ConfigStatus(ctx)
-	if err != nil || len(st.Warnings) != 1 || !strings.Contains(st.Warnings[0], "draining") {
+	if ws := withoutUnsigned(t, st.Warnings); err != nil || len(ws) != 1 || !strings.Contains(ws[0], "draining") {
 		t.Fatalf("ConfigStatus warnings = %v, %v", st.Warnings, err)
 	}
 
@@ -911,7 +913,7 @@ func TestPublisherSteeringInputs(t *testing.T) {
 	if got := edgeAddrIPs(cfg); !reflect.DeepEqual(got, []string{"192.0.2.1", "2001:db8::1"}) {
 		t.Fatalf("after undrain: edge addrs = %v", got)
 	}
-	if st, _ := e.svc.ConfigStatus(ctx); len(st.Warnings) != 0 {
+	if st, _ := e.svc.ConfigStatus(ctx); len(withoutUnsigned(t, st.Warnings)) != 0 {
 		t.Fatalf("warning not cleared: %v", st.Warnings)
 	}
 }

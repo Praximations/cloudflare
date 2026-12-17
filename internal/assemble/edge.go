@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -64,6 +65,9 @@ type EdgeConfig struct {
 	StateDir string
 	// TrustedKeys verify config signatures; empty disables verification.
 	TrustedKeys edgeconfig.Keys
+	// RequiredSigAlgs are the signature algorithms a config must carry a
+	// valid signature of (edge.Options.RequiredSigAlgs; empty: ed25519).
+	RequiredSigAlgs []string
 	// WarnUnsignedConfig raises the edge's unsigned_config alarm while
 	// TrustedKeys is empty (edge.Options.WarnUnsignedConfig).
 	WarnUnsignedConfig bool
@@ -319,6 +323,7 @@ func NewEdge(ctx context.Context, cfg EdgeConfig) (_ *Edge, err error) {
 		TunnelKexRequire:         cfg.TunnelKexRequire,
 		ControlKex:               controlKex,
 	}
+	o.RequiredSigAlgs = slices.Clone(cfg.RequiredSigAlgs)
 	if cfg.Tune != nil {
 		cfg.Tune(&o)
 		o.Listeners = cfg.Listeners // NewEdge owns them; Tune cannot swap them

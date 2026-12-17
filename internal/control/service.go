@@ -143,7 +143,10 @@ type Options struct {
 	// If no edge has reported by its end, the rollout waits for the first
 	// report and then one more RolloutSeedWait, so that the first edges to
 	// reconnect alone do not decide. Default 30s, at most 10m. Not used
-	// with LaneImmediate.
+	// with LaneImmediate. No stage starts before the round is over, and
+	// every stage starts from the edges live at that moment (the canary
+	// cohort first), not from the order in which they reconnected; set it
+	// to at least the edges' report interval plus their reconnect backoff.
 	RolloutSeedWait time.Duration
 
 	// SigningKeys sign every published config (edgeconfig.Sign over the
@@ -303,7 +306,7 @@ func New(o Options) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Service{
+	svc := &Service{
 		store:           o.Store,
 		hub:             o.Hub,
 		platform:        p,
@@ -324,7 +327,13 @@ func New(o Options) (*Service, error) {
 		signer:          sign,
 		analytics:       an,
 		origins:         origins,
-	}, nil
+	}
+	// Share the lists and pools an earlier version stored with the zones
+	// that use them, before anything is served (sharing.go).
+	if err := svc.shareStoredObjects(context.Background()); err != nil {
+		return nil, err
+	}
+	return svc, nil
 }
 
 // checkPlatform rejects platform parameters that could never compile.

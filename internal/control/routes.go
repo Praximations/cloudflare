@@ -10,8 +10,9 @@ import (
 )
 
 // CreateRoute adds rt to zone zoneID. Its Meta and ZoneID are ignored. The
-// host must lie in the zone, every referenced pool must exist and the zone
-// must still compile.
+// host must lie in the zone, every referenced pool must exist (for a
+// zone-scoped call, be shared with the zone: sharing.go) and the zone must
+// still compile.
 func (s *Service) CreateRoute(ctx context.Context, zoneID string, rt *model.Route) (*model.Route, model.Rev, error) {
 	if rt == nil {
 		return nil, 0, model.Invalid("", "route is required")
@@ -26,7 +27,7 @@ func (s *Service) CreateRoute(ctx context.Context, zoneID string, rt *model.Rout
 		r := cloneRoute(rt)
 		r.Meta = model.Meta{ID: id}
 		r.ZoneID = z.ID
-		if err := prepareRoute(tx, z, r); err != nil {
+		if err := prepareRoute(ctx, tx, z, r, nil); err != nil {
 			return err
 		}
 		if err := store.Create(tx, model.KindRoute, r); err != nil {
@@ -71,7 +72,8 @@ func (s *Service) ListRoutes(ctx context.Context, zoneID string) ([]*model.Route
 
 // UpdateRoute replaces route rt.ID of zone zoneID with rt. rt.Version is the
 // expected version (0 = unconditional); other Meta fields and ZoneID are
-// ignored.
+// ignored. A zone-scoped call may keep the pools the route uses, and add
+// only pools shared with the zone (sharing.go).
 func (s *Service) UpdateRoute(ctx context.Context, zoneID string, rt *model.Route) (*model.Route, model.Rev, error) {
 	if rt == nil {
 		return nil, 0, model.Invalid("", "route is required")
@@ -92,7 +94,7 @@ func (s *Service) UpdateRoute(ctx context.Context, zoneID string, rt *model.Rout
 		r := cloneRoute(rt)
 		r.Meta = cur.Meta
 		r.ZoneID = z.ID
-		if err := prepareRoute(tx, z, r); err != nil {
+		if err := prepareRoute(ctx, tx, z, r, cur.Pools); err != nil {
 			return err
 		}
 		if err := store.Update(tx, model.KindRoute, r); err != nil {
@@ -145,8 +147,11 @@ func getRoute(tx store.Tx, zoneID, id string) (*model.Route, error) {
 }
 
 // prepareRoute normalises and validates r for zone z and checks that its
-// host is in the zone and its pools exist.
-func prepareRoute(tx store.Tx, z *model.Zone, r *model.Route) error {
+// host is in the zone and its pools exist. For a zone-scoped call a pool
+// not shared with the zone, other than the pools kept (those the route
+// already uses), is answered as a pool that does not exist, after the same
+// lookup (sharing.go).
+func prepareRoute(ctx context.Context, tx store.Tx, z *model.Zone, r *model.Route, kept []string) error {
 	r.Normalize()
 	if err := r.Validate(); err != nil {
 		return err
@@ -155,7 +160,11 @@ func prepareRoute(tx store.Tx, z *model.Zone, r *model.Route) error {
 		return model.Invalid("host", "%s is not inside zone %s", r.Host, z.Name)
 	}
 	for i, id := range r.Pools {
-		if _, err := store.Get[*model.Pool](tx, model.KindPool, id); err != nil {
+		p, err := store.Get[*model.Pool](tx, model.KindPool, id)
+		if err == nil && !poolVisible(ctx, p, z.ID, kept) {
+			err = store.ErrNotFound
+		}
+		if err != nil {
 			return poolRefError(err, fmt.Sprintf("pools[%d]", i), id)
 		}
 	}

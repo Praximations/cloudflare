@@ -439,3 +439,27 @@ func TestHubDroppedSinceIsBeforeTheDroppedIntervals(t *testing.T) {
 		}
 	})
 }
+
+// Each summary handed out carries when the Hub received it, on the Hub's
+// clock: with Reported (the edge's clock) the reader estimates the edge's
+// clock offset (analytics places the control plane's start on the edge's
+// clock with it). A summary sent again keeps the time it first arrived.
+func TestHubSummaryReceived(t *testing.T) {
+	h, clk := newTestHub(HubOptions{})
+	h.QueueSummaries()
+	first := clk.Now()
+	reportSummary(t, h, "a", 0) // Reported 1000 on the edge's clock
+	clk.Advance(5 * time.Second)
+	reportSummary(t, h, "a", 0) // sent again
+	reportSummary(t, h, "a", 1)
+	b := h.SummariesSince(0)
+	if len(b.Summaries) != 2 {
+		t.Fatalf("summaries %v", summaryNames(b))
+	}
+	if s := b.Summaries[0]; !s.Received.Equal(first) || !s.Reported.Equal(time.Unix(1000, 0)) {
+		t.Fatalf("interval 0: received %v, reported %v; want %v (its first arrival), 1000", s.Received, s.Reported, first)
+	}
+	if s := b.Summaries[1]; !s.Received.Equal(first.Add(5 * time.Second)) {
+		t.Fatalf("interval 1: received %v, want %v", s.Received, first.Add(5*time.Second))
+	}
+}

@@ -145,8 +145,10 @@ func (s *Service) GetRuleset(ctx context.Context, zoneID, phase string) (*model.
 // Rules are normalised (missing IDs generated, Enabled made explicit),
 // checked (model.Ruleset.Validate, rule IDs unique across the zone's
 // phases, compile.ValidateRulesUpdate against the phase's stored rules
-// with the existing lists, which applies the tenant cost limits: each
-// enabled rule within policy.MaxRuleCost, and the enabled rules with the
+// with the existing lists (for a zone-scoped call, those shared with the
+// zone and those the stored rules reference: sharing.go), which applies
+// the tenant cost limits: each enabled rule within policy.MaxRuleCost,
+// and the enabled rules with the
 // room reserved for the implicit rule the zone settings may add within
 // policy.MaxPhaseCost, the edge's evaluation budget; the managed WAF's
 // rules are accounted apart) and the zone is dry-run compiled. Rules
@@ -192,7 +194,7 @@ func (s *Service) PutRuleset(ctx context.Context, zoneID, phase string, rules []
 		if cur != nil {
 			stored = cur.Rules
 		}
-		kinds, err := listKindsFor(tx, slices.Concat(rs.Rules, stored))
+		kinds, err := ruleListKinds(ctx, tx, z.ID, rs.Rules, stored) // sharing.go
 		if err != nil {
 			return err
 		}

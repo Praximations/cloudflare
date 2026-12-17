@@ -33,8 +33,9 @@ const (
 // probes and telemetry are released, and one final best-effort report (with
 // the summary of the last telemetry interval) is handed to the source and,
 // for a source that is a configsync.Flusher (configsync.HTTPSource, which
-// otherwise sends a status with its next poll), delivered, all within
-// about 2s. It returns nil after a shutdown caused by ctx, or the error
+// otherwise sends a status with its next poll), delivered, its delivery
+// retried until it succeeds, all within about 3s (report.go finalReport).
+// It returns nil after a shutdown caused by ctx, or the error
 // that stopped it (a listener that cannot be opened or that failed). Run
 // takes ownership of Options.Listeners (it closes them whatever it
 // returns) and may be called once.
@@ -185,21 +186,6 @@ func (e *Edge) Run(ctx context.Context) error {
 	serveWG.Wait()
 	e.log.Info("edge stopped")
 	return result
-}
-
-// finalReport sends the last report at shutdown and, for a source that is a
-// configsync.Flusher, delivers it, within finalReportTimeout in all.
-func (e *Edge) finalReport() {
-	ctx, cancel := context.WithTimeout(context.Background(), e.finalReportTimeout)
-	defer cancel()
-	e.reportOnce(ctx, e.finalReportTimeout)
-	f, ok := e.o.Source.(configsync.Flusher)
-	if !ok {
-		return
-	}
-	if err := f.Flush(ctx); err != nil {
-		e.log.Warn("final status report not delivered", "err", err)
-	}
 }
 
 // localAddrs returns what the edge's own listeners of l are reachable at,

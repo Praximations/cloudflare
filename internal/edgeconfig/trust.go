@@ -9,7 +9,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
+	"strings"
 )
 
 // ---- trust set --------------------------------------------------------------
@@ -42,8 +44,10 @@ func (k TrustedKey) Equal(x crypto.PublicKey) bool {
 }
 
 // Keys is a trust set: trusted public keys indexed by key id (KeyIDFor).
-// Verify requires a valid signature for every algorithm in it (AND across
-// algorithms) from any of its keys of that algorithm (OR within one).
+// Verify (the signer's check) requires a valid signature for every
+// algorithm in it (AND across algorithms) from any of its keys of that
+// algorithm (OR within one); an edge requires only the algorithms of its
+// TrustPolicy.
 type Keys map[string]TrustedKey
 
 // NewKeys indexes ed25519 public keys by KeyID.
@@ -78,7 +82,8 @@ func (k Keys) Add(alg string, pub crypto.PublicKey) (id string, err error) {
 }
 
 // Algorithms returns the distinct algorithms of the trust set, sorted:
-// those Verify requires a signature for.
+// those Verify requires a signature for (an edge's TrustPolicy may require
+// fewer).
 func (k Keys) Algorithms() []string {
 	var out []string
 	for _, t := range k {
@@ -88,6 +93,124 @@ func (k Keys) Algorithms() []string {
 	}
 	slices.Sort(out)
 	return out
+}
+
+// ---- acceptance policy ----------------------------------------------------------
+
+// DefaultRequired returns the algorithms an edge requires when it names
+// none: ed25519, the algorithm of schema 1. An ed25519-only trust set
+// with it accepts and rejects exactly what Verify does.
+func DefaultRequired() []string { return []string{AlgEd25519} }
+
+// TrustPolicy is an edge's acceptance rule: the keys it trusts and, decided
+// separately, the algorithms it requires. A config is accepted when its
+// digest matches its content, it carries at least one valid signature by
+// a trusted key, and a valid signature by a trusted key for every
+// Required algorithm. A trusted algorithm that is not required is checked
+// and reported (Verify's AlgCheck) but never enforced, so trusting a key
+// never makes an edge reject a config it accepted before; requiring an
+// algorithm is the separate step, taken once every config carries its
+// signature, and from then on a config without it is refused even if
+// every other algorithm signed it (no downgrade). Build it with
+// NewTrustPolicy. The zero TrustPolicy (no keys) disables verification.
+type TrustPolicy struct {
+	// Keys is the trust set.
+	Keys Keys
+	// Required are the required algorithms (sorted, distinct, each with a
+	// key in Keys when built by NewTrustPolicy). Empty (a TrustPolicy built by hand)
+	// requires one valid signature by any trusted key.
+	Required []string
+}
+
+// NewTrustPolicy returns the policy of trust set keys requiring required
+// (DefaultRequired when empty). Each required algorithm must be
+// registered and have a key in keys: requiring an algorithm without a
+// trusted key, or removing an algorithm's last key from the trust set
+// while it is required, is an error, so an edge fails at start rather
+// than rejecting every config. Without keys, required must be empty
+// (verification disabled: the zero TrustPolicy).
+func NewTrustPolicy(keys Keys, required []string) (TrustPolicy, error) {
+	if len(keys) == 0 {
+		if len(required) > 0 {
+			return TrustPolicy{}, fmt.Errorf("edgeconfig: algorithm %s is required, but no key is trusted", clipReported(required[0]))
+		}
+		return TrustPolicy{}, nil
+	}
+	defaulted := len(required) == 0
+	if defaulted {
+		required = DefaultRequired()
+	}
+	req := slices.Clone(required)
+	slices.Sort(req)
+	req = slices.Compact(req)
+	trusted := keys.Algorithms()
+	for _, alg := range req {
+		if _, ok := algorithms[alg]; !ok {
+			return TrustPolicy{}, fmt.Errorf("edgeconfig: required algorithm %q: unsupported signature algorithm", clipReported(alg))
+		}
+		if !slices.Contains(trusted, alg) {
+			if defaulted {
+				return TrustPolicy{}, fmt.Errorf("edgeconfig: algorithm %s is required by default, but no %s key is trusted (trusted: %s); name the required algorithms",
+					alg, alg, strings.Join(trusted, ", "))
+			}
+			return TrustPolicy{}, fmt.Errorf("edgeconfig: algorithm %s is required, but no %s key is trusted (trusted: %s)", alg, alg, strings.Join(trusted, ", "))
+		}
+	}
+	return TrustPolicy{Keys: maps.Clone(keys), Required: req}, nil
+}
+
+// Optional returns the trusted algorithms p does not require, sorted.
+func (p TrustPolicy) Optional() []string {
+	var out []string
+	for _, alg := range p.Keys.Algorithms() {
+		if !slices.Contains(p.Required, alg) {
+			out = append(out, alg)
+		}
+	}
+	return out
+}
+
+// RequiredKeys returns the trusted keys of p's required algorithms: the
+// strict Verify with them decides exactly as p.Verify does (signatures by
+// keys of algorithms p does not require are ignored by both), so a
+// checker built on Verify (edge.CheckConfig) can apply p.
+func (p TrustPolicy) RequiredKeys() Keys {
+	out := make(Keys, len(p.Keys))
+	for id, k := range p.Keys {
+		if slices.Contains(p.Required, k.Alg) {
+			out[id] = k
+		}
+	}
+	return out
+}
+
+// Verify accepts or rejects c by p (see TrustPolicy) and returns the verdict of
+// every trusted algorithm, sorted by alg (nil when verification is
+// disabled, or when the digest or the number of signatures failed). An
+// error that is not about c's digest or size wraps ErrUnsigned (a required
+// algorithm lacks a valid signature, named) or names the first signature
+// by a trusted key of a required algorithm that is wrong (alg mismatch,
+// unregistered alg, does not verify). With an ed25519-only trust set and
+// the default required set, it decides and words its errors exactly as
+// Verify does.
+func (p TrustPolicy) Verify(c *Config) ([]AlgCheck, error) {
+	if len(p.Keys) == 0 {
+		return nil, nil
+	}
+	return verifyWith(c, p.Keys, p.Required, "required")
+}
+
+// AlgCheck is what a config's signatures prove for one trusted algorithm
+// (TrustPolicy.Verify; platform check-config reports it).
+type AlgCheck struct {
+	Alg string `json:"alg"`
+	// Required: the policy requires a valid signature of Alg.
+	Required bool `json:"required"`
+	// Signed: the config carries a signature by a trusted key of Alg.
+	Signed bool `json:"signed"`
+	// Verified: one of those signatures is valid (of Alg, verifying over
+	// SigningMessage).
+	Verified bool `json:"verified"`
 }
 
 // KeyIDFor returns the key id of pub under algorithm alg. An ed25519 key's

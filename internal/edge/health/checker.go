@@ -51,8 +51,9 @@ type Options struct {
 	// installs one. Probes never follow redirects.
 	OriginGuard *egress.Guard
 	// TLSKex, if set, records the key exchange of every http(s) probe
-	// connection (path probe: the group of https probes, "plaintext" for
-	// http ones; tcp checks are not recorded).
+	// connection (path probe: the group of https probes once their
+	// handshake completed, "plaintext" for http ones; tcp checks are not
+	// recorded).
 	TLSKex *tlskex.Monitor
 }
 

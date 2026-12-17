@@ -38,14 +38,18 @@ type ListResult struct {
 	Rev model.Rev
 }
 
-// CreateList creates list l (its Meta is ignored). Names are unique. With
-// dryRun the list is validated but not stored.
+// CreateList creates list l (its Meta is ignored). Names are unique. It is
+// shared with the zones l.Zones names (sharing.go; each must exist), with
+// none when nil. With dryRun the list is validated but not stored.
 func (s *Service) CreateList(ctx context.Context, l *model.List, dryRun bool) (*ListResult, error) {
 	if l == nil {
 		return nil, model.Invalid("", "list is required")
 	}
 	nl := cloneList(l)
 	nl.Meta = model.Meta{ID: model.NewID(model.PrefixList)}
+	if nl.Zones == nil {
+		nl.Zones = []string{}
+	}
 	nl.Normalize()
 	if err := nl.Validate(); err != nil {
 		return nil, err
@@ -60,6 +64,9 @@ func (s *Service) CreateList(ctx context.Context, l *model.List, dryRun bool) (*
 			return model.Invalid("", "there are already %d lists (the limit)", model.MaxLists)
 		}
 		if err := checkListName(heads, nl); err != nil {
+			return err
+		}
+		if nl.Zones, err = nextShare(tx, nil, nl.Zones, nil, ""); err != nil {
 			return err
 		}
 		if err := store.Create(tx, model.KindList, nl); err != nil {
@@ -101,8 +108,9 @@ func (s *Service) ListLists(ctx context.Context) ([]*model.List, error) {
 // UpdateList replaces list l.ID with l. l.Version is the expected version
 // (0 = unconditional). While a rule references the list its kind and name
 // cannot change (the rule would no longer compile, or would reference a
-// different list); the zones of those rules are dry-run compiled. With
-// dryRun nothing is committed.
+// different list); the zones of those rules are dry-run compiled. l.Zones
+// nil keeps the list's sharing; otherwise it replaces it as
+// SetListSharing does (sharing.go). With dryRun nothing is committed.
 func (s *Service) UpdateList(ctx context.Context, l *model.List, dryRun bool) (*ListResult, error) {
 	if l == nil {
 		return nil, model.Invalid("", "list is required")
@@ -146,6 +154,9 @@ func (s *Service) UpdateList(ctx context.Context, l *model.List, dryRun bool) (*
 			}
 		}
 		res.UsedBy = uses
+		if nl.Zones, err = nextShare(tx, cur.Zones, nl.Zones, listUseZones(uses), "list $"+cur.Name+" is referenced by the rules of"); err != nil {
+			return err
+		}
 		if err := store.Update(tx, model.KindList, nl); err != nil {
 			return err
 		}
@@ -210,6 +221,11 @@ func (s *Service) UpdateListItems(ctx context.Context, id string, add, remove []
 		}
 		nl := cloneList(cur)
 		nl.Items = append(items, addN...)
+		if nl.Zones == nil { // stored by an earlier version (sharing.go)
+			if nl.Zones, err = legacyListZones(tx, nl.Name); err != nil {
+				return err
+			}
+		}
 		nl.Normalize()
 		if err := nl.Validate(); err != nil {
 			return err
@@ -382,25 +398,42 @@ func headerKinds(heads []listHeader) map[string]string {
 // listHeader identifies a stored list.
 type listHeader struct {
 	ID, Name, Kind string
+	// Zones is the list's sharing (readListShares only; nil for a list
+	// stored by an earlier version).
+	Zones []string
 }
 
 // readListHeaders returns the ID, name and kind of every list without
 // decoding the items: the stored encoding has name and kind before the
 // items, so the decoder stops early.
 func readListHeaders(tx store.Tx) ([]listHeader, error) {
+	return readHeaders(tx, false)
+}
+
+// readListShares is readListHeaders with each list's sharing (Zones), which
+// the stored encoding has right after the kind. A list stored by an
+// earlier version has none: its items are skipped to the end.
+func readListShares(tx store.Tx) ([]listHeader, error) {
+	return readHeaders(tx, true)
+}
+
+func readHeaders(tx store.Tx, zones bool) ([]listHeader, error) {
 	docs, err := tx.List(model.KindList, "")
 	if err != nil {
 		return nil, err
 	}
 	out := make([]listHeader, 0, len(docs))
 	for _, d := range docs {
-		h, err := decodeListHeader(d.Data)
+		h, err := decodeListHeader(d.Data, zones)
 		if err != nil {
 			var l model.List // unexpected layout: decode it all
 			if json.Unmarshal(d.Data, &l) != nil {
 				return nil, fmt.Errorf("control: decode list %s: %w", d.ID, err)
 			}
 			h = listHeader{Name: l.Name, Kind: l.Kind}
+			if zones {
+				h.Zones = l.Zones
+			}
 		}
 		h.ID = d.ID
 		out = append(out, h)
@@ -408,16 +441,17 @@ func readListHeaders(tx store.Tx) ([]listHeader, error) {
 	return out, nil
 }
 
-// decodeListHeader reads "name" and "kind" from an encoded list, stopping
-// as soon as both are known.
-func decodeListHeader(data []byte) (listHeader, error) {
+// decodeListHeader reads "name" and "kind" (and with zones "zones") from
+// an encoded list, stopping as soon as they are known.
+func decodeListHeader(data []byte, zones bool) (listHeader, error) {
 	var h listHeader
 	dec := json.NewDecoder(bytes.NewReader(data))
 	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
 		return h, errors.New("not a JSON object")
 	}
 	var haveName, haveKind bool
-	for dec.More() && !(haveName && haveKind) {
+	haveZones := !zones
+	for dec.More() && !(haveName && haveKind && haveZones) {
 		tok, err := dec.Token()
 		if err != nil {
 			return h, err
@@ -426,11 +460,13 @@ func decodeListHeader(data []byte) (listHeader, error) {
 		if !ok {
 			return h, errors.New("malformed object")
 		}
-		switch key {
-		case "name":
+		switch {
+		case key == "name":
 			err, haveName = dec.Decode(&h.Name), true
-		case "kind":
+		case key == "kind":
 			err, haveKind = dec.Decode(&h.Kind), true
+		case key == "zones" && zones:
+			err, haveZones = dec.Decode(&h.Zones), true
 		default:
 			var skip json.RawMessage
 			err = dec.Decode(&skip)
@@ -448,6 +484,7 @@ func decodeListHeader(data []byte) (listHeader, error) {
 // cloneList returns a deep copy of l.
 func cloneList(l *model.List) *model.List {
 	cp := *l
+	cp.Zones = slices.Clone(l.Zones)
 	cp.Items = slices.Clone(l.Items)
 	return &cp
 }

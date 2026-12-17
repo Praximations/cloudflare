@@ -146,7 +146,7 @@ func (s *server) routes(mux *http.ServeMux) {
 	s.handle(mux, zone+"/routes/{route_id}", methods{"GET": s.getRoute, "PUT": s.putRoute, "DELETE": s.deleteRoute})
 
 	s.handle(mux, "/api/v1/pools", methods{"GET": s.listPools, "POST": s.createPool})
-	s.handle(mux, "/api/v1/pools/{pool_id}", methods{"GET": s.getPool, "PUT": s.putPool, "DELETE": s.deletePool})
+	s.handle(mux, "/api/v1/pools/{pool_id}", methods{"GET": s.getPool, "PUT": s.putPool, "PATCH": s.patchPool, "DELETE": s.deletePool})
 	s.handle(mux, "/api/v1/pools/{pool_id}/health", methods{"GET": s.poolHealth})
 
 	s.handle(mux, zone+"/certificates", methods{"GET": s.listCerts, "POST": s.createCert})

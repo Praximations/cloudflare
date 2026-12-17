@@ -17,6 +17,7 @@ import (
 
 	"github.com/Praximations/cloudflare/internal/edge/egress"
 	"github.com/Praximations/cloudflare/internal/edge/reqctx"
+	"github.com/Praximations/cloudflare/internal/tlskex"
 )
 
 // forwarder is the dispatch stage: it picks a pool and origin and proxies the
@@ -119,8 +120,10 @@ func (f *forwarder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx := context.WithValue(r.Context(), attemptKey{}, st)
 	if st.scheme == "https" {
 		// One trace per request, reset per attempt: it tells a TLS
-		// handshake failure from an unreachable origin (classifyError).
+		// handshake failure from an unreachable origin (classifyError),
+		// and records the key exchange of each completed one (TLSKex).
 		st.hs = newHandshakeTrace()
+		st.hs.kex = f.v.rt.opts.TLSKex
 		ctx = httptrace.WithClientTrace(ctx, &st.hs.trace)
 	}
 	r = r.WithContext(ctx)
@@ -578,10 +581,15 @@ func foldDashPrefix(k, lower string) bool {
 // failure, including those Go detects locally (no common group, an
 // unsupported version) as plain errors. The transport calls it from its
 // dial goroutine, which can outlive the request that started the dial,
-// hence the atomic. A nil *handshakeTrace records nothing.
+// hence the atomic. A nil *handshakeTrace records nothing. A handshake
+// that completed is recorded in kex (path origin) once per connection:
+// net/http reports it after (*tls.Conn).HandshakeContext returned nil, so
+// one that fails after the origin's chain was accepted (a bad signature)
+// is never counted, and requests on a reused connection record nothing.
 type handshakeTrace struct {
 	trace httptrace.ClientTrace
 	err   atomic.Pointer[error]
+	kex   *tlskex.Monitor // nil: not recorded
 }
 
 func newHandshakeTrace() *handshakeTrace {
@@ -590,9 +598,13 @@ func newHandshakeTrace() *handshakeTrace {
 	return h
 }
 
-func (h *handshakeTrace) done(_ tls.ConnectionState, err error) {
+func (h *handshakeTrace) done(cs tls.ConnectionState, err error) {
 	if err != nil {
 		h.err.Store(&err)
+		return
+	}
+	if cs.HandshakeComplete {
+		h.kex.Record(tlskex.PathOrigin, tlskex.ResultOf(cs))
 	}
 }
 

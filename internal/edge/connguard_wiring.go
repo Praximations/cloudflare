@@ -222,6 +222,11 @@ func (c *connGuard) capOf(reason string) int {
 		return preAuthPerIP
 	case tunnel.RefusedPreAuthPerPrefix:
 		return preAuthPerIP * connguard.PrefixFactor
+	case tunnel.RefusedPreAuthEvicted: // the pre-auth slots were all taken
+		if n := c.e.o.TunnelPreAuthMax; n > 0 {
+			return n
+		}
+		return tunnel.DefaultPreAuthMax
 	}
 	return 0
 }
@@ -382,7 +387,7 @@ func (e *Edge) registerConnGuardMetrics() {
 	r.GaugeFunc("edge_conns_open", "Open connections of the HTTP and HTTPS listeners (capped by MaxConns).", func() float64 {
 		return float64(c.limiter.Open())
 	})
-	c.refused = r.Counter("edge_conn_refused_total", "Connections refused: per_ip (closed at once, client over MaxConnsPerIP), per_prefix (closed at once, the client's IPv6 /48 over 4x MaxConnsPerIP), global (held until a slot freed, edge at MaxConns), preauth_global, preauth_per_ip and preauth_per_prefix (tunnel connections over the pre-auth bounds, closed at once).", "listener", "reason").SetMaxSeries(16)
+	c.refused = r.Counter("edge_conn_refused_total", "Connections refused: per_ip (closed at once, client over MaxConnsPerIP), per_prefix (closed at once, the client's IPv6 /48 over 4x MaxConnsPerIP), global (held until a slot freed, edge at MaxConns), preauth_global, preauth_per_ip and preauth_per_prefix (tunnel connections over the pre-auth bounds, closed at once), preauth_evicted (a tunnel connection in its handshake closed to give its pre-auth slot to a new one: fair eviction when every slot is taken, from the client IPv4 address or IPv6 /48 holding the most).", "listener", "reason").SetMaxSeries(16)
 	c.writeTimeouts = r.Counter("edge_response_write_timeouts_total", "Responses failed because a write to the client stalled for the write-idle timeout (slow read, HTTP/2 zero window).").With()
 	c.h2Errors = r.Counter("edge_http2_errors_total", "HTTP/2 protocol errors of visitor connections by type (net/http names; frame: malformed frames; other: the rest).", "type").SetMaxSeries(connguard.MaxHTTP2ErrorTypes + 1)
 }

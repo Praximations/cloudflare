@@ -166,6 +166,9 @@ func runR1(t *testing.T, res *Result, o r1Options) r1Run {
 		failures += st.Failures.Load()
 	}
 	firstFault := gens.FirstFault()
+	// Read after the halt (which sends every edge the stable revision) and
+	// the observation window: which edges are still targeted with or run
+	// the bad revision then. Which edges ever built it is builtBad.
 	var targeted []string
 	for _, e := range after.Edges {
 		if e.Target >= bad || e.Applied.Rev >= bad {
@@ -233,7 +236,7 @@ func runR1(t *testing.T, res *Result, o r1Options) r1Run {
 	res.Metric("stable before / after", "%d / %d (bad revision %d)", stable, after.Stable, bad)
 
 	res.Check("edges that built the bad revision", "only the canary (1 of 5)", slices.Equal(builtBad, []int{0}), "%v", builtBad)
-	res.Check("non-canary edges targeted with the bad revision", "0", len(targeted) == 0 || slices.Equal(targeted, []string{env.Edge(0).ID()}), "%v", targeted)
+	res.Check("edges other than the canary targeted with or running the bad revision after the halt", "0", len(targeted) == 0 || slices.Equal(targeted, []string{env.Edge(0).ID()}), "%v", targeted)
 	res.Check("rollout halted", "halted", halted, "phase %s, halt %q", after.Phase, after.Halt)
 	res.Check("the fault was injected", "at least one "+kind, !firstFault.IsZero(), "%d panics, %d error answers", panics, failures)
 	res.Check("share of requests answered by the bad revision during the exposure, canary cohort at 1% of traffic (H1)", "<= 1%",

@@ -176,7 +176,7 @@ func TestPreAuthTimeoutAlias(t *testing.T) {
 func TestPreAuthDefaults(t *testing.T) {
 	r := NewRegistry(Options{PreAuthMax: -1, PreAuthPerIP: -3})
 	defer r.Close()
-	if r.o.PreAuthMax != 256 || r.o.PreAuthPerIP != 4 || cap(r.hsSem) != 256 || r.o.PreAuthTimeout != 5*time.Second {
+	if r.o.PreAuthMax != 1024 || r.o.PreAuthPerIP != 4 || cap(r.hsSem) != 1024 || r.o.PreAuthTimeout != 5*time.Second {
 		t.Fatalf("defaults: max %d per IP %d slots %d timeout %v", r.o.PreAuthMax, r.o.PreAuthPerIP, cap(r.hsSem), r.o.PreAuthTimeout)
 	}
 }

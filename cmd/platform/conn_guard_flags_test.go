@@ -48,14 +48,14 @@ func TestConnLimitFlags(t *testing.T) {
 		want    limits
 		wantErr string
 	}{
-		{name: "defaults", want: limits{32768, 512, 100, 256, 4, 60 * time.Second, 0, false}},
+		{name: "defaults", want: limits{32768, 512, 100, 1024, 4, 60 * time.Second, 0, false}},
 		{name: "caps off", args: []string{"-max-conns", "0", "-max-conns-per-ip", "0", "-response-write-idle-timeout", "0"},
-			want: limits{-1, -1, 100, 256, 4, -1, 0, false}},
+			want: limits{-1, -1, 100, 1024, 4, -1, 0, false}},
 		{name: "explicit values", args: []string{"-max-conns", "1000", "-max-conns-per-ip", "8", "-http2-max-streams", "1000",
 			"-tunnel-preauth-max", "16", "-tunnel-preauth-per-ip", "1", "-response-write-idle-timeout", "5s",
 			"-conn-limit-exempt", "100.64.0.0/10", "-admin-insecure-plaintext"},
 			want: limits{1000, 8, 1000, 16, 1, 5 * time.Second, 1, true}},
-		{name: "1000 exemptions", args: exempt(1000), want: limits{32768, 512, 100, 256, 4, 60 * time.Second, 1000, false}},
+		{name: "1000 exemptions", args: exempt(1000), want: limits{32768, 512, 100, 1024, 4, 60 * time.Second, 1000, false}},
 		{name: "1001 exemptions", args: exempt(1001), wantErr: "at most 1000 -conn-limit-exempt prefixes, got 1001"},
 		{name: "negative max-conns", args: []string{"-max-conns", "-1"}, wantErr: "-max-conns must be 0 (no cap) or more, got -1"},
 		{name: "negative per-ip", args: []string{"-max-conns-per-ip", "-1"}, wantErr: "-max-conns-per-ip must be 0 (no cap) or more, got -1"},

@@ -6,63 +6,82 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"strings"
 	"sync"
 	"time"
 )
 
-// Observe makes the handshakes of the client config c (or of a clone of
-// it, such as the clone an http.Transport makes per connection) recorded
-// in m under path p. It chains c.VerifyConnection: the previous one runs
-// first, and the handshake is recorded only when it accepted the
-// connection. VerifyConnection runs on every handshake that gets that
-// far, resumptions included (in TLS 1.3 Go resumes with psk_dhe_ke only,
-// so a resumption also negotiates a group).
-//
-// On a client, Go calls VerifyConnection once the server's certificate
-// chain is accepted, before the server's CertificateVerify signature and
-// Finished are checked: a handshake that fails after that point is still
-// recorded (an on-path party that replays the server's public chain
-// without its key can add one record). On a server Go calls it right after
-// sending its own Finished, before reading the client's: a client that
-// aborts there (or that rejects the server's certificate) would be
-// recorded, so servers use ObserveServer or RecordConn instead, which
-// record completed handshakes only.
-//
-// Observe never fails or alters a handshake. Configs returned by
-// c.GetConfigForClient are not observed. A nil c or m is a no-op.
-// Observing a config twice counts its handshakes twice.
-func Observe(c *tls.Config, p Path, m *Monitor) {
-	if c == nil || m == nil {
-		return
+// TraceHandshakes returns ctx with an httptrace.ClientTrace that records
+// in m, under path p, the key exchange of every TLS handshake an
+// http.Transport completes for a request made with the returned context.
+// net/http reports a handshake (TLSHandshakeDone) once per new connection,
+// after (*tls.Conn).HandshakeContext returned, and only a nil error is
+// recorded: a handshake that fails after the server's certificate chain
+// was accepted (a CertificateVerify signature that does not verify, as an
+// on-path party replaying the server's public chain without its key would
+// send; a bad Finished) is never counted. A request on a reused
+// connection (HTTP/1.1 keep-alive, a stream of an HTTP/2 connection)
+// records nothing; resumed handshakes are recorded (in TLS 1.3 Go resumes
+// with psk_dhe_ke only, so a resumption also negotiates a group). A
+// connection dialled for a request that was cancelled meanwhile is still
+// recorded (net/http finishes the dial with the request's context values).
+// A trace ctx already carries keeps running (httptrace composes them). A
+// nil m returns ctx.
+func TraceHandshakes(ctx context.Context, p Path, m *Monitor) context.Context {
+	if m == nil {
+		return ctx
 	}
-	prev := c.VerifyConnection
-	c.VerifyConnection = func(cs tls.ConnectionState) error {
-		if prev != nil {
-			if err := prev(cs); err != nil {
-				return err
+	return httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		TLSHandshakeDone: func(cs tls.ConnectionState, err error) {
+			if err == nil && cs.HandshakeComplete {
+				m.Record(p, ResultOf(cs))
 			}
-		}
-		m.Record(p, ResultOf(cs))
-		return nil
-	}
+		},
+	})
 }
 
-// ObserveTransport observes the https connections of t (Observe on
-// t.TLSClientConfig, created if nil). Creating the config would turn off
-// the transport's automatic HTTP/2 (net/http is conservative with a custom
-// TLS config), so a transport that had it gets ForceAttemptHTTP2 instead:
-// it speaks the protocols it spoke before. A nil t or m is a no-op. For
-// http:// links use PlaintextTransport.
-func ObserveTransport(t *http.Transport, p Path, m *Monitor) {
-	if t == nil || m == nil {
+// ObservedTransport returns a RoundTripper that sends every request
+// through t with TraceHandshakes(p, m): the key exchange of each https
+// connection t opens is recorded once its handshake completed. t keeps its
+// settings, connection pool and protocols (HTTP/2 included) and is not
+// modified; CloseIdleConnections is passed on to it. Requests cost one
+// more context and one shallow copy of the request. A nil m returns t
+// itself. For http:// links use PlaintextTransport.
+func ObservedTransport(t *http.Transport, p Path, m *Monitor) http.RoundTripper {
+	if m == nil {
+		return t
+	}
+	return &observedTransport{t: t, p: p, m: m}
+}
+
+type observedTransport struct {
+	t *http.Transport
+	p Path
+	m *Monitor
+}
+
+func (o *observedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return o.t.RoundTrip(req.WithContext(TraceHandshakes(req.Context(), o.p, o.m)))
+}
+
+// CloseIdleConnections closes the idle connections of the wrapped
+// transport (http.Client.CloseIdleConnections).
+func (o *observedTransport) CloseIdleConnections() { o.t.CloseIdleConnections() }
+
+// RequireTransport applies Require to t's TLS client config, created if
+// nil; a transport that would have enabled HTTP/2 by itself (no custom TLS
+// config or dialer) gets ForceAttemptHTTP2, so it speaks the protocols it
+// spoke before. A nil t is a no-op.
+func RequireTransport(t *http.Transport) {
+	if t == nil {
 		return
 	}
 	keepAutoHTTP2(t, func() {
 		if t.TLSClientConfig == nil {
 			t.TLSClientConfig = &tls.Config{}
 		}
-		Observe(t.TLSClientConfig, p, m)
+		Require(t.TLSClientConfig)
 	})
 }
 
@@ -124,9 +143,10 @@ func keepAutoHTTP2(t *http.Transport, change func()) {
 // RecordConn records the key exchange of c's completed handshake in m
 // under path p and reports whether it did: nothing is recorded before the
 // handshake completed (on a server: before the client's Finished was
-// read and verified) or with a nil c or m. A server that runs the
-// handshake itself (tls.Server, then Handshake) calls it once Handshake
-// returned nil.
+// read and verified; on a client: before the server's signature and
+// Finished were verified) or with a nil c or m. A server or client that
+// runs the handshake itself (tls.Server or tls.Client, then Handshake)
+// calls it once Handshake returned nil.
 func RecordConn(c *tls.Conn, p Path, m *Monitor) bool {
 	if m == nil {
 		return false

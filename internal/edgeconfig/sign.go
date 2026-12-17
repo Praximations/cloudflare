@@ -85,18 +85,27 @@ func SignWith(c *Config, s Signer) error {
 }
 
 // ErrUnsigned is returned (wrapped, naming the algorithms that lack a
-// signature) by Verify when some algorithm of the trust set has no valid
-// signature from a trusted key.
+// signature) by Verify and TrustPolicy.Verify when a required algorithm has no
+// valid signature from a trusted key.
 var ErrUnsigned = errors.New("edgeconfig: no signature from a trusted key")
 
-// Verify checks that c's digest matches its content and that its
-// signatures satisfy keys: AND across algorithms, OR within one.
+// ErrDigestMismatch is wrapped by Decode, Verify and TrustPolicy.Verify
+// when a config's digest does not match its content (a tampered,
+// corrupted or truncated file), so readers can tell it from other
+// failures. Its text is the start of the error.
+var ErrDigestMismatch = errors.New("edgeconfig: digest mismatch")
+
+// Verify checks c as a signer checks its own output: its digest matches
+// its content and it carries a valid signature for EVERY algorithm of
+// keys (AND across algorithms, OR within one). It is the strict rule the
+// control plane checks the configs it signs against (every edge accepts
+// them, whatever algorithms an edge requires). Edges accept by
+// TrustPolicy.Verify, which requires only the algorithms the operator named
+// (TrustPolicy.Required), so that trusting a key never rejects a config.
 //
 //   - Every algorithm of keys (keys.Algorithms) needs at least one valid
 //     signature by a trusted key of that algorithm; otherwise the error
-//     wraps ErrUnsigned and names the algorithms missing. So once edges
-//     trust an ed25519 and a second-algorithm key, stripping either
-//     signature is refused: forging one algorithm is not enough.
+//     wraps ErrUnsigned and names the algorithms missing.
 //   - Within one algorithm one valid signature suffices, so key rotation
 //     stays make-before-break (control planes sign with the old and new
 //     key during the overlap).
@@ -114,49 +123,78 @@ func Verify(c *Config, keys Keys) error {
 	if len(keys) == 0 {
 		return nil
 	}
+	_, err := verifyWith(c, keys, keys.Algorithms(), "trusted")
+	return err
+}
+
+// verifyWith checks c's digest and signatures against keys, requiring a
+// valid signature for each algorithm of required (rule names the set in
+// the error: "trusted" or "required"); with required empty, one valid
+// signature by any trusted key. A signature by a trusted key of a required
+// algorithm that is wrong (alg mismatch, unregistered alg, does not
+// verify) is an error: the first one, in signature order. One of a
+// trusted algorithm that is not required is only reported (its AlgCheck
+// is Signed without Verified): the algorithm protects nothing until it is
+// required, so a bad signature of it is no worse than none. It returns
+// the verdict of every trusted algorithm (sorted by alg) once the digest
+// and signature count passed, also with an error.
+func verifyWith(c *Config, keys Keys, required []string, rule string) ([]AlgCheck, error) {
 	if d := ComputeDigest(c); d == "" || d != c.Digest {
-		return fmt.Errorf("edgeconfig: digest mismatch (have %q)", clipReported(c.Digest))
+		return nil, fmt.Errorf("%w (have %q)", ErrDigestMismatch, clipReported(c.Digest))
 	}
 	if len(c.Signatures) > MaxSignatures {
-		return fmt.Errorf("edgeconfig: %d signatures exceeds limit %d", len(c.Signatures), MaxSignatures)
+		return nil, fmt.Errorf("edgeconfig: %d signatures exceeds limit %d", len(c.Signatures), MaxSignatures)
+	}
+	algs := keys.Algorithms()
+	checks := make([]AlgCheck, len(algs))
+	for i, alg := range algs {
+		checks[i] = AlgCheck{Alg: alg, Required: slices.Contains(required, alg)}
 	}
 	msg := SigningMessage(c)
-	var signed []string // algorithms with a valid signature
+	var firstErr error
 	for _, s := range c.Signatures {
 		k, ok := keys[s.KeyID]
 		if !ok {
 			continue
 		}
-		if s.Alg != k.Alg {
-			return fmt.Errorf("edgeconfig: signature by %s has alg %q, but that key is trusted for %q (alg mismatch)", s.KeyID, clipReported(s.Alg), k.Alg)
+		ch := &checks[slices.Index(algs, k.Alg)]
+		ch.Signed = true
+		var err error
+		if a, reg := algorithms[s.Alg]; s.Alg != k.Alg {
+			err = fmt.Errorf("edgeconfig: signature by %s has alg %q, but that key is trusted for %q (alg mismatch)", s.KeyID, clipReported(s.Alg), k.Alg)
+		} else if !reg {
+			err = fmt.Errorf("edgeconfig: signature by %s uses unsupported alg %q", s.KeyID, clipReported(s.Alg))
+		} else if raw, derr := base64.StdEncoding.DecodeString(s.Sig); derr != nil || !a.verify(k.Pub, msg, raw) {
+			err = fmt.Errorf("edgeconfig: invalid signature by trusted key %s", s.KeyID)
+		} else {
+			ch.Verified = true
 		}
-		a, ok := algorithms[s.Alg]
-		if !ok {
-			return fmt.Errorf("edgeconfig: signature by %s uses unsupported alg %q", s.KeyID, clipReported(s.Alg))
-		}
-		raw, err := base64.StdEncoding.DecodeString(s.Sig)
-		if err != nil || !a.verify(k.Pub, msg, raw) {
-			return fmt.Errorf("edgeconfig: invalid signature by trusted key %s", s.KeyID)
-		}
-		if !slices.Contains(signed, s.Alg) {
-			signed = append(signed, s.Alg)
+		if err != nil && ch.Required && firstErr == nil {
+			firstErr = err
 		}
 	}
-	algs := keys.Algorithms()
+	if firstErr != nil {
+		return checks, firstErr
+	}
 	var missing []string
-	for _, alg := range algs {
-		if !slices.Contains(signed, alg) {
+	for _, alg := range required {
+		if !slices.ContainsFunc(checks, func(ch AlgCheck) bool { return ch.Alg == alg && ch.Verified }) {
 			missing = append(missing, alg)
 		}
 	}
 	switch {
-	case len(missing) == 0:
-		return nil
-	case len(algs) == 1:
-		return fmt.Errorf("%w (%s)", ErrUnsigned, missing[0])
+	case len(missing) == 0 && len(required) > 0:
+		return checks, nil
+	case len(missing) == 0: // nothing required: one valid trusted signature will do
+		if slices.ContainsFunc(checks, func(ch AlgCheck) bool { return ch.Verified }) {
+			return checks, nil
+		}
+		return checks, ErrUnsigned
+	case len(required) == 1:
+		return checks, fmt.Errorf("%w (%s)", ErrUnsigned, missing[0])
 	default:
-		return fmt.Errorf("%w for %s (a config must carry a valid signature for every trusted algorithm: %s)",
-			ErrUnsigned, strings.Join(missing, ", "), strings.Join(algs, ", "))
+		return checks, fmt.Errorf("%w for %s (a config must carry a valid signature for every %s algorithm: %s)",
+			ErrUnsigned, strings.Join(missing, ", "), rule, strings.Join(required, ", "))
 	}
 }
 

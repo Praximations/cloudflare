@@ -170,9 +170,9 @@ func testConfigs(t *testing.T) (cli, srv *tls.Config) {
 
 // TestObserveMatrix: over a matrix of client groups x server groups x TLS
 // versions, on an in-memory pipe and on TCP, what is recorded on each side
-// (Observe on the client, RecordConn on the server after its Handshake)
-// equals what the connection negotiated (ConnectionState.CurveID), and the
-// label is the expected one. A failed handshake records nothing.
+// (RecordConn after each side's Handshake) equals what the connection
+// negotiated (ConnectionState.CurveID), and the label is the expected one.
+// A failed handshake records nothing.
 func TestObserveMatrix(t *testing.T) {
 	groups := map[string][]tls.CurveID{
 		"default":   nil,
@@ -199,10 +199,12 @@ func TestObserveMatrix(t *testing.T) {
 						cli.CurvePreferences, srv.CurvePreferences = groups[cn], groups[sn]
 						cli.MaxVersion, srv.MaxVersion = maxV, maxV
 						mc, ms := NewMonitor(nil), NewMonitor(nil)
-						Observe(cli, PathOrigin, mc)
 						c, s, err := handshakeConns(t, p, cli, srv)
 						if recorded := RecordConn(s, PathVisitor, ms); recorded == (err != nil) {
 							t.Errorf("RecordConn after a handshake with error %v: %v", err, recorded)
+						}
+						if recorded := RecordConn(c, PathOrigin, mc); recorded == (err != nil) {
+							t.Errorf("client RecordConn after a handshake with error %v: %v", err, recorded)
 						}
 						if err != nil {
 							if got := mc.Snapshot().Paths; len(got) != 0 {
@@ -223,11 +225,6 @@ func TestObserveMatrix(t *testing.T) {
 							p Path
 						}{{mc, PathOrigin}, {ms, PathVisitor}} {
 							want := truth
-							if c.p == PathOrigin && truth.Version < tls.VersionTLS13 {
-								// A TLS 1.2 client verifies the connection
-								// before the ServerKeyExchange: no group yet.
-								want.Group = 0
-							}
 							last, ok := c.m.Last(c.p)
 							if !ok || last != want || c.m.Count(c.p, truth.Label) != 1 {
 								t.Errorf("%s recorded %+v (ok %v, count %d); negotiated %+v", c.p, last, ok, c.m.Count(c.p, truth.Label), truth)
@@ -247,33 +244,6 @@ func TestObserveMatrix(t *testing.T) {
 					})
 				}
 			}
-		}
-	}
-}
-
-// TestObserveChains: Observe calls the previous VerifyConnection first and
-// records only when it accepted the connection.
-func TestObserveChains(t *testing.T) {
-	for _, reject := range []bool{false, true} {
-		cli, srv := testConfigs(t)
-		var calls atomic.Int32
-		srv.VerifyConnection = func(tls.ConnectionState) error {
-			calls.Add(1)
-			if reject {
-				return errors.New("refused by the previous hook")
-			}
-			return nil
-		}
-		m := NewMonitor(nil)
-		Observe(srv, PathTunnel, m)
-		Observe(nil, PathTunnel, m) // no-op
-		Observe(srv, PathTunnel, nil)
-		_, _, err := handshake(t, pairs[0], cli, srv)
-		if (err != nil) != reject || calls.Load() != 1 {
-			t.Fatalf("reject %v: err %v, previous hook called %d times", reject, err, calls.Load())
-		}
-		if n := m.Count(PathTunnel, LabelX25519MLKEM768); (n == 1) == reject {
-			t.Errorf("reject %v: recorded %d", reject, n)
 		}
 	}
 }
@@ -320,8 +290,7 @@ func TestRequire(t *testing.T) {
 				Require(cliConf)
 			}
 			m := NewMonitor(nil)
-			Observe(cliConf, PathControlClient, m)
-			client := &http.Client{Transport: &http.Transport{TLSClientConfig: cliConf}, Timeout: 5 * time.Second}
+			client := &http.Client{Transport: ObservedTransport(&http.Transport{TLSClientConfig: cliConf}, PathControlClient, m), Timeout: 5 * time.Second}
 			defer client.CloseIdleConnections()
 			req, _ := http.NewRequest("POST", srv.URL, strings.NewReader("Authorization: bearer token"))
 			resp, err := client.Do(req)
@@ -499,20 +468,29 @@ func TestMonitor(t *testing.T) {
 }
 
 func TestTransports(t *testing.T) {
-	// A bare transport would enable HTTP/2 by itself: it keeps it.
+	// RequireTransport: a bare transport would enable HTTP/2 by itself: it
+	// keeps it, with a Require'd TLS config.
 	bare := &http.Transport{}
 	m := NewMonitor(nil)
-	ObserveTransport(bare, PathControlClient, m)
-	if bare.TLSClientConfig == nil || bare.TLSClientConfig.VerifyConnection == nil || !bare.ForceAttemptHTTP2 {
+	RequireTransport(bare)
+	if bare.TLSClientConfig == nil || bare.TLSClientConfig.MinVersion != tls.VersionTLS13 || !bare.ForceAttemptHTTP2 {
 		t.Errorf("bare transport: %+v", bare)
 	}
-	// One with its own TLS config did not: unchanged.
+	// One with its own TLS config did not: only its config is restricted.
 	own := &http.Transport{TLSClientConfig: &tls.Config{}}
-	ObserveTransport(own, PathControlClient, m)
-	if own.ForceAttemptHTTP2 || own.TLSClientConfig.VerifyConnection == nil {
+	RequireTransport(own)
+	if own.ForceAttemptHTTP2 || !slices.Equal(own.TLSClientConfig.CurvePreferences, HybridGroups()) {
 		t.Errorf("transport with a TLS config: %+v", own)
 	}
-	ObserveTransport(nil, PathControlClient, m)
+	RequireTransport(nil)
+	// ObservedTransport never modifies the transport; without a monitor
+	// it is the transport itself.
+	if rt := ObservedTransport(own, PathOrigin, nil); rt != http.RoundTripper(own) {
+		t.Errorf("ObservedTransport without a monitor: %T", rt)
+	}
+	if ctx := context.Background(); TraceHandshakes(ctx, PathOrigin, nil) != ctx {
+		t.Error("TraceHandshakes without a monitor changed the context")
+	}
 
 	// Plaintext: every successful dial is recorded.
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {}))

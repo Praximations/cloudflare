@@ -107,12 +107,16 @@ func newProber(key string, s spec, o Options) *prober {
 			// The pool's own origin CA bundle, and only it (originca.go).
 			p.tr.TLSClientConfig.RootCAs, p.initErr = originCARoots(s.caPEM)
 		}
-		tlskex.Observe(p.tr.TLSClientConfig, tlskex.PathProbe, o.TLSKex)
 	} else {
 		p.tr.DialContext = tlskex.PlaintextDial(p.dial, tlskex.PathProbe, o.TLSKex)
 	}
+	var rt http.RoundTripper = p.tr
+	if p.kind == "https" {
+		// Records the key exchange once each probe's handshake completed.
+		rt = tlskex.ObservedTransport(p.tr, tlskex.PathProbe, o.TLSKex)
+	}
 	p.client = &http.Client{
-		Transport: p.tr,
+		Transport: rt,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			// Judge the redirect status itself. Never following one also
 			// means a probe cannot be sent elsewhere (a redirect to a

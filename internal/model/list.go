@@ -40,21 +40,23 @@ var listNameRe = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
 // List is a named set referenced from expressions as $Name.
 type List struct {
 	Meta
-	Name        string   `json:"name"` // unique; ^[a-z][a-z0-9_]{0,63}$
-	Kind        string   `json:"kind"` // ip | string
+	Name        string   `json:"name"`  // unique; ^[a-z][a-z0-9_]{0,63}$
+	Kind        string   `json:"kind"`  // ip | string
+	Zones       []string `json:"zones"` // shared with (sharing.go); after kind, so name, kind and zones are read without the items
 	Description string   `json:"description,omitempty"`
 	Items       []string `json:"items"` // normalised, de-duplicated, sorted
 }
 
 func (l *List) ScopeID() string { return "" }
 
-// Normalize trims the name and description and canonicalises the items
-// (see NormalizeListItems). Invalid items are kept as they are so that
-// Validate can report them.
+// Normalize trims the name and description, sorts the zones (nil stays
+// nil) and canonicalises the items (see NormalizeListItems). Invalid items
+// are kept as they are so that Validate can report them.
 func (l *List) Normalize() {
 	l.Name = strings.TrimSpace(l.Name)
 	l.Kind = strings.TrimSpace(l.Kind)
 	l.Description = strings.TrimSpace(l.Description)
+	l.Zones = NormalizeShareZones(l.Zones)
 	if items, err := NormalizeListItems(l.Kind, l.Items); err == nil {
 		l.Items = items
 	}
@@ -63,7 +65,7 @@ func (l *List) Normalize() {
 	}
 }
 
-// Validate checks the name, kind, description and every item.
+// Validate checks the name, kind, description, zones and every item.
 func (l *List) Validate() error {
 	ve := &ValidationError{}
 	if !listNameRe.MatchString(l.Name) {
@@ -76,6 +78,7 @@ func (l *List) Validate() error {
 	if len(l.Description) > MaxListDescription || !printableText(l.Description) {
 		ve.Add("description", "must be at most %d bytes of printable text", MaxListDescription)
 	}
+	validateShareZones(ve, "zones", l.Zones)
 	if _, err := NormalizeListItems(l.Kind, l.Items); err != nil {
 		ve.Merge("", err)
 	}

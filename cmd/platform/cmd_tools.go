@@ -70,13 +70,14 @@ func keygen(e *env, path string) int {
 
 func setupCheckConfig(fs *flag.FlagSet, e *env) func(context.Context) int {
 	file := fs.String("config-file", "", "config `file` to check (JSON, optionally gzip-compressed)")
-	var keys stringList
+	var keys, required stringList
 	fs.Var(&keys, "trusted-key-file", "public key `file` to verify signatures with (repeatable; none: signatures are not checked)")
+	fs.Var(&required, "require-sig-alg", "signature `algorithm` the edge requires, as `platform edge -require-sig-alg` (repeatable; default ed25519 when -trusted-key-file is set)")
 	return func(context.Context) int {
 		if *file == "" {
 			return e.usageErr("check-config", "-config-file is required")
 		}
-		return checkConfig(e, *file, keys)
+		return checkConfig(e, *file, keys, required)
 	}
 }
 
@@ -88,17 +89,36 @@ type checkResult struct {
 	// Signatures: per signature (at most edgeconfig.MaxSignatures), its key
 	// id, alg, and whether its key is trusted and the signature valid.
 	Signatures []edgeconfig.SignatureCheck `json:"signatures,omitempty"`
-	// TrustedAlgorithms: the algorithms of the -trusted-key-file keys; a
-	// config needs a valid signature for each (AND across algorithms, any
-	// trusted key of one algorithm will do).
+	// TrustedAlgorithms: the algorithms of the -trusted-key-file keys.
 	TrustedAlgorithms []string `json:"trusted_algorithms,omitempty"`
-	// SignaturePolicy: what an edge with these trusted keys decides about
-	// the config's digest and signatures: "accepted", "rejected", or
-	// "not_checked" without -trusted-key-file. Absent when the file could
-	// not be read.
+	// RequiredAlgorithms: the algorithms the edge requires (-require-sig-
+	// alg, default ed25519): a config needs a valid signature for each
+	// (AND across them, any trusted key of one will do). A trusted
+	// algorithm that is not required is checked but never rejects.
+	RequiredAlgorithms []string `json:"required_algorithms,omitempty"`
+	// SignaturePolicy: what an edge with these trusted keys and required
+	// algorithms decides about the config's digest and signatures:
+	// "accepted", "rejected", or "not_checked" without -trusted-key-file.
+	// Absent when the file could not be read.
 	SignaturePolicy string `json:"signature_policy,omitempty"`
-	// MissingAlgorithms: the trusted algorithms without a valid signature.
+	// MissingAlgorithms: the trusted algorithms without a valid signature
+	// (required or not: requiring one of them would reject the config).
 	MissingAlgorithms []string `json:"missing_algorithms,omitempty"`
+	// Algorithms: per trusted algorithm, whether it is required, whether
+	// the config carries a signature by a trusted key of it (signed) and
+	// a valid one (verified); for one that is not required, whether the
+	// config would still be accepted if it were (accepted_if_required).
+	Algorithms []sigAlgReport `json:"algorithms,omitempty"`
+}
+
+// sigAlgReport is check-config's verdict for one trusted algorithm.
+type sigAlgReport struct {
+	edgeconfig.AlgCheck
+	// AcceptedIfRequired is set for a trusted algorithm that is not
+	// required: whether an edge that also required it would accept the
+	// config's digest and signatures (signature_policy is the answer
+	// without it).
+	AcceptedIfRequired *bool `json:"accepted_if_required,omitempty"`
 }
 
 // Values of checkResult.SignaturePolicy.
@@ -108,14 +128,17 @@ const (
 	policyNotChecked = "not_checked"
 )
 
-// checkSignatures fills res's signature report for cfg under keys.
-func (res *checkResult) checkSignatures(cfg *edgeconfig.Config, keys edgeconfig.Keys) {
-	res.Signatures = edgeconfig.CheckSignatures(cfg, keys)
-	res.TrustedAlgorithms = keys.Algorithms()
+// checkSignatures fills res's signature report for cfg under the trust
+// policy p and returns p's verdict (nil when accepted or not checked).
+func (res *checkResult) checkSignatures(cfg *edgeconfig.Config, p edgeconfig.TrustPolicy) error {
+	res.Signatures = edgeconfig.CheckSignatures(cfg, p.Keys)
+	res.TrustedAlgorithms = p.Keys.Algorithms()
+	res.RequiredAlgorithms = p.Required
+	checks, verr := p.Verify(cfg)
 	switch {
-	case len(keys) == 0:
+	case len(p.Keys) == 0:
 		res.SignaturePolicy = policyNotChecked
-	case edgeconfig.Verify(cfg, keys) == nil:
+	case verr == nil:
 		res.SignaturePolicy = policyAccepted
 	default:
 		res.SignaturePolicy = policyRejected
@@ -125,20 +148,47 @@ func (res *checkResult) checkSignatures(cfg *edgeconfig.Config, keys edgeconfig.
 			res.MissingAlgorithms = append(res.MissingAlgorithms, alg)
 		}
 	}
+	for _, ch := range checks {
+		r := sigAlgReport{AlgCheck: ch}
+		if !ch.Required {
+			with, err := edgeconfig.NewTrustPolicy(p.Keys, append(slices.Clone(p.Required), ch.Alg))
+			if err == nil {
+				_, err = with.Verify(cfg)
+			}
+			ok := err == nil
+			r.AcceptedIfRequired = &ok
+		}
+		res.Algorithms = append(res.Algorithms, r)
+	}
+	return verr
 }
 
-// checkConfig dry-loads the config file as an edge would and prints a JSON
-// report; exit 1 when an edge would reject it (or it cannot be read).
-func checkConfig(e *env, path string, keyFiles []string) int {
+// checkConfig dry-loads the config file as an edge with the trusted keys
+// keyFiles and the required algorithms required would, and prints a JSON
+// report; exit 1 when such an edge would reject it (or it cannot be read).
+func checkConfig(e *env, path string, keyFiles, required []string) int {
 	keys, err := loadTrustedKeys(keyFiles)
+	if err != nil {
+		return e.fail(fmt.Errorf("check-config: %w", err))
+	}
+	if _, err := requiredSigAlgs(keys, required); err != nil { // secrets.go
+		return e.fail(fmt.Errorf("check-config: %w", err))
+	}
+	p, err := edgeconfig.NewTrustPolicy(keys, required)
 	if err != nil {
 		return e.fail(fmt.Errorf("check-config: %w", err))
 	}
 	var res checkResult
 	cfg, err := configsync.ReadFile(path)
 	if err == nil {
-		res.checkSignatures(cfg, keys)
-		res.Report, err = edge.CheckConfig(cfg, keys)
+		verr := res.checkSignatures(cfg, p)
+		// The strict check with the required algorithms' keys decides as
+		// the policy does (TrustPolicy.RequiredKeys); report the edge's
+		// own wording of a signature failure.
+		res.Report, err = edge.CheckConfig(cfg, p.RequiredKeys())
+		if serr := edgeconfig.Verify(cfg, p.RequiredKeys()); verr != nil && err != nil && serr != nil && err.Error() == serr.Error() {
+			err = verr // the signature step failed (not the schema before it)
+		}
 	}
 	res.OK = err == nil
 	if err != nil {

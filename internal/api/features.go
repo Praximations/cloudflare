@@ -19,7 +19,7 @@ func (s *server) featureRoutes(mux *http.ServeMux) {
 	})
 
 	s.handle(mux, "/api/v1/lists", methods{"GET": s.listLists, "POST": s.createList})
-	s.handle(mux, "/api/v1/lists/{list_id}", methods{"GET": s.getList, "PUT": s.putList, "DELETE": s.deleteList})
+	s.handle(mux, "/api/v1/lists/{list_id}", methods{"GET": s.getList, "PUT": s.putList, "PATCH": s.patchList, "DELETE": s.deleteList})
 	s.handle(mux, "/api/v1/lists/{list_id}/items", methods{"POST": s.changeListItems})
 
 	s.handle(mux, zone+"/access", methods{"GET": s.getAccess, "PUT": s.putAccess, "DELETE": s.deleteAccess})

@@ -101,6 +101,7 @@ const (
 type Pool struct {
 	Meta
 	Name        string            `json:"name"`
+	Zones       []string          `json:"zones"` // shared with: zone-scoped tokens may use the pool in their routes (sharing.go)
 	Description string            `json:"description,omitempty"`
 	Origins     []Origin          `json:"origins"`
 	Strategy    LBStrategy        `json:"strategy"`               // default round_robin
@@ -314,6 +315,7 @@ func ValidateOriginAddress(a string) error {
 // Normalize applies defaults.
 func (p *Pool) Normalize() {
 	p.Name = strings.TrimSpace(p.Name)
+	p.Zones = NormalizeShareZones(p.Zones)
 	if pemText := strings.TrimSpace(p.OriginCAPEM); pemText != "" {
 		p.OriginCAPEM = pemText + "\n"
 	} else {
@@ -347,6 +349,7 @@ func (p *Pool) Validate() error {
 	if p.Name == "" || len(p.Name) > 128 {
 		ve.Add("name", "must be 1-128 bytes")
 	}
+	validateShareZones(ve, "zones", p.Zones)
 	switch p.Strategy {
 	case LBRoundRobin, LBRandom, LBIPHash, LBLeastRequests:
 	default:

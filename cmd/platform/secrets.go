@@ -336,6 +336,24 @@ func loadTrustedKeys(paths []string) (edgeconfig.Keys, error) {
 	return keys, nil
 }
 
+// requiredSigAlgs validates the -require-sig-alg algorithms against the
+// trust set (edgeconfig.NewTrustPolicy) and returns them: each must be an
+// algorithm this build verifies with a -trusted-key-file of it, so that
+// `platform edge` fails at start, naming the flags, instead of rejecting
+// every config. None means ed25519 (edgeconfig.DefaultRequired) when keys
+// are trusted.
+func requiredSigAlgs(keys edgeconfig.Keys, algs []string) ([]string, error) {
+	p, err := edgeconfig.NewTrustPolicy(keys, algs)
+	if err != nil {
+		return nil, fmt.Errorf("-require-sig-alg: %w (every required algorithm needs a -trusted-key-file of it; without -require-sig-alg, %s is required when keys are trusted)",
+			err, strings.Join(edgeconfig.DefaultRequired(), ", "))
+	}
+	if len(algs) == 0 {
+		return nil, nil
+	}
+	return p.Required, nil
+}
+
 // loadCertPool reads a PEM bundle of CA certificates.
 func loadCertPool(name, path string) (*x509.CertPool, error) {
 	b, err := readBoundedFile(path)

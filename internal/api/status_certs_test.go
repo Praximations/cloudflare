@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -34,11 +35,18 @@ func TestConfigStatusShowsFailingCertificates(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+	// The control plane signs nothing here: its unsigned_config warning
+	// shows at all times, edges or not (signing.go); the certificate
+	// warnings are the others.
 	status := func() []string {
 		t.Helper()
 		var st control.ConfigStatus
 		e.do(t, "GET", "/api/v1/config/status", nil).want(t, http.StatusOK).decode(t, &st)
-		return st.Warnings
+		ws := slices.DeleteFunc(slices.Clone(st.Warnings), func(w string) bool { return strings.HasSuffix(w, "(unsigned_config)") })
+		if len(ws) != len(st.Warnings)-1 {
+			t.Fatalf("warnings %q, want exactly one unsigned_config warning", st.Warnings)
+		}
+		return ws
 	}
 	if ws := status(); len(ws) != 0 {
 		t.Fatalf("warnings before any failure: %q", ws)

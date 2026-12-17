@@ -4,6 +4,7 @@ import (
 	"crypto/ed25519"
 	"crypto/sha256"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -121,7 +122,12 @@ func testR8a(t *testing.T, res *Result) {
 	tr.Stop()
 	st := f.Rollout()
 	sum := Summarize(tr.Samples(start, end))
-	var appliedBad, rejected []string
+	// Every edge trusts key A only, so an edge served the revision signed
+	// by B rejects it, and Status.Rejected keeps that until the edge
+	// restarts: the edges that rejected it are the edges it was served to,
+	// at any time (not a sample of the targets).
+	canary := f.Edge(0).ID()
+	var appliedBad, rejected, served []string
 	for i := range 3 {
 		s := f.Edge(i).Status()
 		if s.Applied.Rev >= bad {
@@ -129,14 +135,18 @@ func testR8a(t *testing.T, res *Result) {
 		}
 		if s.Rejected != nil && s.Rejected.Rev >= bad {
 			rejected = append(rejected, fmt.Sprintf("%s (%s)", f.Edge(i).ID(), clip(s.Error, 120)))
+			served = append(served, f.Edge(i).ID())
 		}
 	}
-	var targeted []string
+	// Read after the halt, which sends every edge the stable revision: this
+	// shows the halt retargeted them, not which edges were targeted before.
+	var targetedAfter []string
 	for _, e := range st.Edges {
 		if e.Target >= bad && e.Cohort != "canary" {
-			targeted = append(targeted, e.EdgeID)
+			targetedAfter = append(targetedAfter, e.EdgeID)
 		}
 	}
+	haltedByCanary := st.Halt == "rejected by "+canary || strings.HasPrefix(st.Halt, "rejected by "+canary+": ")
 	res.KeyMetric("requests failed during the rotation", "%d of %d", sum.Failed, sum.Total)
 	res.KeyMetric("edges that applied the config signed by the untrusted key", "%d of 3", len(appliedBad))
 	res.Metric("restart with key B only", "restored %q, stable known %t, signing keys %v", st0.Restored, st0.StableKnown, st0.SigningKeys)
@@ -148,8 +158,10 @@ func testR8a(t *testing.T, res *Result) {
 	res.Check("requests failed", "0", sum.Failed == 0 && sum.Total > 0, "%d of %d", sum.Failed, sum.Total)
 	res.Check("edges that applied the untrusted config", "0", len(appliedBad) == 0, "%v", appliedBad)
 	res.Check("rollout halted on the rejection", "halted", halted, "phase %s, halt %q", st.Phase, st.Halt)
-	res.Check("rejection reported by the canary", ">= 1", len(rejected) >= 1, "%d", len(rejected))
-	res.Check("non-canary edges targeted", "0", len(targeted) == 0, "%v", targeted)
+	res.Check("rejection reported by the canary", "the canary ("+canary+") rejected the untrusted revision", slices.Contains(served, canary), "edges that rejected it: %v", served)
+	res.Check("edges served the untrusted revision (each rejected it)", "only the canary ("+canary+")", slices.Equal(served, []string{canary}), "%v", served)
+	res.Check("the halt names the canary's rejection", "\"rejected by "+canary+": ...\"", haltedByCanary, "%q", st.Halt)
+	res.Check("non-canary edges targeted with the untrusted revision after the halt", "0", len(targetedAfter) == 0, "%v", targetedAfter)
 }
 
 // testR8b replays the documented make-before-break rotation from key A to
