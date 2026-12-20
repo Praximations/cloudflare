@@ -721,6 +721,15 @@ warns); a last-known-good file whose digest does not match raises no
 tightened before the control plane signs takes restarted edges offline
 (the `check-config` preflight guards it).
 
+Status 2026-12-20: trusting a key is split from requiring its algorithm
+(`-require-sig-alg`, ed25519 by default; AND across required algorithms
+only; alarms `sig_alg_unsigned:<alg>`, `sig_alg_requirable:<alg>`;
+DECISIONS D35), a damaged last-known-good file raises `lkg_corrupt`
+(D36), and `unsigned_config` shows whenever the control plane has no
+signing keys (work-in-progress commit 4cd917f plus uncommitted fixes).
+Open: unsigned configs are still accepted, trust settings are read only
+at start, and the control plane cannot sign with ML-DSA yet.
+
 - **Attack stopped.**
   - Two attacks prepared for the future: stripping an ML-DSA signature
     while Ed25519 is still trusted, and key-id confusion between

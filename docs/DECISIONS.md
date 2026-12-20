@@ -631,7 +631,8 @@ cookieless one. No resolver is ever refused for a stale cookie.
 
 ## D24. Scoped admin tokens: five roles, one permission table, admin for anything unmapped
 
-**Status:** adopted (admin-auth, `docs/research/modern-defenses.md` §4.4)
+**Status:** adopted (admin-auth, `docs/research/modern-defenses.md` §4.4);
+zone tokens' use of global lists and pools is superseded by D40
 
 **Context.** Every admin token could do everything, so a leaked token
 meant total control, and nothing recorded what a token did.
@@ -800,7 +801,8 @@ limiter, write-idle timeout or idle sweep (ARCHITECTURE §6h).
 
 ## D30. Post-quantum key exchange is enforced only at the handshake, only on platform-owned links
 
-**Status:** adopted (pq-kex, `docs/research/modern-defenses.md` §4.2)
+**Status:** adopted (pq-kex, `docs/research/modern-defenses.md` §4.2);
+its client-side counting rule is superseded by D38
 
 **Context.** Traffic recorded today can be decrypted later by a quantum
 computer unless its session keys came from a post-quantum key exchange.
@@ -859,7 +861,10 @@ raise `control_link_classical` until the next real handshake.
 
 ## D31. Hybrid signatures: AND across algorithms; sign before trusting; no automatic fallback
 
-**Status:** adopted (sig-trust, `docs/research/modern-defenses.md` §4.6)
+**Status:** adopted (sig-trust, `docs/research/modern-defenses.md` §4.6);
+the AND across every trusted algorithm, the order "sign before trusting"
+and the `unsigned_config` alternative are superseded by D35 (AND across
+the required algorithms only; trust, dual-sign, then require)
 
 **Context.** Configs are signed with Ed25519. A second, post-quantum
 algorithm (ML-DSA-65) is planned, and the verifier had to decide what a
@@ -972,7 +977,8 @@ same way (ARCHITECTURE §11).
 
 ## D34. Analytics losses are prevented where the control plane can, and counted where it cannot
 
-**Status:** adopted (analytics-loss)
+**Status:** adopted (analytics-loss); the deferred alternative is adopted
+by D39, which supersedes the two silent losses below for numbered edges
 
 **Context.** The Hub queued edge summaries for analytics only after the
 collector's first pass, one analytics interval after start. Until then it
@@ -1006,3 +1012,334 @@ for that edge. Two losses stay silent (ARCHITECTURE §11): an edge's summary los
 for it, and a final report not delivered at a graceful stop. A gap for an
 edge seen for the first time is an estimate. The Hub's memory bound is
 unchanged (one summary per edge plus 32 MiB of backlog).
+
+---
+
+## D35. Trusting a key of an algorithm that is not required never rejects a config; requiring its algorithm is a separate flag
+
+**Status:** adopted (trust-split, `docs/research/modern-defenses.md`
+§4.6); supersedes D31's rule that every algorithm of the trust set is
+required, its order (sign before trusting), and its choice to show the
+control plane's `unsigned_config` warning only once an edge is known
+
+**Context.** Under D31 an edge required a valid signature for every
+algorithm of its trust set, so adding a key file of a new algorithm also
+required that algorithm: trusting and requiring were one action. The
+control plane had to sign with an algorithm before any edge trusted it,
+an invalid signature by any trusted algorithm rejected the config, and a
+half-deployed signer could take the fleet down. Trust files are standard
+PKIX PEM public keys, one per file, with no room for a policy field.
+
+**Decision.**
+- Trusting (`-trusted-key-file`) and requiring (`-require-sig-alg`,
+  repeatable, on `platform edge` and `platform check-config`) are
+  separate. With keys trusted, `ed25519` is required by default. Named
+  algorithms add to that default: `ed25519` stays required while a key
+  of it is trusted; to stop requiring it, stop trusting it.
+- A config is accepted when its digest matches and, for every required
+  algorithm, it carries a valid signature by a trusted key of that
+  algorithm (AND across required algorithms, OR within one). A signature
+  by a trusted key of a required algorithm that does not verify, or
+  names another algorithm, rejects the config even when another trusted
+  key signed it validly.
+- Signatures of a trusted algorithm that is not required are checked and
+  reported, never enforced: a missing or invalid one is counted
+  (`edge_config_sig_unverified_total{alg,reason}`, `reason` `unsigned` or
+  `invalid`, once per installed config, the last-known-good config
+  reloaded at start included), logged at WARN when the algorithm's
+  verdict changes (not for every config) and shown as
+  `sig_alg_unsigned:<alg>`. When
+  both the live config and the last-known-good file carry a valid one
+  (the live config alone without an LKG), the edge shows
+  `sig_alg_requirable:<alg>`: the algorithm can be required.
+- Once an algorithm is required, a config without its valid signature is
+  rejected, whatever other valid signatures it carries (no downgrade).
+- A required algorithm that is not registered, or has no trusted key, is
+  a start error.
+- The control plane shows `unsigned_config` in its status warnings
+  whenever it has no signing keys, whether an edge is known or not.
+
+**Alternatives considered.**
+- Put the requirement in the trust files. Rejected: they are PKIX PEM
+  keys with no policy fields, and "add a key" and "require its
+  algorithm" would again be one action.
+- Let named algorithms replace the default (the first implementation).
+  Rejected in review: `-require-sig-alg <new>` alone would stop requiring
+  `ed25519` while its key is still trusted, so a config signed with the
+  new algorithm alone, or carrying an invalid `ed25519` signature, would
+  be accepted.
+- Keep rejecting an invalid signature of a trusted algorithm that is not
+  required. Rejected: until it is required it protects nothing, so a bad
+  signature is no worse than none, and rejecting would let a
+  half-deployed signer take the fleet down.
+
+**Consequences.** Adding an algorithm is trust, dual-sign, require
+(trusting and dual-signing in either order; ARCHITECTURE §6j).
+Requiring one before every edge shows `sig_alg_requirable:<alg>` still
+takes a restarted edge offline (`lkg_untrusted`, every config rejected),
+and halts a candidate rolling at the time; `check-config` is the
+preflight, and its `signature_policy` and exit code now follow the
+required set (`algorithms[].accepted_if_required` answers the old
+question). Until an algorithm is required its signature protects
+nothing. Ed25519-only deployments behave as before. A key of a required
+algorithm (`ed25519` today) is enforced as soon as it is trusted: an
+invalid or mismatched signature by it rejects a config, and trusting an
+`ed25519` key again after retiring `ed25519` makes it required again.
+The procedure cannot
+yet run end to end: only `ed25519` is registered, and the control plane
+signs with Ed25519 keys only (`control.Options.SigningKeys`); the e2e
+test `TestTrustNewAlgorithmBeforeRequiringIt` and replay R8c rehearse it
+with a test-only algorithm and a source wrapper that adds its signature.
+Trust settings are still read at start only. The tests that kept the
+`unsigned_config` warning out of setups without edges now expect it.
+
+---
+
+## D36. A last-known-good file that cannot be read back raises its own alarm
+
+**Status:** adopted (trust-split)
+
+**Context.** A last-known-good file whose content did not match its
+digest (or was truncated, held a newer schema, or could not be read) was
+ignored with one error log line and no alarm, though the edge then serves
+nothing until its source delivers a config. `lkg_untrusted` covers a file
+that fails the trust settings, which has another remedy.
+
+**Decision.** Such a file raises `lkg_corrupt` and is logged at ERROR
+`ignoring an unreadable last-known-good config; it is not served, and
+until the source delivers a config the edge serves nothing (alarm
+lkg_corrupt)` with `path`, `err` and a `cause` (digest mismatch, a schema
+this build does not support, permissions, or an unreadable or invalid
+encoding). It clears when a new last-known-good file is written. Serving
+is unchanged: the file is still not served. `lkg_untrusted` now means a
+file that fails the trust policy (a required algorithm); trusting a key
+of an algorithm that is not required never raises it.
+
+**Alternatives considered.**
+- Reuse `lkg_untrusted`. Rejected: the remedy differs (the disk, or
+  whoever wrote the file, not the trust settings).
+
+**Consequences.** A tampered or damaged file is an alarm, not only a log
+line; the edge's behaviour does not change.
+
+---
+
+## D37. Tunnel pre-auth slots: fair eviction by client group, 1024 by default
+
+**Status:** adopted (tunnel-preauth, CG-F3)
+
+**Context.** The 256 tunnel pre-auth slots were one pool. 64 IPv4
+addresses holding 4 idle connections each, or 16 IPv6 /48s holding 16,
+redialled within the 5s pre-auth timeout (about 51 connections a
+second), kept every new connector out; the per-address and per-/48
+bounds (D19) only raised the number of sources needed.
+
+**Decision.** Every pre-auth connection belongs to a client group, its
+IPv4 address or IPv6 /48, exempt or not. When every slot is taken, a
+newcomer whose group holds n slots takes the oldest slot of the group
+holding the most, if that group holds at least n+2; the evicted
+connection is reset (`preauth_evicted`). Otherwise the newcomer is reset
+(`preauth_global`). A group holding one slot is never evicted.
+`TunnelPreAuthMax` (`-tunnel-preauth-max`) defaults to 1024 (was 256).
+A slot is given back as soon as the hello is authenticated, and refusals
+are counted before the reset. Exempt prefixes skip only the per-address
+and per-/48 caps.
+
+**Alternatives considered.**
+- A deadline for the first bytes. Rejected: it does not stop an attacker
+  that sends a canned ClientHello at no cost, forces more handshake work
+  on the edge, and hurts lossy or high-RTT connectors.
+- Reserved slots for recently authenticated clients. Rejected: they do
+  not help after an edge restart, when no client is recent.
+- Never evict exempt connections (the first implementation). Rejected in
+  review: one exempt address held every slot, and a connector did not
+  attach within 2s.
+
+**Consequences.** A connector attached in about 2-11 ms (tests assert
+under 2s) while 64 IPv4 sources, 16 IPv6 /48s or one exempt address held
+and redialled all slots (`PreAuthMax` 256 in the tests). What is left:
+`TunnelPreAuthMax` distinct groups, each holding one idle connection
+redialled within 5s (about 205 connections a second at 1024), still keep
+new connectors out; the remedy is a larger `-tunnel-preauth-max`, at up
+to about 570 KiB a slot (a client stalling a 256 KiB handshake message,
+a Certificate message crypto/tls buffers once the version is negotiated,
+one byte short), so about 570 MiB at 1024. A connector in its handshake in the largest group
+(behind one NAT, exempt or not) can be evicted and retries. An eviction
+is logged with the per-client refusal wording, kept for log parsers. No
+replay scenario covers the flood.
+
+---
+
+## D38. Client paths count a key exchange only once the handshake completed
+
+**Status:** adopted (tunnel-preauth); supersedes D30's client-side
+counting rule
+
+**Context.** Under D30 client paths (`origin`, `probe`,
+`control_client`, `acme`) recorded the group in `VerifyConnection`, when
+the server's chain was accepted, before its CertificateVerify and
+Finished were checked: a handshake that then failed (a server certificate
+replayed without its key) was recorded, and could raise
+`control_link_classical`. Through an `https://` proxy, the proxy's own
+handshake was recorded too.
+
+**Decision.** Client paths record from net/http's `TLSHandshakeDone` with
+no error and a complete handshake (`tlskex.TraceHandshakes`,
+`tlskex.ObservedTransport`, and the proxy's per-request trace for
+`origin`); `tlskex.Observe` and `tlskex.ObserveTransport` are removed.
+Through an `https://` proxy, `ObservedTransport` records only the
+target's connection, once, when a request first gets it.
+
+**Consequences.** Failed handshakes and proxy handshakes are no longer
+counted, and a client-side TLS 1.2 record now carries its ECDHE group.
+Callers of the removed functions must move to `ObservedTransport` or
+`TraceHandshakes`. Not changed: under `-control-kex require` the
+`https://` proxy's own handshake is restricted to the hybrids too, so a
+classical `https://` proxy fails every control-plane request (TP-4); use
+an `http://` proxy or one that negotiates a hybrid.
+
+---
+
+## D39. Edge summaries are numbered per boot; a final flag marks a clean stop
+
+**Status:** adopted (analytics-final); adopts D34's deferred alternative
+and supersedes its consequence that two losses stay silent
+
+**Context.** D34 counted what the control plane receives, but two losses
+stayed silent: an edge's summary lost before the collector had an End for
+it (typically its first after a control-plane start), and a final report
+not delivered at a graceful stop. Counting them needed state set by the
+edge.
+
+**Decision.** The edge's summary JSON gains `boot` (16 random hex
+characters, new for every start, an in-process restart included), `seq`
+(1, 2, ... per interval) and `final` (only on the report sent at a
+graceful stop). The numbering travels inside the summary bytes, so Hub
+de-duplication and re-sends are unchanged. The Hub stamps each summary
+with its receipt time (`received`). The control plane counts skipped
+numbers in `missing_summaries`, places gaps on each boot's own clock
+(`unplaced_gaps` when the clock went back within a boot), judges an edge
+first seen with `seq` above 1 against its own start on a prompt carrier,
+counts a boot that stops without its final summary as a gap (on restart,
+when the edge is no longer live, or when a newer boot outlives it), and
+keeps the boots of up to 10000 forgotten edges. A contiguous `seq` is
+never a gap, even when the times jump. At a graceful stop the edge
+retries its final report (backoff 50 ms to 500 ms) for up to 3s (was
+2s), and on failure increments `edge_report_errors_total` and logs one
+WARN with the interval's numbers. The counter is incremented after the
+admin listener stopped, so a stopping edge's undelivered final report is
+visible only in its WARN log line (and, for numbered edges, as a gap on
+the control plane).
+
+**Alternatives considered.**
+- New `configsync.Status` fields for the numbering. Not done: inside the
+  summary it travels with the bytes through the Hub, de-duplication and
+  re-sends.
+- No final flag, judging a restart by time alone. Not done: with the flag
+  a clean restart is never a gap and a lost final report always is,
+  whatever the 1s time tolerance.
+- Count a boot that stopped across a restart with a clock set back as an
+  unplaced gap. Not done: its gap is placed on its own clock, where its
+  data were filed, and an overlap where the old process still reports
+  gives no gap.
+- Bound the final report by the time left after the drain. Rejected: it
+  would lose the final report exactly when the drain was slow; a stop
+  now takes at most about 15.5s.
+
+**Consequences.** For numbered edges both losses are counted. Edges of
+older builds keep the old behaviour. What is left (ARCHITECTURE §11): a
+lost last interval is a gap but not a missing summary, and is seen only
+after the live window when the edge does not restart; summaries that
+ended before the control plane started are not counted; a first-sight
+count is an estimate and can be too high when the only status received
+waited for a poll (PD-analytics-carrier-send-time); a late summary does
+not un-count a gap; interleaved boots with Hub evictions can overcount.
+The counters are on the API only.
+
+---
+
+## D40. Global lists and pools are shared with zones explicitly; unshared reads as missing
+
+**Status:** adopted (api-acl); supersedes D24's consequence that zone
+tokens can name, and so probe, global lists and pools
+
+**Context.** Under D24 zone-scoped tokens could not read global lists
+and pools but could name them in their zones' rules and routes. A zone
+token, a viewer included, could learn through the rule test whether an
+address is in a list its zone's rules name; an editor could test list
+names by saving a rule (`unknown list` or not), and its reference pinned
+the list (deleting it was 409 `in_use`).
+
+**Decision.** Lists and pools gain `zones`: zone IDs (at most 100),
+`["*"]` for every zone, or `[]` for none, the default of a new object.
+Operators and admins change it with `PATCH /lists/{list_id}` and `PATCH
+/pools/{pool_id}` (`global_write`), or in `POST` and `PUT`. For a
+zone-scoped token an object not shared with its zone answers exactly as
+a missing one, with the same store lookups: rule writes, rule tests and
+route writes. A refused reference pins nothing; unsharing a zone whose
+stored rules or routes use the object is 409 `in_use`. A rule the write
+keeps unchanged (the ID and expression of a stored rule of that phase)
+keeps its lists, and a route update keeps the pools the route uses, so an
+operator's rule or route stays editable. At start the control plane
+shares each object stored by an earlier version with the zones that use
+it, in one transaction, once.
+
+**Alternatives considered.**
+- Let a scoped rule write use every list the phase's stored rules
+  reference (the first implementation). Rejected in review: a new or
+  changed rule could then use an unshared list that an operator's rule
+  names.
+
+**Consequences.** Each new list or pool must be shared before zone
+tokens can use it; after the upgrade, objects no zone used are shared
+with none, and every migrated object gets a new version (an older `ETag`
+gets 412). Sharing does not reach the edges. What is left (ARCHITECTURE
+§11): equal timing rests on equal lookups, not a measurement; an editor
+may change the action of a kept rule; an unlimited token can still write
+a reference to an unshared object, which does not block unsharing; a
+deleted zone's ID stays in the sharing.
+
+---
+
+## D41. A rollout stage starts from a fresh view of the live edges
+
+**Status:** adopted (rollout-n1, replay finding N1)
+
+**Context.** The rollout controller derives stage membership, the canary
+included, from its last view of the fleet. The control plane refreshed
+that view only in the rollout loop, but started stages on a publish, at
+the end of the report round after a restart, for a deferred proposal and
+on approval. After a restart, a canary still in its reconnect backoff
+could be missing from the view, and the first other edge by rollout
+order was served the candidate first (with R8a's new canary checks, the
+pre-fix code failed 3 of 20 race-detector runs; the checks R8a had then
+passed every time, N1 in the replay results). The loop also read the Hub's edges before taking the
+rollout lock, so a stage could be rebuilt from a view older than the one
+it started from.
+
+**Decision.** Before proposing or approving, and in every run of the
+loop, the control plane reads the edges the Hub counts as live while
+holding the rollout lock, so the controller never gets a view older than
+one it already has. The canary stage targets the live edges of the
+canary cohort or, while none has reported, the first live edge by
+rollout order, which stands in until one does. After a restart no stage
+starts before the report round is over (`RolloutSeedWait`, 30s by
+default, at most 10m, not used by the immediate lane). No flag, metric,
+alarm or state-file change.
+
+**Alternatives considered.**
+- End the report round early once every known edge has reported. Not
+  done: after a restart the Hub knows only the edges that reported, and
+  with a shared token nothing records which edges existed; a known-edge
+  list would shorten a documented round and is not needed for the fix.
+
+**Consequences.** R8a now halts on the canary's own rejection and only
+the canary is served the bad revision (20 of 20 race-detector runs).
+`RolloutSeedWait` should be at least the edges' report interval (15s by
+default) plus their reconnect backoff. A canary that reconnects after
+the round counts from its first report: a stand-in may get the stage,
+and is sent back to the stable revision when the canary reports
+(product defect rollout-membership-recompute). A canary stage given to
+the immediate lane has no bounded wait. Each proposal, approval and loop
+run reads the edges under the rollout lock, O(edges), not benchmarked at
+10000 edges.

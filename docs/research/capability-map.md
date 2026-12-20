@@ -110,17 +110,17 @@ platform does (`docs/ARCHITECTURE.md` describes it); these notes say how.
 
 | ID | Built | Differs from the plan |
 |---|---|---|
-| C1 | One signed JSON config per revision: schema version, epoch, revision, digest, signatures (at most 8; today ed25519; a valid one needed for every trusted algorithm, DECISIONS D31), `max_stale`, every section the edge consumes | No content-addressed chunks yet; cohort targeting is done by the control plane's Hub (`Target`), not carried in the snapshot; no TUF roles or expiry; unsigned configs still accepted (alarm `unsigned_config`) |
+| C1 | One signed JSON config per revision: schema version, epoch, revision, digest, signatures (at most 8; today ed25519; a valid one needed for every required algorithm, `-require-sig-alg`, `ed25519` by default, while trusted but not required algorithms are checked and reported only, DECISIONS D35, which supersedes D31's rule), `max_stale`, every section the edge consumes | No content-addressed chunks yet; cohort targeting is done by the control plane's Hub (`Target`), not carried in the snapshot; no TUF roles or expiry; unsigned configs still accepted (alarm `unsigned_config`) |
 | C2 | `configsync.Status`: applied and rejected versions with the error, gate counters since the applied revision (requests, 5xx, edge errors, panics), alarms, watchdog reverts, unhealthy origins, connected tunnels, the telemetry summary, `summary_dropped` | One applied revision for the whole config, not one per artifact; no CPU, p99 or saturation fields (CPU is in the edge's metrics) |
 | C3 | Join token (single use by default; `max_uses` up to 1000, with a TTL); the node gets a bearer token (32 random bytes, 720h), rotated at half-life with a grace window bound to a request ID (DECISIONS D16); expiry blocks fetch and report only | Bearer tokens over TLS instead of a CSR and short-lived certificates from a CP CA |
 | C4 | One feed type (node health: the nodes the control plane does not see as live), with epoch, sequence, `max_stale` (5m) and a heartbeat; edges enforce floors | Floors are per answer (at most 50% removed, at least 2 kept, all-down ignored); the per-interval cap is on the control plane, which adds at most 34% of the steered nodes (at least one) to the down list per minute |
-| C5 | Per-interval summaries (per-zone counts by status, cache result and decision; top hosts, paths and client IPs; an HLL of visitors) with their sample rate; request-log records (every terminating decision and edge error, plus a 1% sample) carry their sample rate and decisions; drops counted (`dropped`, `summary_dropped`, `hub_evicted`, `gaps`; the Hub queues summaries from the control plane's start, within its bounds, and a summary dropped there carries `dropped` and `dropped_since` to the next one, DECISIONS D34) | Only the summaries travel to the control plane (in status reports); there is no log pipeline; a summary lost in transport before the collector knows the edge, and an undelivered final report, are not counted |
+| C5 | Per-interval summaries (per-zone counts by status, cache result and decision; top hosts, paths and client IPs; an HLL of visitors) with their sample rate; request-log records (every terminating decision and edge error, plus a 1% sample) carry their sample rate and decisions; drops counted (`dropped`, `summary_dropped`, `hub_evicted`, `gaps`; the Hub queues summaries from the control plane's start, within its bounds, and a summary dropped there carries `dropped` and `dropped_since` to the next one, DECISIONS D34); summaries numbered per edge boot (`boot`, `seq`, `final`), so skipped ones count in `missing_summaries` and a boot that stops without its final summary counts as a gap (DECISIONS D39) | Only the summaries travel to the control plane (in status reports); there is no log pipeline; edges of older builds do not number their summaries, so for them a summary lost before the collector knows the edge, and an undelivered final report, are still not counted; a first-sight count is an estimate; the ingestion counters are on the API only |
 | C6 | `internal/policy`: typed fields, phases, actions, static cost per rule and phase, edge budgets, rule IDs, `rulesets/test` trace | Two cost classes: tenant rules (750,000 units, equal to the edge budget) and managed rules (12M/100M), costed apart (DECISIONS D11) |
 | C7 | Signals with an explicit unknown (`bot.score`, identity claims) | No confidence field |
 | C8, C9 | Not built | |
-| C10 | HTTP/2 multiplexed streams; connectors attach to several edges (`-edge`, repeatable); the edge bounds connections before authentication (256 in all, 4 per address or /64, 16 per IPv6 /48, 5s to finish the handshake and hello); the key exchange is measured per connection and a post-quantum hybrid can be required on both sides (`-tunnel-kex`, connector `-kex`; DECISIONS D30) | Connectors authenticate with a per-tunnel secret, not a C3 identity; no QUIC; the shared pre-auth pool can still be held by many sources (`docs/ARCHITECTURE.md` §11); authentication stays classical |
+| C10 | HTTP/2 multiplexed streams; connectors attach to several edges (`-edge`, repeatable); the edge bounds connections before authentication (1024 in all, a newcomer taking the oldest slot of the client group, IPv4 address or IPv6 /48, holding the most when it holds 2 more than the newcomer's, DECISIONS D37; 4 per address or /64, 16 per IPv6 /48; 5s to finish the handshake and hello); the key exchange is measured per connection and a post-quantum hybrid can be required on both sides (`-tunnel-kex`, connector `-kex`; DECISIONS D30) | Connectors authenticate with a per-tunnel secret, not a C3 identity; no QUIC; 1024 distinct client groups each redialling one idle connection can still hold every pre-auth slot (`docs/ARCHITECTURE.md` §11); authentication stays classical |
 | C11 | `fleet.Provider` (static, exec); `fleet.Plan` with guards; `GET /fleet/plan` | Dry run only: plans are not executed |
-| C12 | Explicit selectors (empty never means "all"); `?dry_run=true` on rulesets and lists; `POST /config/preview` (section stats, guard and budget violations, lane); change budgets over 1h; holds approved with `POST /config/rollout/approve`; scoped, expiring admin tokens (five roles, zone allow-lists; each token file applied on its own, fail static; DECISIONS D24, D25, D32); a hash-chained audit log of every change, refusal lines bounded to 1 KiB (DECISIONS D26, D33) | Approval is an API call that needs the rollout permission (the approver or admin role): no separate approval tokens and no two-person approval yet |
+| C12 | Explicit selectors (empty never means "all"); `?dry_run=true` on rulesets and lists; `POST /config/preview` (section stats, guard and budget violations, lane); change budgets over 1h; holds approved with `POST /config/rollout/approve`; scoped, expiring admin tokens (five roles, zone allow-lists; each token file applied on its own, fail static; DECISIONS D24, D25, D32); a hash-chained audit log of every change, refusal lines bounded to 1 KiB (DECISIONS D26, D33); global lists and pools shared with zones explicitly (`zones`, `PATCH /lists/{list_id}`, `PATCH /pools/{pool_id}`), an unshared one answering as missing to zone tokens (DECISIONS D40) | Approval is an API call that needs the rollout permission (the approver or admin role): no separate approval tokens and no two-person approval yet |
 
 ### Defense status (2026-12-14)
 
@@ -164,6 +164,28 @@ certificates from the dev CA and ACME, operator certificates of whatever
 type their files hold, typically ECDSA, RSA or Ed25519, with post-quantum
 certificates untested; Ed25519 config signatures); ML-DSA signatures are
 planned, not built.
+
+### Defense status (2026-12-20)
+
+The wave 1 follow-ups (trusting a signing key apart from requiring its
+algorithm, tunnel pre-auth, numbered analytics summaries, list and pool
+sharing, the rollout canary after a restart) changed these
+capabilities; §6e, §6g, §6h, §6i, §6j, §7 and §11 of
+`docs/ARCHITECTURE.md` describe the result.
+
+| # | Capability | Change |
+|---|---|---|
+| 2, 6 | Load balancing, WAF | Global pools and lists are shared with zones explicitly; to a zone-scoped token an unshared one answers exactly as a missing one, and its refused references pin nothing (DECISIONS D40); see C12 above |
+| 10 | Secure tunnels | Pre-auth slots: fair eviction by client group, 1024 by default (DECISIONS D37); mitigated, not closed; see C10 above |
+| 11 | Traffic monitoring | Metrics `edge_config_sig_unverified_total{alg,reason}`, `edge_sig_algs_unsigned`, `edge_sig_algs_requirable` and the `edge_conn_refused_total` reason `preauth_evicted`; alarms `lkg_corrupt`, `sig_alg_unsigned:<alg>`, `sig_alg_requirable:<alg>`; client-side key-exchange counts only completed handshakes, and through an `https://` proxy only the target's (DECISIONS D38) |
+| 13 | Config sync | Trusting a key no longer requires its algorithm: `-require-sig-alg`, AND across the required algorithms only (DECISIONS D35); an unreadable last-known-good file raises `lkg_corrupt` (D36); a rollout stage starts from a fresh view of the live edges: the canary stage goes to the canary-cohort edges that have reported, else to a stand-in until one does (D41) |
+| 21 | Network analytics | Numbered summaries; `missing_summaries` and `unplaced_gaps`; a boot that stops without its final summary counts as a gap (DECISIONS D39); see C5 above |
+| 22 | Automation | `PATCH` endpoints for list and pool sharing; see C12 above |
+
+Not changed: unsigned configs are still accepted by default; only
+Ed25519 is registered and the control plane cannot yet sign with a
+second algorithm, so an algorithm migration has been rehearsed only with
+a test algorithm (replay R8c); trust settings are read at start only.
 
 **Dependency-tier rule.** Enforce it in `internal/archtest` and with runtime egress allowlists.
 

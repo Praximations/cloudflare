@@ -6,6 +6,8 @@ Run it with `make replay`. The report goes to `bin/replay-report.md`. Alternativ
 
 **Version measured.** This document describes the tree at `bbf3c74` (the W2 changes: the WAF regex prefilter, the ACME challenge lane, the rotation request ID, the ACME CA flag and status warnings, the analytics summary queue), with uncommitted edits to code comments, a benchmark file and documentation only (no other code change). The previous version of this document described `8e7dc82`, where 11 of 16 scenarios passed and five were findings (F1, F2, F3, F4 and F8). The commits in between fixed all eight findings; the [Findings](#findings) section says what changed, where and in which commit.
 
+**Status 2026-12-20 (work-in-progress tree: commit `4cd917f` plus uncommitted fixes).** N1 and N2 are fixed (see [New observations](#new-observations)), and a 17th scenario, [R8c](#r8c-adding-a-signature-algorithm-trust-before-require), was added. On that tree, `go test -race -count=20 -timeout 45m -v -run 'TestReplay/R(1|2|8)' ./internal/replay/` passed 160 of 160 scenario runs (R1, R1b, R2, R2b, R2c, R8a, R8b and R8c, 20 each; 0 GAP; 828 s wall). Twenty `-race` iterations exceed `go test`'s default 10 min timeout, hence `-timeout 45m`. The other nine scenarios were not re-run on that tree, and the rest of this document still describes `bbf3c74`.
+
 ## Summary
 
 | ID | Fault class (incident) | Protection under test | Result (4 of 4 runs) | At `8e7dc82` |
@@ -23,7 +25,7 @@ Run it with `make replay`. The report goes to `bin/replay-report.md`. Alternativ
 | R5 | topology shrinks to one location (2025-07-14) | DNS answer-set floors; stale feed ignored | **PASS** | PASS |
 | R6 | loss of the control plane (2023-11-02, 2025-06-12) | fail static, `stale` alarm, reconvergence | **PASS** | PASS |
 | R7 | reconnect herd after a CP restart (2025-09-12) | jittered reconnect backoff | **PASS** | FAIL (F1) |
-| R8a | break-before-make key rotation (2025-03-21) | edges refuse configs not signed by a trusted key; rollout halts | **PASS** (see N1: the halt came from a non-canary edge in 1 of 4 runs, 4 of 19 with the flake runs) | PASS |
+| R8a | break-before-make key rotation (2025-03-21) | edges refuse configs not signed by a trusted key; rollout halts | **PASS** (see N1: the halt came from a non-canary edge in 1 of 4 runs, 4 of 19 with the flake runs; N1 fixed since) | PASS |
 | R8b | make-before-break key rotation | every rotation step applies cleanly | **PASS** | PASS |
 | R9 | CPU-explosive rule (2019-07-02) | API cost bound, RE2, evaluation budget, per-zone CPU share | **PASS** (soft under `-race`: the CPU-time check) | FAIL (F4) |
 
@@ -300,6 +302,8 @@ Each case must be held, and held by the grow rule on the list itself. The harnes
 
 **Verdict.** H9 is supported for break-before-make (Mar 2025 class): no edge applied the untrusted config and no request failed. That a non-canary edge can stand in for the canary after a restart is N1, outside H9.
 
+**Status 2026-12-20.** With N1 fixed, R8a halted on `rejected by edge-0` and only edge-0 was served the untrusted revision in 20 of 20 `-race` runs. R8a now checks this: "edges served the untrusted revision (each rejected it)" (threshold: only the canary, edge-0, read from each edge's `Status.Rejected`), "the halt names the canary's rejection", and "rejection reported by the canary" now requires edge-0's own rejection. The old "non-canary edges targeted" check is renamed "non-canary edges targeted with the untrusted revision after the halt" (same assertion).
+
 ### R8b: make-before-break key rotation
 
 **Setup.** The documented sequence, with traffic paused for each edge only while it restarts:
@@ -318,6 +322,25 @@ Each case must be held, and held by the grow rule on the list itself. The harnes
 **Note.** After the restart with B only, the rollout state was restored from `"edges"`, because the state file lagged the stable revision. That was handled correctly.
 
 **Verdict.** Supported.
+
+### R8c: adding a signature algorithm: trust before require
+
+Added 2026-12-20 (`internal/replay/r8c_test.go`, which registers it after R8b from an `init()`); hypothesis H9 (Mar 2025 class: the safe order applies cleanly, the unsafe one is contained to the edge that took it). Not part of the `bbf3c74` runs above.
+
+**Setup.**
+- 3 HTTP-polling edges trust ed25519 key A; the control plane signs with A; canary plan; steady traffic. The new algorithm is the test-only `test-hmac-sha256`, and a source wrapper adds its signature (the control plane cannot sign with a second algorithm yet).
+1. Every edge restarts trusting a key of the new algorithm too, not requiring it; a change follows.
+2. The canary restarts requiring the new algorithm before configs carry it.
+3. Configs carry both signatures; a change follows.
+
+**Measured** (from the trust-split implementer's runs):
+- Requests failed: **0** (of 274 and 275 across runs).
+- Step 1: 3 of 3 edges reloaded their last-known-good config; 3 of 3 reported `sig_alg_unsigned`.
+- Step 2: the canary applied nothing (applied 0), showed alarms `[lkg_untrusted]` and an error naming `test-hmac-sha256`; the rollout stayed complete (the rejected revision was the completed stable one).
+- Step 3: the dual-signed change applied on every edge, the canary included, in about 235 ms; 2 of 2 edges that did not require the algorithm reported `sig_alg_requirable`.
+- R8c takes about 4.1 s. It passed 20 of 20 `-race` runs in the 160-run batch above.
+
+**Verdict.** Supported for adding an algorithm, with a test algorithm and a wrapper standing in for a control plane that signs with two algorithms.
 
 ### R9: CPU-explosive rule (Jul 2 2019 class)
 
@@ -416,13 +439,13 @@ All eight findings of `8e7dc82` are fixed. Each fixed scenario passed in every r
 
 ## New observations
 
-- **N1: after a control-plane restart, a non-canary edge can be offered the candidate first (R8a).** Open; not a scenario failure.
+- **N1: after a control-plane restart, a non-canary edge can be offered the candidate first (R8a).** Open at `bbf3c74`; not a scenario failure. **Fixed 2026-12-20** (`docs/DECISIONS.md` D41): the control plane takes a fresh view of the live edges, under the rollout lock, before proposing or approving and in every run of the rollout loop. A canary that reconnects after the report round (`RolloutSeedWait`) can still have a stand-in until it reports (`docs/ARCHITECTURE.md` §11).
   - What was seen: in 4 of the 19 runs of this version (1 of the 4 measured runs, 3 of the 15 flake runs, all under `-race`), R8a's rollout halted on `rejected by edge-2`, not on the canary edge-0. The outcome checks passed every time, because the stand-in edge rejected the untrusted revision and the halt put every edge back on stable.
   - Evidence: a temporary overlay of `r8_test.go` that samples the rollout's targets every 5 ms (`go test -race -count=12 -overlay <ov> -run 'TestReplay/R8a$' ./internal/replay/`) saw edge-2 targeted at stage `canary`, 9-21 ms after the change, in 2 of 12 runs, while the hub's view at the moment of the change already listed edge-0 live with cohort `canary`. With a second overlay that adds one `r.ctrl.Observe(...)` of the hub's live edges just before `r.ctrl.Propose` in `proposeLocked`, 20 of 20 runs halted on edge-0 and edge-2 was never targeted.
   - Cause: `proposeLocked` (`internal/control/rollout.go:661-679`) proposes the candidate without a fresh `Observe`. The controller takes its cohorts from the last `Observe` (`internal/rollout/controller.go:384-388`), which the rollout loop calls once per `RolloutTick` (`internal/control/rollout.go:975`; 50 ms in the harness, 2 s by default). `startRollingLocked` orders the edges from those cohorts at once (`controller.go:466-472`, `recomputeOrderLocked` at line 503). If the canary reconnected after the last `Observe`, the controller sees no canary cohort, and `stageMembership` (`controller.go:724`) makes the first edge in hash order the canary. Here that is edge-2. It is offered the candidate until the next `Observe` recomputes the order from the real cohorts.
   - Why it shows now: after a restart the edges reconnect at jittered times (F1's fix), so the canary is sometimes not yet in the view the controller last observed. At `8e7dc82` they reconnected together.
   - Impact: for up to one `RolloutTick` after a restart, a revision proposed in that window can go first to an edge outside the canary cohort, which O1's 1% exposure assumes it cannot. In R8a the stand-in rejected the revision; a revision that loads but fails would run on that edge until the gates or its watchdog act, as in R1.
-- **N2: three report lines of the harness say less than they seem to.** They do not change any outcome.
+- **N2: three report lines of the harness say less than they seem to.** They do not change any outcome. **Fixed 2026-12-20:** R2b and R2c now count the edges that built the doubling before the approval (key metric "held; edges that built it before the approval: N of 5"; check "doubling held" requires 0); R2's check reads "edges targeted with the held revision after 1000 ms held (before approval)"; R3c's metric is "paced deletions made" (measured: 5 of up to 12); R8a, see its status note; R1 and R1b's check is renamed "edges other than the canary targeted with or running the bad revision after the halt" (same assertion).
   - R2b and R2c: the key metric "edges reached before any approval: 0 of 5" is not measured; the harness writes 0 when the change is held. The check's "5 of 5 edges applied it" is counted after the harness approved the change. R2 observes the held revision for 1 s; R2b and R2c could do the same.
   - R3c: "paced deletions: 12 in ... ms (held after deletion 5)" prints the number of planned deletions; 5 were made.
   - R8a: "non-canary edges targeted" reads the targets after the halt, which resets them (N1).

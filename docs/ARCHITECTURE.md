@@ -830,6 +830,43 @@ what the live edges report:
   (`POST /config/rollout/approve {"rev":N}`) sends it to every edge at
   once. A first deployment without a state file needs that approval.
 
+**Stage membership after a restart** (D41). The controller works out each
+stage, the canary included, from the edges and cohorts of its last
+`Observe`. A stage now starts from a fresh view: before an unheld
+candidate is proposed (a publish, the end of the report round, a deferred
+proposal) and before a held one is approved, the control plane observes
+the edges the Hub counts as live at that moment
+(`observeFleetLocked`), and the rollout loop reads the Hub's edges with
+the rollout lock held, so its next `Observe` is never older than the
+view a stage started from. Before this, a stage could start from the
+loop's last view, taken while the canary was still in its jittered
+reconnect backoff: the first non-canary edge by rollout order stood in
+and was served the candidate first (N1 in
+`docs/research/replay-results.md`). Now:
+- no stage starts before the report round is over (`RolloutSeedWait`,
+  the bounded wait; never shortened);
+- the canary stage targets the live edges of the `canary` cohort or, if
+  none of them has reported yet, the first live edge by rollout order
+  (fnv64a of the edge ID), which stands in until a canary-cohort edge
+  reports; the stage then moves to that edge and the stand-in is
+  retargeted to the stable revision, even if it already applied the
+  candidate (`internal/rollout` recomputes membership at every `Observe`);
+- an edge that first reports after the round counts from that report,
+  as a new edge does. Set `-rollout-seed-wait` to at least the edges'
+  report interval (15s by default) plus their reconnect backoff;
+- the immediate lane has no report round, so a canary stage given to it
+  through `RolloutPlans` can start right after a restart from the edges
+  reported so far (the default immediate plan has no canary); stages
+  started while a candidate rolls (a revert, a new epoch) have no canary
+  and may use a view up to one tick old.
+
+Cost: one `Hub.EdgesWithoutSummary` snapshot (O(edges), with the cohort
+and target hooks per edge) per unheld proposal, per approval and per
+loop run, taken under the rollout lock, so API calls that need that lock
+can wait that much longer once per `RolloutTick`. Lock order:
+rollout → Hub → fleet (read) → controller. No new flag, metric, alarm,
+endpoint or log line; the state file format is unchanged (format 1).
+
 **Endpoints** (`GET /config/rollout` and `POST /config/preview` need the
 read permission; approve and abort need the rollout permission, held by
 the approver and admin roles, §7):
@@ -1041,8 +1078,30 @@ most 64 KiB) and `summary_dropped`, the count of summaries it dropped for
 size since it started (drops are counted, never silent). The first
 periodic report comes at a random point of the first interval, so a fleet
 started together does not report together. A state change (swap, revert,
-rejection) is reported at once. At shutdown, a report in flight gets up to
-2s to finish and a final report follows; no new periodic report starts.
+rejection) is reported at once. At shutdown no new periodic report
+starts, and:
+1. a periodic or state report in flight gets up to 2s more to finish
+   (`inFlightReportGrace`, unchanged);
+2. servers, DNS and runtimes drain within `shutdownTimeout` (10s);
+3. the final report runs (`finalReport`): its summary is marked `final`
+   and handed to the source; a `configsync.Flusher` (`HTTPSource`) is
+   flushed at once. A failed delivery is retried after 50ms, doubling up
+   to 500ms (`Flush` for a Flusher, `Report` otherwise), until it
+   succeeds or `finalReportTimeout` (3s, 2s before) has passed since the
+   final report began; shutdown never waits longer for it.
+
+The worst case is about 15.5s: 2s + 10s + 3s, plus up to 250ms of
+telemetry rotation settle before each of the two reports. A final report
+still undelivered increments `edge_report_errors_total` and is logged
+once at WARN `final status report not delivered; the traffic of the last
+telemetry interval is missing from the control plane's analytics` with
+`err`, `attempts`, `within`, `interval_start`, `interval_end`,
+`requests`, `dns_queries`, `boot` and `seq` (it replaces the WARN `final
+status report not delivered`, which had `err` only). The counter is
+incremented after the admin listener stopped (the HTTP servers are
+drained before `finalReport` runs), so a stopping edge's undelivered
+final report is visible only in its WARN log line (and, for numbered
+edges, as a gap on the control plane).
 
 **Alarms** (`Status.Alarms`, also on the admin `/status`; alarms never stop
 serving):
@@ -1066,7 +1125,10 @@ serving):
 | `control_kex_refused` | with `-control-kex require`: the most recent control-plane request failed in the TLS handshake, or was not sent because the self-test failed (§6i) |
 | `tunnel_kex_classical:<tunnel_id>` | the most recent authenticated connector connection of that connected tunnel negotiated a classical group; at most 16 tunnels (§6i) |
 | `unsigned_config` | `platform edge -control` runs without `-trusted-key-file`, so config signatures are not checked (§6j) |
-| `lkg_untrusted` | the last-known-good config read at start fails verification with the trusted keys and is not served; clears when a verified config is installed (§6j) |
+| `lkg_untrusted` | the last-known-good config read at start fails the trust policy (a required algorithm without a valid signature, or an invalid signature of a required algorithm) and is not served; trusting a key of an algorithm that is not required never raises it; clears when a verified config is installed (§6j) |
+| `lkg_corrupt` | the last-known-good file exists but cannot be read back intact (digest mismatch, bad or truncated encoding, a schema newer than this build, unreadable); it is not served; clears when a new last-known-good file is written (§6j) |
+| `sig_alg_unsigned:<alg>` | `<alg>` is trusted but not required, and the live config or the config the last-known-good file holds has no valid signature of it: do not require it yet (§6j) |
+| `sig_alg_requirable:<alg>` | `<alg>` is trusted but not required, and the live config and the config the last-known-good file holds carry a valid signature of it: it can be required (§6j) |
 
 The list is sorted and holds at most 64 alarms (`configsync.MaxAlarms`);
 the ID inside an alarm (certificate, zone, tunnel) is clipped to 128
@@ -1088,7 +1150,7 @@ bytes.
 | Metric | Type | Labels |
 |---|---|---|
 | `edge_conns_open` | gauge | none: open connections of the HTTP and HTTPS listeners |
-| `edge_conn_refused_total` | counter | `listener` (`http`, `https`, `tunnel`) and `reason`: `per_ip`, `per_prefix` and `global` for http and https; `preauth_global`, `preauth_per_ip` and `preauth_per_prefix` for tunnel (9 series used, at most 16) |
+| `edge_conn_refused_total` | counter | `listener` (`http`, `https`, `tunnel`) and `reason`: `per_ip`, `per_prefix` and `global` for http and https; `preauth_global`, `preauth_per_ip`, `preauth_per_prefix` and `preauth_evicted` (a pre-auth connection reset to give its slot to a new one, §6h) for tunnel (10 series used, at most 16) |
 | `edge_response_write_timeouts_total` | counter | none: responses failed by the write-idle timeout (not the server's own final flush, below) |
 | `edge_http2_errors_total` | counter | `type`: one of 33 net/http error names (such as `over_max_streams`, `too_many_early_resets`, `stream_idle`; since Go 1.27 also `bodyless_content_length` and `duplicate_content_length`, request smuggling shapes, `trailers_too_large` and `unparsable_priority_update`, and since Go 1.26 `userinfo_in_authority`), `frame` for malformed frames, or `other` (at most 41 series) |
 
@@ -1096,6 +1158,13 @@ DNS defenses (§6b) add `edge_dns_rrl_dropped_total`,
 `edge_dns_rrl_slipped_total`, `edge_dns_udp_shed_total` (counters, no
 labels) and `edge_dns_cookies_total{result}` (`valid`, `invalid`, `new`,
 `malformed`; all four at 0 from start, absent with cookies off).
+
+Config signatures (§6j) add `edge_config_sig_unverified_total{alg,reason}`
+(counter: configs accepted without a valid signature of a trusted
+algorithm that is not required; `reason` `unsigned` or `invalid`) and the
+gauges `edge_sig_algs_unsigned` and `edge_sig_algs_requirable` (how many
+`sig_alg_unsigned:<alg>` and `sig_alg_requirable:<alg>` alarms are
+raised).
 
 Key exchange (§6i) adds `edge_tls_handshakes_total{path,group}` (counter;
 8 paths × 11 groups, at most 88 series; it includes the handshakes
@@ -1131,6 +1200,86 @@ every summary that arrived since its last pass into a rolling window
 - for an edge with no End yet, drops before a summary that cannot be used
   (a duplicate, or one that does not decode): one gap, from
   `dropped_since`'s minute to the current one.
+
+**Numbered summaries** (D39). The edge's summary JSON carries `boot` (16 random
+hex characters, new for every telemetry Collector, so at every edge
+start, in-process restarts included), `seq` (1, 2, ... per interval, in
+the order the intervals end; an interval discarded by `Collector.Reset`,
+which has no product caller, uses up its number) and `final` (only on the
+summary of the report sent at a graceful stop). The numbering travels
+inside the summary bytes, so Hub de-duplication and re-sends are
+unchanged. The collector reads `boot` (clipped to 64 bytes) and `seq`
+only when both are present and `seq` > 0; summaries without them (older
+edges) keep the time chain above exactly. `configsync.EdgeSummary` gains
+`received`, when the Hub first queued the summary on its own clock:
+`reported - received` places the control plane's start on the edge's
+clock (first sight of an edge only), and `received` tells when a boot
+last delivered a summary. For numbered edges the numbers decide:
+- a `seq` that skips within a boot (a summary lost in transport, evicted
+  by the Hub, dropped as oversize by the edge or rejected as malformed)
+  is one gap, `ingestion.missing_summaries` += the skipped numbers (Hub
+  drops are not counted again on top), and the minutes from the boot's
+  last End to the next Start are partial;
+- a contiguous `seq` is never a gap, even when the times jump (a clock
+  step: a false gap before);
+- if the edge's clock went back across a gap within a boot, the gap
+  cannot be placed: `unplaced_gaps` +1 (also in `gaps`), and the minute
+  of the summary that showed it (or the current minute, if that one is
+  outside the window) is partial instead;
+- a clean restart (the previous boot's `final` summary arrived and the
+  new boot starts at 1) is no gap; a new boot starting above 1 has its
+  own earlier summaries counted missing;
+- an edge first seen with `seq` above 1 (PD-1c: for example its first
+  summary after a control-plane start, lost in transport): the judgement
+  waits for the boot's next summary (normally delivered at once), or
+  `analyticsDeliveryGrace` (45s) after the first one's receipt, or the
+  boot's end; a summary the Hub dropped just before (`dropped` set) is
+  judged at once. Then one gap, `missing_summaries` +=
+  min(seq-1, ceil((Start - the control plane's start on the edge's
+  clock) / interval length)), and the minutes from the control-plane
+  start to Start are partial. The clock offset is the largest
+  `reported - received` over the boot's summaries. Summaries that ended
+  before the control plane started are neither counted nor marked.
+
+**Boots that stop without their final summary.** Such a boot lost its
+last interval (its final report was not delivered, or it crashed). The
+collector takes it as stopped when:
+1. a newer boot of the edge began at or after its last End (a restart:
+   the gap runs to the new boot's Start);
+2. the Hub no longer counts the edge as live (`HubOptions.LiveWindow`,
+   `-live-window`, default 90s after its last poll or report): the edge
+   stopped for good or is cut off;
+3. a newer boot of the edge reports and the Hub has received none of
+   this boot's summaries for `LiveWindow` plus the boot's longest
+   interval (a restart across which the edge's clock went back, or two
+   processes under one edge ID, the older of which stopped);
+4. a third boot of the edge appears (two boots are kept per edge).
+
+In cases 2 to 4: `gaps` +1, `missing_summaries` unchanged (the lost
+interval's number is unknown), and the minutes from the boot's last End
+to last End plus its longest interval are partial, on the boot's own
+clock. The gap is counted once: if the boot reports again later (a
+partition that healed), the numbers it skipped go into
+`missing_summaries` without a second gap, and a restart after that
+continues the same gap. Detection takes about `LiveWindow` after the
+edge's last contact (case 2), or `LiveWindow` plus one interval after the
+old boot's last summary (case 3). An edge that delivers no summary for
+longer than the live window and then continues the same boot without a
+skip (a suspended host) is counted once as such a gap, and not
+un-counted. Older edges mark no final summary and are never judged this
+way.
+
+**Forgotten edges.** An edge analytics forgets (not live, no data left in
+the window, for example a partition longer than the window) keeps its
+two boots: at most `configsync.MaxEdges` (10,000) such edges, a few
+hundred bytes each, then an arbitrary one is dropped. When it reports
+again under the same boot its numbers continue (`missing_summaries`
+counts exactly the skipped numbers); an edge whose boots were dropped is
+judged as a first sight.
+
+There are no control-plane metrics for ingestion (there were none
+before); `missing_summaries` and `unplaced_gaps` are on `GET
+/api/v1/analytics` only, and the counters only increase.
 
 Before this revision the Hub queued nothing until the collector's first
 pass (one interval after start), so an edge that sent two or more
@@ -1240,23 +1389,81 @@ TCP accept -> connguard.Limiter (one count for both listeners) -> [https: TLS, A
 before its TLS handshake:
 
 1. The key is the IPv4 address or the IPv6 /64. Addresses in
-   `ConnLimitExempt` skip steps 2 and 3.
+   `ConnLimitExempt` skip steps 2 and 3, and only those.
 2. Per key, fewer than `TunnelPreAuthPerIP` (4) connections in their
    handshake, else reset (`preauth_per_ip`).
 3. Per IPv6 /48, fewer than 4 times that (16), else reset
    (`preauth_per_prefix`).
-4. One of `TunnelPreAuthMax` (256) slots, taken without waiting, else
-   reset (`preauth_global`).
+4. One of `TunnelPreAuthMax` (1024; 256 before) slots, taken without
+   waiting. When none is free, **fair eviction** (D37): every connection,
+   exempt or not, belongs to a client group, its IPv4 address (/32) or
+   IPv6 /48. A newcomer whose group holds n slots takes the oldest
+   pre-auth connection of a group holding the most slots, if that group
+   holds at least n+2; the evicted connection is reset
+   (`preauth_evicted`, counted once per evicted connection, keyed by its
+   group). Otherwise the newcomer is reset (`preauth_global`). A group
+   holding one slot is never evicted, so a reconnect storm after an edge
+   restart still completes its handshakes. An exempt address holding
+   every slot loses its oldest to each newcomer; an IPv6 /48 mixing
+   exempt and non-exempt /64s is one group for eviction, and the caps of
+   steps 2 and 3 count only its non-exempt slots.
 
-The TLS handshake and the hello must finish within 5s (`PreAuthTimeout`;
-10s before, as `HandshakeTimeout`, now a deprecated alias); the slot is
-freed when the handshake ends, either way. Refused connections are reset
-at once instead of queueing in the backlog. Refusals feed
+The victim is found in O(1) (groups kept in levels by slot count); giving
+a slot back costs O(slots of its group), at most `TunnelPreAuthMax` in
+all, with at most `TunnelPreAuthMax`+1 levels. The TLS handshake and the
+hello must finish within 5s (`PreAuthTimeout`; 10s before, as
+`HandshakeTimeout`, now a deprecated alias). The slot is given back as
+soon as the hello is authenticated, before the OK reply, the HTTP/2 setup
+and registration (before, when the handshake function returned). An
+evicted connection is closed at once (`connguard.Reject`: linger 0, then
+close): one in its TLS handshake fails it (`tunnel tls handshake failed`,
+at debug; info with `-tunnel-kex require`), one awaiting its hello is
+rejected as `bad hello` (info `tunnel connection rejected`). Only one
+evicted after its hello was read and authenticated, but before it gave
+its slot back, is logged at info `tunnel connection rejected` with
+`reason` `pre-auth slot evicted` (and `tunnel`, `connector`, `remote`)
+and fails with `tunnel: pre-auth slot evicted`. The eviction itself is
+always counted (`preauth_evicted`) and logged by the refusal WARN line
+(below). Refused connections are reset at once instead of queueing in the backlog.
+`OnRefuse` (metric, alarm, log) now runs before the reset, for every
+reason, so a client never sees the RST before the refusal is counted
+(this was the `TestPreAuthGlobal` flake). Refusals and evictions feed
 `edge_conn_refused_total{listener="tunnel"}`, `conn_limited:tunnel` and
-the refusal log. Measured: a real connector attached in about 6ms during
-a flood of 300 idle connections from 1 or from 30 addresses (the old
-registry did not attach within 2s). `TunnelPreAuthMax` still bounds what
-many addresses hold together (§11, known limitations).
+the refusal log: an eviction is logged with the usual WARN line,
+`client` being the evicted group and `limit` `TunnelPreAuthMax` (not a
+per-client cap; the line's advice to exempt the prefix does not apply to
+an exempt group, and the wording is kept for log parsers);
+`preauth_global` is still not logged per client.
+
+**Memory** (Go heap and stack on the edge, go1.27.5 linux/amd64, measured
+with 512 connections held by a separate process): about 11 KiB idle,
+about 18-24 KiB during an ordinary handshake (reviewers measured up to
+about 35 KiB), about 13-17 KiB after it while the hello is awaited.
+crypto/tls buffers a partial handshake message before it parses it, so
+a stalling client sets the worst case. A client can make a pre-auth
+connection cost about 570 KiB: it completes the ServerHello, then sends
+all but the last byte of a 256 KiB handshake message and stalls until
+`PreAuthTimeout`. The message is a Certificate message, which crypto/tls
+accepts up to 256 KiB (`maxHandshakeCertificateMsg`) once the version is
+negotiated, even when the server did not request a client certificate;
+the tunnel listener accepts TLS 1.2 unless `-tunnel-kex require`, so the
+client can send it in plaintext, with no cryptographic work. A 64 KiB
+ClientHello (the largest crypto/tls accepts before the version is
+negotiated) stalled one byte short costs about 175 KiB, and about 110 KiB
+when 4 or more bytes short (the buffer then stays at 64 KiB). Measured
+with a standalone crypto/tls server (go1.27.5 linux/amd64, 200
+connections held by a separate process, heap and stack in use after GC):
+566 KiB, 174 KiB and 110.6 KiB per connection; the registry adds its own
+per-connection state on top. So the slots take at most about 570 MiB at
+the default 1024 (about 140 MiB at 256), plus kernel socket buffers.
+
+Measured: a real connector attached in about 2-11 ms (the tests assert
+under 2s) while 64 IPv4 sources held and redialled all 256 slots
+(`PreAuthMax` 256), while 16 IPv6 /48s × 4 /64s × 4 did, and while one
+exempt address (127.9.0.1, in exempt 127.9.0.0/16) did with 276 holders;
+against the previous registry (or, for the exempt case, the previous
+eviction code) none attached within 2s. What is left is in §11, known
+limitations.
 
 **Admin listener.** With `-admin-cert-file` and `-admin-key-file`
 (`Options.AdminTLS`) it serves TLS 1.2 or later; a plain-HTTP client gets
@@ -1325,7 +1532,8 @@ and group label (a fixed set of 11):
 Labels: the hybrids `X25519MLKEM768`, `SecP256r1MLKEM768`,
 `SecP384r1MLKEM1024`; the classical `X25519`, `P256`, `P384`, `P521`;
 `tls12` (TLS 1.2 or older, classical by definition; a client-side TLS 1.2
-handshake reports group 0 and is still `tls12`); `other` (any other TLS
+record carries the negotiated ECDHE group in `Result.Group` since client
+paths record completed handshakes, 0 before); `other` (any other TLS
 1.3 group, such as the standalone post-quantum `MLKEM1024`, which Go
 does not enable by default: not hybrid, so `Result.Classical` is true and
 it raises the classical alarms); `plaintext` (no TLS);
@@ -1348,11 +1556,36 @@ hybrid groups.
   `tunnel` uses `tlskex.RecordConn` right after the handshake, before the
   hello; a connector that then fails authentication is counted but raises
   no alarm.
-- Client paths use `tlskex.Observe` / `ObserveTransport`, a chained
-  `tls.Config.VerifyConnection`. Go calls it once the server's chain is
-  accepted, before the server's CertificateVerify and Finished are
-  checked, so a client handshake that fails after that point is still
-  counted (see Known limitations).
+- Client paths (`origin`, `probe`, `control_client`, `acme`; D38) count only
+  handshakes that completed: net/http's `TLSHandshakeDone` with a nil
+  error and `HandshakeComplete` (`tlskex.TraceHandshakes`, through
+  `tlskex.ObservedTransport` or, for `origin`, the proxy's per-request
+  `handshakeTrace` in `forward.go`). A handshake that fails after the
+  server's chain was accepted (a CertificateVerify that does not verify,
+  as from an on-path party replaying the public chain without its key; a
+  bad Finished) is not counted. Before, `tlskex.Observe` recorded in
+  `VerifyConnection`, before those checks; `Observe` and
+  `ObserveTransport` are gone. One record per new connection; requests on
+  a reused HTTP/1.1 or HTTP/2 connection record nothing; the transports'
+  `tls.Config`s are no longer modified to observe. A connection dialled
+  for a request cancelled meanwhile is still recorded.
+- Through an `https://` proxy (`control_client` and `acme` use
+  `http.ProxyFromEnvironment`; `origin` and `probe` have no proxy), a
+  connection has two handshakes, the proxy's and the target's inside the
+  CONNECT tunnel. `ObservedTransport` asks the transport's `Proxy` for
+  each request and, for an `https://` target through an `https://`
+  proxy, records only the target's `*tls.Conn`, once, when a request
+  first gets it (httptrace `GotConn`; a per-transport set of weak
+  pointers, dropped when the connection is collected). So the proxy's
+  handshake is never counted (before, it was counted too, and a classical
+  proxy made half the records classical), a refused CONNECT records
+  nothing (before, `Last(control_client)` became the proxy's handshake
+  and could raise or clear `control_link_classical`), a target
+  connection net/http closes before any request used it is not recorded,
+  and an `http://` request through an `https://` proxy records nothing.
+  `http://` and socks5 proxies were already counted correctly.
+  `TraceHandshakes` used alone records every completed handshake,
+  through an `https://` proxy the proxy's too.
 
 **Where to look.** On an edge: `edge_tls_handshakes_total{path,group}` and
 `edge_tunnel_kex_classical_untracked_total` on the admin `/metrics`, and
@@ -1429,6 +1662,14 @@ but that supports a hybrid gets a HelloRetryRequest.
   hybrid handshake, that is a transport error (`*url.Error`), so
   enrollment retries with backoff and the edge serves nothing (no
   `/readyz`, admin metrics or alarm list) until a handshake succeeds.
+  Through an `https://` proxy, `Require` also applies to the handshake
+  with the proxy itself (`RequireTransport` restricts the transport's
+  `TLSClientConfig`, which net/http clones for the proxy hop): a
+  classical `https://` proxy fails every control-plane request
+  (`proxyconnect tcp: remote error: tls: handshake failure`) and raises
+  `control_kex_refused`, although the control link inside CONNECT would
+  be hybrid. Use an `http://` proxy or a hybrid-capable one (product
+  defect TP-4; it predates this revision).
 - `edge -tunnel-kex require`: the tunnel listener's TLS config (the
   registry's own clone) is restricted; a classical connector fails the
   handshake, logged at info `tunnel tls handshake failed` with
@@ -1458,8 +1699,13 @@ the peer.
 
 **Composition.** `assemble` gives the control plane and each edge a
 monitor of its own (a restarted edge gets a new one). The edge's
-control client: a caller-supplied `*http.Transport` is observed in place
-(it must not be shared between edges); without one the edge gets a
+control client: a caller-supplied `*http.Transport` is still used
+underneath. It is modified in place for an `http://` control plane
+(`PlaintextTransport` replaces its `DialContext`, which records
+`plaintext`) and under `-control-kex require` (`RequireTransport`
+restricts its TLS config); for `https://` with `prefer` it is only
+wrapped by `ObservedTransport`. In the first two cases it must not be
+shared between edges. Without one the edge gets a
 private clone of the default transport (`MaxIdleConnsPerHost` 4 when no
 HTTP client is given); any other `RoundTripper` cannot be observed (warn
 `control-link key exchange cannot be observed: ...`, a start error with
@@ -1471,28 +1717,91 @@ lines carry `kex`.
 
 The control plane signs every config it publishes with each
 `-signing-key-file` key; an edge with `-trusted-key-file` keys verifies a
-config before it loads it (`edgeconfig.Verify`). Without trusted keys
-verification is off.
+config before it loads it (`edgeconfig.TrustPolicy.Verify`). Without
+trusted keys verification is off.
 
-**Policy** (D31):
+**Trusting and requiring** (D35, which supersedes D31's AND rule). An
+edge's trust policy (`edgeconfig.NewTrustPolicy(keys, required)`) has two
+parts decided separately: the keys it trusts (`-trusted-key-file`,
+`edge.Options.TrustedKeys`) and the algorithms it requires
+(`-require-sig-alg`, repeatable; `edge.Options.RequiredSigAlgs`). With
+keys and no named algorithm, `edgeconfig.DefaultRequired()` (`ed25519`)
+is required. Named algorithms are added to it: `ed25519` stays required
+for as long as an ed25519 key is trusted, whatever is named, so
+`-require-sig-alg <new>` with an ed25519 key gives `[ed25519, <new>]`; to
+stop requiring `ed25519`, stop trusting it. Any other algorithm is
+required only while it is named. Each required algorithm must be
+registered and have a trusted key. Trust files are PKIX PEM public keys,
+one per file, with no room for policy, and requiring an algorithm is a
+later decision than trusting its key, so it is a flag and not a field of
+the key files.
+
+**Policy:**
 - The digest must match and a config carries at most 8 signatures
   (`MaxSignatures`), as before.
-- A signature by an unknown key ID is skipped, so an older edge ignores
-  signatures by keys of a new algorithm (no flag day).
-- A signature by a trusted key ID must use that key's algorithm
-  (`edgeconfig: signature by <id> has alg "<a>", but that key is trusted
-  for "<b>" (alg mismatch)`), an algorithm the build supports
-  (`... uses unsupported alg "<a>"`) and verify (`edgeconfig: invalid
-  signature by trusted key <id>`).
-- AND across algorithms: every algorithm of the trust set needs at least
-  one valid signature. OR within one: any trusted key of that algorithm
-  will do, which keeps make-before-break rotation. A missing algorithm
-  wraps `edgeconfig.ErrUnsigned`: `edgeconfig: no signature from a
-  trusted key (ed25519)` with one trusted algorithm, `edgeconfig: no
-  signature from a trusted key for <missing> (a config must carry a valid
-  signature for every trusted algorithm: <all>)` with several.
+- AND across required algorithms, OR within one: for every required
+  algorithm the config needs a valid signature by a trusted key of that
+  algorithm, and any trusted key of it will do (make-before-break
+  rotation).
+- A signature by a trusted key of a required algorithm must use that
+  key's algorithm (`edgeconfig: signature by <id> has alg "<a>", but that
+  key is trusted for "<b>" (alg mismatch)`), an algorithm the build
+  supports (`... uses unsupported alg "<a>"`) and verify (`edgeconfig:
+  invalid signature by trusted key <id>`); otherwise the config is
+  rejected, even when another trusted key signed it validly.
+- Signatures of a trusted algorithm that is not required are checked and
+  reported (`AlgCheck`; the alarms and metrics below), never enforced. An
+  invalid one is ignored and counted (`reason="invalid"`, once per
+  installed config, the LKG reloaded at start included; a reinstated good
+  generation is not counted again); a WARN is logged when the algorithm's
+  verdict changes, not for every config (log lines below). Before, every
+  trusted algorithm was required and an invalid signature rejected the
+  config. A key of a required algorithm (ed25519 today) is enforced as
+  soon as it is trusted (previous item), and trusting an ed25519 key
+  again after retiring ed25519 makes ed25519 required again.
+- Once an algorithm is required, a config without its valid signature is
+  rejected even when it carries every other valid signature (no
+  downgrade). A config signed only by keys the edge does not trust is
+  rejected; a signature by an unknown key ID is skipped, so an older edge
+  ignores signatures by keys of a new algorithm (no flag day).
+- A missing required algorithm wraps `edgeconfig.ErrUnsigned`:
+  `edgeconfig: no signature from a trusted key (ed25519)` with one
+  required algorithm (unchanged), `edgeconfig: no signature from a trusted
+  key for <missing> (a config must carry a valid signature for every
+  required algorithm: <all>)` with several (it said "every trusted
+  algorithm"; the control plane's strict self-check, `edgeconfig.Verify`,
+  still does). `ErrDigestMismatch` is wrapped by `Decode`, `Verify` and
+  `TrustPolicy.Verify`; the texts are unchanged.
 - Strings from the config echoed in errors and reports (algorithm, digest,
   key ID) are clipped to their first 64 bytes, followed by `...`.
+
+An ed25519-only edge decides and words its errors exactly as before
+(`TestTrustPolicyTrustingNeverRejects`); the protection against an
+untrusted signer and against replayed older configs is unchanged. Trust
+settings are read at start only. Only `ed25519` is a registered
+algorithm; `test-hmac-sha256` exists for tests only
+(`RegisterTestAlgorithm`, guarded by `TestRegisterTestAlgorithmOnlyInTests`),
+so in production `-require-sig-alg` accepts `ed25519` alone.
+
+**Start errors.** `NewTrustPolicy` refuses:
+- `edgeconfig: required algorithm "<x>": unsupported signature
+  algorithm`;
+- `edgeconfig: algorithm <x> is required, but no <x> key is trusted
+  (trusted: ...)`, also when a named algorithm's last key file is
+  removed;
+- `edgeconfig: algorithm <x> is required, but no key is trusted`, an
+  algorithm named without any trusted key;
+- `edgeconfig: algorithm ed25519 is required by default, but no ed25519
+  key is trusted (trusted: ...); name the required algorithms`, when only
+  keys of other algorithms are trusted (reachable only with a second
+  registered algorithm).
+
+`platform edge` (exit 1) and `platform check-config` (prefixed
+`check-config: `) print them as `-require-sig-alg: <error> (every
+required algorithm needs a -trusted-key-file of it; without
+-require-sig-alg, ed25519 is required when keys are trusted, and it stays
+required while a key of it is trusted)`; `edge.New` returns them prefixed
+`edge: `.
 
 **Key IDs.** Ed25519 IDs are unchanged, hex(SHA-256(public key)[:8]), so
 existing IDs, signatures and trust files stay valid. Any other algorithm
@@ -1525,44 +1834,169 @@ error names the algorithm; the state is relearned from the edges).
   `-trusted-key-file` (the start warn `no -trusted-key-file: config
   signatures are not checked` stays). Not raised for `-config-file`,
   `platform dev` or tests.
-- `lkg_untrusted`: the last-known-good config read at start fails
-  verification (unsigned, a trusted algorithm without a valid signature,
-  an invalid signature, an algorithm mismatch or an empty digest). It is
-  not served and not reported as a rejection; the edge stays not ready
-  until a verified config arrives, which clears the alarm. Logged once at
-  warn `the last-known-good config fails verification with the trusted
-  keys and is not served (alarm lkg_untrusted); waiting for a verified
-  config from the source` with `path` and `err`, plus a `hint` naming the
-  recovery and the preflight below when the error is a missing signature
-  (none for an invalid signature); right after it, the same start logs at
-  error `ignoring a last-known-good config that does not load` with
-  `path`, `epoch`, `rev` and `err`, as for any LKG that does not load. A
-  file whose non-empty digest does not match is refused earlier as unreadable (error `ignoring an unreadable
-  last-known-good config`) and raises no alarm (Known limitations).
+- `lkg_untrusted`: the last-known-good config read at start fails the
+  trust policy: unsigned, a required algorithm without a valid signature,
+  an invalid signature or an algorithm mismatch of a required algorithm,
+  more than 8 signatures, or an empty digest. Trusting a key of an
+  algorithm that is not required never raises it. It is not
+  served and not reported as a rejection; the edge stays not ready until a
+  verified config arrives, which clears the alarm. Logged once at warn
+  `the last-known-good config fails verification with the trusted keys
+  and is not served (alarm lkg_untrusted); waiting for a verified config
+  from the source` with `alarm`, `path` and `err`, plus, when the error is
+  a missing signature (`ErrUnsigned`), a `hint`: `if -trusted-key-file or
+  -require-sig-alg changed, restart with the previous ones, or have the
+  control plane sign with every required algorithm's key first; trusting
+  a new key or algorithm never needs this: require an algorithm only once
+  the edges report sig_alg_requirable:<alg>, and before restarting an edge
+  with new trust settings, check that `platform check-config -config-file
+  <path> -trusted-key-file <each file> -require-sig-alg <each algorithm>`
+  reports signature_policy accepted`. Right after it, the same start logs
+  at error `ignoring a last-known-good config that does not load` with
+  `path`, `epoch`, `rev` and `err`, as for any LKG that does not load.
+- `lkg_corrupt` (new; D36): the LKG file exists but cannot be read back
+  intact (`configsync.ReadFile` fails with anything but not-exist). Not
+  served, so until the source delivers a config the edge serves nothing.
+  Logged at error `ignoring an unreadable last-known-good config; it is
+  not served, and until the source delivers a config the edge serves
+  nothing (alarm lkg_corrupt)` with `alarm`, `path`, `err` and `cause`,
+  one of `its content does not match its digest: tampered with or
+  corrupted on disk`, `it holds a schema this build does not support
+  (written by a newer build)`, `it cannot be read (permissions)` and `the
+  file cannot be read, or is not a valid config encoding (truncated or
+  corrupted)`. It replaces the error line `ignoring an unreadable
+  last-known-good config` (`path`, `err`), which raised no alarm. Cleared
+  when a new LKG file is written (a config passed its watchdog window);
+  serving is unchanged.
+- `sig_alg_unsigned:<alg>` (new): `<alg>` is trusted but not required, and
+  the live config, or the config the LKG file holds, has no valid
+  signature of it. Requiring it now would reject them (and a restart
+  would refuse the LKG: `lkg_untrusted`). Expected between trusting the
+  algorithm and dual-signing.
+- `sig_alg_requirable:<alg>` (new): `<alg>` is trusted but not required,
+  the live config carries a valid signature of it, and so does, with a
+  `StateDir`, the config the LKG file holds: the one read from it at
+  start or the one last written to it successfully. While the file holds
+  no config in this run (no file at start, or it failed to load as
+  `lkg_corrupt` or `lkg_untrusted`, and none written since), and without a
+  `StateDir`, the live config alone decides. A dual-signed config whose
+  LKG write failed (`lkg_write_failed`) does not count: the file still
+  holds the older config, so the alarm stays `sig_alg_unsigned:<alg>`
+  (before a review fix it said requirable, and an edge restarted
+  requiring the algorithm then refused its LKG). It is raised before the
+  edge reaches its source when the LKG is dual-signed. A verdict that
+  fell out of the 8 kept (`maxSigVerdicts`) counts as unsigned.
+- While an ed25519 key is trusted, `ed25519` is always required, so no
+  `sig_alg_*:ed25519` alarm can appear. There is no per-algorithm field
+  in `configsync.Status`: per-algorithm state is these alarms (in
+  `GET /api/v1/config/status` `edges[].alarms`), the two gauges, the
+  counter and the log lines.
 - On the control plane, `ConfigStatus.warnings` holds `configs are
-  published unsigned: edges cannot verify them (unsigned_config)` when it
-  has no signing keys and at least one edge is known; before the first
-  edge polls, the start-up warn of `platform control` says so.
+  published unsigned: edges cannot verify them (unsigned_config)`
+  whenever it has no signing keys, before any edge is known too (before,
+  only once an edge was known); the start-up warn of `platform control`
+  stays.
 
-**Changing the trust set.** Trust files are read only at start; an edge
-that is not restarted keeps its old set. The rule: sign with the new key
-or algorithm on the control plane first, and only then add the new public
-key to the edges' trust files (or remove an old key only after the
-control plane re-signed without it). An edge restarted with a trust set
-the control plane does not yet satisfy serves nothing: its LKG fails
-(`lkg_untrusted`, not ready), and every config from its source is
-rejected and reported (`Status.Rejected`, `Status.Error` naming the
-missing algorithm), until the control plane signs with the new keys or
-the edge is restarted with its previous trust files (the LKG is then
-served at once). Before restarting an edge with new trust files, run on
-that edge, as its user (`lkg.json` is mode 0600):
-`platform check-config -config-file <state-dir>/lkg.json -trusted-key-file
-<each new file>` and restart only on `"signature_policy": "accepted"`
-(exit 0). `check-config` reports `signatures` (`key_id`, `alg`, `trusted`,
-`valid`, for the first 8), `trusted_algorithms`, `signature_policy`
-(`accepted`, `rejected`, or `not_checked` without `-trusted-key-file`)
-and `missing_algorithms`; all four are absent when the file cannot be read
-(a digest mismatch included).
+**Log lines.** At start, with keys trusted: INFO `config signature
+policy` with `required`, `trusted` and `trusted_not_required`; then, once
+per trusted algorithm that is not required, INFO `signature algorithm
+trusted but not yet required: configs without its signature are
+accepted; require it (-require-sig-alg <alg>, keeping the algorithms
+already required; ed25519 stays required while an ed25519 key is trusted)
+once every edge reports sig_alg_requirable:<alg>` with `alg`. When an
+optional algorithm's verdict changes (each with `alg`, `epoch`, `rev`; the
+WARN lines also with `alarm=sig_alg_unsigned:<alg>`): WARN `trusted but
+not yet required; configs are not signed with it (the config was
+accepted without its signature; do not require it before the control
+plane signs with it)`, WARN `trusted but not yet required; the config's
+signature with it does not verify and was ignored (the config was
+accepted on its required signatures; check the control plane's keys and
+this edge's trust files)`, and INFO `trusted but not yet required;
+configs are signed with it: it can be required once the last-known-good
+config is signed with it too (alarm sig_alg_requirable:<alg>)`.
+
+**Rotating a key within one algorithm** stays make-before-break
+(`control.Options.SigningKeys`): sign with the old and the new key,
+trust the new key on the edges (trusting it early is harmless while the
+config carries no bad signature under its key ID: any trusted key of a
+required algorithm will do, but an invalid signature by one rejects the
+config), wait until `keys_since` is set and the
+stable revision and every edge are at or past it, then remove the old
+public key from the edges (a config or LKG signed only by it would be
+refused), then sign with the new key only.
+
+**Adding an algorithm** is trust, dual-sign, require. It is not runnable
+in a production build: only `ed25519` is registered, so a trusted key
+file of another algorithm stops the edge at start (`unsupported trusted
+key algorithm ...`, for example `ML-DSA-65`; `parsePublicKey` in
+`cmd/platform` accepts registered algorithms only), `-require-sig-alg`
+accepts only `ed25519`, and the `sig_alg_*` alarms and
+`edge_config_sig_unverified_total` cannot fire (they exist only for
+algorithms that are trusted but not required, and `ed25519` is always
+required while trusted). The procedure below is rehearsed only with the
+test-only algorithm:
+1. The control plane signs with both algorithms. Not possible yet:
+   `control.Options.SigningKeys` is `[]ed25519.PrivateKey`
+   (`edgeconfig.SignWith` already takes any registered `Signer`). The
+   e2e test `TestTrustNewAlgorithmBeforeRequiringIt` and replay R8c stand
+   in for it with a config-source wrapper that adds a test-algorithm
+   signature.
+2. Add a `-trusted-key-file` of the new algorithm to the edges and
+   restart them one at a time. They keep serving their LKG and accepting
+   configs, and show `sig_alg_unsigned:<alg>` until dual-signed configs
+   reach them (steps 1 and 2 may come in either order).
+3. Wait until every edge reports `sig_alg_requirable:<alg>` (its live
+   and LKG configs are dual-signed), not while `lkg_write_failed` is
+   raised; preflight with `check-config -require-sig-alg <alg>`.
+4. Restart the edges with `-require-sig-alg <alg>` (`ed25519` stays
+   required on its own). When adding a third algorithm, keep the
+   `-require-sig-alg` flags already given.
+5. To retire `ed25519`: the edges stop trusting it (remove its key files,
+   keep `-require-sig-alg <alg>`) before the control plane stops signing
+   with it.
+
+Requiring too early (or removing the key the control plane signs with):
+the restarted edge refuses its LKG (`lkg_untrusted`, not ready), rejects
+every config of its source naming the missing algorithm
+(`Status.Rejected`, `Status.Error`), and serves nothing (`/readyz` 503,
+DNS REFUSED) until the control plane signs with it or the edge is
+restarted with its previous settings (the LKG is then served at once). If
+a candidate is rolling at that moment, its rejection halts the rollout
+(the R8a protection) and the next revision is held for approval; a
+rejection of the completed stable revision does not affect the rollout
+(R8c checks this). The rejection is also the `config rejected; keeping
+the current config` log line.
+
+**Preflight** (`platform check-config`). Before restarting an edge with
+new trust settings, run on that edge, as its user (`lkg.json` is mode
+0600): `platform check-config -config-file <state-dir>/lkg.json
+-trusted-key-file <each file> -require-sig-alg <each algorithm>` and
+restart only on `"signature_policy": "accepted"` (exit 0). It evaluates
+the file as an edge with those settings would. It reports `signatures`
+(`key_id`, `alg`, `trusted`, `valid`, for the first 8),
+`trusted_algorithms`, `required_algorithms` (new; `ed25519` included
+whenever an ed25519 key file is given), `signature_policy` (`accepted`,
+`rejected`, or `not_checked` without `-trusted-key-file`; it follows the
+required set, and `rejected` is exit 1), `missing_algorithms` (trusted
+algorithms without a valid signature, required or not) and `algorithms`
+(new: per trusted algorithm `alg`, `required`, `signed`, `verified`, and,
+for one that is not required, `accepted_if_required`: whether an edge
+that also required it would accept the file). The signature fields are
+absent when the file cannot be read (a digest mismatch included); schema
+errors take precedence over the policy's wording in `error`. A file
+signed with ed25519 only, checked with key files of two algorithms, now
+reads `accepted` unless `-require-sig-alg` names the second one.
+
+**What the trust model does not stop.** Until an algorithm is required,
+its signature protects nothing: a config stripped of it, or carrying an
+invalid one, is accepted (counted and alarmed only). Whoever holds a
+trusted private key of every required algorithm (the control plane) can
+sign any config; one required algorithm's key is not enough once two are
+required (the AND rule). Today that is one Ed25519 key: config
+authenticity is classical (not quantum-safe) until a post-quantum
+algorithm is registered and required. An edge
+without trusted keys accepts unsigned configs (`unsigned_config` only
+warns). Trust settings change only with a restart.
 
 **ML-DSA (planned).** Go 1.27.5 has `crypto/mldsa`, and `x509` parses
 ML-DSA PKIX keys. Adding ML-DSA-65 is additive: a registry entry in
@@ -1590,7 +2024,7 @@ GET|PUT|PATCH|DELETE /zones/{zone_id}/dns_records/{record_id}
 GET|POST             /zones/{zone_id}/routes
 GET|PUT|DELETE       /zones/{zone_id}/routes/{route_id}
 GET|POST             /pools
-GET|PUT|DELETE       /pools/{pool_id}
+GET|PUT|PATCH|DELETE /pools/{pool_id}     PATCH {"zones":[...]}: sharing
 GET                  /pools/{pool_id}/health
 GET|POST             /zones/{zone_id}/certificates
 GET|DELETE           /zones/{zone_id}/certificates/{cert_id}
@@ -1719,11 +2153,16 @@ zone 404. Results carry `window`, `partial` (a summary was truncated, a
 minute is still open, or ingestion dropped data), `edges_reporting` and,
 for the platform, the `ingestion` counters (`passes`, `summaries`,
 `duplicates`, `late`, `future`, `schema_rejected`, `malformed`,
-`oversize`, `sketch_errors`, `gaps`, `hub_evicted`, ...). `gaps` counts
-summaries that start later than their edge's last End, and, for an edge
-the collector has no End for yet, summaries handed out after the Hub
-dropped some of the edge's summaries (§6g); `hub_evicted` counts every
-summary the Hub dropped unread, those replaced while no reader was
+`oversize`, `sketch_errors`, `gaps`, `missing_summaries`,
+`unplaced_gaps`, `hub_evicted`, ...). For edges of older builds `gaps`
+counts summaries that start later than their edge's last End, and, for
+an edge the collector has no End for yet, summaries handed out after the
+Hub dropped some of the edge's summaries; for numbered edges it counts
+skipped `seq` numbers, first sights above `seq` 1 and boots that stopped
+without their final summary (§6g). `missing_summaries` counts the
+summaries the numbering shows never arrived, `unplaced_gaps` the gaps
+that could not be placed in time (also in `gaps`). `hub_evicted` counts
+every summary the Hub dropped unread, those replaced while no reader was
 declared included.
 
 **Key exchange** (`GET /tls`, read permission, global): the control
@@ -1803,7 +2242,7 @@ apart:
 | admin | yes | yes | yes | yes | yes, and routes missing from the table |
 
 **The permission table** (`routePermissions` in `internal/api/auth.go`):
-77 entries keyed `METHOD PATTERN` exactly as registered, each naming the
+79 entries keyed `METHOD PATTERN` exactly as registered, each naming the
 permission and the path parameter of its zone; HEAD follows GET. The
 route registration looks each route up and wraps it with the check, so no
 route is served without one; a route missing from the table needs admin
@@ -1821,7 +2260,8 @@ on an unmapped route and on an entry that is not registered.
   records, routes, certificates (create, delete, renew), ruleset PUT and
   DELETE, access, service tokens (create, delete, rotate), cache purges.
 - **global_write:** creating and deleting zones, pools, lists and their
-  items, tunnels and `rotate_secret`.
+  items, sharing pools and lists with zones (`PATCH`), tunnels and
+  `rotate_secret`.
 - **rollout:** `POST /config/rollout/approve` and `/abort`.
 - **fleet:** join tokens, nodes (with drain, undrain and `rotate_token`),
   `GET /fleet/feed` and `GET /fleet/plan`.
@@ -1830,6 +2270,84 @@ on an unmapped route and on an entry that is not registered.
 editor) may call only the routes whose `{zone_id}` is one of its zones,
 plus `GET /zones`, which then lists its zones only. Every other route
 answers 403, global reads included, because they reveal other tenants.
+
+**Sharing of global lists and pools** (D40; `internal/model/sharing.go`,
+`internal/control/sharing.go`). Lists and pools have a `zones` field: zone
+IDs (`zn_` then `a-z`, `0-9`, `_`, at most 64 characters; at most 100,
+`model.MaxShareZones`), `["*"]` for every zone (zones created later
+included; `"*"` stands alone), or `[]` for none, the default of a new
+object. Values are trimmed, sorted and de-duplicated on write; answers
+show the sorted form. The API marks calls of zone-scoped tokens
+(`control.WithZoneScope`); for them a list or pool not shared with the
+zone is answered exactly as one that does not exist, with the same store
+lookups:
+- ruleset `PUT` and dry-run: a rule the write adds or changes that names
+  an unshared list is 422 `validation_failed` on `rules[i].expression`,
+  `rule <id>: unknown list $<name> (line L, column C)`, byte for byte the
+  answer for a missing list, other errors of the same write included. A
+  rule the write keeps unchanged (the same ID and expression as a stored
+  rule of that phase, enabled or not, in any position) keeps the lists it
+  names, so an operator's rule stays editable around: it may stay, move,
+  be disabled or enabled, or change its action. Stored rules of other
+  phases never make a list usable (`validateRulesWrite`: a non-kept rule
+  that compiles differently with the shared lists than with the shared
+  plus stored ones is checked with its expression masked, so it counts for
+  nothing, and gets the shared-lists error);
+- `POST .../rulesets/test`: a rule naming an unshared list, a kept
+  operator rule included, evaluates as with an unknown list (`unknown`,
+  error `unknown list $name`, no terminating rule), whatever `client_ip`
+  is sent;
+- routes `POST` and `PUT`: an unshared pool is 422 `unknown pool "<id>"`;
+  a `PUT` keeps the pools the route already uses;
+- a refused reference pins nothing, so `DELETE` of the list or pool is
+  not blocked (no 409) by a zone token's attempts.
+
+Global viewers, operators, admins, legacy tokens and the platform itself
+are not limited. `PATCH /lists/{list_id}` and `PATCH /pools/{pool_id}`
+(global_write; a zone token gets 403, audited as `auth_failure`) take
+`{"zones": [...]}` and nothing else (an unknown field is 400; a missing or
+null `zones` is 422 on `zones`, `required: zone IDs, ["*"] for every
+zone, or [] for none`), honour an optional `If-Match` (412), are audited
+(intent and outcome), write nothing when nothing changes, and answer the
+list plus `used_by` or the pool plus `warnings`, with `ETag` and
+`X-Config-Revision`. `POST` accepts `zones`; `PUT` keeps the sharing when
+`zones` is absent or null and checks a given one as `PATCH` does. `GET`
+of lists (summaries too) and pools shows `zones`. Validation (422
+`validation_failed`; `i` is the element's position in the request as
+sent, its first occurrence if repeated): `zones[i]: unknown zone
+"zn_..."` (only zones newly added are checked), `zones[i]: "*" shares
+with every zone: list no zone ID with it`, `zones[i]: "x" is not a zone
+ID (want zn_..., or ["*"] for every zone)`, `zones: lists N zones; the
+limit is 100 (share with every zone with ["*"])`. Unsharing a zone whose
+stored rules or routes use the object is 409 `in_use`: `in use: list
+$<name> is referenced by the rules of zone zn_x (a.test), which the new
+sharing leaves out; remove those references first, or keep sharing with
+the zone` (plural `zones ... keep sharing with the zones`; pools: `in use:
+pool <id> (<name>) is used by the routes of zone ...`; at most 10 zones
+named, then `and N more`). A zone that uses the object without being in
+its sharing (a reference written by an unlimited token) does not block
+unsharing. Sharing never reaches the edges: the compiled config is
+unchanged, but a sharing write bumps the store revision.
+
+**Upgrade migration.** At every start, before anything is served,
+`control.New` shares each list or pool stored by an earlier version (no
+`zones` key) with the existing zones that use it, in one store
+transaction: a list with the zones whose stored rules reference it (a
+stored rule that does not compile counts as using every list whose
+`$name` it contains), a pool with the zones whose routes use it. Zones
+that no longer exist are left out; objects no zone uses get `[]`. Stored
+rules and routes are never changed. It reads every ruleset and every
+route once and compiles each stored rule once (1000 legacy lists, 1000
+legacy pools and 5000 zones with 20-rule rulesets and one route each:
+about 0.2 s, against about 2.5 min for the first version). It is
+idempotent (a second start writes nothing) and logs one INFO line per
+object (component `control`): `list stored by an earlier version shared
+with the zones whose rules reference it` (`list`, `name`, `zones`) or
+`pool stored by an earlier version shared with the zones whose routes use
+it` (`pool`, `name`, `zones`). Migrated objects get a new version and
+`updated_at`, so an `ETag` fetched before the upgrade gets 412. A failure
+stops the start: `control: share the lists and pools of an earlier
+version with their zones: <err>`.
 
 **Answers.** 401 `unauthorized` with `WWW-Authenticate: Bearer
 realm="api"` for a missing or unknown token; 401 `token_expired` with
@@ -1860,7 +2378,10 @@ file's changes, revocations included:
   tokens are revoked`); at start a missing file is still an error.
 - A file that cannot be read or parsed (a syntax error, a duplicate inside
   it, over 1 MiB, or not a regular file: a FIFO, device or directory is
-  refused before it is opened) keeps exactly the tokens it had in use
+  refused before it is opened, and, on unix, a file swapped for one
+  between that check and the open is opened with `O_NONBLOCK` and refused
+  by an `fstat` of the open file, so it never blocks the start or the
+  poll) keeps exactly the tokens it had in use
   (fail static) and is read again at every poll. When it starts failing,
   or fails differently: ERROR `admin token file cannot be loaded: it
   keeps the tokens it had in use and is read again at every poll
@@ -1994,7 +2515,7 @@ GET                  /zones/{zone_id}/rulesets                  rulesets of the 
 GET|PUT|DELETE       /zones/{zone_id}/rulesets/{phase}          GET and PUT answer {...ruleset, warnings, phase_cost}; PUT {"rules":[...]} [?dry_run=true] -> 201|200
 POST                 /zones/{zone_id}/rulesets/test             evaluate a sample request (read-only)
 GET|POST             /lists                                     GET returns summaries (item_count, no items); POST [?dry_run=true]
-GET|PUT|DELETE       /lists/{list_id}                           PUT [?dry_run=true]
+GET|PUT|PATCH|DELETE /lists/{list_id}                           PUT [?dry_run=true]; PATCH {"zones":[...]}: sharing
 POST                 /lists/{list_id}/items                     {"add":[...],"remove":[...]}
 GET|PUT|DELETE       /zones/{zone_id}/access                    PUT creates (201) or replaces (200)
 GET|POST             /zones/{zone_id}/service_tokens            POST -> {client_id, client_secret, service_token}
@@ -2307,12 +2828,20 @@ create/rotate responses — never in GET or list responses, and never in logs.
   `control_link_classical`, and with `require` `control_kex_refused` with
   the edge failing static) and `TestPQKexTunnelRequire`. Unit tests in
   `tlskex`, `edge`, `edge/tunnel` and `assemble` pin that server paths
-  count completed handshakes only. `internal/tlskex/godebug_test.go`
+  count completed handshakes only; `TestObservedTransport`,
+  `TestKexOriginCompletedHandshakesOnly`,
+  `TestProbeKexCompletedHandshakesOnly` and
+  `TestKexClientCompletedHandshakesOnly` pin it for the client paths (a
+  server with a trusted chain but another key records nothing), and
+  `TestObservedTransportTLSProxy` the `https://` proxy cases. `internal/tlskex/godebug_test.go`
   measures the GODEBUG settings in subprocesses.
 - **Analytics ingestion:** the e2e helper `flushAnalytics` fails a test
-  when any of `gaps`, `hub_evicted`, `late`, `future`, `schema_rejected`,
-  `malformed`, `oversize`, `edges_overflow` or `panics` is not 0, so an
-  analytics assertion failure names where the data went.
+  when any of `gaps`, `missing_summaries`, `unplaced_gaps`,
+  `hub_evicted`, `late`, `future`, `schema_rejected`, `malformed`,
+  `oversize`, `edges_overflow` or `panics` is not 0, so an analytics
+  assertion failure names where the data went. Tests that stop edges
+  gracefully stay at 0: their final reports are delivered, and stopped
+  edges still count as live for the live window.
 - **ACME against a real CA:** `internal/e2e/acme_pebble_test.go` runs the
   control plane, edges and Pebble together (§6d). It needs a Pebble binary
   in `PLATFORM_PEBBLE` and is skipped otherwise.
@@ -2322,8 +2851,9 @@ create/rotate responses — never in GET or list responses, and never in logs.
   in a rare path (R1, R1b), a generated artifact that grows or doubles (R2,
   R2b, R2c), mass deletes (R3a-c), unparseable and expiring data (R4,
   R4b), a topology feed that withdraws capacity (R5), loss of the control
-  plane (R6), a reconnect herd (R7), signing key rotations (R8a, R8b) and a
-  CPU-explosive rule (R9). Each scenario passes only if the protection held.
+  plane (R6), a reconnect herd (R7), signing key rotations (R8a, R8b),
+  adding a signature algorithm, trusted before it is required (R8c,
+  registered from `r8c_test.go`), and a CPU-explosive rule (R9). Each scenario passes only if the protection held.
   Results, numbers and the findings fixed so far are in
   [`docs/research/replay-results.md`](research/replay-results.md).
 
@@ -2350,7 +2880,7 @@ create/rotate responses — never in GET or list responses, and never in logs.
 | Connections per client (edge) | 512 per IPv4 address or IPv6 /64, 2,048 per IPv6 /48 (over: reset); at most 1,000 exempt prefixes |
 | Response write stall (edge) | 60s per write, written in 16 KiB pieces; the time between writes is not counted |
 | HTTP/2 (edge) | 100 concurrent streams per connection (1 to 1,000); PING after 60s, answered within 15s; 30s write-byte timeout |
-| Tunnel pre-auth (edge) | 256 connections in their TLS handshake or hello, 4 per IPv4 address or IPv6 /64, 16 per IPv6 /48; 5s for the TLS handshake and hello |
+| Tunnel pre-auth (edge) | 1,024 connections in their TLS handshake or hello (then fair eviction by IPv4 address or IPv6 /48), 4 per IPv4 address or IPv6 /64, 16 per IPv6 /48; 5s for the TLS handshake and hello; about 570 KiB per connection worst case, a stalled 256 KiB handshake message (about 570 MiB at 1,024) |
 | Connection refusals | `edge_conn_refused_total` at most 16 series; `edge_http2_errors_total` at most 41; the refusal log names each client at most once a minute, 16 clients a minute |
 | DNS rate limiting (edge, §6b) | 20 UDP responses a second per client prefix (/24, /56) and class, 200 per prefix in all (rate at most 10,000); slip 2; 65,536 buckets; at most 1,000 exempt prefixes (the DNS server itself takes 1,024) |
 | DNS UDP in flight (edge) | 4,096 queries |
@@ -2358,6 +2888,7 @@ create/rotate responses — never in GET or list responses, and never in logs.
 | Admin token files | 1 MiB per file, 1,000 tokens in all, 100 zones per token, names of 1-64 characters, legacy tokens at most 4,096 bytes (a warning under 32); checked every 5s (a failing file re-read every poll); at most 10 refused-token status lines |
 | Audit log | 256 MiB per file (at least 1 MiB), then `.1`; about 2 x that on disk; refusals recorded at 10 a second, burst 20; entry strings 2,048 bytes as written; refusal lines at most 1 KiB (883 bytes measured worst case); lines read back 1 MiB |
 | Pool origin CA | 1 to 20 certificates, 64 KiB |
+| List and pool sharing | at most 100 zone IDs per list or pool (else `["*"]`), zone IDs at most 64 characters; an in-use refusal names at most 10 zones |
 | DNS steering (edge) | at most 50% of a family withheld; at least 2 answers; at most 8 addresses per answer; feed stale after 5m |
 | Rollout guard | shrink > 20% (sections or artifacts of 10+ items); grow ≥ 2x (sections ≥ 1 MiB; artifacts ≥ 50 rows or 64 KiB); change budget over 1h |
 | Rollout stages | normal: canary, 10%, 50%, 100%, 2m bakes after the first three stages; emergency: the same with 30s bakes; challenge: canary then 100%, no bakes |
@@ -2365,10 +2896,11 @@ create/rotate responses — never in GET or list responses, and never in logs.
 | Node tokens | 720h lifetime, rotation at half-life, previous token valid up to 24h after a rotation |
 | ACME issuance | 16 in flight, 30 min each, retries from 1m to 24h; 64 challenges per batch |
 | Edge summaries queued at the Hub | 4 per edge besides the newest, 32 MiB in all; none without a reader |
-| Analytics window | 60m (at most 3h), collected every 5s (at most 15s) |
+| Analytics window | 60m (at most 3h), collected every 5s (at most 15s); 2 boots kept per edge, and the boots of at most 10,000 forgotten edges; a first sight above `seq` 1 judged within 45s; boot IDs clipped to 64 bytes |
+| Edge stop | a report in flight 2s more, the drain 10s, the final report 3s (retried from 50ms to 500ms): about 15.5s at worst |
 | Telemetry interval rotation (edge) | waits at most 250ms for observations in progress, then marks the summary truncated |
 | Key exchange (§6i) | `edge_tls_handshakes_total` 8 paths × 11 groups (88 series); 8 subscribers per monitor; 16 tunnels tracked for `tunnel_kex_classical`; self-test at most 5s (about 1.3 ms measured), 1 MiB in-memory pipe, its error kept up to 512 bytes; alarm IDs 128 bytes |
-| Config signatures (§6j) | 8 signatures per config; reported strings 64 bytes |
+| Config signatures (§6j) | 8 signatures per config; reported strings 64 bytes; 8 config verdicts kept per edge for the `sig_alg_*` alarms |
 
 ---
 
@@ -2386,9 +2918,9 @@ contract). Status at this revision:
 | Caching / CDN | Built: a `cache` stage between the router and the forwarder; purges travel in the snapshot as data (rollout latency; a fast purge channel is future work) |
 | WAF, rate limiting, bot, access | Built: a small, typed, cost-bounded policy language (`internal/policy`) shared by the CP (validation, cost) and the edge (evaluation, budgets). Modules contribute **signals** (bot score, identity) and **actions**; rules make the **decisions**. The managed WAF is small (51 rules) |
 | Secure tunnels | Built: outbound-only connectors (`platform connector`); `tunnel:<id>` origins dispatched over multiplexed HTTP/2 |
-| Traffic analytics | Built: mergeable per-edge summaries in `Status`, folded into a rolling window on the CP; losses are prevented where possible and counted otherwise (§6g, §7) |
+| Traffic analytics | Built: mergeable per-edge summaries in `Status`, numbered per edge boot, folded into a rolling window on the CP; losses are prevented where possible and counted otherwise, also an edge's first summaries and a boot that stops without its final summary (§6g, §7). Older edges are judged by time only |
 | Post-quantum key exchange | Built: hybrid ML-KEM offered first on every TLS link (Go's defaults), measured per path; `require` per platform-owned link (§6i). Authentication stays classical |
-| Config signatures | Built: Ed25519, AND across algorithms, ready for a second algorithm (ML-DSA-65 planned, §6j); unsigned configs are still accepted with `unsigned_config` |
+| Config signatures | Built: Ed25519; trusting a key is separate from requiring its algorithm (AND across required algorithms, `-require-sig-alg`), with alarms that say when a new algorithm can be required; ready for a second algorithm (ML-DSA-65 planned), but the control plane cannot yet sign with one (§6j); unsigned configs are still accepted with `unsigned_config` |
 | Distributed fleet | Built: node registry, enrollment and identity with safe rotation, staged config rollout with guard and change budget, health feed with steering floors, drain (§6e, §6f). Scaling plans are a dry run only |
 | Control plane | One process with a JSON file store. No high availability yet: a store lease and a database backend (`store.Store`) are the extension points |
 | DDoS absorption | Not built beyond per-rule rate limiting, per-zone CPU shares, per-client connection caps (§6h) and DNS response rate limiting (§6b). These bound what one client or prefix holds or reflects; nothing absorbs a flood that fills the link |
@@ -2401,14 +2933,21 @@ The connection, DNS, admin and origin defenses (§6b, §6c, §6h, §7) leave
 these gaps open. Each is a design decision still to make, not an
 oversight.
 
-- **Tunnel pre-auth is shared.** The `TunnelPreAuthMax` (256) slots are one
-  pool. 64 IPv4 addresses with 4 idle connections each, or 16 IPv6 /48s
-  with 16 each, that redial every connection within the 5s pre-auth
-  timeout (about 51 connections a second) keep new connectors out. The
-  per-address and per-/48 bounds only raise the number of sources needed.
-  Options not yet chosen: reserve slots for client keys that authenticated
-  recently, a larger `TunnelPreAuthMax` with a memory budget, or a short
-  deadline for the first bytes.
+- **Tunnel pre-auth exhaustion is mitigated, not closed (D37).** Fair
+  eviction (§6h) ended the case where 64 IPv4 addresses or 16 IPv6 /48s
+  held every slot. What is left: `TunnelPreAuthMax` (1024) distinct
+  groups (IPv4 addresses or IPv6 /48s), each holding one idle connection
+  redialled within the 5s pre-auth timeout (about 205 connections a
+  second), still keep new connectors out, because a group holding one
+  slot is never evicted (by design, so reconnect storms complete).
+  Raising `TunnelPreAuthMax` raises that number at up to about 570 KiB a
+  slot (§6h, Memory). There are no reserved slots for connectors that
+  authenticated recently. A connector in its handshake whose group,
+  exempt or not, holds the most slots (2 more than the newcomer's) can be
+  evicted; it is reset and retries. An eviction is logged with the
+  per-client refusal wording (`client over its connection cap`), kept
+  for log parsers. No replay scenario covers the flood; unit and
+  integration tests in `internal/edge/tunnel` and `internal/edge` do.
 - **IPv4 has no aggregate cap.** 64 IPv4 addresses at 512 connections
   each fill `MaxConns` (32768), and Accept then holds for everyone else.
 - **DNS rate limits are per client prefix, not per victim network.** A
@@ -2420,16 +2959,23 @@ oversight.
   share one budget. RRL also does nothing against a flood that fills the
   link, and the DNS library starts a goroutine for each UDP packet before
   the in-flight bound applies.
-- **A zone-scoped editor or viewer can probe global lists.** A zone's
-  rules and routes may name global lists and pools its scoped tokens
-  cannot read. Any token that can read the zone, a zone-scoped viewer
-  included, can call `POST /zones/{zone_id}/rulesets/test` with a chosen
-  `client_ip` to learn whether the address is in a global list the
-  zone's stored rules name (a read, so not audited). An editor can also
-  test list names by saving a rule: a rule naming a list that does not
-  exist is 422 `unknown list $<name>`; and the reference pins the list
-  (deleting it is 409 `in_use`). Closing this
-  needs per-object permissions on lists and pools, which are not built.
+- **List and pool sharing (§7, D40).** A zone token can no longer
+  probe or pin a list or pool that is not shared with its zone: the rule
+  test, rule writes and route writes answer as for a missing object, and
+  a refused reference pins nothing. What is left:
+  - That both answers take the same time rests on the code doing the
+    same store lookups; there is no timing test.
+  - A rule the write keeps unchanged (an operator's, typically) keeps its
+    lists, and an editor may change its action (log to block, for
+    example), so the edge acts on list membership for that rule's
+    operator-written expression.
+  - An unlimited token (operator or admin) can still write a rule or
+    route in a zone that names an object not shared with it; the zone's
+    tokens can then keep using it there, and such a reference does not
+    block unsharing (the zone's rule test still treats the list as
+    unknown).
+  - Deleting a zone leaves its ID in the sharing of lists and pools
+    until the sharing is changed.
 - **Older edges reject new optional snapshot fields.** `edgeconfig.Decode`
   recomputes the digest from the fields it knows, so an edge built before
   a field was added rejects every config that carries it (`edgeconfig:
@@ -2460,12 +3006,10 @@ oversight.
     the HTTP header limit); a 405 body echoes the method. Only the audit
     log is bounded.
   - A token file replaced by a FIFO between a poll's `stat` and `open`
-    (this needs write access to the token directory) blocks that poll in
-    `open` until a writer opens the FIFO. Every later poll waits behind
-    it (`reloadMu`), so no token file is reloaded, and no revocation takes
-    effect, until then; the tokens already loaded keep working. A restart
-    with the FIFO still in place fails (a start refuses it: `not a regular
-    file`).
+    no longer blocks the poll on unix (it is opened with `O_NONBLOCK` and
+    refused as `not a regular file`). On other systems the open does not
+    use `O_NONBLOCK` (there are no FIFOs there); the check of the open
+    file still refuses anything that is not a regular file.
   - An editor that rewrites a token file in place can expose a momentarily
     empty file to a poll: its tokens get 401 until the next poll.
   - The stale and conflict state is in memory: a restart while a file is
@@ -2488,44 +3032,95 @@ oversight.
     enforced. The edge admin listener, DNS and the connector's link to its
     local origin are not measured; the connector logs its tunnel key
     exchange but exposes no counter.
-  - Client-side records (`origin`, `probe`, `control_client`, `acme`)
-    happen when the server's chain is accepted, before its signature and
-    Finished are checked: an on-path party replaying the public chain
-    without the key can add one record and raise `control_link_classical`
-    until the next real handshake.
   - `control_kex_refused` reflects the most recent of concurrent requests.
-  - Through `HTTPS_PROXY`, the handshake with the control plane inside
-    the CONNECT tunnel is observed (and, with `require`, restricted) as
-    `control_client`. With an `https://` proxy, the handshake with the
-    proxy itself uses the same TLS config (net/http clones
-    `TLSClientConfig` for it): it is counted as `control_client` too (and
-    can set or clear `control_link_classical`), is restricted to the
-    hybrids under `require`, and is verified against the control client's
-    roots (the `-control-ca-file` pool when set). A caller-supplied edge
-    `*http.Transport` is observed in place and must not be shared.
+  - Through an `https://` proxy only the handshake with the control plane
+    inside the CONNECT tunnel is counted (§6i), but the handshake with
+    the proxy itself uses the same TLS config (net/http clones
+    `TLSClientConfig` for it): it is verified against the control
+    client's roots (the `-control-ca-file` pool when set) and, under
+    `-control-kex require`, restricted to the hybrids. A classical
+    `https://` proxy then fails every control-plane request (`proxyconnect
+    tcp: remote error: tls: handshake failure`) and raises
+    `control_kex_refused`, though the link inside would be hybrid; with
+    `require`, use an `http://` proxy or one that negotiates a hybrid. A
+    caller-supplied edge `*http.Transport` is modified in place for an
+    `http://` control plane (its `DialContext` records `plaintext`) and
+    under `-control-kex require` (its TLS config is restricted); for
+    `https://` with `prefer` it is only wrapped. In the first two cases
+    it must not be shared between edges.
   - The self-test checks local crypto only, not the peer, and its ECDSA
     P-256 certificate fails it under `GODEBUG=tlsauth=no256ecc` or
     `tlsauth=pq` (§6i). A standalone ML-KEM group (`MLKEM1024`, not
     enabled by Go's defaults) counts as `other`: not hybrid, and classical
-    for the alarms. A client-side TLS 1.2 handshake reports no group.
+    for the alarms.
 - **Config signatures (§6j).**
   - Unsigned configs are still accepted by default; `unsigned_config` only
-    warns. The control-plane warning appears only once an edge is known.
-  - A last-known-good file whose non-empty digest does not match its
-    content is treated as unreadable: an error log line, no
-    `lkg_untrusted` alarm.
-  - Trust files are read only at start; a trust set tightened before the
-    control plane signs takes every restarted edge offline (preflight with
-    `check-config`, §6j).
-  - Only Ed25519 today; `keygen` writes Ed25519 only. No ML-DSA yet.
-- **Analytics losses not counted.** An edge's summary lost in transport
-  before the collector has an End for it (typically its first summary
-  after a control-plane start, replaced in the edge's sender after a
-  failed report-only request), and a final report at a graceful stop that
-  is not delivered within 2s (only the edge's warn `final status report
-  not delivered` records it), show no gap: the minute reads complete. The
-  extent of a gap for an edge the collector has not seen yet is an
-  estimate.
+    warns (on the control plane whenever it has no signing keys).
+  - Until an algorithm is required its signature protects nothing: a
+    config without it, or with an invalid one, is accepted (counted and
+    alarmed only).
+  - Trust files and `-require-sig-alg` are read only at start; requiring
+    an algorithm before the control plane signs with it takes every
+    restarted edge offline (preflight with `check-config`, §6j), and an
+    edge restarted that way while a candidate rolls halts the rollout.
+  - Only Ed25519 is registered; `-require-sig-alg` accepts only `ed25519`
+    in a production build and `keygen` writes Ed25519 only. The control
+    plane signs with Ed25519 keys only (`control.Options.SigningKeys`), so
+    an algorithm migration cannot be run end to end yet: the e2e test and
+    R8c stand in with the test-only `test-hmac-sha256` and a source
+    wrapper that adds its signature. No ML-DSA yet.
+  - The per-algorithm state is in alarms, metrics and log lines only;
+    `GET /config/status` has no per-algorithm field beyond each edge's
+    `alarms`.
+- **Analytics losses (§6g, D39).** Numbered summaries count the two
+  losses that used to be silent (a first summary lost after a
+  control-plane start, a final report not delivered at a stop). What is
+  still silent or inexact:
+  - Edges of older builds (no `boot`, `seq`): both losses stay silent;
+    a final report not delivered shows only in the edge's log (`final
+    status report not delivered`). In this build too,
+    `edge_report_errors_total` is incremented for it only after the
+    admin listener stopped, so it cannot be scraped from a stopping edge.
+  - A boot's lost last interval (lost final report or crash) is counted
+    in `gaps`, not in `missing_summaries` (its number is never seen);
+    without a restart, only once the edge is no longer live (about
+    `LiveWindow`, 90s by default, after its last contact; §6g).
+  - Summaries that ended before the control plane started are neither
+    counted nor marked partial; minutes before the start are never
+    partial.
+  - For an edge first seen with `seq` above 1, the count is an estimate
+    from the revealing summary's interval and the edge's clock offset.
+    When the only status received waited for a poll and the edge then
+    sends nothing for 45s, the offset is underestimated by that wait:
+    summaries that ended up to that wait before the control-plane start
+    can be counted missing and a minute before it marked partial (a poll
+    carries no send time; defect PD-analytics-carrier-send-time).
+  - A late or reordered summary that fills a counted gap does not
+    un-count it. An edge that delivers nothing for longer than the live
+    window and then continues the same boot (a suspended host) is
+    counted once as a gap.
+  - Interleaved boots of one edge combined with Hub evictions can
+    overcount, and a third concurrent boot pushes out the oldest boot's
+    chain. A numbered summary arriving first after an undecodable or
+    duplicate carrier with the Hub's `Dropped` set could count one loss
+    twice.
+  - Past 10000 forgotten edges (`configsync.MaxEdges`) an arbitrary
+    one's boots are dropped, and that edge is judged as a first sight
+    when it returns.
+  - The counters are on `GET /analytics` only; there is no metric.
+- **Rollout stage membership after a restart (§6e, D41).** An edge,
+  the canary included, that reconnects after `RolloutSeedWait` counts
+  only from its first report. A canary stage that starts before a
+  canary-cohort edge is back goes to the first live edge by rollout
+  order; when the canary-cohort edge reports, the stage moves to it and
+  the stand-in is sent back to the stable revision, which it may already
+  have left (defect rollout-membership-recompute; the exposure is
+  bounded by `RolloutSeedWait`). The immediate lane skips the seed
+  round: a canary stage given to it (not in the default plan) can start
+  right after a restart from the edges reported so far. Stages started
+  while a candidate rolls (a revert, a new epoch) use a view up to one
+  tick old. Each unheld proposal and each approval reads the Hub's edges
+  under the rollout lock, O(edges); not benchmarked at 10000 edges.
 - **Origins.** A pool's bundle is not checked for expiry or CA flags at
   save: such a bundle fails at handshake as `origin_tls_invalid`. The
   `origin_unverified` zone warning appears on GET and PATCH settings, not
