@@ -28,8 +28,10 @@ const (
 // Run serves until ctx ends: it restores the revisions the watchdog
 // reverted and loads the last-known-good config (if any), opens the
 // configured listeners, then runs the sync, feed, report and watchdog
-// loops. When ctx ends it shuts down gracefully, within about 10s:
-// listeners stop accepting, HTTP servers drain, DNS stops, tunnels, health
+// loops. When ctx ends it shuts down gracefully: a status report in
+// flight gets up to 2s to finish (report.go inFlightReportGrace), then,
+// within about 10s, listeners stop accepting, HTTP servers drain, DNS
+// stops, tunnels, health
 // probes and telemetry are released, and one final best-effort report (with
 // the summary of the last telemetry interval) is handed to the source and,
 // for a source that is a configsync.Flusher (configsync.HTTPSource, which

@@ -62,19 +62,35 @@ import (
 //     the edge's clock went back between the two the gap cannot be
 //     placed: UnplacedGaps, and the minute the summary counts in is
 //     partial instead); a Seq that does not skip is no gap, whatever the
-//     times say (a clock step). A new boot is a restart: no gap when the
-//     previous boot's last summary was Final and the new one starts at 1;
-//     otherwise the new boot's earlier summaries (Seq above 1) are
-//     missing, and without the previous boot's final summary its last
-//     interval is lost (its final report was not delivered, or it
-//     crashed), from its last End on. An edge analytics has not seen yet
-//     whose first summary has Seq above 1 lost the summaries before it
-//     that ended after analytics started (PD-1c: lost in transport, e.g.
-//     the first after a control-plane start): a gap back to that start,
-//     on the edge's clock (configsync.EdgeSummary.Reported - Received
-//     estimates its offset). Summaries that ended before analytics
-//     started are not counted: the previous control plane may have
-//     folded them, and this one never had them. Edges that do not
+//     times say (a clock step). A boot that stops reporting without its
+//     Final summary lost its last interval (its final report was not
+//     delivered, or it crashed): a gap from its last End on (its number
+//     is unknown: not in MissingSummaries). A boot has stopped when a
+//     newer boot of the edge began after its last End (a restart: the
+//     gap reaches to the new boot's Start), when the Hub no longer counts
+//     the edge as live (configsync.HubOptions.LiveWindow: it stopped for
+//     good, or is cut off; the gap is its last End's minute and the next
+//     interval's), or when a newer boot of the edge reports and the Hub
+//     received none of its summaries for LiveWindow and its longest
+//     interval (the newer boot began before its last End: a restart
+//     across which the edge's clock went back, or two processes under
+//     one edge ID, the older of which stopped). A boot that reports again
+//     after that (a partition that healed) adds the numbers it skipped to
+//     that gap. A new boot is a restart: no gap when the previous boot's
+//     last summary was Final and the new one starts at 1; otherwise the
+//     new boot's earlier summaries (Seq above 1) are missing too. An edge
+//     analytics has not seen yet whose first summary has Seq above 1 lost
+//     the summaries before it that ended after analytics started (PD-1c:
+//     lost in transport, e.g. the first after a control-plane start): a
+//     gap back to that start, on the edge's clock
+//     (configsync.EdgeSummary.Reported - Received estimates its offset:
+//     the largest over the boot's summaries; the judgement waits for the
+//     boot's next summary, or analyticsDeliveryGrace, because the first
+//     one may have waited for a poll). Summaries that ended before
+//     analytics started are not counted: the previous control plane may
+//     have folded them, and this one never had them. An edge analytics
+//     forgot (not live, no data left in the window) keeps its boots, so
+//     its numbers continue when it reports again. Edges that do not
 //     number their summaries (older builds) are chained by time only, as
 //     above.
 //   - A summary whose End lies before the window is dropped (Late), one more
@@ -98,7 +114,8 @@ import (
 // zone counter per edge, maxBucketErrors error codes, bucketTopPrune keys
 // per top list (keys at most 256 bytes) and one 16 KiB sketch; at most
 // configsync.MaxEdges edges with a 4-entry de-duplication ring and two
-// boots (IDs of at most 64 bytes) each. A
+// boots (IDs of at most 64 bytes) each, and the two boots of at most
+// configsync.MaxEdges edges it forgot (a few hundred bytes each). A
 // bucket holding the most zones costs a few MB; a typical one (hundreds of
 // zones) a few tens of KB. A pass decodes and folds one summary at a time:
 // a decoded summary is at most a few tens of KB (analytics_wire.go), and
@@ -142,6 +159,9 @@ const (
 	// summary may start before it counts as a gap (edges chain intervals
 	// exactly; this absorbs encodings that round times).
 	analyticsGapTolerance = time.Second
+	// analyticsLiveWindow stands in for the Hub's LiveWindow without a Hub
+	// (configsync's default).
+	analyticsLiveWindow = 90 * time.Second
 
 	maxBucketZones     = 10000 // zones listed per bucket; more fold into "__other__"
 	maxBucketEdgeZones = 512   // zones one edge may add to a bucket's table (4 summaries of 101 fit)
@@ -182,21 +202,25 @@ type AnalyticsIngestion struct {
 	// rejected, or the edge restarted). For edges that number their
 	// summaries (MissingSummaries) the numbers decide instead: a gap is
 	// a Seq that skips, an edge first seen with Seq above 1 whose earlier
-	// summaries ended after analytics started, or a restart that is not
-	// clean (no final summary of the previous boot, or the new boot
-	// starts above Seq 1). The minutes of each gap are partial.
+	// summaries ended after analytics started, a restart whose new boot
+	// starts above Seq 1, or a boot that stopped reporting without its
+	// final summary (a restart, the edge no longer live, or an older
+	// boot silent while a newer one reports: see the package comment).
+	// The minutes of each gap are partial.
 	Gaps uint64 `json:"gaps"`
 	// MissingSummaries counts the summaries that the numbering of their
 	// edge (telemetry Summary.Boot and Seq) shows never reached analytics:
 	// the numbers a Seq skips within a boot, and the numbers below the
 	// first Seq of a new boot. For an edge analytics had not seen, only
 	// those that ended after analytics started count, estimated from the
-	// length of the summary that shows them. A summary the Hub dropped
-	// (HubEvicted) or that was rejected (Malformed, SchemaRejected,
-	// Oversize) is missing too and counts here as well. The last interval
-	// of a boot whose final summary never arrived is a gap but not
-	// counted here (a crashed edge sends none). Edges of older builds do
-	// not number their summaries: their losses show in Gaps only.
+	// length of the summary that shows them. An edge analytics forgot
+	// (not live, no data left in the window) and that reports again
+	// continues its numbers. A summary the Hub dropped (HubEvicted) or
+	// that was rejected (Malformed, SchemaRejected, Oversize) is missing
+	// too and counts here as well. The last interval of a boot whose
+	// final summary never arrived is a gap but not counted here (a
+	// crashed edge sends none). Edges of older builds do not number their
+	// summaries: their losses show in Gaps only.
 	MissingSummaries uint64 `json:"missing_summaries"`
 	// UnplacedGaps counts the gaps (each also in Gaps) that analytics could
 	// not place in time: the edge's clock went back between the last
@@ -228,11 +252,12 @@ type AnalyticsIngestion struct {
 
 // analytics is the rolling window and its collector state.
 type analytics struct {
-	interval time.Duration // < 0: no collector loop
-	window   int64         // minutes kept, the current one included
-	grace    time.Duration // a bucket stays open this long after its minute ends
-	started  time.Time     // when analytics was created (the control plane's clock)
-	log      *slog.Logger
+	interval   time.Duration // < 0: no collector loop
+	window     int64         // minutes kept, the current one included
+	grace      time.Duration // a bucket stays open this long after its minute ends
+	started    time.Time     // when analytics was created (the control plane's clock)
+	liveWindow time.Duration // the Hub's LiveWindow: a boot silent this long (and an interval) has stopped
+	log        *slog.Logger
 
 	// Limits (fields so tests can lower them).
 	maxZones, maxEdgeZones, maxEdgePairs, maxEdges, maxErrors int
@@ -243,9 +268,10 @@ type analytics struct {
 
 	faultLogged atomic.Bool
 
-	passMu  sync.Mutex // one pass at a time; guards edges, free, nextIdx and cursor
+	passMu  sync.Mutex // one pass at a time; guards edges, gone, free, nextIdx and cursor
 	edges   map[string]*anEdge
-	free    []uint16 // released edge indices
+	gone    map[string][2]anBoot // the boots of forgotten edges (at most maxEdges), restored when one reports again
+	free    []uint16             // released edge indices
 	nextIdx int
 	cursor  uint64 // Hub.SummariesSince cursor: the last summary read
 
@@ -271,10 +297,31 @@ type anEdge struct {
 // anBoot is the collector's state of one boot of an edge: the summaries it
 // numbered.
 type anBoot struct {
-	id      string    // "": unused
-	lastSeq uint64    // highest Seq seen
-	lastEnd time.Time // latest End of the boot's summaries
-	final   bool      // the summary with lastSeq was the boot's final one
+	id      string        // "": unused
+	lastSeq uint64        // highest Seq seen
+	lastEnd time.Time     // latest End of the boot's summaries
+	span    time.Duration // the longest of its summaries (End - Start), at most gapLimit
+	seen    time.Time     // when the Hub received its latest summary (configsync.EdgeSummary.Received)
+	final   bool          // the summary with lastSeq was the boot's final one
+	// tailGap: the boot was taken to have stopped without its final
+	// summary, and the interval after lastEnd was counted as a gap
+	// (endBootLocked); a later summary of the boot that skips numbers
+	// adds them to that gap instead of counting another.
+	tailGap bool
+	// pend numbers below the boot's first Seq wait to be judged
+	// (firstSeenLocked, judgeFirstLocked): the boot's first summary, of
+	// analytics' first sight of the edge, started at pendStart and lasted
+	// pendLen. 0: none.
+	pend      uint64
+	pendStart time.Time
+	pendLen   time.Duration
+	// off is the largest Reported - Received of the boot's summaries: each
+	// is at most the edge's clock offset, lower by the time its status
+	// took to reach the Hub (it waited for a poll when a report-only
+	// request failed), so the largest is the best estimate. offOK: one
+	// was known.
+	off   time.Duration
+	offOK bool
 }
 
 // sumKey identifies a summary: (Start, End) once decoded, and the hash of
@@ -381,11 +428,16 @@ func newAnalytics(o Options) (*analytics, error) {
 		// New fail after this, the Hub's backlog stays within its bounds.)
 		o.Hub.QueueSummaries()
 	}
+	liveWindow := analyticsLiveWindow
+	if o.Hub != nil {
+		liveWindow = o.Hub.LiveWindow()
+	}
 	return &analytics{
 		interval:     iv,
 		window:       int64(w / time.Minute),
 		grace:        analyticsDeliveryGrace,
 		started:      clock().UTC(),
+		liveWindow:   liveWindow,
 		log:          log.With("component", "analytics"),
 		maxZones:     maxBucketZones,
 		maxEdgeZones: maxBucketEdgeZones,
@@ -396,6 +448,7 @@ func newAnalytics(o Options) (*analytics, error) {
 		queryItems:   maxQueryItems,
 		decode:       safeDecode,
 		edges:        make(map[string]*anEdge),
+		gone:         make(map[string][2]anBoot),
 		buckets:      make(map[int64]*anBucket),
 	}, nil
 }
@@ -476,16 +529,18 @@ type ingestJob struct {
 	since    time.Time // when dropped > 0: none of them ended before (configsync.EdgeSummary.DroppedSince)
 	reported time.Time // configsync.EdgeSummary.Reported (the edge's clock)
 	received time.Time // configsync.EdgeSummary.Received (the Hub's clock; zero if unknown)
+	seen     time.Time // received, or the pass's time if unknown
 	sd       *summaryData
 	fail     decodeFailure
 }
 
 // passLocked runs one pass at now over batch (Hub.SummariesSince: every
 // summary received since the previous pass, in the order received); live
-// names the edges the Hub counts as live (edges that are not, and have no
-// data left in the window, are forgotten). Each summary is decoded without
-// a.mu held, so queries are not blocked by decoding, and folded at once: a
-// pass holds one decoded summary at a time. It returns the cursor to read
+// names the edges the Hub counts as live (the boots of edges that are not
+// have stopped; such edges with no data left in the window are forgotten:
+// sweepEdgesLocked). Each summary is decoded without a.mu held, so
+// queries are not blocked by decoding, and folded at once: a pass holds
+// one decoded summary at a time. It returns the cursor to read
 // from next: batch.Cursor, or, when ctx ended and the pass stopped between
 // two summaries, the Seq of the last one it folded (cursor if none), so
 // that the next pass takes the rest; such a pass does not count
@@ -503,7 +558,10 @@ func (a *analytics) passLocked(ctx context.Context, live map[string]bool, batch 
 		}
 		if len(sum.Summary) > 0 {
 			j := ingestJob{edgeID: sum.EdgeID, hash: hashBytes(sum.Summary), dropped: sum.Dropped, since: sum.DroppedSince,
-				reported: sum.Reported, received: sum.Received}
+				reported: sum.Reported, received: sum.Received, seen: sum.Received}
+			if j.seen.IsZero() {
+				j.seen = now
+			}
 			if ent := a.edges[sum.EdgeID]; ent != nil && ent.seenHash(j.hash) {
 				j.dup = true
 			} else {
@@ -514,7 +572,7 @@ func (a *analytics) passLocked(ctx context.Context, live map[string]bool, batch 
 		cursor = max(cursor, sum.Seq)
 	}
 	a.locked(func() {
-		a.evictEdgesLocked(live, cur)
+		a.sweepEdgesLocked(live, now, cur)
 		a.stats.Passes++
 		a.stats.LastPass = now
 	})
@@ -656,21 +714,29 @@ func (a *analytics) chainTimesLocked(ent *anEdge, sd *summaryData, dropped uint6
 func (a *analytics) chainSeqLocked(ent *anEdge, j *ingestJob, cur int64) {
 	sd := j.sd
 	if b := ent.boot(sd.boot); b != nil {
+		a.observeLocked(b, j)
 		if sd.seq <= b.lastSeq {
 			return // sent again, or overtaken by a later one: nothing more is missing
 		}
+		// A second carrier of the edge's clock offset: judge the numbers
+		// below the boot's first Seq, if they wait.
+		a.judgeFirstLocked(b, cur)
 		missing, from := sd.seq-b.lastSeq-1, b.lastEnd
-		b.lastSeq, b.final = sd.seq, sd.final
+		// The boot reports again after it was taken to have stopped (a
+		// partition longer than the Hub's LiveWindow): the numbers it
+		// skips are the gap counted then.
+		counted := b.tailGap
+		b.lastSeq, b.final, b.tailGap = sd.seq, sd.final, false
 		if sd.end.After(b.lastEnd) {
 			b.lastEnd = sd.end
 		}
 		if missing > 0 {
-			a.gapLocked(missing, from, sd, cur)
+			a.gapLocked(missing, from, sd.start, sd.end, cur, counted)
 		}
 		return
 	}
 	prev := ent.boots[0]
-	ent.addBoot(sd.boot, sd)
+	b := a.addBootLocked(ent, j, cur)
 	missing := sd.seq - 1 // the new boot's summaries before this one
 	// They ended after the new boot began, which was after the edge's
 	// last End (unless two processes report under one edge ID: then as
@@ -683,90 +749,169 @@ func (a *analytics) chainSeqLocked(ent *anEdge, j *ingestJob, cur int64) {
 		}
 		// Without the previous boot's final summary, what it served after
 		// its last End is lost (its final report was not delivered, or it
-		// crashed); unless the new boot began before that End (two
-		// processes under one edge ID: the previous one may still run).
+		// crashed). When the new boot began before that End, the previous
+		// one may still run (two processes under one edge ID), or the
+		// edge's clock went back across the restart: its tail is judged
+		// once it has stopped reporting (sweepEdgesLocked).
 		tail := !prev.final && !sd.start.Before(prev.lastEnd.Add(-analyticsGapTolerance))
+		if tail {
+			a.judgeFirstLocked(&ent.boots[1], cur)
+		}
 		if tail || missing > 0 {
-			a.gapLocked(missing, from, sd, cur)
+			// One gap from the previous boot's last End; already counted
+			// if the previous boot was taken to have stopped before.
+			a.gapLocked(missing, from, sd.start, sd.end, cur, tail && prev.tailGap)
+		}
+		if tail {
+			ent.boots[1].tailGap = true
 		}
 	case !ent.lastEnd.IsZero(): // a restart of an edge that did not number them (an upgrade): its times tell
 		if !ent.lastEnd.After(sd.start) {
 			from = ent.lastEnd
 		}
 		if sd.start.Sub(ent.lastEnd) > analyticsGapTolerance || missing > 0 {
-			a.gapLocked(missing, from, sd, cur)
+			a.gapLocked(missing, from, sd.start, sd.end, cur, false)
 		}
 	default:
-		a.firstSeenLocked(j, missing, cur)
+		a.firstSeenLocked(b, j, missing, cur)
 	}
 }
 
 // firstSeenLocked handles the first summary analytics sees of an edge that
-// numbers its summaries: the missing numbers before it are a gap as far as
-// they ended after analytics started (the others were the previous control
-// plane's, or no one's), reaching back to that start. Analytics' start on
-// the edge's clock is a.started plus the edge's clock offset, estimated as
-// Reported - Received (at most the offset: lower by the time the status
-// took to reach the Hub, which can only make the gap reach back further).
-// How many of them ended since is estimated from sd's length (at least
-// one, at most all). The Hub's drops (j.dropped) count as well: the Hub
-// received them. a.mu held.
-func (a *analytics) firstSeenLocked(j *ingestJob, missing uint64, cur int64) {
+// numbers its summaries, b's first: the missing numbers before it are a
+// gap as far as they ended after analytics started (the others were the
+// previous control plane's, or no one's), reaching back to that start
+// (firstMissing). They are judged with a second carrier of the edge's
+// clock offset (judgeFirstLocked: the boot's next summary, normally
+// delivered at once), because the first may have waited for a poll and
+// underestimate the offset by that wait, which would count summaries that
+// ended before analytics started. When the Hub dropped some of the edge's
+// summaries just before this one (j.dropped), there is a gap for certain:
+// it is counted at once, at least those, reaching back to
+// configsync.EdgeSummary.DroppedSince. a.mu held.
+func (a *analytics) firstSeenLocked(b *anBoot, j *ingestJob, missing uint64, cur int64) {
 	sd := j.sd
 	length := sd.end.Sub(sd.start)
-	var n uint64
-	from := sd.start
-	if missing > 0 {
-		start := a.started
-		if !j.reported.IsZero() && !j.received.IsZero() {
-			start = start.Add(j.reported.Sub(j.received))
-		}
-		if after := sd.start.Sub(start); after > analyticsGapTolerance {
-			n = missing
-			if length > 0 {
-				n = min(missing, uint64((after+length-1)/length))
-			}
-			from = start
-		}
+	b.pend, b.pendStart, b.pendLen = missing, sd.start, length
+	if j.dropped == 0 {
+		return
 	}
-	if j.dropped > 0 {
-		n = max(n, j.dropped)
-		f := sd.start.Add(-droppedSpan(length, j.dropped, a.gapLimit()))
-		if !j.since.IsZero() && j.since.Before(f) {
-			f = j.since
-		}
-		if f.Before(from) {
-			from = f
-		}
+	n, from := a.firstMissing(b)
+	b.pend = 0
+	n = max(n, j.dropped)
+	f := sd.start.Add(-droppedSpan(length, j.dropped, a.gapLimit()))
+	if !j.since.IsZero() && j.since.Before(f) {
+		f = j.since
 	}
+	if f.Before(from) {
+		from = f
+	}
+	a.gapLocked(n, from, sd.start, sd.end, cur, false)
+}
+
+// judgeFirstLocked counts the numbers below b's first Seq that wait to be
+// judged (b.pend), as far as firstMissing finds they ended after analytics
+// started: a gap from there to the first summary's Start. a.mu held.
+func (a *analytics) judgeFirstLocked(b *anBoot, cur int64) {
+	if b.pend == 0 {
+		return
+	}
+	n, from := a.firstMissing(b)
+	b.pend = 0
 	if n > 0 {
-		a.gapLocked(n, from, sd, cur)
+		a.gapLocked(n, from, b.pendStart, b.pendStart.Add(b.pendLen), cur, false)
 	}
 }
 
-// gapLocked counts a gap of missing summaries (Gaps, MissingSummaries)
-// that ended between from and sd's Start, on the edge's clock, and marks
-// the minutes from from's to sd's Start's lossy (within the window). When
-// from lies after sd's Start (beyond analyticsGapTolerance: the edge's
-// clock went back between them) the gap has no place in time: it is
-// counted in UnplacedGaps, and the minute sd counts in (the current one if
-// that is outside the window) is marked instead. a.mu held.
-func (a *analytics) gapLocked(missing uint64, from time.Time, sd *summaryData, cur int64) {
+// firstMissing returns how many of the b.pend numbers below b's first Seq
+// ended after analytics started, and where the first of them began. The
+// start of analytics on the edge's clock is a.started plus the edge's
+// clock offset as b.off estimates it (each carrier's Reported - Received
+// is at most the offset, lower by the time the status took to reach the
+// Hub: the gap may reach back further than it did). How many ended since
+// is estimated from the first summary's length (at least one, at most
+// all).
+func (a *analytics) firstMissing(b *anBoot) (uint64, time.Time) {
+	if b.pend == 0 {
+		return 0, b.pendStart
+	}
+	start := a.started
+	if b.offOK {
+		start = start.Add(b.off)
+	}
+	after := b.pendStart.Sub(start)
+	if after <= analyticsGapTolerance {
+		return 0, b.pendStart
+	}
+	n := b.pend
+	if b.pendLen > 0 {
+		n = min(n, uint64((after+b.pendLen-1)/b.pendLen))
+	}
+	return n, start
+}
+
+// observeLocked records what j's summary, of boot b, tells besides its
+// number: when the Hub received it, its length and its carrier's clock
+// offset estimate. a.mu held.
+func (a *analytics) observeLocked(b *anBoot, j *ingestJob) {
+	if j.seen.After(b.seen) {
+		b.seen = j.seen
+	}
+	b.span = max(b.span, min(j.sd.end.Sub(j.sd.start), a.gapLimit()))
+	if !j.reported.IsZero() && !j.received.IsZero() {
+		if off := j.reported.Sub(j.received); !b.offOK || off > b.off {
+			b.off, b.offOK = off, true
+		}
+	}
+}
+
+// endBootLocked handles boot b once it has stopped reporting: the numbers
+// below its first Seq still waiting are judged, and without its final
+// summary the interval after its last End is lost (its final report was
+// not delivered, or it crashed): a gap (Gaps; its number is unknown, so
+// not in MissingSummaries), counted once, its minutes those from its last
+// End to one interval (its longest) later, on its own clock (lossy). a.mu
+// held.
+func (a *analytics) endBootLocked(b *anBoot, cur int64) {
+	a.judgeFirstLocked(b, cur)
+	if b.final || b.tailGap {
+		return
+	}
+	b.tailGap = true
 	a.stats.Gaps++
+	a.markLossyRangeLocked(minuteOf(b.lastEnd), minuteOf(b.lastEnd.Add(b.span)), cur)
+}
+
+// gapLocked counts a gap of missing summaries (Gaps, MissingSummaries)
+// that ended between from and start (the Start of the summary that shows
+// them, which ends at end), on the edge's clock, and marks the minutes
+// from from's to start's lossy (within the window). When from lies after
+// start (beyond analyticsGapTolerance: the edge's clock went back between
+// them) the gap has no place in time: it is counted in UnplacedGaps, and
+// the minute end falls in (the current one if that is outside the window)
+// is marked instead. With counted, the gap was counted before (Gaps,
+// UnplacedGaps; endBootLocked): only its missing summaries and minutes
+// are added. a.mu held.
+func (a *analytics) gapLocked(missing uint64, from, start, end time.Time, cur int64, counted bool) {
+	if !counted {
+		a.stats.Gaps++
+	}
 	a.stats.MissingSummaries = satAdd(a.stats.MissingSummaries, missing)
-	if from.After(sd.start.Add(analyticsGapTolerance)) {
-		a.stats.UnplacedGaps++
-		m := minuteOf(sd.end)
+	if from.After(start.Add(analyticsGapTolerance)) {
+		if !counted {
+			a.stats.UnplacedGaps++
+		}
+		m := minuteOf(end)
 		if m < cur-a.window+1 || m > cur+analyticsFutureMinutes {
 			m = cur
 		}
 		a.markLossyLocked(m)
 		return
 	}
-	if from.After(sd.start) {
-		from = sd.start
+	if from.After(start) {
+		from = start
 	}
-	a.markLossyRangeLocked(minuteOf(from), minuteOf(sd.start), cur)
+	a.markLossyRangeLocked(minuteOf(from), minuteOf(start), cur)
 }
 
 // gapLimit bounds how far before a summary's Start an estimated gap
@@ -925,8 +1070,9 @@ func (a *analytics) evictBucketsLocked(cur int64) {
 	}
 }
 
-// newEdgeLocked adds edge id to the table, or returns nil when every index
-// is in use by edges whose data is still in the window.
+// newEdgeLocked adds edge id to the table, with its boots if analytics
+// forgot it before (buryLocked), or returns nil when every index is in use
+// by edges whose data is still in the window.
 func (a *analytics) newEdgeLocked(id string, cur int64) *anEdge {
 	var idx uint16
 	switch {
@@ -940,19 +1086,66 @@ func (a *analytics) newEdgeLocked(id string, cur int64) *anEdge {
 		return nil
 	}
 	e := &anEdge{idx: idx, lastMinute: cur - a.window} // nothing in the window yet
+	if boots, ok := a.gone[id]; ok {
+		e.boots = boots
+		delete(a.gone, id)
+	}
 	a.edges[strings.Clone(id)] = e
 	return e
 }
 
-// evictEdgesLocked forgets edges that are not live and have no data left
-// in the window, releasing their indices (no bucket refers to them).
-func (a *analytics) evictEdgesLocked(live map[string]bool, cur int64) {
+// sweepEdgesLocked ends a pass (now; cur is its minute). A boot has
+// stopped reporting when its edge is not live (live: the Hub has not heard
+// from it for its LiveWindow), and an older boot of a live edge when the
+// Hub has received none of its summaries for LiveWindow and its longest
+// interval (another process reports under the edge ID: a restart across
+// which the edge's clock went back, or two processes); endBootLocked
+// handles it (without its final summary, its last interval is a gap).
+// Numbers below a boot's first Seq that still wait to be judged are
+// judged once the Hub received its summary analyticsDeliveryGrace ago.
+// Edges that are not live and have no data left in the window are then
+// forgotten, releasing their indices (no bucket refers to them); their
+// boots are kept (buryLocked). a.mu held.
+func (a *analytics) sweepEdgesLocked(live map[string]bool, now time.Time, cur int64) {
 	for id, e := range a.edges {
+		for i := range e.boots {
+			b := &e.boots[i]
+			if b.id == "" {
+				continue
+			}
+			quiet := now.Sub(b.seen)
+			switch {
+			case !live[id] || (i > 0 && quiet > a.liveWindow+b.span):
+				a.endBootLocked(b, cur)
+			case quiet > analyticsDeliveryGrace:
+				a.judgeFirstLocked(b, cur)
+			}
+		}
 		if !live[id] && e.lastMinute < cur-a.window+1 {
 			delete(a.edges, id)
 			a.free = append(a.free, e.idx)
+			a.buryLocked(id, e)
 		}
 	}
+}
+
+// buryLocked keeps the boots of edge id, which analytics forgets, so that
+// when it reports again under one of them its numbers continue where they
+// were: without them, the numbers it delivered before would count as
+// missing again (judged as a first sight). At most maxEdges edges' boots
+// are kept; past that an arbitrary one is dropped (that edge, should it
+// report again, is judged as a first sight). a.mu held.
+func (a *analytics) buryLocked(id string, e *anEdge) {
+	if e.boots[0].id == "" {
+		return
+	}
+	if len(a.gone) >= a.maxEdges {
+		for k := range a.gone {
+			delete(a.gone, k)
+			break
+		}
+	}
+	a.gone[id] = e.boots
 }
 
 // boot returns e's state of boot id (not ""), or nil if e has none.
@@ -965,11 +1158,20 @@ func (e *anEdge) boot(id string) *anBoot {
 	return nil
 }
 
-// addBoot records boot id (not "") as e's newest, with sd its first
-// summary, forgetting the oldest boot remembered.
-func (e *anEdge) addBoot(id string, sd *summaryData) {
-	e.boots[1] = e.boots[0]
-	e.boots[0] = anBoot{id: strings.Clone(id), lastSeq: sd.seq, lastEnd: sd.end, final: sd.final}
+// addBootLocked records the boot of j's summary (not "") as ent's newest,
+// with that summary its first, and returns it. The oldest boot remembered
+// is forgotten: a boot two restarts old has stopped (endBootLocked). a.mu
+// held.
+func (a *analytics) addBootLocked(ent *anEdge, j *ingestJob, cur int64) *anBoot {
+	if old := &ent.boots[1]; old.id != "" {
+		a.endBootLocked(old, cur)
+	}
+	ent.boots[1] = ent.boots[0]
+	sd := j.sd
+	ent.boots[0] = anBoot{id: strings.Clone(sd.boot), lastSeq: sd.seq, lastEnd: sd.end, final: sd.final}
+	b := &ent.boots[0]
+	a.observeLocked(b, j)
+	return b
 }
 
 func (e *anEdge) seenHash(h uint64) bool {

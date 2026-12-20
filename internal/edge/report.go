@@ -39,6 +39,12 @@ const (
 	// delivery attempts of the final report (doubling).
 	finalRetryMin = 50 * time.Millisecond
 	finalRetryMax = 500 * time.Millisecond
+	// inFlightReportGrace bounds how long a report in flight when the
+	// report loop stops (shutdown) may still take (reportContext), before
+	// the servers drain; at most finalReportTimeout. It is a constant of
+	// its own so that the final report's longer bound does not lengthen
+	// every stop.
+	inFlightReportGrace = 2 * time.Second
 )
 
 // Alarm names (Status.Alarms). Alarms never stop serving.
@@ -434,7 +440,7 @@ func (e *Edge) send(ctx context.Context, timeout time.Duration, rotate, final bo
 		e.lastSummary = b
 	}
 	st.Summary = e.lastSummary
-	rctx, cancel := reportContext(ctx, timeout, e.finalReportTimeout)
+	rctx, cancel := reportContext(ctx, timeout, min(e.finalReportTimeout, inFlightReportGrace))
 	defer cancel()
 	return st, sum, e.o.Source.Report(rctx, st)
 }
@@ -449,8 +455,9 @@ func (e *Edge) send(ctx context.Context, timeout time.Duration, rotate, final bo
 // finalReportTimeout has passed since the final report began; shutdown
 // never waits longer. If it cannot be delivered, a Warn names the
 // interval and its request count: that traffic is missing from the
-// control plane's analytics (which shows the missing summary as a gap
-// once the edge reports again, under a new boot).
+// control plane's analytics (which shows it as a gap once the edge
+// reports again under a new boot, or once the control plane no longer
+// counts the edge as live).
 func (e *Edge) finalReport() {
 	ctx, cancel := context.WithTimeout(context.Background(), e.finalReportTimeout)
 	defer cancel()

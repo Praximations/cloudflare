@@ -231,3 +231,36 @@ func TestFinalReportNotDeliveredIsLoggedWithItsInterval(t *testing.T) {
 		t.Fatalf("final summary %+v; want final, %d requests", s, n)
 	}
 }
+
+// A report in flight when the report loop stops (shutdown) gets
+// inFlightReportGrace (2s) to finish before the servers drain, not the
+// final report's longer bound: raising finalReportTimeout to 3s had made
+// every stop with a report in flight wait 3s there, before the drain and
+// the final report, beyond the 2s the stop was documented to take.
+func TestInFlightReportGraceIsNotTheFinalReportBound(t *testing.T) {
+	src := &heldSource{started: make(chan struct{}, 16), release: make(chan struct{}), finished: make(chan error, 16)}
+	e := newTestEdge(t, Options{Source: src, ReportInterval: 10 * time.Millisecond})
+	if e.finalReportTimeout != 3*time.Second {
+		t.Fatalf("finalReportTimeout %v, want the default 3s", e.finalReportTimeout)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { e.reportLoop(ctx); close(done) }()
+	defer func() { cancel(); <-done }()
+	select {
+	case <-src.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no periodic report")
+	}
+	stopped := time.Now()
+	cancel()
+	err := <-src.finished
+	d := time.Since(stopped)
+	if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("the held report ended with %v, want its context cut off", err)
+	}
+	if d < 1800*time.Millisecond || d > 2700*time.Millisecond {
+		t.Fatalf("the report in flight was cut off %v after the loop stopped, want about 2s", d)
+	}
+	<-done
+}

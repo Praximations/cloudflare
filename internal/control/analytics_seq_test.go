@@ -96,11 +96,16 @@ func (e *seqEnv) at(at time.Duration, raw []byte) {
 }
 
 // result runs a pass, lets every minute up to 10:09 close, and returns the
-// minutes 10:00 to 10:09.
+// minutes 10:00 to 10:09. Edge e1 is still running then: it polls (a
+// status without a summary) at 10:11, so it is live, and its boots that
+// were last heard of more than the Hub's LiveWindow before stopped.
 func (e *seqEnv) result() *PlatformAnalytics {
 	e.t.Helper()
 	e.svc.CollectAnalytics()
 	setClock(e.clk, 11*time.Minute)
+	if err := e.hub.Report(context.Background(), configsync.Status{EdgeID: "e1", Reported: base.Add(11 * time.Minute)}); err != nil {
+		e.t.Fatal(err)
+	}
 	e.svc.CollectAnalytics()
 	res, err := e.svc.Analytics(context.Background(), AnalyticsQuery{Since: 12 * time.Minute, Until: 2 * time.Minute})
 	if err != nil {
@@ -313,16 +318,22 @@ func TestAnalyticsLostFinalReportIsAGapAtRestart(t *testing.T) {
 }
 
 // Two processes reporting under one edge ID (an upgrade overlap) are two
-// boots whose numbers each run on: no gap. An edge upgraded from a build
-// that did not number its summaries is chained by its times across the
-// upgrade.
+// boots whose numbers each run on: no gap (both stop cleanly here: one
+// that stops without its final summary lost its last interval,
+// TestAnalyticsBootThatStopsWithoutItsFinalSummary). An edge upgraded from
+// a build that did not number its summaries is chained by its times
+// across the upgrade.
 func TestAnalyticsBootsInterleavedAndUpgraded(t *testing.T) {
 	t.Run("interleaved", func(t *testing.T) {
 		e := newSeqEnv(t, nil)
 		for i := range 4 {
 			d := time.Duration(i) * 15 * time.Second
-			e.at(d+15*time.Second, nsum(t, "a", uint64(10+i), base.Add(d), base.Add(d+15*time.Second), 1))
-			e.at(d+20*time.Second, nsum(t, "b", uint64(1+i), base.Add(d+5*time.Second), base.Add(d+20*time.Second), 1))
+			mk := nsum
+			if i == 3 {
+				mk = final
+			}
+			e.at(d+15*time.Second, mk(t, "a", uint64(10+i), base.Add(d), base.Add(d+15*time.Second), 1))
+			e.at(d+20*time.Second, mk(t, "b", uint64(1+i), base.Add(d+5*time.Second), base.Add(d+20*time.Second), 1))
 			e.svc.CollectAnalytics()
 		}
 		check(t, e.result(), 8, 0, 0, 0)
