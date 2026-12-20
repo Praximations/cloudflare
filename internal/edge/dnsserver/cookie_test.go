@@ -388,7 +388,14 @@ func TestCookieOnlyQuery(t *testing.T) {
 				t.Errorf("%s: malformed cookie: %v", nw.network, r)
 			}
 		}
-		if st := s.Stats(); st.CookiesNew != 2 || st.CookiesValid != 2 || st.CookiesInvalid != 2 || st.CookiesMalformed != 2 || st.Queries != 10 {
+		// serve counts a query in a deferred function that runs after the
+		// reply is written, so the client can read the last reply before
+		// the server has counted it: wait for the count, briefly.
+		st := s.Stats()
+		for deadline := time.Now().Add(2 * time.Second); st.Queries < 10 && time.Now().Before(deadline); st = s.Stats() {
+			time.Sleep(time.Millisecond)
+		}
+		if st.CookiesNew != 2 || st.CookiesValid != 2 || st.CookiesInvalid != 2 || st.CookiesMalformed != 2 || st.Queries != 10 {
 			t.Errorf("stats %+v", st)
 		}
 	})
