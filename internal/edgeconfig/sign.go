@@ -12,8 +12,8 @@ import (
 	"strings"
 )
 
-// AlgEd25519 is the signature algorithm of schema 1, and the only one
-// this build can verify (see the verifier registry in trust.go).
+// AlgEd25519 is the signature algorithm of schema 1. This build also
+// verifies AlgMLDSA65 (see the verifier registry in trust.go).
 const AlgEd25519 = "ed25519"
 
 // MaxSignatures bounds the signatures an edge will examine.

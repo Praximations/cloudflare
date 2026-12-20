@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 
 	"github.com/Praximations/cloudflare/internal/configsync"
 	"github.com/Praximations/cloudflare/internal/edge"
@@ -22,26 +23,35 @@ import (
 
 func setupKeygen(fs *flag.FlagSet, e *env) func(context.Context) int {
 	out := fs.String("out", "", "`file` for the private key (mode 0600; the public key goes to FILE.pub); never overwritten")
+	alg := fs.String("alg", edgeconfig.AlgEd25519, "signature `algorithm`: "+strings.Join(signingAlgs, " or ")+" (ML-DSA-65, post-quantum; add it next to an ed25519 key: control dual-signs first, then edges trust it, then require it)")
 	return func(context.Context) int {
 		if *out == "" {
 			return e.usageErr("keygen", "-out is required")
 		}
-		return keygen(e, *out)
+		if !slices.Contains(signingAlgs, *alg) {
+			return e.usageErr("keygen", "-alg %q: want one of %s", *alg, strings.Join(signingAlgs, ", "))
+		}
+		return keygen(e, *out, *alg)
 	}
 }
 
-// keygen writes a new ed25519 signing key to path (PKCS#8 PEM, 0600) and
-// its public key to path.pub (PKIX PEM, 0644), refusing to overwrite
-// either, and prints the public key, its KeyID with its algorithm and the
-// flags that use them.
-func keygen(e *env, path string) int {
+// keygen writes a new signing key of algorithm alg to path (PKCS#8 PEM,
+// 0600) and its public key to path.pub (PKIX PEM, 0644), refusing to
+// overwrite either, and prints the public key (an ML-DSA-65 key's
+// SHA-256 fingerprint: it is 1952 bytes), its key id with its algorithm
+// and the flags that use them.
+func keygen(e *env, path, alg string) int {
 	pubPath := path + ".pub"
 	for _, p := range []string{path, pubPath} {
 		if _, err := os.Lstat(p); err == nil {
 			return e.fail(fmt.Errorf("keygen: %s exists; refusing to overwrite a key", p))
 		}
 	}
-	priv, privPEM, pubPEM, err := generateSigningKey()
+	pub, privPEM, pubPEM, err := generateSigningKeyAlg(alg)
+	if err != nil {
+		return e.fail(fmt.Errorf("keygen: %w", err))
+	}
+	id, err := edgeconfig.KeyIDFor(alg, pub)
 	if err != nil {
 		return e.fail(fmt.Errorf("keygen: %w", err))
 	}
@@ -52,17 +62,28 @@ func keygen(e *env, path string) int {
 		_ = os.Remove(path) // nothing uses the new key yet
 		return e.fail(fmt.Errorf("keygen: %w", err))
 	}
-	pub := priv.Public().(ed25519.PublicKey)
 	abs := func(p string) string {
 		if a, err := filepath.Abs(p); err == nil {
 			return a
 		}
 		return p
 	}
-	fmt.Fprintf(e.stdout, "public key: %s\n", base64.StdEncoding.EncodeToString(pub))
-	fmt.Fprintf(e.stdout, "key id:     %s (%s)\n", edgeconfig.KeyID(pub), edgeconfig.AlgEd25519)
+	if ed, ok := pub.(ed25519.PublicKey); ok {
+		fmt.Fprintf(e.stdout, "public key: %s\n", base64.StdEncoding.EncodeToString(ed))
+	} else {
+		fp, err := edgeconfig.PublicKeyFingerprint(alg, pub)
+		if err != nil {
+			return e.fail(fmt.Errorf("keygen: %w", err))
+		}
+		fmt.Fprintf(e.stdout, "public key: %s (ML-DSA-65; the key is in the .pub file)\n", fp)
+	}
+	fmt.Fprintf(e.stdout, "key id:     %s (%s)\n", id, alg)
 	fmt.Fprintf(e.stdout, "control:    -signing-key-file %s\n", abs(path))
 	fmt.Fprintf(e.stdout, "edges:      -trusted-key-file %s\n", abs(pubPath))
+	if alg != edgeconfig.AlgEd25519 {
+		fmt.Fprintf(e.stdout, "order:      1. control signs with it (keep the ed25519 key); 2. edges trust it; 3. edges -require-sig-alg %s once every edge reports %s%s\n",
+			alg, edge.AlarmSigAlgRequirablePrefix, alg)
+	}
 	return exitOK
 }
 
@@ -71,8 +92,8 @@ func keygen(e *env, path string) int {
 func setupCheckConfig(fs *flag.FlagSet, e *env) func(context.Context) int {
 	file := fs.String("config-file", "", "config `file` to check (JSON, optionally gzip-compressed)")
 	var keys, required stringList
-	fs.Var(&keys, "trusted-key-file", "public key `file` to verify signatures with (repeatable; none: signatures are not checked)")
-	fs.Var(&required, "require-sig-alg", "signature `algorithm` the edge requires, as `platform edge -require-sig-alg` (repeatable; default ed25519 when -trusted-key-file is set; ed25519 stays required while an ed25519 key is trusted)")
+	fs.Var(&keys, "trusted-key-file", "ed25519 or ML-DSA-65 public key `file` to verify signatures with (repeatable; none: signatures are not checked)")
+	fs.Var(&required, "require-sig-alg", "signature `algorithm` (ed25519 or mldsa65) the edge requires, as `platform edge -require-sig-alg` (repeatable; default ed25519 when -trusted-key-file is set; ed25519 stays required while an ed25519 key is trusted)")
 	return func(context.Context) int {
 		if *file == "" {
 			return e.usageErr("check-config", "-config-file is required")

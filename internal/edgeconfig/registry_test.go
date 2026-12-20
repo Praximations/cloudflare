@@ -125,7 +125,7 @@ func TestRegistryNeverPanics(t *testing.T) {
 	}
 
 	// Well-formed keys with malformed signatures.
-	good := map[string]crypto.PublicKey{AlgEd25519: edPub(key(t, 2)), algTestHMAC: testHMACKey("k")}
+	good := map[string]crypto.PublicKey{AlgEd25519: edPub(key(t, 2)), AlgMLDSA65: mlKey(t, 2).PublicKey(), algTestHMAC: testHMACKey("k")}
 	for _, alg := range algs {
 		pub, ok := good[alg]
 		if !ok {

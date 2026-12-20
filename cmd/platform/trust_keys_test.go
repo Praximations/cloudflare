@@ -47,6 +47,8 @@ func TestTrustedKeyFileAlgorithms(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	ml44, _ := mldsa.GenerateKey(mldsa.MLDSA44())
+	ml87, _ := mldsa.GenerateKey(mldsa.MLDSA87())
 	spki := func(pub any) []byte {
 		der, err := x509.MarshalPKIXPublicKey(pub)
 		if err != nil {
@@ -77,9 +79,13 @@ func TestTrustedKeyFileAlgorithms(t *testing.T) {
 		want string // "" = accepted
 	}{
 		{"ed25519", edPEM, ""},
+		{"ML-DSA-65", spki(mlKey.PublicKey()), ""},
 		{"RSA", spki(&rsaKey.PublicKey), "unsupported trusted key algorithm RSA"},
 		{"ECDSA", spki(&ecKey.PublicKey), "unsupported trusted key algorithm ECDSA P-256"},
-		{"ML-DSA-65 (not verified by this build)", spki(mlKey.PublicKey()), "unsupported trusted key algorithm ML-DSA-65"},
+		// mldsa-sign: ML-DSA-65 is verified now; the other parameter sets
+		// are not (it was "ML-DSA-65 (not verified by this build)").
+		{"ML-DSA-44", spki(ml44.PublicKey()), "unsupported trusted key algorithm ML-DSA-44 (ML-DSA trust files must hold an ML-DSA-65 key"},
+		{"ML-DSA-87", spki(ml87.PublicKey()), "unsupported trusted key algorithm ML-DSA-87 (ML-DSA trust files must hold an ML-DSA-65 key"},
 		{"unknown OID", pemOf(t, pemPublicKey, unknown), "algorithm OID 1.3.6.1.4.1.55555.1.2"},
 		{"malformed ed25519", pemOf(t, pemPublicKey, badEd25519), "algorithm OID 1.3.101.112"},
 		{"garbage DER", pemOf(t, pemPublicKey, []byte{1, 2, 3}), "malformed trusted key"},
@@ -88,7 +94,11 @@ func TestTrustedKeyFileAlgorithms(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			k, err := parsePublicKey(tc.pem)
 			if tc.want == "" {
-				if err != nil || k.Alg != edgeconfig.AlgEd25519 {
+				want := edgeconfig.AlgEd25519
+				if strings.HasPrefix(tc.name, "ML-DSA") {
+					want = edgeconfig.AlgMLDSA65
+				}
+				if err != nil || k.Alg != want {
 					t.Fatalf("parsePublicKey = %+v, %v", k, err)
 				}
 				return
@@ -131,10 +141,11 @@ func TestSigningKeyFileAlgorithms(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mlKey, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	ml44, err := mldsa.GenerateKey(mldsa.MLDSA44())
 	if err != nil {
 		t.Fatal(err)
 	}
+	ml87, _ := mldsa.GenerateKey(mldsa.MLDSA87())
 	pkcs8 := func(k any) []byte {
 		der, err := x509.MarshalPKCS8PrivateKey(k)
 		if err != nil {
@@ -156,13 +167,19 @@ func TestSigningKeyFileAlgorithms(t *testing.T) {
 		want string
 	}{
 		{"RSA", pkcs8(rsaKey), "unsupported signing key algorithm RSA"},
-		{"ML-DSA-65", pkcs8(mlKey), "unsupported signing key algorithm ML-DSA-65"},
+		// mldsa-sign: ML-DSA-65 keys sign now (TestMLDSASigningKeyFiles);
+		// the other parameter sets do not (it was "ML-DSA-65").
+		{"ML-DSA-44", pkcs8(ml44), "unsupported signing key algorithm ML-DSA-44 (ML-DSA signing keys must be ML-DSA-65"},
+		{"ML-DSA-87", pkcs8(ml87), "unsupported signing key algorithm ML-DSA-87 (ML-DSA signing keys must be ML-DSA-65"},
 		{"unknown OID", pemOf(t, pemPrivateKey, unknown), "algorithm OID 1.3.6.1.4.1.55555.1.2"},
 		{"garbage DER", pemOf(t, pemPrivateKey, []byte{1, 2, 3}), "malformed signing key"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := parseSigningKey(tc.pem)
+			_, _, err := parseSigner(tc.pem) // the -signing-key-file parser
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("parseSigner: %v, want an error containing %q", err, tc.want)
+			}
+			if _, err := parseSigningKey(tc.pem); err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("parseSigningKey: %v, want an error containing %q", err, tc.want)
 			}
 		})

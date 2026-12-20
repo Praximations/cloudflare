@@ -25,6 +25,7 @@ import (
 	"github.com/Praximations/cloudflare/internal/certs"
 	"github.com/Praximations/cloudflare/internal/compile"
 	"github.com/Praximations/cloudflare/internal/configsync"
+	"github.com/Praximations/cloudflare/internal/edgeconfig"
 	"github.com/Praximations/cloudflare/internal/fleet"
 	"github.com/Praximations/cloudflare/internal/model"
 	"github.com/Praximations/cloudflare/internal/rollout"
@@ -180,6 +181,18 @@ type Options struct {
 	//     longer has is refused at the start (the restart then decides the
 	//     stable revision from the edges' reports).
 	SigningKeys []ed25519.PrivateKey
+	// Signers are more signing keys, of any registered algorithm: an
+	// ML-DSA-65 key (edgeconfig.NewMLDSA65Signer) makes every config
+	// dual-signed, ed25519 and ML-DSA-65 (signing.go). They sign after
+	// SigningKeys; the limit of edgeconfig.MaxSignatures counts both, and
+	// no key may repeat. Adding an algorithm is dual-sign (here), then
+	// trust (edges' -trusted-key-file), then require (-require-sig-alg)
+	// once every edge reports sig_alg_requirable:<alg>. A saved state file
+	// (RolloutStateFile) without a valid signature of every signing
+	// algorithm is not used at a restart, so the restart that adds an
+	// algorithm decides the stable revision from the edges' reports: make
+	// it while the rollout is complete.
+	Signers []edgeconfig.Signer
 
 	// ---- network analytics (analytics.go) ----
 
@@ -297,7 +310,7 @@ func New(o Options) (*Service, error) {
 			return nil, fmt.Errorf("control: the directory of RolloutStateFile %q does not exist", o.RolloutStateFile)
 		}
 	}
-	sign, err := newSigner(o.SigningKeys)
+	sign, err := newSigner(o.SigningKeys, o.Signers...)
 	if err != nil {
 		return nil, err
 	}

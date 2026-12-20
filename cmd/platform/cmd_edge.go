@@ -71,8 +71,8 @@ func (f *edgeFlags) define(fs *flag.FlagSet) {
 	fs.StringVar(&f.tokenFile, "token-file", "", "`file` holding the shared edge token (shared-token mode instead of enrollment)")
 	fs.StringVar(&f.configFile, "config-file", "", "serve this config `file` (standalone or air-gapped edge; excludes -control)")
 	fs.StringVar(&f.stateDir, "state-dir", ".platform-edge", "`directory` of the last-known-good config and the node identity (mode 0700)")
-	fs.Var(&f.trustedKeys, "trusted-key-file", "public key `file` that verifies config signatures (repeatable; none: signatures are not checked)")
-	fs.Var(&f.requireSigAlgs, "require-sig-alg", "signature `algorithm` every config must be validly signed with, in addition to ed25519, which stays required while an ed25519 key is trusted (repeatable; default ed25519 when -trusted-key-file is set). "+
+	fs.Var(&f.trustedKeys, "trusted-key-file", "ed25519 or ML-DSA-65 public key `file` that verifies config signatures (the FILE.pub of platform keygen; repeatable; none: signatures are not checked)")
+	fs.Var(&f.requireSigAlgs, "require-sig-alg", "signature `algorithm` (ed25519 or mldsa65) every config must be validly signed with, in addition to ed25519, which stays required while an ed25519 key is trusted (repeatable; default ed25519 when -trusted-key-file is set). "+
 		"Trusting a key of another algorithm never rejects a config; require it only once the edge reports alarm sig_alg_requirable:<alg>")
 
 	fs.StringVar(&f.http, "http", ":80", "HTTP listen `address` (empty: disabled)")

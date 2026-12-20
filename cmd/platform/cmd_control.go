@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto"
-	"crypto/ed25519"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -92,7 +91,7 @@ func (f *controlFlags) define(fs *flag.FlagSet) {
 	fs.StringVar(&f.auditLog, "audit-log", "", "hash-chained audit log `file` of every API change, authentication failure, enrollment and token reload, mode 0600 (default: "+api.AuditFileName+" next to -store-file; check it with platform audit verify)")
 	fs.Int64Var(&f.auditLogMaxBytes, "audit-log-max-bytes", api.DefaultAuditMaxBytes, "size in `bytes` at which the audit log is renamed to <file>.1 and a new file continues the chain; an existing <file>.1 is never replaced: archive it, or changes are refused once the file is full again")
 	fs.StringVar(&f.edgeTokenFile, "edge-token-file", "", "`file` holding a shared edge token (shared-token mode; optional when edges enroll with join tokens)")
-	fs.Var(&f.signingKeyFiles, "signing-key-file", "ed25519 private key `file` signing every config (repeatable for make-before-break rotation; see platform keygen)")
+	fs.Var(&f.signingKeyFiles, "signing-key-file", "ed25519 or ML-DSA-65 private key `file` signing every config (repeatable: every config carries one signature per key, for make-before-break rotation and for dual-signing with ed25519 and mldsa65; see platform keygen -alg)")
 	fs.StringVar(&f.tlsCert, "tls-cert-file", "", "PEM certificate chain `file` for the API listener")
 	fs.StringVar(&f.tlsKey, "tls-key-file", "", "PEM private key `file` for the API listener")
 	fs.BoolVar(&f.insecurePlaintext, "insecure-plaintext", false, "allow plain HTTP on a non-loopback -listen (tokens and private keys then travel in clear text)")
@@ -202,7 +201,7 @@ func runControl(ctx context.Context, e *env, f *controlFlags) int {
 			return e.fail(err)
 		}
 	}
-	if cfg.Options.SigningKeys, err = loadSigningKeys(e.log, f.signingKeyFiles); err != nil {
+	if cfg.Options.SigningKeys, cfg.Options.Signers, err = loadSigningKeySet(e.log, f.signingKeyFiles); err != nil {
 		return e.fail(err)
 	}
 	if f.acmeDirectory != "" {
@@ -243,10 +242,7 @@ func runControl(ctx context.Context, e *env, f *controlFlags) int {
 	if tlsConfig != nil {
 		scheme = "https"
 	}
-	keyIDs := make([]string, 0, len(cfg.Options.SigningKeys))
-	for _, k := range cfg.Options.SigningKeys {
-		keyIDs = append(keyIDs, edgeconfig.KeyID(k.Public().(ed25519.PublicKey)))
-	}
+	keyIDs := signingKeyIDs(cfg.Options.SigningKeys, cfg.Options.Signers) // secrets.go
 	e.log.Info("control plane serving", "url", scheme+"://"+ln.Addr().String(), "store", f.storeFile,
 		"signing_keys", strings.Join(keyIDs, ","), "shared_edge_token", cfg.EdgeToken != "", "dev_ca", f.devCA, "acme", f.acmeDirectory != "",
 		"audit_log", cfg.AuditLog, "kex", f.kex.String())

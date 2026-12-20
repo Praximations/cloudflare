@@ -18,7 +18,7 @@ import (
 
 // TrustedKey is a public key an edge trusts, with the signature algorithm
 // it verifies. Pub's type is the algorithm's: ed25519.PublicKey for
-// AlgEd25519.
+// AlgEd25519, an ML-DSA-65 *mldsa.PublicKey for AlgMLDSA65.
 type TrustedKey struct {
 	Alg string
 	Pub crypto.PublicKey
@@ -251,8 +251,9 @@ func KeyIDFor(alg string, pub crypto.PublicKey) (string, error) {
 }
 
 // AlgorithmOf returns the registered algorithm whose public keys pub is
-// one of (AlgEd25519 for an ed25519.PublicKey of the right size); ok is
-// false for any other key. Trust-file parsers use it to accept keys of a
+// one of (AlgEd25519 for an ed25519.PublicKey of the right size,
+// AlgMLDSA65 for an ML-DSA-65 *mldsa.PublicKey); ok is false for any
+// other key, ML-DSA-44 and ML-DSA-87 keys included. Trust-file parsers use it to accept keys of a
 // registered algorithm only.
 func AlgorithmOf(pub crypto.PublicKey) (alg string, ok bool) {
 	names := make([]string, 0, len(algorithms))
@@ -281,17 +282,17 @@ type algorithm struct {
 	verify func(pub crypto.PublicKey, msg, sig []byte) bool
 }
 
-// algorithms is the verifier registry, fixed at init: ed25519 only.
-// Tests of this package add a fake second algorithm (export_test.go). It
-// is never written after init, so it is read without a lock. A new
-// algorithm is one entry here plus a Signer; its name must not contain a
-// NUL byte (KeyIDFor's namespacing relies on it). AlgorithmOf runs every
-// entry's keyBytes on any key, so an entry must refuse nil, zero and
-// foreign keys before calling their methods (a nil or zero
+// algorithms is the verifier registry, fixed at init: ed25519 and
+// ML-DSA-65 (mldsa.go). Tests add a fake algorithm (testalg.go). It is
+// never written after init, so it is read without a lock. A new algorithm is one entry here plus a Signer; its name must not
+// contain a NUL byte (KeyIDFor's namespacing relies on it). AlgorithmOf
+// runs every entry's keyBytes on any key, so an entry must refuse nil,
+// zero and foreign keys before calling their methods (a nil or zero
 // *mldsa.PublicKey panics in Parameters: check nil and the length of
 // Bytes instead); TestRegistryNeverPanics drives every entry that way.
 var algorithms = map[string]algorithm{
 	AlgEd25519: {keyBytes: ed25519KeyBytes, verify: ed25519Verify},
+	AlgMLDSA65: {keyBytes: mldsa65KeyBytes, verify: mldsa65Verify},
 }
 
 func ed25519KeyBytes(pub crypto.PublicKey) ([]byte, bool) {

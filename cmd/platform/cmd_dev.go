@@ -36,12 +36,17 @@ const (
 	devRolloutTick    = 200 * time.Millisecond
 )
 
+// devMLDSAKeyFile is the ML-DSA-65 signing key of -mldsa in the dev state
+// directory; its public key: signing-key-mldsa65.pub.
+const devMLDSAKeyFile = "signing-key-mldsa65"
+
 // devFlags are the flags of `platform dev`.
 type devFlags struct {
 	stateDir                        string
 	api                             string
 	http, https, dns, tunnel, admin string
 	insecurePlaintext               bool
+	mldsa                           bool
 }
 
 func setupDev(fs *flag.FlagSet, e *env) func(context.Context) int {
@@ -54,6 +59,7 @@ func setupDev(fs *flag.FlagSet, e *env) func(context.Context) int {
 	fs.StringVar(&f.tunnel, "tunnel", "127.0.0.1:7844", "edge tunnel listen `address` (empty: disabled)")
 	fs.StringVar(&f.admin, "admin", "127.0.0.1:9090", "edge admin listen `address` (empty: disabled)")
 	fs.BoolVar(&f.insecurePlaintext, "insecure-plaintext", false, "allow a non-loopback -api (plain HTTP)")
+	fs.BoolVar(&f.mldsa, "mldsa", false, "dual-sign: also sign every config with an ML-DSA-65 key (created in the state directory as "+devMLDSAKeyFile+"), which the dev edge trusts and requires next to the ed25519 key")
 	return func(ctx context.Context) int { return runDev(ctx, e, f) }
 }
 
@@ -92,6 +98,14 @@ func runDev(ctx context.Context, e *env, f *devFlags) int {
 	if err != nil {
 		return e.fail(err)
 	}
+	var more []edgeconfig.Signer // -mldsa
+	if f.mldsa {
+		ml, err := devMLDSASigner(e, filepath.Join(dir, devMLDSAKeyFile))
+		if err != nil {
+			return e.fail(err)
+		}
+		more = append(more, ml)
+	}
 
 	apiLn, err := net.Listen("tcp", f.api)
 	if err != nil {
@@ -106,6 +120,7 @@ func runDev(ctx context.Context, e *env, f *devFlags) int {
 			DevMode:     true, // immediate rollout lane, forced activation
 			Platform:    devPlatform(),
 			SigningKeys: []ed25519.PrivateKey{key},
+			Signers:     more,
 			// One local edge: feed its reports to the rollout often, so a
 			// change reaches it in a fraction of a second.
 			RolloutTick: devRolloutTick,
@@ -127,6 +142,15 @@ func runDev(ctx context.Context, e *env, f *devFlags) int {
 
 	listen := assemble.ListenAddrs{HTTP: f.http, HTTPS: f.https, DNS: f.dns, Tunnel: f.tunnel, Admin: f.admin}
 	cfg := devEdgeConfig(dir, ctl.Hub, key, token, e.log)
+	if len(more) > 0 { // -mldsa: the dev edge trusts and requires every signing algorithm
+		for _, s := range more {
+			if _, err := cfg.TrustedKeys.Add(s.Alg(), s.Public()); err != nil {
+				_ = apiLn.Close()
+				return e.fail(fmt.Errorf("dev: %w", err))
+			}
+		}
+		cfg.RequiredSigAlgs = cfg.TrustedKeys.Algorithms()
+	}
 	if f.tunnel != "" {
 		if cfg.TunnelTLS, err = assemble.DevTLSConfig(ctx, ctl.DevCA, devTunnelName); err != nil {
 			_ = apiLn.Close()
@@ -225,6 +249,32 @@ func devSigningKey(e *env, path string) (ed25519.PrivateKey, error) {
 		return nil, fmt.Errorf("dev: %w", err)
 	}
 	return keys[0], nil
+}
+
+// devMLDSASigner returns a signer of the ML-DSA-65 key kept in path
+// (-mldsa), creating it (and path.pub) on first start.
+func devMLDSASigner(e *env, path string) (edgeconfig.Signer, error) {
+	if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
+		_, privPEM, pubPEM, err := generateSigningKeyAlg(edgeconfig.AlgMLDSA65)
+		if err != nil {
+			return nil, err
+		}
+		if err := writeNewFile(path, privPEM, 0o600); err != nil {
+			return nil, fmt.Errorf("dev: create the ML-DSA-65 signing key: %w", err)
+		}
+		if err := writeFileAtomic(path+".pub", pubPEM, 0o644); err != nil {
+			return nil, fmt.Errorf("dev: write the ML-DSA-65 signing public key: %w", err)
+		}
+		e.log.Info("created the ML-DSA-65 config signing key", "file", path)
+	}
+	_, more, err := loadSigningKeySet(e.log, []string{path}) // secrets.go
+	if err != nil {
+		return nil, fmt.Errorf("dev: %w", err)
+	}
+	if len(more) != 1 || more[0].Alg() != edgeconfig.AlgMLDSA65 {
+		return nil, fmt.Errorf("dev: %s: not an ML-DSA-65 key", path)
+	}
+	return more[0], nil
 }
 
 // printDevBanner prints where everything listens and how to try it. It

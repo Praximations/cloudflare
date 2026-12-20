@@ -13,22 +13,25 @@ import (
 const unsignedWarning = "configs are published unsigned: edges cannot verify them (unsigned_config)"
 
 // signer signs every published config with every configured key
-// (Options.SigningKeys), each an edgeconfig.Signer. Key material never
-// appears in its errors or logs; keys are identified by their key id
-// (edgeconfig.KeyIDFor of their public half).
+// (Options.SigningKeys, then Options.Signers), each an edgeconfig.Signer:
+// with keys of two algorithms (ed25519 and ML-DSA-65) every config is
+// dual-signed. Key material never appears in its errors or logs; keys are
+// identified by their key id (edgeconfig.KeyIDFor of their public half).
 type signer struct {
 	signers []edgeconfig.Signer
 	ids     []string
 }
 
-// newSigner validates and copies keys: each must be a well-formed ed25519
-// private key (seed and public half agree), no key may repeat, and there
-// may be at most edgeconfig.MaxSignatures of them (edges examine no more).
-func newSigner(keys []ed25519.PrivateKey) (signer, error) {
-	if len(keys) > edgeconfig.MaxSignatures {
-		return signer{}, fmt.Errorf("control: %d SigningKeys, at most %d (edges examine no more signatures)", len(keys), edgeconfig.MaxSignatures)
+// newSigner validates and copies keys and more: each key must be a
+// well-formed ed25519 private key (seed and public half agree); more are
+// Signers of any registered algorithm (edgeconfig.NewMLDSA65Signer), after
+// the ed25519 keys in signing order. No key may repeat, and there may be
+// at most edgeconfig.MaxSignatures of them in all (edges examine no more).
+func newSigner(keys []ed25519.PrivateKey, more ...edgeconfig.Signer) (signer, error) {
+	if n := len(keys) + len(more); n > edgeconfig.MaxSignatures {
+		return signer{}, fmt.Errorf("control: %d signing keys (SigningKeys and Signers), at most %d (edges examine no more signatures)", n, edgeconfig.MaxSignatures)
 	}
-	ss := make([]edgeconfig.Signer, 0, len(keys))
+	ss := make([]edgeconfig.Signer, 0, len(keys)+len(more))
 	for i, k := range keys {
 		if len(k) != ed25519.PrivateKeySize {
 			return signer{}, fmt.Errorf("control: SigningKeys[%d] is not an ed25519 private key (%d bytes, want %d)", i, len(k), ed25519.PrivateKeySize)
@@ -43,12 +46,13 @@ func newSigner(keys []ed25519.PrivateKey) (signer, error) {
 		}
 		ss = append(ss, s)
 	}
-	return signerOf(ss)
+	return signerOf(append(ss, more...))
 }
 
 // signerOf validates signers of any registered algorithm: at most
 // edgeconfig.MaxSignatures, each with the key id of its public key, none
-// repeated. (A second algorithm, such as ML-DSA, arrives as more Signers.)
+// repeated. Errors name a signer by its index in ss, as SigningKeys[i]
+// while i is within the ed25519 SigningKeys that newSigner put first.
 func signerOf(ss []edgeconfig.Signer) (signer, error) {
 	if len(ss) > edgeconfig.MaxSignatures {
 		return signer{}, fmt.Errorf("control: %d SigningKeys, at most %d (edges examine no more signatures)", len(ss), edgeconfig.MaxSignatures)
