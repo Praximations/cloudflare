@@ -201,6 +201,9 @@ type Edge struct {
 	// newRequestID draws rotation request IDs; nil means
 	// configsync.NewRotateRequestID (tests inject their own).
 	newRequestID func() (string, error)
+	// gate holds the requests to the control plane back while the
+	// self-test fails, with ControlKexRequire (controlkex.go); else nil.
+	gate *kexGate
 }
 
 // IdentityPath returns the file the node identity is kept in:
@@ -264,7 +267,7 @@ func NewEdge(ctx context.Context, cfg EdgeConfig) (_ *Edge, err error) {
 			return nil, err
 		}
 		e.given = cfg.HTTPClient
-		token, err := e.httpIdentity(ctx, cfg, log)
+		token, err := e.httpIdentity(ctx, &cfg, kexMon, log)
 		if err != nil {
 			return nil, err
 		}
@@ -338,8 +341,9 @@ func NewEdge(ctx context.Context, cfg EdgeConfig) (_ *Edge, err error) {
 
 // httpIdentity prepares the HTTP source's credentials: the shared token,
 // or the node identity loaded from the identity file or obtained by
-// enrolling. It returns the bearer token to poll with.
-func (e *Edge) httpIdentity(ctx context.Context, cfg EdgeConfig, log *slog.Logger) (string, error) {
+// enrolling (which may hand cfg.Listeners.Admin over: enroll). It returns
+// the bearer token to poll with.
+func (e *Edge) httpIdentity(ctx context.Context, cfg *EdgeConfig, mon *tlskex.Monitor, log *slog.Logger) (string, error) {
 	if cfg.Token != "" && cfg.JoinToken != "" {
 		return "", errors.New("assemble: Token (shared-token mode) and JoinToken (enrollment) exclude each other")
 	}
@@ -368,7 +372,7 @@ func (e *Edge) httpIdentity(ctx context.Context, cfg EdgeConfig, log *slog.Logge
 			log.Info("a node identity is saved; the join token is not used", "file", e.idFile)
 		}
 	case errors.Is(err, fs.ErrNotExist) && cfg.JoinToken != "":
-		ident, err = e.enroll(ctx, cfg, log)
+		ident, err = e.enroll(ctx, cfg, mon, log)
 		if err != nil {
 			return "", err
 		}
@@ -385,8 +389,13 @@ func (e *Edge) httpIdentity(ctx context.Context, cfg EdgeConfig, log *slog.Logge
 // failures, 429 and 5xx answers are retried with backoff until ctx ends
 // (the error then wraps ctx.Err()); any other error is final: a refusal,
 // but also a configuration error such as a bad ControlURL or an oversized
-// join token, which no retry can fix.
-func (e *Edge) enroll(ctx context.Context, cfg EdgeConfig, log *slog.Logger) (*configsync.Identity, error) {
+// join token, which no retry can fix; with ControlKexRequire, a failing
+// self-test, checked before anything is served. Meanwhile the admin
+// listener, if any, serves the enrollment status (controlkex_enroll.go: /readyz 503
+// with the reason, alarms, metrics), and each failed attempt is logged
+// with its class (rate-limited); cfg.Listeners.Admin is then the edge's
+// view of the listener, handed over when enroll returns.
+func (e *Edge) enroll(ctx context.Context, cfg *EdgeConfig, mon *tlskex.Monitor, log *slog.Logger) (_ *configsync.Identity, err error) {
 	if err := os.MkdirAll(filepath.Dir(e.idFile), 0o700); err != nil {
 		return nil, fmt.Errorf("assemble: identity directory: %w", err)
 	}
@@ -403,7 +412,17 @@ func (e *Edge) enroll(ctx context.Context, cfg EdgeConfig, log *slog.Logger) (*c
 	if len(labels) > 0 {
 		req.Labels = labels
 	}
+	// ControlKexRequire: the self-test first, so that a failing one stays
+	// final before anything is served (no status server, no attempt).
+	if e.gate != nil {
+		if err := e.gate.check(ctx); err != nil {
+			return nil, fmt.Errorf("assemble: enrollment failed: %w", err)
+		}
+	}
+	st := e.startEnrollStatus(cfg, mon, log) // controlkex_enroll.go
+	defer func() { st.stop(err == nil) }()
 	for attempt := 0; ; attempt++ {
+		st.attempt()
 		actx, cancel := context.WithTimeout(ctx, enrollAttemptTimeout)
 		ident, err := configsync.Enroll(actx, e.client, e.baseURL, req, e.clientOpt...)
 		cancel()
@@ -418,8 +437,22 @@ func (e *Edge) enroll(ctx context.Context, cfg EdgeConfig, log *slog.Logger) (*c
 		if !retryable(err) {
 			return nil, fmt.Errorf("assemble: enrollment failed: %w", err)
 		}
+		if ctx.Err() != nil { // stopped (SIGTERM) during the attempt
+			return nil, fmt.Errorf("assemble: enrollment: %w", ctx.Err())
+		}
 		d := configsync.Backoff(attempt+1, enrollBackoffMin, enrollBackoffMax, e.jitter)
-		log.Warn("enrollment failed; retrying", "err", err, "in", d)
+		class := enrollErrorClass(err, cfg.ControlKexRequire)
+		if logIt, unlogged := st.failed(err, class, e.now().Add(d)); logIt {
+			attrs := []any{"err", err, "class", class, "attempt", attempt + 1, "in", d}
+			if unlogged > 0 {
+				attrs = append(attrs, "unlogged_failures", unlogged)
+			}
+			if class == enrollKexRefused {
+				attrs = append(attrs, "alarm", edge.AlarmControlKexRefused,
+					"hint", "the control plane, or a TLS proxy in front of it, refused the post-quantum hybrid key exchange that -control-kex require insists on")
+			}
+			log.Warn("enrollment failed; retrying", attrs...)
+		}
 		if !sleepCtx(ctx, d) {
 			return nil, fmt.Errorf("assemble: enrollment: %w", ctx.Err())
 		}

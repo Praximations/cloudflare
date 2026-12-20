@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -66,9 +67,10 @@ func kexSetup(cfg *EdgeConfig) (*tlskex.Monitor, func(context.Context) error, er
 //     http.DefaultTransport, MaxIdleConnsPerHost 4);
 //   - an HTTPClient with an *http.Transport: that transport. For an
 //     https:// ControlURL it is wrapped (tlskex.ObservedTransport) and
-//     modified in place only under ControlKexRequire; for http:// it is
-//     modified in place (tlskex.PlaintextTransport). Either way it must
-//     not be shared with another edge;
+//     modified in place only under ControlKexRequire, or when it has a
+//     Proxy (typeProxyRefusal); for http:// it is modified in place
+//     (tlskex.PlaintextTransport). Either way it must not be shared with
+//     another edge;
 //   - an HTTPClient with a nil Transport: a clone of http.DefaultTransport
 //     (the shared default is never modified);
 //   - any other Transport: nothing is recorded, one log line says so, and
@@ -106,6 +108,7 @@ func (e *Edge) observeControl(cfg *EdgeConfig, mon *tlskex.Monitor, selfTest fun
 	}
 	if tr != nil {
 		if secure {
+			typeProxyRefusal(tr) // before RequireTransport, which chains it
 			c.Transport = tlskex.ObservedTransport(tr, tlskex.PathControlClient, mon)
 			if cfg.ControlKexRequire {
 				tlskex.RequireTransport(tr)
@@ -120,7 +123,7 @@ func (e *Edge) observeControl(cfg *EdgeConfig, mon *tlskex.Monitor, selfTest fun
 	}
 	if cfg.ControlKexRequire {
 		g := &kexGate{next: c.Transport, selfTest: selfTest, log: e.log}
-		c.Transport = g
+		c.Transport, e.gate = g, g
 		o.Refused = g.refused.Load
 	}
 	cfg.HTTPClient = &c
@@ -149,17 +152,29 @@ type kexGate struct {
 	refused  atomic.Bool
 }
 
+// check runs the self-test (once per edge: kexSetup) and returns nil when
+// it leaves links Require'd post-quantum (tlskex.RequireWorks), else the
+// error every request then fails with (errControlKexGated), logged once.
+// enroll calls it before anything is served.
+func (g *kexGate) check(ctx context.Context) error {
+	err := g.selfTest(ctx)
+	if tlskex.RequireWorks(err) {
+		return nil
+	}
+	g.refused.Store(true)
+	g.logOnce.Do(func() {
+		g.log.Error("control plane not contacted: -control-kex require and this process cannot negotiate a post-quantum key exchange; "+
+			"the edge keeps serving its last-known-good config (alarm "+edge.AlarmControlKexRefused+")", "err", err)
+	})
+	return fmt.Errorf("%w: %w", errControlKexGated, err)
+}
+
 func (g *kexGate) RoundTrip(r *http.Request) (*http.Response, error) {
-	if err := g.selfTest(r.Context()); !tlskex.RequireWorks(err) {
+	if err := g.check(r.Context()); err != nil {
 		if r.Body != nil {
 			_ = r.Body.Close()
 		}
-		g.refused.Store(true)
-		g.logOnce.Do(func() {
-			g.log.Error("control plane not contacted: -control-kex require and this process cannot negotiate a post-quantum key exchange; "+
-				"the edge keeps serving its last-known-good config (alarm "+edge.AlarmControlKexRefused+")", "err", err)
-		})
-		return nil, fmt.Errorf("%w: %w", errControlKexGated, err)
+		return nil, err
 	}
 	resp, err := g.next.RoundTrip(r)
 	switch {
@@ -181,12 +196,58 @@ func (g *kexGate) CloseIdleConnections() {
 	}
 }
 
-// kexRefusal reports whether err failed the TLS handshake for another
-// reason than the control plane's certificate (with Require: no hybrid
-// group or TLS 1.3 in common, or a peer that aborted the handshake).
+// kexRefusal reports whether err failed the TLS handshake with the control
+// plane for another reason than its certificate (with Require: no hybrid
+// group or TLS 1.3 in common, or a peer that aborted the handshake). A
+// failed handshake with an https:// proxy (tlskex.ErrProxyHandshake: that
+// hop keeps the default policy) is a transport failure, not a refusal.
 func kexRefusal(err error) bool {
-	var cve *tls.CertificateVerificationError
-	return tlskex.HandshakeFailed(err) && !errors.As(err, &cve)
+	var (
+		cve *tls.CertificateVerificationError
+		pr  *proxyRefusedError
+	)
+	return tlskex.HandshakeFailed(err) && !errors.As(err, &cve) && !errors.Is(err, tlskex.ErrProxyHandshake) && !errors.As(err, &pr)
+}
+
+// proxyRefusedError is the error of a request to the control plane whose
+// proxy (http:// or https://) answered its CONNECT with another status
+// than 200 (typeProxyRefusal): enrollment counts it in class proxy
+// (enrollErrorClass), and it is never a refusal of the key exchange
+// (kexRefusal), whatever the proxy's status text says.
+type proxyRefusedError struct {
+	status string // the proxy's status, "407 Proxy Authentication Required"
+}
+
+func (e *proxyRefusedError) Error() string {
+	return "assemble: the proxy refused CONNECT: " + e.status
+}
+
+// typeProxyRefusal makes a request through t's proxy whose CONNECT is
+// refused fail with a *proxyRefusedError: net/http itself fails it with a
+// bare error holding the status text only, which nothing tells from
+// another failure. It chains t.OnProxyConnectResponse (whose error, if
+// any, is returned as is); net/http calls it before its own status check.
+// A t without Proxy is left alone.
+func typeProxyRefusal(t *http.Transport) {
+	if t.Proxy == nil {
+		return
+	}
+	next := t.OnProxyConnectResponse
+	t.OnProxyConnectResponse = func(ctx context.Context, proxyURL *url.URL, req *http.Request, resp *http.Response) error {
+		if next != nil {
+			if err := next(ctx, proxyURL, req, resp); err != nil {
+				return err
+			}
+		}
+		if resp.StatusCode == http.StatusOK {
+			return nil
+		}
+		status := resp.Status
+		if status == "" {
+			status = strconv.Itoa(resp.StatusCode)
+		}
+		return &proxyRefusedError{status: clipString(status, 128)}
+	}
 }
 
 // controlKexSetup returns the control plane's key-exchange monitor

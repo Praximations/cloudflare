@@ -65,7 +65,9 @@ func TraceHandshakes(ctx context.Context, p Path, m *Monitor) context.Context {
 // before any request used it (a second HTTP/2 connection dialled by
 // concurrent requests) is not recorded through such a proxy. An http://
 // request through an https:// proxy records nothing (it has no handshake
-// with its target).
+// with its target). Once RequireTransport hid t's https:// proxies (its
+// dialer runs their handshakes, unseen by net/http), every request is
+// traced as a direct one: only the target's handshake is reported.
 func ObservedTransport(t *http.Transport, p Path, m *Monitor) http.RoundTripper {
 	if m == nil {
 		return t
@@ -137,10 +139,24 @@ func (o *observedTransport) forget(k weak.Pointer[tls.Conn]) {
 // transport (http.Client.CloseIdleConnections).
 func (o *observedTransport) CloseIdleConnections() { o.t.CloseIdleConnections() }
 
-// RequireTransport applies Require to t's TLS client config, created if
-// nil; a transport that would have enabled HTTP/2 by itself (no custom TLS
-// config or dialer) gets ForceAttemptHTTP2, so it speaks the protocols it
-// spoke before. A nil t is a no-op.
+// RequireTransport applies Require to the TLS handshakes of t with its
+// targets, and only to them: t's TLS client config (created if nil) is
+// Require'd, while the handshake with an https:// proxy (t.Proxy) keeps
+// t's TLS config as it was (the default policy, prefer), so a classical
+// proxy carries a hybrid link with the target inside its CONNECT tunnel.
+// net/http has no hook for that hop, so t's dialer runs it
+// (require_proxy.go): t.Proxy answers an http:// alias under .invalid for
+// each https:// proxy (at most 16 per transport; a request through one
+// more fails), t.DialContext dials the proxy and runs the handshake
+// (bounded by t.TLSHandshakeTimeout; its failure wraps ErrProxyHandshake),
+// and t's GetProxyConnectHeader and OnProxyConnectResponse still see the
+// https:// URL. Through http:// and socks5 proxies, and without a proxy,
+// the target's handshake is the only one. A transport that would have
+// enabled HTTP/2 by itself (no custom TLS config or dialer) gets
+// ForceAttemptHTTP2, so it speaks the protocols it spoke before. Call it
+// once t is configured (proxy, dialer, TLS config, proxy hooks) and before
+// t is used; an ObservedTransport of t, made before or after, records the
+// target's handshake once and never the proxy's. A nil t is a no-op.
 func RequireTransport(t *http.Transport) {
 	if t == nil {
 		return
@@ -149,7 +165,11 @@ func RequireTransport(t *http.Transport) {
 		if t.TLSClientConfig == nil {
 			t.TLSClientConfig = &tls.Config{}
 		}
+		before := t.TLSClientConfig.Clone()
 		Require(t.TLSClientConfig)
+		if t.Proxy != nil {
+			hideTLSProxies(t, before)
+		}
 	})
 }
 
