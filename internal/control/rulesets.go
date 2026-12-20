@@ -146,7 +146,8 @@ func (s *Service) GetRuleset(ctx context.Context, zoneID, phase string) (*model.
 // checked (model.Ruleset.Validate, rule IDs unique across the zone's
 // phases, compile.ValidateRulesUpdate against the phase's stored rules
 // with the existing lists (for a zone-scoped call, those shared with the
-// zone and those the stored rules reference: sharing.go), which applies
+// zone, and for the rules kept unchanged those the stored rules
+// reference: sharing.go), which applies
 // the tenant cost limits: each enabled rule within policy.MaxRuleCost,
 // and the enabled rules with the
 // room reserved for the implicit rule the zone settings may add within
@@ -194,11 +195,7 @@ func (s *Service) PutRuleset(ctx context.Context, zoneID, phase string, rules []
 		if cur != nil {
 			stored = cur.Rules
 		}
-		kinds, err := ruleListKinds(ctx, tx, z.ID, rs.Rules, stored) // sharing.go
-		if err != nil {
-			return err
-		}
-		if _, err := compile.ValidateRulesUpdate(phase, stored, rs.Rules, kinds); err != nil {
+		if err := validateRulesWrite(ctx, tx, z.ID, phase, stored, rs.Rules); err != nil { // sharing.go
 			return err
 		}
 		res = &RulesetResult{Created: cur == nil}

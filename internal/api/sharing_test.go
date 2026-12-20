@@ -84,6 +84,18 @@ func TestZoneTokensCannotProbeOrPinGlobalLists(t *testing.T) {
 	e.do(t, "POST", "/api/v1/lists", map[string]any{"name": "office", "kind": "ip", "items": []string{"203.0.113.0/24"}}).
 		write(t, http.StatusCreated).decode(t, &office)
 	e.do(t, "PUT", a+"/rulesets/firewall", rules).write(t, http.StatusCreated) // admin: unchanged
+	// The editor may keep the operator's rule as it is, not add a rule
+	// on its list: that answers as a rule naming a missing list ($offic3).
+	kept := map[string]any{"id": "office", "expression": "ip.src in $office", "action": "block"}
+	withProbe := func(list string) map[string]any {
+		return map[string]any{"rules": []map[string]any{kept, {"id": "probe", "expression": "ip.src in $" + list, "action": "block"}}}
+	}
+	e.as(t, sEditor, "PUT", a+"/rulesets/firewall?dry_run=true", map[string]any{"rules": []map[string]any{kept,
+		{"id": "admin", "expression": `http.path == "/admin"`, "action": "block"}}}).want(t, http.StatusOK)
+	probeUnshared := e.as(t, sEditor, "PUT", a+"/rulesets/firewall?dry_run=true", withProbe("office")).want(t, http.StatusUnprocessableEntity)
+	probeMissing := e.as(t, sEditor, "PUT", a+"/rulesets/firewall?dry_run=true", withProbe("offic3")).want(t, http.StatusUnprocessableEntity)
+	probeMissing.body = []byte(strings.ReplaceAll(string(probeMissing.body), "$offic3", "$office"))
+	sameAnswer(t, "editor's new rule on the list of an operator's rule vs on a missing list", probeMissing, probeUnshared)
 	in := map[string]any{"url": "https://www.a.test/", "client_ip": "203.0.113.7"}
 	out := map[string]any{"url": "https://www.a.test/", "client_ip": "198.51.100.7"}
 	if got := testOutcome(t, e.do(t, "POST", a+"/rulesets/test", in)); !strings.Contains(got, `"first_terminating":{"phase":"firewall","rule_id":"office"`) {
@@ -193,6 +205,17 @@ func TestAdminSharesListsAndPools(t *testing.T) {
 		e.do(t, "PATCH", "/api/v1/lists/"+office.ID, body).want(t, http.StatusUnprocessableEntity)
 	}
 	e.do(t, "PATCH", "/api/v1/lists/"+office.ID, map[string]any{"name": "x"}).want(t, http.StatusBadRequest)
+	// An error names the element as sent, although zones are sorted
+	// ("zn_0..." sorts before every zone ID).
+	for _, req := range []struct{ path, body string }{
+		{"/api/v1/lists", `{"name":"x","kind":"ip","zones":["` + za.ID + `","zn_00000000000000000000"]}`},
+		{"/api/v1/pools", `{"name":"x","zones":["` + za.ID + `","zn_00000000000000000000"],"origins":[{"name":"o1","address":"192.0.2.80"}]}`},
+	} {
+		r := e.do(t, "POST", req.path, json.RawMessage(req.body)).want(t, http.StatusUnprocessableEntity)
+		if !strings.Contains(string(r.body), `"field":"zones[1]","message":"unknown zone \"zn_00000000000000000000\""`) {
+			t.Errorf("POST %s: %s, want the unknown zone at zones[1]", req.path, r.body)
+		}
+	}
 
 	// A list created shared with every zone.
 	e.do(t, "POST", "/api/v1/lists", map[string]any{"name": "all", "kind": "string", "zones": []string{"*"}, "items": []string{"bot"}}).write(t, http.StatusCreated)

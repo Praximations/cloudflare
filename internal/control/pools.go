@@ -57,7 +57,7 @@ func (s *Service) CreatePool(ctx context.Context, p *model.Pool) (*model.Pool, m
 		return nil
 	})
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, model.ShareZoneErrorsAt(err, p.Zones)
 	}
 	return out, rev, nil
 }
@@ -130,7 +130,7 @@ func (s *Service) UpdatePool(ctx context.Context, p *model.Pool) (*model.Pool, m
 		return nil
 	})
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, model.ShareZoneErrorsAt(err, p.Zones)
 	}
 	return out, rev, nil
 }

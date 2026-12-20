@@ -4,11 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/Praximations/cloudflare/internal/configsync"
@@ -429,4 +432,296 @@ func storedJSON(t *testing.T, path string, kinds ...string) string {
 		}
 	}
 	return strings.Join(out, "\n")
+}
+
+// TestScopedRuleWriteStoredOnlyListKeptRulesOnly: an operator's rule names
+// a list not shared with the zone. A zone-scoped write may keep that rule
+// unchanged (same ID and expression; enabled or not, moved, with rules
+// changed around it), but a rule the write adds or changes naming the list
+// fails exactly as a rule naming a list that does not exist: same error
+// text and fields, alone or with other errors. So the operator's rule does
+// not open the list to new rules (a membership oracle through live
+// traffic), and an editor's rule cannot pin it.
+func TestScopedRuleWriteStoredOnlyListKeptRulesOnly(t *testing.T) {
+	ctx := context.Background()
+	e := newEnv(t)
+	za := e.zone(t, "a.test")
+	partners := e.list(t, "partners", model.ListKindString, "secret-partner-co")
+	op := fwRule("op", `http.host in $partners`, "log")
+	e.putRules(t, za.ID, policy.PhaseFirewall, op)
+
+	// write runs a zone-scoped dry run of rules and returns its error
+	// text, with the missing list's name ($partnerz, the same length)
+	// written as $partners.
+	write := func(rules ...model.Rule) string {
+		t.Helper()
+		_, err := e.svc.PutRuleset(scoped, za.ID, policy.PhaseFirewall, rules, 0, true)
+		return strings.ReplaceAll(errText(err), "$partnerz", "$partners")
+	}
+	probe := func(list string) model.Rule {
+		return fwRule("probe", `http.request.headers["x-q"] in $`+list, "block")
+	}
+	changedOp := func(list string) model.Rule { return fwRule("op", `http.request.headers["x-q"] in $`+list, "log") }
+	copyOp := func(list string) model.Rule { return fwRule("op2", `http.host in $`+list, "log") }
+	badAction := fwRule("bad", `http.path == "/x"`, "explode")
+	for _, tc := range []struct {
+		name              string
+		unshared, missing []model.Rule
+	}{
+		{"new rule beside the kept one", []model.Rule{op, probe("partners")}, []model.Rule{op, probe("partnerz")}},
+		{"new rule instead of it", []model.Rule{probe("partners")}, []model.Rule{probe("partnerz")}},
+		{"its expression changed", []model.Rule{changedOp("partners")}, []model.Rule{changedOp("partnerz")}},
+		{"its expression under another ID", []model.Rule{op, copyOp("partners")}, []model.Rule{op, copyOp("partnerz")}},
+		{"with another error", []model.Rule{badAction, probe("partners"), op}, []model.Rule{badAction, probe("partnerz"), op}},
+	} {
+		got, want := write(tc.unshared...), write(tc.missing...)
+		if got == "" || got != want || !strings.Contains(got, "unknown list $partners") {
+			t.Errorf("%s:\nunshared list: %q\nmissing list:  %q\nwant the same validation error", tc.name, got, want)
+		}
+		if slices.Contains(tc.unshared, op) && strings.Contains(got, "rule op:") {
+			t.Errorf("%s: the kept rule is reported: %q", tc.name, got)
+		}
+	}
+	if got := write(op, probe("partners")); !strings.HasPrefix(got, "validation failed: rules[1].expression: rule probe: unknown list $partners (line 1, column ") {
+		t.Errorf("new rule beside the kept one: %q", got)
+	}
+
+	// The kept rule: unchanged, disabled, moved, other rules around it.
+	off := false
+	disabled := op
+	disabled.Enabled = &off
+	for _, rules := range [][]model.Rule{
+		{op},
+		{disabled},
+		{fwRule("admin", `http.path == "/admin"`, "block"), op},
+	} {
+		if got := write(rules...); got != "" {
+			t.Errorf("keeping the operator's rule (%v): %s", rules, got)
+		}
+	}
+	// Refused writes pin nothing: once the operator removes its rule, the
+	// list can be deleted. An unlimited call is not limited.
+	if _, err := e.svc.PutRuleset(scoped, za.ID, policy.PhaseFirewall, []model.Rule{probe("partners")}, 0, false); err == nil {
+		t.Fatal("a zone-scoped write added a rule on the unshared list")
+	}
+	if _, err := e.svc.PutRuleset(ctx, za.ID, policy.PhaseFirewall, []model.Rule{op, probe("partners")}, 0, true); err != nil {
+		t.Fatalf("unlimited write: %v", err)
+	}
+	e.putRules(t, za.ID, policy.PhaseFirewall, fwRule("admin", `http.path == "/admin"`, "block"))
+	if _, err := e.svc.DeleteList(ctx, partners.ID, 0); err != nil {
+		t.Fatalf("deleting the list once the operator's rule is gone: %v", err)
+	}
+}
+
+// scanCountingStore counts the List calls of its transactions by kind.
+type scanCountingStore struct {
+	store.Store
+	mu    sync.Mutex
+	scans map[string]int
+}
+
+func (c *scanCountingStore) View(ctx context.Context, fn func(store.Tx) error) error {
+	return c.Store.View(ctx, func(tx store.Tx) error { return fn(scanCountingTx{tx, c}) })
+}
+
+func (c *scanCountingStore) Update(ctx context.Context, fn func(store.Tx) error) (model.Rev, error) {
+	return c.Store.Update(ctx, func(tx store.Tx) error { return fn(scanCountingTx{tx, c}) })
+}
+
+type scanCountingTx struct {
+	store.Tx
+	c *scanCountingStore
+}
+
+func (t scanCountingTx) List(kind, scope string) ([]store.Doc, error) {
+	t.c.mu.Lock()
+	t.c.scans[kind]++
+	t.c.mu.Unlock()
+	return t.Tx.List(kind, scope)
+}
+
+// earlierVersionStore returns a store as an earlier version left it: n
+// lists l<i> and n pools p<i> without zones; 40 zones z<k>, each with a
+// firewall rule naming $l<k%n>, a rule mentioning "$l<k%n>" in a string
+// and a route using p<k%n>. Zone z0 also has a rule that does not compile
+// (it names a missing list) and contains "$l1"; a ruleset and a route of a
+// zone that no longer exists use l0 and p0.
+func earlierVersionStore(t *testing.T, n int) *store.Memory {
+	t.Helper()
+	st := store.NewMemory()
+	t.Cleanup(func() { st.Close() })
+	_, err := st.Update(context.Background(), func(tx store.Tx) error {
+		for i := range n {
+			if err := store.Create(tx, model.KindList, &model.List{Meta: model.Meta{ID: fmt.Sprintf("ls_l%03d", i)}, Name: fmt.Sprintf("l%d", i), Kind: model.ListKindIP, Items: []string{"192.0.2.1"}}); err != nil {
+				return err
+			}
+			if err := store.Create(tx, model.KindPool, &model.Pool{Meta: model.Meta{ID: fmt.Sprintf("pl_p%03d", i)}, Name: fmt.Sprintf("p%d", i), Origins: []model.Origin{{Name: "o", Address: "192.0.2.80"}}}); err != nil {
+				return err
+			}
+		}
+		zone := func(k int, id string, exists bool) error {
+			if exists {
+				z := &model.Zone{Meta: model.Meta{ID: id}, Name: fmt.Sprintf("z%d.test", k), Settings: model.DefaultZoneSettings()}
+				if err := store.Create(tx, model.KindZone, z); err != nil {
+					return err
+				}
+			}
+			rules := []model.Rule{
+				fwRule("named", fmt.Sprintf("ip.src in $l%d", k%n), "block"),
+				fwRule("mentioned", fmt.Sprintf(`http.path == "/$l%d"`, (k+1)%n), "block"),
+			}
+			if k == 0 {
+				rules = append(rules, fwRule("broken", "ip.src in $ghost or ip.src in $l1", "block"))
+			}
+			rs := &model.Ruleset{Meta: model.Meta{ID: "rs_" + id}, ZoneID: id, Phase: policy.PhaseFirewall, Rules: rules}
+			rs.Normalize()
+			if err := store.Create(tx, model.KindRuleset, rs); err != nil {
+				return err
+			}
+			return store.Create(tx, model.KindRoute, &model.Route{Meta: model.Meta{ID: "rt_" + id}, ZoneID: id, Host: fmt.Sprintf("www.z%d.test", k), Pools: []string{fmt.Sprintf("pl_p%03d", k%n)}})
+		}
+		for k := range 40 {
+			if err := zone(k, fmt.Sprintf("zn_z%03d", k), true); err != nil {
+				return err
+			}
+		}
+		return zone(0, "zn_gone", false)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return st
+}
+
+// TestShareStoredObjectsReadsRulesetsAndRoutesOnce: the start migration
+// reads the rulesets and the routes once, whatever the number of lists and
+// pools to share (it runs in one store transaction before anything is
+// served), and shares each object with the zones the per-object rule
+// (listUses, the routes using a pool, existing zones only) names.
+func TestShareStoredObjectsReadsRulesetsAndRoutesOnce(t *testing.T) {
+	ctx := context.Background()
+	scans := map[int]map[string]int{}
+	for _, n := range []int{3, 30} {
+		st := earlierVersionStore(t, n)
+		want := map[string][]string{}
+		if err := st.View(ctx, func(tx store.Tx) error {
+			for i := range n {
+				zones, err := legacyListZones(tx, fmt.Sprintf("l%d", i))
+				if err != nil {
+					return err
+				}
+				want[fmt.Sprintf("ls_l%03d", i)] = zones
+				routes, err := poolRoutes(tx, fmt.Sprintf("pl_p%03d", i))
+				if err != nil {
+					return err
+				}
+				if want[fmt.Sprintf("pl_p%03d", i)], err = existingZones(tx, routeZones(routes)); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Contains(want["ls_l001"], "zn_z000") || slices.Contains(want["ls_l000"], "zn_gone") || len(want["ls_l002"]) == 0 {
+			t.Fatalf("n=%d: the fixture does not exercise the use rules: %v", n, want)
+		}
+		cs := &scanCountingStore{Store: st, scans: map[string]int{}}
+		svc, err := New(Options{Store: cs, Hub: configsync.NewHub(configsync.HubOptions{Logger: quietLogger()}), Platform: testPlatform(), Logger: quietLogger()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		scans[n] = maps.Clone(cs.scans)
+		lists, err := svc.ListLists(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pools, err := svc.ListPools(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, l := range lists {
+			if !slices.Equal(l.Zones, want[l.ID]) || l.Zones == nil {
+				t.Errorf("n=%d: list %s shared with %#v, want %v", n, l.Name, l.Zones, want[l.ID])
+			}
+		}
+		for _, p := range pools {
+			if !slices.Equal(p.Zones, want[p.ID]) || p.Zones == nil {
+				t.Errorf("n=%d: pool %s shared with %#v, want %v", n, p.Name, p.Zones, want[p.ID])
+			}
+		}
+	}
+	for _, kind := range []string{model.KindRuleset, model.KindRoute} {
+		if few, many := scans[3][kind], scans[30][kind]; few != many || many > 1 {
+			t.Errorf("the start reads every %s %d times for 3 lists and pools, %d times for 30; want once", kind, few, many)
+		}
+	}
+}
+
+// TestShareErrorsNameTheSentElement: a sharing validation error names the
+// element as the request sent it ("zones[i]" with i its index in the
+// request), although zones are sorted and de-duplicated before they are
+// checked: for SetListSharing, SetPoolSharing and the zones of list and
+// pool creates and updates.
+func TestShareErrorsNameTheSentElement(t *testing.T) {
+	ctx := context.Background()
+	e := newEnv(t)
+	a := e.zone(t, "a.test").ID
+	const nosuch = "zn_00000000000000000000" // sorts before every zone ID
+	office := e.list(t, "office", model.ListKindIP, "203.0.113.0/24")
+	web := e.pool(t, "web", "192.0.2.80")
+	origins := []model.Origin{{Name: "o1", Address: "192.0.2.80"}}
+	fields := func(err error) string {
+		t.Helper()
+		var ve *model.ValidationError
+		if !errors.As(err, &ve) {
+			t.Fatalf("err = %v, want a validation error", err)
+		}
+		var out []string
+		for _, fe := range ve.Errors {
+			out = append(out, fe.Field+": "+fe.Message)
+		}
+		return strings.Join(out, "; ")
+	}
+	for _, tc := range []struct {
+		name, want string
+		run        func() error
+	}{
+		{"SetListSharing, unknown zone", `zones[1]: unknown zone "` + nosuch + `"`, func() error {
+			_, err := e.svc.SetListSharing(ctx, office.ID, []string{a, nosuch}, 0)
+			return err
+		}},
+		{"SetListSharing, * with a zone", `zones[1]: "*" shares with every zone`, func() error {
+			_, err := e.svc.SetListSharing(ctx, office.ID, []string{a, "*"}, 0)
+			return err
+		}},
+		{"SetListSharing, not a zone ID", `zones[1]: "BAD" is not a zone ID`, func() error {
+			_, err := e.svc.SetListSharing(ctx, office.ID, []string{nosuch, "BAD"}, 0)
+			return err
+		}},
+		{"SetPoolSharing, duplicates", `zones[2]: unknown zone "` + nosuch + `"`, func() error {
+			_, _, err := e.svc.SetPoolSharing(ctx, web.ID, []string{" " + a, a, nosuch}, 0)
+			return err
+		}},
+		{"CreateList", `zones[1]: unknown zone "` + nosuch + `"`, func() error {
+			_, err := e.svc.CreateList(ctx, &model.List{Name: "other", Kind: model.ListKindIP, Zones: []string{a, nosuch}}, false)
+			return err
+		}},
+		{"UpdateList", `zones[1]: "*" shares with every zone`, func() error {
+			_, err := e.svc.UpdateList(ctx, &model.List{Meta: model.Meta{ID: office.ID}, Name: "office", Kind: model.ListKindIP, Zones: []string{a, "*"}}, false)
+			return err
+		}},
+		{"CreatePool", `zones[1]: unknown zone "` + nosuch + `"`, func() error {
+			_, _, err := e.svc.CreatePool(ctx, &model.Pool{Name: "other", Origins: origins, Zones: []string{a, nosuch}})
+			return err
+		}},
+		{"UpdatePool", `zones[1]: unknown zone "` + nosuch + `"`, func() error {
+			_, _, err := e.svc.UpdatePool(ctx, &model.Pool{Meta: model.Meta{ID: web.ID}, Name: "web", Origins: origins, Zones: []string{a, nosuch}})
+			return err
+		}},
+	} {
+		if got := fields(tc.run()); !strings.HasPrefix(got, tc.want) {
+			t.Errorf("%s: %q, want it to start with %q", tc.name, got, tc.want)
+		}
+	}
 }

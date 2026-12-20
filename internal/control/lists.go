@@ -52,7 +52,7 @@ func (s *Service) CreateList(ctx context.Context, l *model.List, dryRun bool) (*
 	}
 	nl.Normalize()
 	if err := nl.Validate(); err != nil {
-		return nil, err
+		return nil, model.ShareZoneErrorsAt(err, l.Zones)
 	}
 	res := &ListResult{List: nl, UsedBy: []ListUse{}}
 	rev, err := s.store.Update(ctx, func(tx store.Tx) error {
@@ -80,7 +80,7 @@ func (s *Service) CreateList(ctx context.Context, l *model.List, dryRun bool) (*
 		}
 		return nil
 	})
-	return finishListWrite(s, res, rev, err)
+	return finishListWrite(s, res, rev, model.ShareZoneErrorsAt(err, l.Zones))
 }
 
 // GetList returns list id.
@@ -118,7 +118,7 @@ func (s *Service) UpdateList(ctx context.Context, l *model.List, dryRun bool) (*
 	nl := cloneList(l)
 	nl.Normalize()
 	if err := nl.Validate(); err != nil {
-		return nil, err
+		return nil, model.ShareZoneErrorsAt(err, l.Zones)
 	}
 	res := &ListResult{List: nl}
 	rev, err := s.store.Update(ctx, func(tx store.Tx) error {
@@ -171,7 +171,7 @@ func (s *Service) UpdateList(ctx context.Context, l *model.List, dryRun bool) (*
 		}
 		return nil
 	})
-	return finishListWrite(s, res, rev, err)
+	return finishListWrite(s, res, rev, model.ShareZoneErrorsAt(err, l.Zones))
 }
 
 // UpdateListItems adds and removes items of list id. Both are explicit

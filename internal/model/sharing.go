@@ -1,8 +1,10 @@
 package model
 
 import (
+	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -42,6 +44,41 @@ func NormalizeShareZones(zones []string) []string {
 	}
 	slices.Sort(out)
 	return slices.Compact(out)
+}
+
+// ShareZoneErrorsAt returns err with the fields "zones[i]" of a
+// *ValidationError found on NormalizeShareZones(sent) (sorted and
+// de-duplicated) renamed to the index in sent, the zones as the request
+// sent them, of the same zone (its first occurrence), so that an error
+// names the element the client sent. Other errors and fields are
+// returned as they are.
+func ShareZoneErrorsAt(err error, sent []string) error {
+	var ve *ValidationError
+	if len(sent) == 0 || !errors.As(err, &ve) || ve == nil {
+		return err
+	}
+	norm := NormalizeShareZones(sent)
+	for i, fe := range ve.Errors {
+		n, ok := shareZoneIndex(fe.Field)
+		if !ok || n >= len(norm) {
+			continue
+		}
+		for j, z := range sent {
+			if strings.TrimSpace(z) == norm[n] {
+				ve.Errors[i].Field = fmt.Sprintf("zones[%d]", j)
+				break
+			}
+		}
+	}
+	return err
+}
+
+// shareZoneIndex returns i of a field "zones[i]".
+func shareZoneIndex(field string) (int, bool) {
+	rest, ok := strings.CutPrefix(field, "zones[")
+	digits, closed := strings.CutSuffix(rest, "]")
+	n, err := strconv.Atoi(digits)
+	return n, ok && closed && err == nil && strconv.Itoa(n) == digits
 }
 
 // ValidateShareZones checks a sharing value (field "zones"): either
