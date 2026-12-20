@@ -730,6 +730,12 @@ signing keys (work-in-progress commit 4cd917f plus uncommitted fixes).
 Open: unsigned configs are still accepted, trust settings are read only
 at start, and the control plane cannot sign with ML-DSA yet.
 
+Status 2026-12-20: step B is implemented (uncommitted, on top of
+f6c1aba): the control plane can sign with ML-DSA-65 next to Ed25519 and
+edges can trust and then require `mldsa65` (see 4.7, DECISIONS D42).
+Open: unsigned configs are still accepted and trust settings are read
+only at start.
+
 - **Attack stopped.**
   - Two attacks prepared for the future: stripping an ML-DSA signature
     while Ed25519 is still trusted, and key-id confusion between
@@ -797,6 +803,12 @@ at start, and the control plane cannot sign with ML-DSA yet.
     the AND rule then enforces.
   - A `check-config` preflight and the `lkg_untrusted` alarm cover restarts.
   - Test against known-answer vectors.
+  - Status 2026-12-20: implemented (uncommitted, on top of f6c1aba) with
+    Go 1.27.5's `crypto/mldsa`, no new dependency: `platform keygen -alg
+    mldsa65`, dual signing, trust, then `-require-sig-alg mldsa65` after
+    `check-config`; a subset of NIST ACVP vectors; replay R8d rehearses
+    the migration (DECISIONS D42). Open: no KMS or HSM signer; config
+    authenticity is post-quantum only on edges that require `mldsa65`.
 - **pq-policy.**
   - Zone `visitor_kex: prefer|require`; `require` needs `min_tls_version`
     1.3.
@@ -923,7 +935,7 @@ at start, and the control plane cannot sign with ML-DSA yet.
 | 8 | Snapshot secret confidentiality? | research per-edge HPKE or keyless; accept the risk | Research (wave 3). |
 | 9 | Origin pull key model? | edge-held keys via CSR; keys in snapshots; skip | Edge-held keys. |
 | 10 | Separate control listener for edges? | separate listener; SNI split; no | Separate listener. |
-| 11 | ML-DSA library if Go 1.27 is blocked? | wait for the standard library; `filippo.io/mldsa` with a D1 exception; circl | Wait for the standard library. |
+| 11 | ML-DSA library if Go 1.27 is blocked? | wait for the standard library; `filippo.io/mldsa` with a D1 exception; circl | Wait for the standard library. Resolved 2026-12-20: the toolchain moved to go1.27.5 and mldsa-sign uses its standard library `crypto/mldsa`; no new dependency (DECISIONS D42). |
 
 ## 7. Sources
 

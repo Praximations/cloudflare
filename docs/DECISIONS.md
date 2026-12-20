@@ -24,7 +24,9 @@ support). Allow three dependencies:
 
 - `miekg/dns` for the DNS wire format;
 - `x/crypto/acme` for ACME;
-- `x/net` for HTTP/2 framing in tunnels.
+- `x/net` for HTTP/2 framing in tunnels (since D43 the tunnels run
+  net/http's own HTTP/2; `x/net` stays for its stream-error type,
+  `netutil` and the tests' framing).
 
 **GODEBUG defaults.** The `go 1.27.5` line takes every default Go 1.25-1.27
 changed; no `//go:debug` or `godebug` line keeps an old one:
@@ -802,7 +804,9 @@ limiter, write-idle timeout or idle sweep (ARCHITECTURE §6h).
 ## D30. Post-quantum key exchange is enforced only at the handshake, only on platform-owned links
 
 **Status:** adopted (pq-kex, `docs/research/modern-defenses.md` §4.2);
-its client-side counting rule is superseded by D38
+its client-side counting rule is superseded by D38; its self-test is
+completed by D44 and its `-control-kex require` through an `https://`
+proxy by D46
 
 **Context.** Traffic recorded today can be decrypted later by a quantum
 computer unless its session keys came from a post-quantum key exchange.
@@ -864,7 +868,8 @@ raise `control_link_classical` until the next real handshake.
 **Status:** adopted (sig-trust, `docs/research/modern-defenses.md` §4.6);
 the AND across every trusted algorithm, the order "sign before trusting"
 and the `unsigned_config` alternative are superseded by D35 (AND across
-the required algorithms only; trust, dual-sign, then require)
+the required algorithms only; trust, dual-sign, then require); the
+second algorithm, ML-DSA-65, is built by D42
 
 **Context.** Configs are signed with Ed25519. A second, post-quantum
 algorithm (ML-DSA-65) is planned, and the verifier had to decide what a
@@ -1020,7 +1025,8 @@ unchanged (one summary per edge plus 32 MiB of backlog).
 **Status:** adopted (trust-split, `docs/research/modern-defenses.md`
 §4.6); supersedes D31's rule that every algorithm of the trust set is
 required, its order (sign before trusting), and its choice to show the
-control plane's `unsigned_config` warning only once an edge is known
+control plane's `unsigned_config` warning only once an edge is known;
+D42 builds the second algorithm it was made for (ML-DSA-65)
 
 **Context.** Under D31 an edge required a valid signature for every
 algorithm of its trust set, so adding a key file of a new algorithm also
@@ -1203,7 +1209,9 @@ an `http://` proxy or one that negotiates a hybrid.
 ## D39. Edge summaries are numbered per boot; a final flag marks a clean stop
 
 **Status:** adopted (analytics-final); adopts D34's deferred alternative
-and supersedes its consequence that two losses stay silent
+and supersedes its consequence that two losses stay silent; for edges
+that stamp their send time, D47 supersedes the placement on the edge's
+own clock and the PD-analytics-carrier-send-time consequence
 
 **Context.** D34 counted what the control plane receives, but two losses
 stayed silent: an edge's summary lost before the collector had an End for
@@ -1343,3 +1351,304 @@ and is sent back to the stable revision when the canary reports
 the immediate lane has no bounded wait. Each proposal, approval and loop
 run reads the edges under the rollout lock, O(edges), not benchmarked at
 10000 edges.
+
+---
+
+## D42. Post-quantum config signatures: ML-DSA-65 next to Ed25519, from the standard library
+
+**Status:** adopted (mldsa-sign, `docs/research/modern-defenses.md`
+§4.7); completes D31 and D35, which built the trust model for a second
+algorithm but left the control plane unable to sign with one
+
+**Context.** Config authenticity rested on one Ed25519 key, which a
+future quantum computer could forge. D35 separated trusting a key from
+requiring its algorithm and added the alarms that say when an algorithm
+can be required, but only `ed25519` was registered, `platform keygen`
+wrote Ed25519 only and `control.Options.SigningKeys` was
+`[]ed25519.PrivateKey`, so the migration was rehearsed only with a
+test-only algorithm. Go 1.27.5 ships `crypto/mldsa` (FIPS 204), and
+`x509` reads ML-DSA PKIX public keys and seed-only PKCS#8 private keys.
+
+**Decision.**
+- Register `mldsa65`: ML-DSA-65, pure mode, from `crypto/mldsa`; no new
+  dependency. It signs the same message as Ed25519
+  (`edgeconfig.SigningMessage`) with the fixed context string
+  `platform-edgeconfig-sig-v1`; signing is hedged (the FIPS 204
+  default). Key IDs follow D31's namespacing: SHA-256(`mldsa65` ‖ 0x00 ‖
+  public key), first 16 hex digits.
+- Keys: `platform keygen -alg mldsa65` writes a seed-only PKCS#8 private
+  key (0600) and a PKIX `.pub` (0644). `-signing-key-file` is repeatable
+  and takes either algorithm; ML-DSA signers reach the control plane
+  through `control.Options.Signers`, so `SigningKeys` keeps its type.
+  Every config carries one signature per key, Ed25519 first, at most 8.
+  ML-DSA-44 and ML-DSA-87 keys, and the expanded-only and "both" private
+  key forms, are refused at start with an error that says what to do.
+- Edges trust ML-DSA-65 `.pub` files and `-require-sig-alg` accepts
+  `mldsa65`. The rollout order is D35's: dual-sign, trust, require once
+  every edge reports `sig_alg_requirable:mldsa65` and `check-config`
+  passes. `ed25519` stays required while it is trusted (D35), so a
+  dual-required edge needs both signatures (D31's AND).
+- The control plane's rollout state file must carry a valid signature of
+  every current signing algorithm; the restart that adds the ML-DSA key
+  relearns the stable revision from the edges.
+- `platform dev -mldsa` creates the key and has the dev edge trust and
+  require both algorithms.
+
+**Alternatives considered.**
+- ML-DSA-44 or ML-DSA-87. Not chosen: ML-DSA-65 is the parameter set the
+  research note proposed (`modern-defenses.md` §4.7); the others are
+  refused with a clear error rather than accepted silently.
+- A third-party ML-DSA library. Not needed: the standard library has
+  one (open decision 11 in `modern-defenses.md`).
+- Change `SigningKeys` to a slice of any signer. Not done: about 23 tests
+  build it as `[]ed25519.PrivateKey`; a second field is additive.
+- Accept the "both" key form (OpenSSL's default output). Not possible:
+  Go's `x509` refuses it; the error carries the `openssl` command that
+  converts it to seed-only.
+- Deterministic ML-DSA signing, so a re-signed revision has the same
+  bytes. Not chosen: hedged signing is the FIPS 204 default; the digest
+  and every verdict are the same either way.
+
+**Consequences.** A fleet can move to post-quantum config authenticity
+without a flag day: edges of earlier builds skip the unknown key ID and
+accept dual-signed configs (checked once with real binaries of two
+earlier builds, and in CI with frozen verifier copies), but refuse an
+ML-DSA trust file at start. Each config grows by about 4.5 KB (a
+3309-byte signature, 4412 base64 characters); signing takes about
+0.57 ms, verifying both algorithms about 0.2 ms, and an ML-DSA private
+key holds about 96 KiB of heap. The protection starts only when an edge
+requires `mldsa65`; it covers config authenticity, not TLS
+authentication, not the secrets inside a config and not a stolen key.
+Add the key while the rollout is complete. Replay R8d rehearses the
+whole migration, including the wrong orders.
+
+---
+
+## D43. Tunnels run net/http's own HTTP/2
+
+**Status:** adopted (http2-migrate); changes D1's use of `x/net` (no
+longer HTTP/2 framing for tunnels)
+
+**Context.** The edge's tunnel client and the connector's server used
+`golang.org/x/net/http2`'s Transport, ClientConn, Server and ServeConn;
+x/net now marks `ConfigureServer`, `ConfigureTransport(s)` and
+`ClientConn` deprecated in favour of net/http's own HTTP/2
+(`http.Server.Protocols`, `http.Transport.Protocols`, `http.ClientConn`). On Go 1.27 x/net v0.64.0's `ClientConn` reported a connection at
+its peer's stream limit as unusable, so the 251st concurrent request to
+one connector connection failed with 502 and the full connection was
+drained and redialled, against the design's "queue on a full
+connection".
+
+**Decision.** Both sides run net/http's HTTP/2 with prior knowledge
+(`http.Protocols` with only `UnencryptedHTTP2`) over the already
+authenticated TLS connection: per tunnel connection, an
+`http.Transport.NewClientConn` on the edge and an `http.Server` on the
+connector. Every setting is carried over, so the SETTINGS frames are
+the same; the connector's 10s preface timeout becomes
+`ReadHeaderTimeout`. The edge keeps its own liveness loop (a PING every
+`PingInterval` whatever the connection carries), sent as net/http's
+`":ping"` request, the call x/net's `ClientConn.Ping` makes. A full
+connection queues requests. The connector checks HTTP/2's TLS
+requirements before it sends the hello. ALPN, the hello and the pre-auth
+bounding are unchanged; no flag, metric or alarm changes.
+
+**Alternatives considered.**
+- net/http's read-idle health check on the edge (ping only after
+  silence). Tried and withdrawn in review: a connection that still sends
+  but no longer answers was never pinged and took about 60s (the
+  connector's own check) to go, with requests hanging meanwhile.
+- One shared Transport and Server. Not chosen: per-connection objects let
+  graceful shutdown reach exactly the connections being served.
+
+**Consequences.** `x/net` stays a dependency for `http2.StreamError`
+(how a refused stream is recognised and retried), `netutil` and the
+tests' HTTP/2 Framer, hpack, the deprecated http2.Transport/ClientConn
+as fake peers, and x/net/http/httpproxy. net/http exports no
+connection-level refusal
+errors, so the edge matches three error texts; tests pin them, the
+SETTINGS values and the `":ping"` request, so a Go upgrade that changes
+them fails on purpose. An edge connection that received GOAWAY with
+streams in flight is known to be unusable only after a request is
+refused on it. `Request.TLS` is nil in the connector's handler.
+Throughput is within noise; 2 fewer allocations per request.
+
+---
+
+## D44. The key-exchange self-test tests the key exchange only
+
+**Status:** adopted (kex-fixes); completes D30's start-up self-test
+
+**Context.** D30's self-test always used an ECDSA P-256 certificate.
+`GODEBUG=tlsauth=no256ecc` and `tlsauth=pq` (Go 1.27) forbid that
+certificate, so the self-test failed with `ErrPQUnavailable`, raised
+`pq_unavailable` and stopped every `require` mode (control plane,
+connector, edge `-control-kex require`) although the key exchange itself
+was hybrid.
+
+**Decision.** The self-test uses the first of ECDSA P-256, ML-DSA-65 and
+ECDSA P-384 that the process's GODEBUG and FIPS settings allow, checked
+with `tls.ClientHelloInfo.SupportsCertificate` once per process. P-256
+stays the default. If no certificate is allowed, or a handshake fails on
+the certificate, the result is the new `ErrSelfTestCertificate` ("the key
+exchange was not tested"), which does not wrap `ErrPQUnavailable` but
+still fails `RequireWorks` and still raises `pq_unavailable`.
+
+**Alternatives considered.**
+- A distinct alarm for `ErrSelfTestCertificate`. Not done: it is not
+  reachable with real GODEBUG values on Go 1.27.5 and would need wiring in
+  the edge, control plane and connector.
+
+**Consequences.** Every `tlsauth` setting now passes; `TestSelfTestGODEBUG`
+covers each. With ML-DSA-65 the first self-test costs 5.4-11.4 ms and
+about 0.9 MiB (it generates the key), later ones about 2 ms; with P-256,
+unchanged, 3.2-3.4 ms first. Operator certificates under those settings must still be
+of an allowed type: the dev CA and ACME issue ECDSA P-256.
+
+---
+
+## D45. An enrolling edge answers on its admin address
+
+**Status:** adopted (kex-fixes)
+
+**Context.** An edge that has to enroll (a join token, no saved
+identity) served nothing until enrollment succeeded: its admin server
+needs an `*edge.Edge`, which needs the identity enrollment produces.
+Under `-control-kex require`, a control plane that refused the hybrid
+handshake left such an edge retrying silently, with no `/readyz`,
+metric or alarm to say why.
+
+**Decision.** `assemble.NewEdge` serves a small enrollment status server
+on the admin listener while it enrolls, in prefer and require mode: the
+admin listener's TLS and token, `/livez`, `/readyz` (503 with the class
+of the last failure), `/metrics` (with `edge_enrolling`,
+`edge_enrollment_attempts_total`, `edge_enrollment_failures_total{class}`),
+`/status` (token) and the alarms `enrollment_failed:<class>` and
+`control_kex_refused`. The listener is handed to the edge's admin server
+without being closed in between. Failures are classified into a fixed
+set of nine classes and logged once per class every 30s. Under
+`-control-kex require` the self-test runs before the status server, so a
+failing self-test is still final and nothing answers.
+
+**Alternatives considered.**
+- Start the edge's own admin server before enrollment. Not chosen: it
+  would mean restructuring `NewEdge` and the edge package around a
+  missing identity.
+- Serve only under `-control-kex require`. Not chosen: an edge in prefer
+  mode that cannot enroll has the same blind spot.
+- A `/healthz` endpoint. Not added: the edge's admin server has `/livez`
+  and `/readyz` only, before and after the hand-over.
+
+**Consequences.** An enrolling edge's failures are visible and
+classified; the error text stays out of `/readyz` (it is in `/status`,
+512 bytes). The enrollment metrics disappear at the hand-over. A stop
+during an attempt returns at once.
+
+---
+
+## D46. `-control-kex require` applies to the control-plane hop only; a refused CONNECT is a proxy failure
+
+**Status:** adopted (kex-fixes); completes D30 for edges behind an
+`https://` proxy (product defect TP-4)
+
+**Context.** `RequireTransport` restricted the transport's
+`TLSClientConfig`, which net/http clones for the handshake with an
+`https://` proxy too. A classical `https://` proxy therefore failed every
+control-plane request under `-control-kex require` and raised
+`control_kex_refused`, although the control link inside CONNECT would be
+hybrid. Separately, a proxy that refused CONNECT produced net/http's bare
+status text, classified as `other`, or as a refused key exchange when
+that text contained `tls: `.
+
+**Decision.** Under `require` only the control-plane handshake (inside
+CONNECT for a proxy) is restricted. Each `https://` proxy becomes an
+internal `http://` alias whose dial runs the proxy's TLS with Go's
+defaults, verified against the transport's roots, bounded by
+`TLSHandshakeTimeout`, at most 16 proxies per transport. A failed proxy
+handshake is `tlskex.ErrProxyHandshake`, a transport failure. A CONNECT
+answered with anything but 200 is `assemble: the proxy refused CONNECT:
+<status>` in prefer and require mode; neither ever raises
+`control_kex_refused`, and both are enrollment class `proxy`.
+
+**Alternatives considered.**
+- Require the hybrid on the proxy hop too. Not chosen: the proxy
+  terminates nothing of the control link, whose confidentiality comes
+  from the handshake inside CONNECT; requiring it there refused working
+  setups.
+- Record the proxy hop on its own `tlskex` path. Not done: it would need
+  a new path constant; the proxy hop was not counted before either.
+
+**Consequences.** A classical `https://` proxy works under `require`.
+The proxy hop's key exchange is not measured. A caller-supplied
+transport with a `Proxy` is modified in place in prefer mode too, and a
+`Proxy` or hook set after `NewEdge` is not covered.
+
+---
+
+## D47. Edges stamp their send time; skewed edges are placed on the control plane's clock
+
+**Status:** adopted (analytics-clock); supersedes D39's placement of an
+edge's data on its own clock for edges that stamp their send time, and
+its consequence PD-analytics-carrier-send-time for them
+
+**Context.** The collector estimated an edge's clock offset from
+`reported - received`, which is low by however long the status waited
+for a poll, so a first-sight judgement could count summaries missing
+that ended before the control plane started (PD-analytics-carrier-send-time).
+Summaries were filed in the minute of their End on the edge's own clock:
+an edge 90s behind had its traffic filed in minutes the API had already
+answered as complete, and one 3m30s ahead had every summary dropped as
+`future`.
+
+**Decision.** Every poll and report-only request carries `sent`, the
+edge's wall clock when the request is built (about 40 bytes, outside the
+summary budget). Each summary's carrier offset is the larger of `sent -
+received` and `reported - received`; send times more than 24h off are
+ignored and counted (`send_times_ignored`). A boot's offset estimate is
+the largest carrier offset (a minimum-delay estimate). A stamped summary
+from an edge more than 1s off is filed in the minute of End minus its
+own carrier's offset, on the control plane's clock, and every partial
+range of a gap moves with it. A malformed `sent` is a 400.
+
+**Alternatives considered.**
+- Keep placement on the edge's clock and use the offset only for the
+  first-sight judgement (the first implementation). Changed in review:
+  it left minutes answered complete gaining requests afterwards.
+- Place with the boot's maximum offset. Rejected: after a backward clock
+  step it is stale and files every later summary too early
+  (`TestAnalyticsPlacementFollowsAClockStep`).
+- A mean or EWMA of the offsets. Rejected: each sample is low by a
+  one-sided, heavy-tailed delay, so averages are biased low.
+- Judge a first sight at once when its carrier is stamped. Not done: a
+  stamped carrier can still be short by its transit (a reconnect herd).
+
+**Consequences.** NTP-synced edges (within 1s) change nothing; older
+edges keep the old behaviour and its limitation. A summary is late by
+one request's transit at most and, for an honest edge, never placed
+after it arrived. An edge can still lie within 24h, which moves only its
+own placement and first-sight judgement. The Hub's heap grows by 256
+bytes per edge.
+
+---
+
+## D48. A disabled analytics collector answers that analytics is not configured
+
+**Status:** adopted (analytics-clock)
+
+**Context.** With a negative `-analytics-interval` nothing is collected,
+but the analytics endpoints answered a window of zeros, every minute
+partial, which read as no traffic and no gaps.
+
+**Decision.** While the collector is disabled and no pass has run, both
+analytics endpoints answer 404 `not_configured` (`control.ErrNotConfigured`),
+as the fleet plan and `/api/v1/tls` do for features that are not set up,
+after their parameter checks and the zone lookup. The control plane logs
+one INFO line at start. A pass run by hand makes them answer again.
+
+**Alternatives considered.**
+- A `collected: false` field in a 200 response. Not chosen: a response
+  with zero totals and zero gaps would still exist for clients that read
+  only the figures.
+
+**Consequences.** No response shows figures that were never collected.
+An enabled collector before its first pass still answers 200 with
+`partial` true and `passes` 0.

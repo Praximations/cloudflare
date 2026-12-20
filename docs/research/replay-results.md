@@ -8,6 +8,8 @@ Run it with `make replay`. The report goes to `bin/replay-report.md`. Alternativ
 
 **Status 2026-12-20 (work-in-progress tree: commit `4cd917f` plus uncommitted fixes).** N1 and N2 are fixed (see [New observations](#new-observations)), and a 17th scenario, [R8c](#r8c-adding-a-signature-algorithm-trust-before-require), was added. On that tree, `go test -race -count=20 -timeout 45m -v -run 'TestReplay/R(1|2|8)' ./internal/replay/` passed 160 of 160 scenario runs (R1, R1b, R2, R2b, R2c, R8a, R8b and R8c, 20 each; 0 GAP; 828 s wall). Twenty `-race` iterations exceed `go test`'s default 10 min timeout, hence `-timeout 45m`. The other nine scenarios were not re-run on that tree, and the rest of this document still describes `bbf3c74`.
 
+**Status 2026-12-20, wave 2 start (uncommitted tree on top of `f6c1aba`).** An 18th scenario, [R8d](#r8d-adding-ml-dsa-65-dual-sign-trust-require), rehearses the move from Ed25519 to Ed25519 + ML-DSA-65 config signatures with the real ML-DSA-65 signer. On that tree `go test -race -p 2 -count=3 -v -run 'TestReplay/R8d$' ./internal/replay/` passed 3 of 3 runs and one normal-build run passed. The other 17 scenarios were not re-run on that tree.
+
 ## Summary
 
 | ID | Fault class (incident) | Protection under test | Result (4 of 4 runs) | At `8e7dc82` |
@@ -27,6 +29,8 @@ Run it with `make replay`. The report goes to `bin/replay-report.md`. Alternativ
 | R7 | reconnect herd after a CP restart (2025-09-12) | jittered reconnect backoff | **PASS** | FAIL (F1) |
 | R8a | break-before-make key rotation (2025-03-21) | edges refuse configs not signed by a trusted key; rollout halts | **PASS** (see N1: the halt came from a non-canary edge in 1 of 4 runs, 4 of 19 with the flake runs; N1 fixed since) | PASS |
 | R8b | make-before-break key rotation | every rotation step applies cleanly | **PASS** | PASS |
+| R8c | adding a signature algorithm (test algorithm), trust before require | the safe order applies; requiring early is contained to the edge that did it | **PASS** (added 2026-12-20, not in the 4 runs) | not run |
+| R8d | adding ML-DSA-65: dual-sign, trust, require | as R8c, with the real ML-DSA-65 signer; a control plane that loses its ML-DSA key is halted at the canary | **PASS** (added 2026-12-20, wave 2 start; 3 of 3 `-race` runs and 1 normal run, not in the 4 runs) | not run |
 | R9 | CPU-explosive rule (2019-07-02) | API cost bound, RE2, evaluation budget, per-zone CPU share | **PASS** (soft under `-race`: the CPU-time check) | FAIL (F4) |
 
 **16 of 16 scenarios pass.** Every outcome was the same in the four measured runs on 2026-12-13 (three `go test -race -count=1 -p 2 -v ./internal/replay/...` runs and one normal-build run) and in 15 further `-race` runs of the same tree made only to count flakes (their numbers are not used in the ranges below). That is **0 flakes in 304 scenario runs** of this version (19 runs of 16 scenarios). By the rule of three, the 95% upper bound on the flake rate is 3/304, about **0.99%**: O0's "at most 1%" is now shown, with no margin. A bound of 0.5% would need about 600 flake-free scenario runs.
@@ -342,6 +346,29 @@ Added 2026-12-20 (`internal/replay/r8c_test.go`, which registers it after R8b fr
 
 **Verdict.** Supported for adding an algorithm, with a test algorithm and a wrapper standing in for a control plane that signs with two algorithms.
 
+### R8d: adding ML-DSA-65: dual-sign, trust, require
+
+Added 2026-12-20, wave 2 start (`internal/replay/r8d_test.go`, registered after R8c from an `init()`); hypothesis H9 (Mar 2025 class: the safe order applies cleanly, the unsafe one is contained to the edge that took it). Unlike R8c it uses the product's ML-DSA-65 signer (`edgeconfig.NewMLDSA65Signer`, `control.Options.Signers`), with no source wrapper. Not part of the `bbf3c74` runs above.
+
+**Setup.** 3 HTTP-polling edges (edge-0 in the `canary` cohort) trust ed25519 key A alone; the control plane signs with A; normal lane with a canary plan of 200 ms bakes; steady traffic to one zone. `check-config` is modelled in process (`checkConfigAs`: the same `TrustPolicy.Verify` and `edge.CheckConfig` the command runs; the CLI itself is covered by `TestCheckConfigMLDSA65`).
+0. Wrong order: the canary restarts trusting A and ML-DSA-65 key M and requiring both before configs carry M's signature, then goes back to its former trust.
+1. Dual-sign: the control plane restarts signing with A and M; a change follows.
+2. Trust: every edge restarts, one at a time, trusting M too without requiring it.
+3. Require: every edge restarts requiring `ed25519` and `mldsa65`; a change follows.
+4. The control plane restarts without M; a change follows; then it restarts with M again, a change follows, and the held candidates are approved (2 approvals) until that change completes.
+
+**Checks** (all must pass): no request fails; `check-config` refuses requiring `mldsa65` before dual-signing, naming it; the canary requiring it early rejects the configs, applies nothing and shows `[lkg_untrusted]`, while the rollout stays complete; the canary back on its former trust serves without alarm; the restart that adds M restores the rollout from the edges (`restored` `edges`, keys [A, M]); the dual-signed change applies on every edge, which still trust A alone; 3 of 3 last-known-good files are dual-signed; 3 of 3 edges reload them trusting M and report `sig_alg_requirable:mldsa65`; `check-config` requiring `mldsa65` accepts 3 of 3; 3 of 3 reload requiring it, with no alarm; a change applies with `mldsa65` required; the change signed without M halts the rollout at the canary (`rejected by edge-0: edgeconfig: no signature from a trusted key for mldsa65 ...`) and no other edge applies it; with M restored a change applies again after approval; the step 1 and step 3 changes see no rejection, halt or hold.
+
+**Measured** (docs writer's runs on 2026-12-20; one normal run, then `-race -p 2 -count=3`):
+- Requests failed: **0** (of 1067 in the normal run; of 1234 in the last `-race` run; the implementer reported 0 of about 1050 to 1270 per run).
+- The last-known-good file grows from 2190 B (Ed25519) to 6699 B (dual-signed), +4509 B.
+- Dual-signed change to applied on every edge: 251 ms (normal run), 237 ms (last `-race` run); the implementer measured 228 ms.
+- Change without M to halted: 35 ms (normal run), 25 ms (last `-race` run); the implementer measured 945 ms.
+- Approvals to resume after restoring M: 2. `keys_since` 7 after the restart that added M.
+- R8d takes about 9.3 s (normal run) and 9.3 to 10.8 s under `-race`.
+
+**Verdict.** Supported for adding ML-DSA-65 with the product's own signer: the safe order applies with no failed request, the early `-require-sig-alg` is caught by the preflight and contained to the edge that took it, and once required a control plane without its ML-DSA key cannot move past the canary. Not shown: retiring Ed25519, edges of earlier builds (checked once by hand with real binaries, outside this harness), and timings at production stage lengths.
+
 ### R9: CPU-explosive rule (Jul 2 2019 class)
 
 R9 was rewritten with F4's fix: it now checks the edge's evaluation budget and the per-zone CPU share as well as the API's cost bound.
@@ -416,7 +443,7 @@ The package's other tests ran in every run (`go test ./internal/replay/...` runs
 | **H6** (policy CPU within the static bound) and the 2019 class | **Supported** (R9), normal build | The edge charges the API's units before a regex runs: at the 750,000-unit budget a phase costs at most 6.8 ms at the priciest class measured (9.1 ns per unit), and another zone's p99 moved x0.6-1.3 (at most x1.7 in the 15 flake runs). H6's figure of 250 µs for 1,000 rules is not the bound: a phase at the budget costs 3.6-6.8 ms. Under `-race` the CPU figures are 15-30x higher (soft). |
 | **H7**: 100% served with the CP down | **Supported for minutes** (R4, R6) | 100% of 513 requests (R6) and of 45-49 (R4); `stale` after MaxStale. The 7-day horizon and the CA, storage and queues dependencies were not replayed. |
 | **H8**: writes within 5 min of losing a provider; full-fleet reconnect at 10x keeps CP p99 within SLO, no restart loop | **Not tested** | Neither the provider loss nor the CP's p99 was measured. R7 tests O8's approach: reconnects are jittered from the first retry, at most 3-5 of 20 edges per 100 ms bucket (F1 fixed). R7 shows no restart loop. |
-| **H9**: empty selector (Feb 2026), over-broad disable (Feb 2025) and break-before-make (Mar 2025) blocked or budgeted | **Supported for 2 of 3 classes; the third not tested** | Empty selectors are blocked (R3a) and break-before-make is blocked (R8a). The over-broad disable was not replayed. O9's change budget now exists: a paced mass delete is held at 20% of the zones (R3c, F3 fixed). |
+| **H9**: empty selector (Feb 2026), over-broad disable (Feb 2025) and break-before-make (Mar 2025) blocked or budgeted | **Supported for 2 of 3 classes; the third not tested** | Empty selectors are blocked (R3a) and break-before-make is blocked (R8a). Adding a signature algorithm out of order is contained to the edge that did it, with a test algorithm (R8c) and with ML-DSA-65 (R8d, 2026-12-20). The over-broad disable was not replayed. O9's change budget now exists: a paced mass delete is held at 20% of the zones (R3c, F3 fixed). |
 | **H10**: RTT, failover time and mis-mapping of steered DNS | **Not tested** | These need real geography. R5 supports O10's answer-set floors: never empty, never below 3 of 5, fail open when all are down or the feed is stale. |
 
 ## Findings
