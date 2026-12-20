@@ -84,10 +84,10 @@ func (t *tunnelTransport) RoundTrip(req *http.Request) (res *http.Response, err 
 
 // withoutConnClose drops a request's wish to close its connection
 // (req.Close, "Connection: close"). Over a tunnel the connection is shared
-// by every request of the tunnel, and x/net/http2 would mark it not
-// reusable, retiring it for everyone. HTTP/2 carries no Connection header
-// anyway; like any hop-by-hop proxy, the headers it names are dropped with
-// it (RFC 9110 §7.6.1). The caller's request is not modified.
+// by every request of the tunnel, and net/http's HTTP/2 client would mark
+// it not reusable, retiring it for everyone. HTTP/2 carries no Connection
+// header anyway; like any hop-by-hop proxy, the headers it names are
+// dropped with it (RFC 9110 §7.6.1). The caller's request is not modified.
 func withoutConnClose(req *http.Request) *http.Request {
 	if !req.Close && len(req.Header["Connection"]) == 0 {
 		return req
@@ -182,9 +182,12 @@ var errHeaderTimeout net.Error = timeoutError{}
 
 // unprocessed reports whether err guarantees the connector never processed
 // the request, so it may be retried on another connection (RFC 9113 §8.7).
-// It mirrors x/net/http2's canRetryError; two of those errors are
-// unexported, so they are matched by message (x/net is pinned in go.mod,
-// and a test pins the behaviour).
+// It mirrors the HTTP/2 client's canRetryError. net/http exports none of
+// those errors: the connection-level ones are matched by message (a test
+// pins them, TestUnprocessedPinsNetHTTPErrors), and a stream error such as
+// REFUSED_STREAM is net/http's internal StreamError, whose As method
+// converts it into golang.org/x/net/http2.StreamError (not deprecated; the
+// only exported type carrying the code).
 func unprocessed(err error) bool {
 	var se http2.StreamError
 	if errors.As(err, &se) {

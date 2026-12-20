@@ -5,11 +5,13 @@
 // Run keeps one connection to every configured edge (attach to at least two
 // edges in different cells, so losing one edge loses no traffic). Each
 // connection is TLS with ALPN "platform-tunnel/1"; after the hello exchange
-// the connector is the HTTP/2 SERVER and the edge the client, and every
-// request is reverse-proxied to Service with Host and X-Forwarded-* kept as
-// the edge sent them. Lost connections are re-established with jittered
-// exponential backoff, forever: a rejected hello (for example a tunnel not
-// yet in the edge's config) is retried too.
+// the connector is the HTTP/2 SERVER (prior knowledge, net/http) and the
+// edge the client, and every request is reverse-proxied to Service with
+// Host and X-Forwarded-* kept as the edge sent them. The hello is sent only
+// on TLS that HTTP/2 permits (TLS 1.2 or later; on TLS 1.2 an ECDHE suite
+// with AES-GCM or ChaCha20-Poly1305, RFC 9113 §9.2). Lost connections are
+// re-established with jittered exponential backoff, forever: a rejected
+// hello (for example a tunnel not yet in the edge's config) is retried too.
 //
 // Shutdown is graceful: when ctx ends the connector sends GOAWAY on every
 // connection, so edges stop sending new requests, lets in-flight requests
@@ -29,15 +31,15 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
 	"log/slog"
 	mathrand "math/rand/v2"
 	"net"
 	"net/http"
 	"net/url"
 	"sync"
+	"sync/atomic"
 	"time"
-
-	"golang.org/x/net/http2"
 )
 
 // Version is the connector software version reported to edges. Release
@@ -93,9 +95,10 @@ const (
 
 	// HTTP/2 server side of the tunnel.
 	maxConcurrentStreams = 250
-	readIdleTimeout      = 45 * time.Second // edges ping every 15s; silence means a dead edge
+	readIdleTimeout      = 45 * time.Second // edges ping a connection silent for 15s; 45s of silence means a dead edge
 	pingTimeout          = 15 * time.Second
 	writeByteTimeout     = 30 * time.Second
+	prefaceTimeout       = 10 * time.Second // the edge's client preface, after the hello reply
 
 	originDialTimeout = 5 * time.Second
 )
@@ -117,10 +120,13 @@ type runner struct {
 	log     *slog.Logger
 	edges   []string
 	hello   []byte
-	h1      *http.Server // carries graceful shutdown to the HTTP/2 server
-	h2      *http2.Server
+	h2      h2Settings // HTTP/2 server settings of every tunnel connection
+	errLog  *log.Logger
 	handler http.Handler
 	origin  *http.Transport
+
+	mu      sync.Mutex
+	servers map[*http.Server]*connListener // one per connection being served
 
 	// Test seams.
 	randN func(int64) int64 // uniform in [0, n)
@@ -172,24 +178,21 @@ func newRunner(o Options) (*runner, error) {
 		ExpectContinueTimeout: time.Second,
 		DisableCompression:    true, // pass encodings through untouched
 	}
-	h1 := &http.Server{ErrorLog: slog.NewLogLogger(log.Handler(), slog.LevelWarn)}
-	h2 := &http2.Server{
-		MaxConcurrentStreams: maxConcurrentStreams,
-		ReadIdleTimeout:      readIdleTimeout,
-		PingTimeout:          pingTimeout,
-		WriteByteTimeout:     writeByteTimeout,
-	}
-	if err := http2.ConfigureServer(h1, h2); err != nil {
-		return nil, fmt.Errorf("connector: %w", err)
-	}
 	baseCtx, kill := context.WithCancel(context.Background())
 	r := &runner{
-		o:       o,
-		log:     log,
-		edges:   edges,
-		hello:   line,
-		h1:      h1,
-		h2:      h2,
+		o:     o,
+		log:   log,
+		edges: edges,
+		hello: line,
+		h2: h2Settings{
+			MaxConcurrentStreams: maxConcurrentStreams,
+			ReadIdleTimeout:      readIdleTimeout,
+			PingTimeout:          pingTimeout,
+			WriteByteTimeout:     writeByteTimeout,
+			PrefaceTimeout:       prefaceTimeout,
+		},
+		errLog:  slog.NewLogLogger(log.Handler(), slog.LevelWarn),
+		servers: map[*http.Server]*connListener{},
 		handler: newHandler(target, origin, log),
 		origin:  origin,
 		randN:   mathrand.Int64N,
@@ -268,7 +271,7 @@ func (r *runner) run(ctx context.Context) error {
 	tick := time.NewTicker(100 * time.Millisecond)
 	defer tick.Stop()
 	for drained := false; !drained; {
-		_ = r.h1.Shutdown(context.Background())
+		r.goAway()
 		select {
 		case <-done:
 			drained = true
@@ -359,8 +362,12 @@ func (r *runner) session(ctx context.Context, edge string, log *slog.Logger) (es
 		return fail(fmt.Errorf("tls handshake: %w", err))
 	}
 	r.onHandshake(tc, log)
-	if p := tc.ConnectionState().NegotiatedProtocol; p != ALPN {
+	cs := tc.ConnectionState()
+	if cs.NegotiatedProtocol != ALPN {
 		return fail(fmt.Errorf("edge did not negotiate %s", ALPN))
+	}
+	if err := h2TLSError(cs); err != nil {
+		return fail(err) // before the hello: the secret is not sent either
 	}
 	if _, err := tc.Write(r.hello); err != nil {
 		return fail(fmt.Errorf("send hello: %w", err))
@@ -385,18 +392,159 @@ func (r *runner) session(ctx context.Context, edge string, log *slog.Logger) (es
 	stopKill := context.AfterFunc(r.baseCtx, func() { _ = raw.Close() })
 	defer stopKill()
 	log.Info("tunnel connected")
-	// No BaseConfig: ConfigureServer(h1, h2) already ties h2 to h1, and
-	// that tie is what carries h1.Shutdown (GOAWAY, drain) to this
-	// connection. With x/net v0.64.0 on Go 1.27, http2.Server wraps
-	// net/http's HTTP/2 server, and a BaseConfig makes ServeConn serve
-	// the connection under a one-off copy of h1 that h1.Shutdown never
-	// reaches: in-flight requests were cut at the end of the grace period.
-	r.h2.ServeConn(tc, &http2.ServeConnOpts{
-		Context: r.baseCtx,
-		Handler: r.handler,
-	})
+	r.serveHTTP2(tc)
 	_ = raw.Close()
 	return true, nil
+}
+
+// h2Settings are the HTTP/2 server settings of tunnel connections, read
+// when a connection starts (tests adjust them before Run). Each maps to an
+// http.HTTP2Config field.
+type h2Settings struct {
+	MaxConcurrentStreams int
+	ReadIdleTimeout      time.Duration // SendPingTimeout: ping an edge silent this long
+	PingTimeout          time.Duration // close the connection if the ping is not answered by then
+	WriteByteTimeout     time.Duration
+	PrefaceTimeout       time.Duration // Server.ReadHeaderTimeout: close if the client preface is not in by then
+}
+
+// serveHTTP2 serves tunnel requests on the authenticated connection tc
+// until it ends: HTTP/2 with prior knowledge (the edge sends the client
+// preface right after the hello reply), on an http.Server of its own so
+// goAway can reach exactly the connections being served. Request contexts
+// derive from baseCtx.
+func (r *runner) serveHTTP2(tc *tls.Conn) {
+	protos := new(http.Protocols)
+	protos.SetUnencryptedHTTP2(true) // the connection is TLS, but its ALPN is ours, not "h2"
+	srv := &http.Server{
+		Handler:     r.handler,
+		ErrorLog:    r.errLog,
+		BaseContext: func(net.Listener) context.Context { return r.baseCtx },
+		Protocols:   protos,
+		HTTP2: &http.HTTP2Config{
+			MaxConcurrentStreams: r.h2.MaxConcurrentStreams,
+			SendPingTimeout:      r.h2.ReadIdleTimeout,
+			PingTimeout:          r.h2.PingTimeout,
+			WriteByteTimeout:     r.h2.WriteByteTimeout,
+		},
+		// Bounds the wait for the client preface (the read deadline is
+		// cleared once HTTP/2 starts), as x/net/http2's ServeConn did.
+		ReadHeaderTimeout: r.h2.PrefaceTimeout,
+		// No IdleTimeout, ReadTimeout or WriteTimeout: the connection
+		// lives as long as the edge keeps it, and requests stream.
+	}
+	l := newConnListener(tc)
+	r.mu.Lock()
+	r.servers[srv] = l
+	r.mu.Unlock()
+	defer func() {
+		r.mu.Lock()
+		delete(r.servers, srv)
+		r.mu.Unlock()
+	}()
+	_ = srv.Serve(l) // returns once the connection ends or goAway closed l
+	if l.taken.Load() {
+		<-l.done // the server closes the connection when it is done with it
+	}
+}
+
+// goAway starts a graceful shutdown (GOAWAY, then close once the streams
+// finish) of every connection being served. It does not wait; repeating it
+// is harmless and reaches connections that started serving since.
+func (r *runner) goAway() {
+	r.mu.Lock()
+	var srvs []*http.Server
+	for srv, l := range r.servers {
+		if l.taken.Load() { // a server shut down before it took its connection would never serve it
+			srvs = append(srvs, srv)
+		}
+	}
+	r.mu.Unlock()
+	now, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, srv := range srvs {
+		// Shutdown runs the HTTP/2 server's GracefulShutdown (GOAWAY on
+		// its connections) and, with a done context, returns at once
+		// instead of waiting for them to close.
+		_ = srv.Shutdown(now)
+	}
+}
+
+// connListener hands one connection to an http.Server: the first Accept
+// returns it, later ones block until the connection or the listener is
+// closed. So Serve keeps running while the connection is served.
+type connListener struct {
+	conn   *listenedConn
+	taken  atomic.Bool   // the first Accept returned conn
+	done   chan struct{} // conn was closed
+	closed chan struct{} // the listener was closed
+	once   sync.Once
+}
+
+func newConnListener(tc *tls.Conn) *connListener {
+	l := &connListener{done: make(chan struct{}), closed: make(chan struct{})}
+	l.conn = &listenedConn{Conn: tc, done: l.done}
+	return l
+}
+
+func (l *connListener) Accept() (net.Conn, error) {
+	if l.taken.CompareAndSwap(false, true) {
+		return l.conn, nil
+	}
+	select {
+	case <-l.done:
+	case <-l.closed:
+	}
+	return nil, net.ErrClosed
+}
+
+func (l *connListener) Close() error {
+	l.once.Do(func() { close(l.closed) })
+	return nil
+}
+
+func (l *connListener) Addr() net.Addr { return l.conn.LocalAddr() }
+
+// listenedConn is the tunnel connection as the http.Server sees it. It is
+// not a *tls.Conn and has no ConnectionState, which is what makes the
+// server speak HTTP/2 with prior knowledge on it (Protocols
+// UnencryptedHTTP2). Close reports the end of the connection to its
+// listener.
+type listenedConn struct {
+	net.Conn // the TLS connection
+	once     sync.Once
+	done     chan struct{}
+}
+
+func (c *listenedConn) Close() error {
+	c.once.Do(func() { close(c.done) })
+	return c.Conn.Close()
+}
+
+// h2TLSError reports why TLS state cs cannot carry HTTP/2 (RFC 9113 §9.2,
+// the checks net/http's HTTP/2 server makes on a connection it negotiated
+// "h2" on): TLS older than 1.2, or a TLS 1.2 cipher suite without both
+// an ephemeral key exchange and an AEAD cipher.
+func h2TLSError(cs tls.ConnectionState) error {
+	switch {
+	case cs.Version < tls.VersionTLS12:
+		return fmt.Errorf("edge negotiated %s; HTTP/2 requires TLS 1.2 or later", tls.VersionName(cs.Version))
+	case cs.Version == tls.VersionTLS12 && !h2CipherSuites[cs.CipherSuite]:
+		return fmt.Errorf("edge negotiated cipher suite %s, which HTTP/2 prohibits", tls.CipherSuiteName(cs.CipherSuite))
+	}
+	return nil
+}
+
+// h2CipherSuites are the TLS 1.2 cipher suites crypto/tls implements that
+// HTTP/2 allows (RFC 9113 Appendix A prohibits every other one it has).
+// TLS 1.3 suites are all allowed.
+var h2CipherSuites = map[uint16]bool{
+	tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256:       true,
+	tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384:       true,
+	tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256:         true,
+	tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384:         true,
+	tls.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256: true,
+	tls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256:   true,
 }
 
 func (r *runner) tlsConfig(edge string) *tls.Config {

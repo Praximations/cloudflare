@@ -2,11 +2,13 @@ package tunnel
 
 import (
 	"context"
+	"errors"
 	"net"
+	"net/http"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
-
-	"golang.org/x/net/http2"
 )
 
 // conn is one authenticated connector connection.
@@ -19,7 +21,7 @@ type conn struct {
 	secret      [32]byte // sha256 the connector authenticated with
 	since       time.Time
 
-	cc *http2.ClientConn
+	cc *clientConn
 	wc *watchedConn
 
 	stopOnce sync.Once
@@ -37,13 +39,9 @@ func (c *conn) kill(reason string, graceful bool) {
 	})
 }
 
-// hasCapacity reports whether c has a free stream slot (unknown limits count
-// as free).
-func (c *conn) hasCapacity() bool {
-	st := c.cc.State()
-	return st.MaxConcurrentStreams == 0 ||
-		st.StreamsActive+st.StreamsReserved+st.StreamsPending < int(st.MaxConcurrentStreams)
-}
+// hasCapacity reports whether c has a free stream slot: a request sent now
+// opens its stream at once instead of queueing.
+func (c *conn) hasCapacity() bool { return c.cc.cc.Available() > 0 }
 
 // run supervises c until it dies, fails a ping, stops accepting requests, is
 // revoked or the registry closes. It always leaves c detached and closed.
@@ -61,7 +59,10 @@ func (r *Registry) run(c *conn) {
 }
 
 // supervise waits until c must go and says why, and whether in-flight
-// requests deserve a drain.
+// requests deserve a drain. Every PingInterval it pings c, whatever traffic
+// c carries: a connector that still sends (a streaming response) but no
+// longer answers is caught too, which a ping only after read silence
+// (net/http's HTTP/2 health check) would miss.
 func (r *Registry) supervise(c *conn) (reason string, graceful bool) {
 	ticker := time.NewTicker(r.o.PingInterval)
 	defer ticker.Stop()
@@ -75,8 +76,8 @@ func (r *Registry) supervise(c *conn) (reason string, graceful bool) {
 			return "connection closed", false
 		case <-ticker.C:
 			// A connection that can no longer open streams (stream IDs
-			// exhausted, GOAWAY received) stays useless forever: the
-			// connector only reconnects once it is gone. Retire it.
+			// exhausted, retired) stays useless forever: the connector
+			// only reconnects once it is gone. Retire it.
 			if !c.cc.CanTakeNewRequest() {
 				return "connection no longer accepts requests", true
 			}
@@ -96,10 +97,10 @@ func (r *Registry) supervise(c *conn) (reason string, graceful bool) {
 	}
 }
 
-// drain sends GOAWAY and waits for in-flight streams, for at most
-// drainTimeout (or until the registry closes). Hitting the bound closes the
-// connection, which also unblocks a GOAWAY write stuck on a peer that does
-// not read.
+// drain waits for in-flight streams, for at most drainTimeout (or until the
+// registry closes), refusing new ones. Hitting the bound closes the
+// connection, which also unblocks a write stuck on a peer that does not
+// read.
 func (r *Registry) drain(c *conn) {
 	ctx, cancel := context.WithTimeout(r.ctx, r.drainTimeout)
 	defer cancel()
@@ -108,15 +109,190 @@ func (r *Registry) drain(c *conn) {
 	_ = c.cc.Shutdown(ctx)
 }
 
+// h2Authority is the address given to net/http for a tunnel connection. No
+// dial happens: newClientConn hands over the authenticated connection.
+const h2Authority = "tunnel.invalid:80"
+
+// h2HeaderListOverhead is what net/http adds to Transport.MaxResponseHeaderBytes
+// to get the HTTP/2 SETTINGS_MAX_HEADER_LIST_SIZE it advertises (32 bytes
+// per field for an assumed 10 fields). Subtracting it keeps the advertised
+// limit at exactly maxResponseHeaderBytes, as with x/net/http2's
+// Transport.MaxHeaderListSize; TestH2HeaderListSizeAdvertised pins it.
+const h2HeaderListOverhead = 10 * 32
+
+// errConnNotUsable refuses a request on a connection that takes no new
+// ones. It reads like net/http's own refusal, so unprocessed matches both.
+var errConnNotUsable = errors.New("http2: client conn not usable")
+
+// clientConn is the edge's HTTP/2 client end of one tunnel connection: a
+// net/http ClientConn, plus what the registry needs that net/http does not
+// offer: retiring a connection for new requests (SetDoNotReuse) and
+// waiting for its in-flight requests (Shutdown).
+type clientConn struct {
+	cc *http.ClientConn
+
+	mu         sync.Mutex
+	doNotReuse bool          // refuse new requests
+	starting   int           // RoundTrip calls past the doNotReuse check, not yet returned
+	idle       chan struct{} // made by Shutdown; closed once starting and InFlight are 0
+	idleClosed bool
+}
+
+// newClientConn starts HTTP/2 (prior knowledge, client side) on the
+// authenticated connection wc.
+func (r *Registry) newClientConn(wc net.Conn) (*clientConn, error) {
+	c := &clientConn{}
+	var handed atomic.Bool
+	protos := new(http.Protocols)
+	protos.SetUnencryptedHTTP2(true) // HTTP/2 with prior knowledge on the TLS stream; the hello replaced ALPN "h2"
+	tr := &http.Transport{
+		Protocols: protos,
+		DialContext: func(context.Context, string, string) (net.Conn, error) {
+			if !handed.CompareAndSwap(false, true) {
+				return nil, errors.New("tunnel: connection already handed over")
+			}
+			return wc, nil
+		},
+		DisableCompression:     true, // pass Accept-Encoding/Content-Encoding through untouched
+		MaxResponseHeaderBytes: maxResponseHeaderBytes - h2HeaderListOverhead,
+		HTTP2: &http.HTTP2Config{
+			StrictMaxConcurrentRequests: true, // queue on a full connection instead of failing
+			WriteByteTimeout:            writeByteTimeout,
+		},
+		// No SendPingTimeout (health check) or IdleConnTimeout: the
+		// registry pings every connection itself (supervise), and tunnel
+		// connections are never idle-closed.
+	}
+	cc, err := tr.NewClientConn(context.Background(), "http", h2Authority)
+	if err != nil {
+		return nil, err
+	}
+	c.cc = cc
+	cc.SetStateHook(func(*http.ClientConn) { c.checkIdle() })
+	return c, nil
+}
+
+// RoundTrip sends req on the connection; it queues while the connection is
+// at the connector's concurrency limit.
+func (c *clientConn) RoundTrip(req *http.Request) (*http.Response, error) {
+	c.mu.Lock()
+	if c.doNotReuse {
+		c.mu.Unlock()
+		closeBody(req)
+		return nil, errConnNotUsable
+	}
+	c.starting++
+	c.mu.Unlock()
+	res, err := c.cc.RoundTrip(req)
+	c.mu.Lock()
+	c.starting--
+	c.mu.Unlock()
+	if err != nil && connRefused(err) {
+		// GOAWAY received, or the connection can open no more streams:
+		// not visible otherwise (Available is 0 on a full connection too).
+		c.SetDoNotReuse()
+	}
+	c.checkIdle()
+	return res, err
+}
+
+// Ping sends an HTTP/2 PING and waits for its acknowledgement or for ctx.
+// It needs no stream slot: a connection at its concurrency limit is pinged
+// too. net/http's ClientConn has no Ping method; a request with Method
+// ":ping" and no URL is its (undocumented) way to send one, and the call
+// golang.org/x/net/http2's ClientConn.Ping makes on Go 1.27.
+// TestClientConnPing pins it.
+func (c *clientConn) Ping(ctx context.Context) error {
+	_, err := c.cc.RoundTrip((&http.Request{Method: ":ping"}).WithContext(ctx))
+	return err
+}
+
+// connRefused reports whether err says the connection itself refused the
+// request (net/http's HTTP/2 client, errClientConnUnusable,
+// errClientConnGotGoAway, errClientConnNotEstablished).
+func connRefused(err error) bool {
+	switch msg := err.Error(); {
+	case strings.HasSuffix(msg, errConnNotUsable.Error()),
+		strings.HasSuffix(msg, "http2: client conn could not be established"),
+		strings.HasSuffix(msg, "http2: Transport received Server's graceful shutdown GOAWAY"):
+		return true
+	}
+	return false
+}
+
+// CanTakeNewRequest reports whether the connection may be given a new
+// request: it is open, not retired, and can open a stream now or once one
+// of its streams ends (requests queue on a full connection). A connection
+// that can open none and has none open has received GOAWAY or run out of
+// stream IDs.
+func (c *clientConn) CanTakeNewRequest() bool {
+	c.mu.Lock()
+	retired := c.doNotReuse
+	c.mu.Unlock()
+	if retired || c.cc.Err() != nil {
+		return false
+	}
+	// Available and InFlight are separate snapshots: re-read Available so a
+	// full connection whose streams all ended in between is not mistaken
+	// for an unusable one.
+	return c.cc.Available() > 0 || c.cc.InFlight() > 0 || c.cc.Available() > 0
+}
+
+// SetDoNotReuse refuses new requests on the connection; in-flight ones
+// continue.
+func (c *clientConn) SetDoNotReuse() {
+	c.mu.Lock()
+	c.doNotReuse = true
+	c.mu.Unlock()
+}
+
+// Shutdown refuses new requests, waits until the in-flight ones end or ctx
+// is done, then closes the connection. Like x/net/http2's ClientConn on Go
+// 1.27 it sends no GOAWAY: closing is what the connector sees.
+func (c *clientConn) Shutdown(ctx context.Context) error {
+	c.mu.Lock()
+	c.doNotReuse = true
+	if c.idle == nil {
+		c.idle = make(chan struct{})
+	}
+	idle := c.idle
+	c.mu.Unlock()
+	c.checkIdle()
+	select {
+	case <-idle:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	return c.cc.Close()
+}
+
+// checkIdle wakes Shutdown once no request is starting or in flight. It is
+// also the ClientConn's state hook; it must not call a ClientConn method
+// that runs the hook (RoundTrip, Close, Reserve, Release).
+func (c *clientConn) checkIdle() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.idle != nil && !c.idleClosed && c.starting == 0 && c.cc.InFlight() == 0 {
+		c.idleClosed = true
+		close(c.idle)
+	}
+}
+
+// Close closes the connection; in-flight requests fail.
+func (c *clientConn) Close() error { return c.cc.Close() }
+
 // forceCloseDelay bounds how long closing a connection may wait for the TLS
 // close_notify alert to be written before the socket is closed under it.
-// (x/net/http2 does the same for *tls.Conn, but a watchedConn hides it.)
+// (net/http's HTTP/2 client does the same for a *tls.Conn, but a
+// watchedConn hides it.)
 const forceCloseDelay = 250 * time.Millisecond
 
 // watchedConn reports when the underlying connection fails or is closed, so
 // a dead connection leaves the request path immediately rather than at the
 // next ping. Tunnel connections carry no read deadline after the handshake,
-// so any read error is terminal.
+// so any read error is terminal. It is not a *tls.Conn and has no
+// ConnectionState, which is what makes net/http speak HTTP/2 with prior
+// knowledge on it (http.Protocols UnencryptedHTTP2).
 type watchedConn struct {
 	net.Conn          // the TLS connection
 	raw      net.Conn // the socket under it

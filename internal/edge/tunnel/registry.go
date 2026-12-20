@@ -19,11 +19,17 @@
 //     client and the CONNECTOR the HTTP/2 server, so the edge opens a stream
 //     per proxied request.
 //
-// The edge pings every connection (HTTP/2 PING, default every 15s). A failed
-// ping or a closed connection removes it at once; requests then use the
-// tunnel's other connections. A connection that can no longer open streams
-// (it received GOAWAY, or exhausted its stream IDs after ~1e9 requests) is
-// retired at the next ping tick, so its connector reconnects.
+// The edge pings every connection (HTTP/2 PING, default every 15s),
+// whatever traffic it carries. A failed ping (no answer within
+// min(max(PingInterval, 1s), 15s)) or a closed connection removes it at
+// once; requests then use the tunnel's other connections. A connection
+// that can no longer open streams goes, so its connector reconnects: after
+// GOAWAY it closes once its last stream ends (at once if it has none), and
+// one that exhausted its stream IDs (after ~1e9 requests) or refused a
+// request is retired at the next ping tick. A connection at the
+// connector's concurrency limit (250 streams) is not retired: further
+// requests queue on it when the tunnel has no connection with a free
+// stream.
 //
 // # Before authentication
 //
@@ -96,8 +102,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"golang.org/x/net/http2"
-
 	"github.com/Praximations/cloudflare/internal/edge/connguard"
 	"github.com/Praximations/cloudflare/internal/edgeconfig"
 	"github.com/Praximations/cloudflare/internal/tlskex"
@@ -143,9 +147,9 @@ type Options struct {
 	// with the group it belonged to (its IPv4 /32 or IPv6 /48). It is
 	// called before the connection is reset. It must not block.
 	OnRefuse func(reason string, key netip.Prefix)
-	// PingInterval is how often each connection is pinged. Default 15s. A
-	// ping that is not answered within min(max(PingInterval, 1s), 15s)
-	// removes the connection.
+	// PingInterval is how often each connection is pinged (and checked for
+	// being retired). Default 15s. A ping that is not answered within
+	// min(max(PingInterval, 1s), 15s) removes the connection.
 	PingInterval time.Duration
 	// MaxConnsPerTunnel bounds the connections of one tunnel. Default 16.
 	MaxConnsPerTunnel int
@@ -211,7 +215,6 @@ type Registry struct {
 	o   Options
 	log *slog.Logger
 	tls *tls.Config // derived listener config; nil when Options.TLSConfig is nil
-	h2  *http2.Transport
 
 	ctx    context.Context // cancelled by Close
 	cancel context.CancelFunc
@@ -229,7 +232,7 @@ type Registry struct {
 	preLevels []map[*preGroup]struct{}
 	preTop    int
 
-	pingTimeout   time.Duration
+	pingTimeout   time.Duration // PING answer deadline (supervise)
 	headerTimeout time.Duration // response header timeout per request
 	drainTimeout  time.Duration
 
@@ -301,14 +304,6 @@ func NewRegistry(o Options) *Registry {
 		pending:       map[string]int{},
 		rr:            map[string]*atomic.Uint64{},
 		listeners:     map[net.Listener]struct{}{},
-		h2: &http2.Transport{
-			DisableCompression:         true, // pass Accept-Encoding/Content-Encoding through untouched
-			StrictMaxConcurrentStreams: true, // queue on a full connection instead of failing
-			MaxHeaderListSize:          maxResponseHeaderBytes,
-			WriteByteTimeout:           writeByteTimeout,
-			// No ReadIdleTimeout/IdleConnTimeout: the registry pings itself
-			// and tunnel connections are never idle-closed.
-		},
 	}
 	if o.TLSConfig != nil {
 		r.tls = listenerConfig(o.TLSConfig)
@@ -481,7 +476,7 @@ func (r *Registry) serveConn(nc net.Conn, pa *preAuth) {
 	}()
 
 	c, err := r.handshake(nc, pa)
-	r.leave(pa) // given back at authentication unless the handshake failed first
+	r.leave(pa) // already given back (at authentication, or by a failed handshake); idempotent
 	if err != nil {
 		return
 	}
@@ -489,15 +484,24 @@ func (r *Registry) serveConn(nc net.Conn, pa *preAuth) {
 }
 
 // handshake runs TLS and the hello exchange, gives back the pre-auth slot
-// pa once the hello is authenticated, then creates the HTTP/2 client
+// pa once the hello is authenticated, then starts the HTTP/2 client
 // connection and registers it. On error nc is closed and the cause logged.
+//
+// A failed handshake gives pa back before the client can see it end (the
+// refusal line or the close): a client that dials again at once must find
+// the slot free. leave is idempotent; serveConn calls it again.
 func (r *Registry) handshake(nc net.Conn, pa *preAuth) (*conn, error) {
 	remote := nc.RemoteAddr().String()
 	stop := context.AfterFunc(r.ctx, func() { _ = nc.Close() }) // Close aborts handshakes
 	fail := func(err error) (*conn, error) {
 		stop()
+		r.leave(pa)
 		_ = nc.Close()
 		return nil, err
+	}
+	refuse := func(tc *tls.Conn, why string) {
+		r.leave(pa)
+		reject(tc, why)
 	}
 	_ = nc.SetDeadline(time.Now().Add(r.o.HandshakeTimeout))
 
@@ -513,28 +517,28 @@ func (r *Registry) handshake(nc net.Conn, pa *preAuth) (*conn, error) {
 	r.recordKex(tc) // kex.go
 	if tc.ConnectionState().NegotiatedProtocol != ALPN {
 		r.log.Info("tunnel connection rejected", "remote", remote, "reason", "alpn not negotiated")
-		reject(tc, rejALPN)
+		refuse(tc, rejALPN)
 		return fail(errors.New(rejALPN))
 	}
 	line, err := readLine(tc, maxHelloSize)
 	if err != nil {
 		r.log.Info("tunnel connection rejected", "remote", remote, "reason", "bad hello", "error", err)
 		if errors.Is(err, errLineTooLong) {
-			reject(tc, rejMalformed)
+			refuse(tc, rejMalformed)
 		}
 		return fail(err)
 	}
 	h, why := parseHello(line)
 	if why != "" {
 		r.log.Info("tunnel connection rejected", "remote", remote, "reason", why)
-		reject(tc, why)
+		refuse(tc, why)
 		return fail(errors.New(why))
 	}
 	log := r.log.With("tunnel", h.TunnelID, "connector", h.ConnectorID, "remote", remote)
 	secret, why, detail := r.authenticate(h)
 	if why != "" {
 		log.Warn("tunnel connection rejected", "reason", detail)
-		reject(tc, why)
+		refuse(tc, why)
 		return fail(errors.New(why))
 	}
 	// From here a connection slot is reserved: register consumes it, every
@@ -558,7 +562,7 @@ func (r *Registry) handshake(nc net.Conn, pa *preAuth) (*conn, error) {
 	_ = nc.SetDeadline(time.Time{})
 
 	wc := newWatchedConn(tc, nc)
-	cc, err := r.h2.NewClientConn(wc)
+	cc, err := r.newClientConn(wc) // conn.go
 	if err != nil {
 		log.Info("tunnel http2 setup failed", "error", err)
 		return fail(err)
