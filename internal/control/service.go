@@ -144,9 +144,12 @@ type Options struct {
 	// report and then one more RolloutSeedWait, so that the first edges to
 	// reconnect alone do not decide. Default 30s, at most 10m. Not used
 	// with LaneImmediate. No stage starts before the round is over, and
-	// every stage starts from the edges live at that moment (the canary
-	// cohort first), not from the order in which they reconnected; set it
-	// to at least the edges' report interval plus their reconnect backoff.
+	// every stage starts from the edges live at that moment, whichever
+	// reconnected first: the canary stage targets the live edges of the
+	// canary cohort or, if none of them has reported yet, the first live
+	// edge by rollout order until one does. Set it to at least the edges'
+	// report interval plus their reconnect backoff, so that the canary is
+	// back before the first stage starts.
 	RolloutSeedWait time.Duration
 
 	// SigningKeys sign every published config (edgeconfig.Sign over the

@@ -117,10 +117,15 @@ import (
 // So no stage starts after a restart before that report round (the bounded
 // wait for the edges to reconnect and report) is over, and every stage
 // starts from the edges live at that moment (observeFleetLocked), not from
-// those of the loop's last run: the canary is chosen by the controller's
-// rule (the canary cohort, or else the first edge by rollout order), never
-// by the order in which the edges reconnected. An edge that reports after
-// the round counts from its first report, as a new edge does.
+// those of the loop's last run; the loop reads the edges with the rollout
+// lock held too, so its next run never rebuilds a stage from an older view.
+// The canary is chosen by the controller's rule from the edges live when
+// the stage starts: those of the canary cohort, or, if none of them has
+// reported yet, the first live edge by rollout order, which stands in until
+// a canary-cohort edge reports (the stage then moves to that edge, and the
+// stand-in is sent back to the stable revision). Which edge reconnected
+// first does not matter. An edge that reports after the round counts from
+// its first report, as a new edge does.
 //
 // Approvals are not saved: a candidate approved before a restart is held
 // again. A halt is saved and stays sticky, and so is the change budget's
@@ -970,6 +975,15 @@ func (s *Service) runRollout(ctx context.Context) {
 // rolloutTick decides a pending stable revision, observes the edges once,
 // proposes a deferred revision once its candidate completed or halted, and
 // wakes the Hub's waiters if any target changed.
+//
+// The edges are read with the rollout lock held, as observeFleetLocked
+// reads them: the controller is never fed a view older than one it already
+// had. A view read before the lock could predate a stage started in
+// between (a publish, the end of the report round, an approval) from a
+// fresher view; once that candidate rolls, Observe rebuilds the stage from
+// the older view, and an edge missing from it (the canary, back after the
+// read) would lose the stage to the next edge by rollout order, which the
+// Hub's woken long-polls then serve the candidate (finding N1).
 func (s *Service) rolloutTick() {
 	r := s.rollout
 	r.runs.Add(1)
@@ -979,9 +993,9 @@ func (s *Service) rolloutTick() {
 	if pending {
 		s.seedRound(false)
 	}
-	edges := s.hub.EdgesWithoutSummary()
 	r.mu.Lock()
 	defer s.rolloutEffects(r.unlockAfter)
+	edges := s.hub.EdgesWithoutSummary()
 	obs := s.observedLocked(edges)
 	r.ctrl.Observe(obs, s.now())
 	s.advanceDeferredLocked()
@@ -1044,12 +1058,14 @@ func (s *Service) observedLocked(edges []configsync.EdgeState) []configsync.Stat
 // canary cohort's (finding N1: a non-canary edge was offered the candidate
 // first; the Hub's long-polls are woken at once, so it was served before
 // the next run moved the canary stage to the canary). With every live edge
-// observed, the canary is chosen by the controller's rule alone: the
-// canary cohort, or the first edge by rollout order. A rolling candidate is
-// not observed here (Observe would advance or halt it: that is the loop's
-// job); a stage starts while one rolls only for a revert to the stable
-// content (the immediate lane: every edge at once) or a new epoch
-// (complete at once), neither of which has a canary.
+// observed, the canary is chosen by the controller's rule alone: the live
+// edges of the canary cohort, or, if none has reported, the first live edge
+// by rollout order. rolloutTick reads the edges under the same lock, so the
+// loop's next Observe is never of a view older than this one. A rolling
+// candidate is not observed here (Observe would advance or halt it: that
+// is the loop's job); a stage starts while one rolls only for a revert to
+// the stable content (the immediate lane: every edge at once) or a new
+// epoch (complete at once), neither of which has a canary.
 func (s *Service) observeFleetLocked() {
 	r := s.rollout
 	if r.ctrl.State().Phase == rollout.PhaseRolling {

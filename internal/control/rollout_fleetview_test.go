@@ -6,9 +6,11 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/Praximations/cloudflare/internal/configsync"
 	"github.com/Praximations/cloudflare/internal/rollout"
 	"github.com/Praximations/cloudflare/internal/store"
 )
@@ -310,4 +312,72 @@ func TestRolloutCanaryNotByArrivalOrder(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The rollout loop reads the edges with the rollout lock held. Its run is
+// stopped right after it read the Hub's edges (edge-1 and edge-2: a
+// blocking Cohort hook, which the Hub calls after that read); meanwhile the
+// canary reports and a change is published. Had the loop read the edges
+// before taking the lock, the publish would start the canary stage from
+// the fresher view (with the canary), and the loop's Observe of its older
+// view would then rebuild the rolling candidate's canary stage without the
+// canary: the first edge by rollout order would be offered the candidate
+// (finding N1, after the fix of the stage's own view). With the read under
+// the lock, the publish waits for the run and starts from every live edge.
+func TestRolloutTickViewNotOlderThanStage(t *testing.T) {
+	st := store.NewMemory()
+	t.Cleanup(func() { st.Close() })
+	a := newRolloutEnv(t, st)
+	a.zone(t, "example.com")
+	stable := a.publish(t)
+
+	var armed atomic.Bool
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	b := newRolloutEnvHub(t, st, func(o *configsync.HubOptions) {
+		o.Cohort = func(string) (string, bool) {
+			if armed.CompareAndSwap(true, false) {
+				close(entered)
+				<-release
+			}
+			return "", false
+		}
+	})
+	spy := b.spyOffers()
+	b.report(t, "edge-1", "", stable.Rev)
+	b.report(t, "edge-2", "", stable.Rev)
+	b.start(t)
+	b.endRound()
+	if s := b.state(); s.Seeding || s.Stable != stable.Rev || !s.StableKnown {
+		t.Fatalf("seeded state %+v", s)
+	}
+	b.tick()
+
+	armed.Store(true)
+	tickDone := make(chan struct{})
+	go func() { defer close(tickDone); b.tick() }()
+	<-entered // the run has read edge-1 and edge-2 and is stopped
+
+	b.report(t, "edge-canary", rollout.CohortCanary, stable.Rev)
+	b.zone(t, "example.net")
+	cand := uint64(b.store.Rev())
+	spy.watch(cand)
+	pubDone := make(chan struct{})
+	go func() { defer close(pubDone); b.svc.publish(context.Background()) }()
+	select {
+	case <-pubDone: // the publish did not wait for the run: it proposed from its own view
+	case <-time.After(500 * time.Millisecond): // it waits for the run's lock
+	}
+	close(release)
+	<-tickDone
+	<-pubDone
+	b.wantPhase(t, rollout.PhaseRolling, cand)
+	b.wantOnlyCanary(t, cand, "edge-canary", "edge-1", "edge-2")
+	if got := spy.edges(); !slices.Equal(got, []string{"edge-canary"}) {
+		t.Errorf("edges offered %d: %v, want [edge-canary]", cand, got)
+	}
+
+	// The loop's next run (a fresh view) keeps the stage on the canary.
+	b.tick()
+	b.wantOnlyCanary(t, cand, "edge-canary", "edge-1", "edge-2")
 }
