@@ -32,12 +32,26 @@ type pollRequest struct {
 	Have   Version `json:"have"`
 	Status *Status `json:"status,omitempty"`
 	WaitMS int64   `json:"wait_ms"`
+	// Sent is the edge's clock when it sent the request (HTTPSource stamps
+	// every poll and report-only request); zero from edges that do not
+	// stamp it. The Hub keeps it, as the edge sent it, with the summary
+	// the request brings (EdgeSummary.Sent): with the Hub's receive time
+	// it bounds the edge's clock offset more tightly than Status.Reported,
+	// which is older by however long the status waited to be sent. It is
+	// outside the status: it does not count against MaxSummaryBytes or
+	// any other reporting limit. Its value is never checked here (an edge
+	// clock far off is not a reason to refuse a poll; the reader judges
+	// it), but like any field it must decode: a value that is not an RFC
+	// 3339 time makes the request malformed (400).
+	Sent time.Time `json:"sent,omitzero"`
 }
 
 // reportRequest is the JSON body of a report-only request.
 type reportRequest struct {
 	EdgeID string  `json:"edge_id"`
 	Status *Status `json:"status"`
+	// Sent: as pollRequest.Sent.
+	Sent time.Time `json:"sent,omitzero"`
 }
 
 // Handler returns the HTTP handler edges poll: POST PollPath for configs,
@@ -95,7 +109,7 @@ func (h *Hub) serveReport(w http.ResponseWriter, r *http.Request) {
 	if !h.edgeAuth(w, token, req.EdgeID) {
 		return
 	}
-	if code, err := h.recordPoll(r.Context(), pollRequest{EdgeID: req.EdgeID, Status: req.Status}); err != nil {
+	if code, err := h.recordPoll(r.Context(), pollRequest{EdgeID: req.EdgeID, Status: req.Status, Sent: req.Sent}); err != nil {
 		http.Error(w, err.Error(), code)
 		return
 	}
@@ -236,14 +250,15 @@ func checkStatusOwner(edgeID string, st *Status) error {
 	return nil
 }
 
-// recordPoll records the piggybacked status, or refreshes the liveness of a
-// known edge that sent none.
-func (h *Hub) recordPoll(ctx context.Context, req pollRequest) (int, error) {
+// recordPoll records the piggybacked status, with the request's send time
+// (pollRequest.Sent) for the summary it may bring, or refreshes the
+// liveness of a known edge that sent none.
+func (h *Hub) recordPoll(_ context.Context, req pollRequest) (int, error) {
 	if req.Status == nil {
 		h.touch(req.EdgeID)
 		return 0, nil
 	}
-	if err := h.Report(ctx, *req.Status); err != nil {
+	if err := h.report(*req.Status, req.Sent); err != nil {
 		if errors.Is(err, errTooManyEdges) {
 			return http.StatusServiceUnavailable, err
 		}

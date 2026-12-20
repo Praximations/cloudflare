@@ -482,6 +482,8 @@ func TestHTTPSourceRequest(t *testing.T) {
 		w.WriteHeader(http.StatusInternalServerError)
 	})
 	src := newTestSource(t, srv, testToken, 1500*time.Millisecond)
+	sent := time.Date(2026, 12, 20, 10, 0, 0, 123456789, time.UTC)
+	src.now = func() time.Time { return sent } // the send time stamped on the poll
 	if err := src.Report(context.Background(), Status{EdgeID: "edge-1", Applied: Version{Epoch: "e", Rev: 4}}); err != nil {
 		t.Fatal(err)
 	}
@@ -490,6 +492,7 @@ func TestHTTPSourceRequest(t *testing.T) {
 	want := pollRequest{
 		EdgeID: "edge-1", Have: Version{Epoch: "e", Rev: 4}, WaitMS: 1500,
 		Status: &Status{EdgeID: "edge-1", Applied: Version{Epoch: "e", Rev: 4}},
+		Sent:   sent,
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("request = %+v, want %+v", got, want)

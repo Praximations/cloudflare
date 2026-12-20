@@ -20,7 +20,12 @@ import (
 // 15m and must divide since minus until. An invalid parameter answers 400
 // with a field error; an unknown zone 404. Results carry "window",
 // "partial" (a summary in range was truncated, a minute is still open, or
-// ingestion dropped data) and "edges_reporting".
+// ingestion dropped data) and "edges_reporting". While the control plane's
+// analytics collector is disabled (a negative -analytics-interval) nothing
+// is collected: both endpoints answer 404 not_configured, as for any
+// feature that is not set up, instead of a window of zeros that would read
+// as no traffic and no gaps (after parameter checks, and for a zone after
+// the zone lookup).
 
 // analyticsRoutes registers the analytics endpoints.
 func (s *server) analyticsRoutes(mux *http.ServeMux) {
@@ -59,12 +64,17 @@ func analyticsQuery(r *http.Request) (control.AnalyticsQuery, error) {
 }
 
 // analyticsFail answers an invalid parameter with 400 and its field error,
-// anything else as fail does.
+// analytics that is not collected (the collector is disabled:
+// control.ErrNotConfigured) with 404 not_configured, anything else as fail
+// does.
 func (s *server) analyticsFail(w http.ResponseWriter, r *http.Request, err error) {
 	var pe *control.AnalyticsParamError
-	if errors.As(err, &pe) {
+	switch {
+	case errors.As(err, &pe):
 		writeError(w, http.StatusBadRequest, "bad_request", pe.Error(), []model.FieldError{{Field: pe.Field, Message: pe.Message}})
-		return
+	case errors.Is(err, control.ErrNotConfigured):
+		writeError(w, http.StatusNotFound, "not_configured", err.Error(), nil)
+	default:
+		s.fail(w, r, err)
 	}
-	s.fail(w, r, err)
 }

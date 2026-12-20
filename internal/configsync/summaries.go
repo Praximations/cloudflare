@@ -61,9 +61,19 @@ type EdgeSummary struct {
 	// Received is when the Hub received it, on the Hub's clock (HubOptions.Now):
 	// with Reported, on the edge's clock, it bounds the edge's clock
 	// offset (Reported - Received is at most the offset, lower by the
-	// time the status took to arrive).
-	Received time.Time       `json:"received"`
-	Summary  json.RawMessage `json:"summary"`
+	// time the status took to arrive, which includes however long it
+	// waited for a poll when its report-only request failed).
+	Received time.Time `json:"received"`
+	// Sent is, when the edge stamped it, the edge's clock when it sent
+	// the request that brought the summary to the Hub first (a poll or a
+	// report-only request: pollRequest.Sent); zero when it did not (older
+	// edges, and statuses reported in-process, Hub.Report). Sent -
+	// Received is at most the edge's clock offset too, lower only by that
+	// one request's transit (connection set-up and transfer), never by
+	// the status's wait to be sent. It is what the edge claims, not
+	// checked: the reader bounds it.
+	Sent    time.Time       `json:"sent,omitzero"`
+	Summary json.RawMessage `json:"summary"`
 	// Seq orders the summaries the Hub received (1, 2, …).
 	Seq uint64 `json:"seq"`
 	// Dropped counts the summaries of this edge the Hub dropped unread
@@ -106,6 +116,7 @@ type queuedSummary struct {
 	seq      uint64
 	reported time.Time
 	received time.Time       // EdgeSummary.Received
+	sent     time.Time       // EdgeSummary.Sent (zero: not stamped)
 	after    time.Time       // the Reported of the edge's status before the one that brought it (zero if none)
 	raw      json.RawMessage // shared with the edge's status while it carries the same summary; never modified
 	dropped  uint64          // the edge's summaries dropped unread just before this one
@@ -142,7 +153,7 @@ func (h *Hub) SummariesSince(cursor uint64) SummaryBatch {
 		h.releaseLocked(rec, cursor)
 		for _, q := range rec.sums {
 			if q.seq > cursor {
-				out = append(out, EdgeSummary{EdgeID: id, Reported: q.reported, Received: q.received, Summary: slices.Clone(q.raw), Seq: q.seq,
+				out = append(out, EdgeSummary{EdgeID: id, Reported: q.reported, Received: q.received, Sent: q.sent, Summary: slices.Clone(q.raw), Seq: q.seq,
 					Dropped: q.dropped, DroppedSince: q.since})
 			}
 		}
@@ -166,10 +177,14 @@ func (h *Hub) SummariesSince(cursor uint64) SummaryBatch {
 // summary with every state report and poll). A re-sent summary is not
 // kept twice: st takes the bytes already held, so the newest queued
 // summary stays the same bytes as the status that is about to hold it
-// (the memory bound above counts it once). Until a reader is declared
-// only the edge's newest is kept: the one it replaces is dropped and
-// counted. h.mu held.
-func (h *Hub) queueSummaryLocked(rec *edgeRecord, prev, st *Status) {
+// (the memory bound above counts it once). A new summary is queued with
+// the Hub's clock (EdgeSummary.Received) and sent, the send time the
+// edge stamped on the request that brought it (EdgeSummary.Sent; zero:
+// none), kept in UTC (a fixed size: a stamp holds no memory of its own);
+// a re-sent one keeps those of its first arrival. Until a reader is
+// declared only the edge's newest is kept: the one it replaces is
+// dropped and counted. h.mu held.
+func (h *Hub) queueSummaryLocked(rec *edgeRecord, prev, st *Status, sent time.Time) {
 	if len(st.Summary) == 0 {
 		return
 	}
@@ -186,7 +201,10 @@ func (h *Hub) queueSummaryLocked(rec *edgeRecord, prev, st *Status) {
 		h.backlogBytes += len(rec.sums[n-1].raw) // the newest so far joins the backlog
 	}
 	h.sumSeq++
-	rec.sums = append(rec.sums, queuedSummary{seq: h.sumSeq, reported: st.Reported, received: h.now(), after: prev.Reported, raw: st.Summary})
+	if !sent.IsZero() {
+		sent = sent.UTC() // no zone of its own to keep
+	}
+	rec.sums = append(rec.sums, queuedSummary{seq: h.sumSeq, reported: st.Reported, received: h.now(), sent: sent, after: prev.Reported, raw: st.Summary})
 	backlog := 0
 	if h.sumReader {
 		backlog = maxEdgeSummaryBacklog

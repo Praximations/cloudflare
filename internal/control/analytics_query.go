@@ -12,7 +12,9 @@ import (
 // whole minutes relative to now: [now-Since, now-Until), where "now" is the
 // end of the current minute, so Until 0 includes the minute in progress.
 // Each summary counts in the minute of its End, so traffic can appear up to
-// one edge reporting interval (about 15s) later than it happened.
+// one edge reporting interval (about 15s) later than it happened; that End
+// is on the control plane's clock for an edge that stamps its send times,
+// on the edge's own clock otherwise (placement, analytics.go).
 
 // Default and allowed values of the query parameters.
 const defaultAnalyticsSince = 15 * time.Minute
@@ -242,7 +244,10 @@ type ZoneAnalytics struct {
 // ---- service ------------------------------------------------------------------------
 
 // Analytics returns the platform's totals, series and top lists over the
-// range q selects. Invalid parameters are *AnalyticsParamError.
+// range q selects. Invalid parameters are *AnalyticsParamError. While the
+// collector is disabled (a negative Options.AnalyticsInterval) and nothing
+// was collected, it fails with an error wrapping ErrNotConfigured: there
+// are no figures, not zeros.
 func (s *Service) Analytics(ctx context.Context, q AnalyticsQuery) (*PlatformAnalytics, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -251,8 +256,10 @@ func (s *Service) Analytics(ctx context.Context, q AnalyticsQuery) (*PlatformAna
 }
 
 // ZoneAnalytics returns zone zoneID's totals, series and top lists over the
-// range q selects: store.ErrNotFound for an unknown zone, and
-// *AnalyticsParamError for invalid parameters.
+// range q selects: store.ErrNotFound for an unknown zone,
+// *AnalyticsParamError for invalid parameters, and, like Analytics, an
+// error wrapping ErrNotConfigured while the collector is disabled and
+// nothing was collected.
 func (s *Service) ZoneAnalytics(ctx context.Context, zoneID string, q AnalyticsQuery) (*ZoneAnalytics, error) {
 	now := s.now()
 	if _, err := s.analytics.resolve(q, now); err != nil {
@@ -393,6 +400,9 @@ func (a *analytics) platform(q AnalyticsQuery, now time.Time) (*PlatformAnalytic
 	}
 	a.mu.RLock()
 	defer a.mu.RUnlock()
+	if err := a.notCollectedLocked(); err != nil {
+		return nil, err
+	}
 	out := &PlatformAnalytics{AnalyticsRange: a.rangeInfo(rg), Ingestion: a.stats}
 	var (
 		total             counters
@@ -467,6 +477,9 @@ func (a *analytics) zone(id, name string, inner []string, q AnalyticsQuery, now 
 	}
 	a.mu.RLock()
 	defer a.mu.RUnlock()
+	if err := a.notCollectedLocked(); err != nil {
+		return nil, err
+	}
 	out := &ZoneAnalytics{ZoneID: id, Name: name, AnalyticsRange: a.rangeInfo(rg), TopClientIPsScope: ScopePlatform}
 	inZone := func(host string) bool {
 		if !underName(host, name) {

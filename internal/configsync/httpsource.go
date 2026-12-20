@@ -68,7 +68,8 @@ type HTTPSourceOptions struct {
 // the long poll in flight. At most one report-only request is in flight;
 // see Report and Flush. Against a server that answers a report-only request
 // 404 (no report endpoint) the source relies on polls alone for
-// noReportRetry (5 minutes), then tries again.
+// noReportRetry (5 minutes), then tries again. Every poll and report-only
+// request carries the edge's clock as it is sent (pollRequest.Sent).
 type HTTPSource struct {
 	pollURL   string
 	reportURL string
@@ -87,7 +88,7 @@ type HTTPSource struct {
 	// not suspended) after the server answered one 404: until then polls
 	// carry every status.
 	noReportUntil atomic.Int64
-	now           func() time.Time // clock of noReportUntil (tests replace it)
+	now           func() time.Time // clock of noReportUntil and of sendTime (tests replace it)
 
 	mu     sync.Mutex
 	token  string  // bearer token; replaced by SetToken after a rotation
@@ -331,7 +332,7 @@ func (s *HTTPSource) postReport(ctx context.Context, st *Status) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	body, err := json.Marshal(reportRequest{EdgeID: s.edgeID, Status: st})
+	body, err := json.Marshal(reportRequest{EdgeID: s.edgeID, Status: st, Sent: s.sendTime()})
 	if err != nil {
 		return fmt.Errorf("configsync: encode report: %w", err)
 	}
@@ -448,7 +449,8 @@ func (s *HTTPSource) poll(ctx context.Context, have Version) (*edgeconfig.Config
 }
 
 // newRequest builds a poll request whose context also bounds the whole
-// exchange; the returned cancel func releases it.
+// exchange; the returned cancel func releases it. It is stamped with the
+// time it is sent (sendTime).
 func (s *HTTPSource) newRequest(ctx context.Context, have Version) (*http.Request, context.CancelFunc, error) {
 	s.mu.Lock()
 	body, err := json.Marshal(pollRequest{
@@ -456,6 +458,7 @@ func (s *HTTPSource) newRequest(ctx context.Context, have Version) (*http.Reques
 		Have:   have,
 		Status: s.status,
 		WaitMS: s.wait.Milliseconds(),
+		Sent:   s.sendTime(),
 	})
 	token := s.token
 	s.mu.Unlock()
@@ -478,6 +481,15 @@ func (s *HTTPSource) newRequest(ctx context.Context, have Version) (*http.Reques
 	}
 	return req, cancel, nil
 }
+
+// sendTime returns the send time stamped on a poll or report-only request
+// (pollRequest.Sent): the edge's wall clock as the request is built, just
+// before it is sent, without its monotonic reading (it travels) and in
+// UTC. The Hub keeps it with the summary the request brings, so that the
+// control plane can bound the edge's clock offset by this request's
+// transit alone, where Status.Reported is older by however long the
+// status waited (a poll after a failed report-only request).
+func (s *HTTPSource) sendTime() time.Time { return s.now().UTC().Round(0) }
 
 // decodeResponse decodes a 200 poll response body. A response that is not
 // a config (another content type) or whose body could not be received in

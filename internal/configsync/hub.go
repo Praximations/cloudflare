@@ -315,7 +315,12 @@ func (h *Hub) next(ctx context.Context, have Version) (*published, error) {
 // reporting limits (see MaxCohortLen and the constants around it) is
 // rejected with an error that names the limit; Error, Reverted.Reason and
 // Unhealthy are truncated instead.
-func (h *Hub) Report(_ context.Context, st Status) error {
+func (h *Hub) Report(_ context.Context, st Status) error { return h.report(st, time.Time{}) }
+
+// report is Report for a status that a request whose send time the edge
+// stamped (pollRequest.Sent; zero: unknown, as for Report) brought: a new
+// summary is queued with it (EdgeSummary.Sent).
+func (h *Hub) report(st Status, sent time.Time) error {
 	if err := checkEdgeID(st.EdgeID); err != nil {
 		return err
 	}
@@ -335,7 +340,7 @@ func (h *Hub) Report(_ context.Context, st Status) error {
 		rec = &edgeRecord{}
 		h.edges[st.EdgeID] = rec
 	}
-	h.queueSummaryLocked(rec, &rec.st, &st)
+	h.queueSummaryLocked(rec, &rec.st, &st, sent)
 	rec.st = st
 	rec.lastSeen = now
 	h.notifyLocked()

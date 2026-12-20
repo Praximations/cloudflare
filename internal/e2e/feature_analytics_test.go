@@ -30,10 +30,14 @@ func statusClass(code int) string {
 // zone's traffic is not counted.
 func TestFeatureAnalytics(t *testing.T) {
 	// Summaries rotate only at the final report when an edge stops
-	// (flushAnalytics), so the counts are exact. Edge 0's clock runs two
-	// minutes behind: an edge files its summary under the minute its clock
-	// gives at the summary's end, so the two edges' traffic lands in
-	// different points of the series, with an empty minute between them.
+	// (flushAnalytics), so the counts are exact. Edge 0's summary clock
+	// (Options.Now) runs two minutes behind, but its config source stamps
+	// send times with the real clock, so the control plane measures no
+	// offset and files each summary under the minute the edge's clock gave
+	// at the summary's end: the two edges' traffic lands in different
+	// points of the series, with an empty minute between them. (An edge
+	// whose whole clock is off is placed on the control plane's clock;
+	// see TestAnalyticsSkewedEdgeIsPlacedOnTheHubsClock in internal/control.)
 	const lag = 2 * time.Minute
 	edge0Clock := &offsetClock{}
 	edge0Clock.Advance(-lag)
