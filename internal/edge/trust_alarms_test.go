@@ -588,6 +588,107 @@ func TestRequiredAlgorithmNoDowngrade(t *testing.T) {
 	if err := e.Load(&stripped); !errors.Is(err, edgeconfig.ErrUnsigned) || e.Status().Applied.Rev != 2 {
 		t.Fatalf("test-alg signature stripped: %v, applied %d", err, e.Status().Applied.Rev)
 	}
+
+	// Review finding trust-split-1: requiring only the new algorithm while
+	// an ed25519 key is trusted keeps ed25519 required, so a config signed
+	// with the new algorithm alone (its ed25519 signature stripped) is
+	// rejected, and so is one whose ed25519 signature does not verify.
+	newOnly := newTestEdge(t, Options{TrustedKeys: trustBoth(t, pub), RequiredSigAlgs: []string{edgeconfig.AlgTestHMAC}})
+	if !slices.Equal(newOnly.trust.policy.Required, bothAlgs) || len(newOnly.trust.optional) != 0 {
+		t.Fatalf("only the new algorithm named: required %v, optional %v; want ed25519 kept", newOnly.trust.policy.Required, newOnly.trust.optional)
+	}
+	edStripped := dualSign(t, testConfig(t, 4, origin.URL))
+	if err := newOnly.Load(edStripped); !errors.Is(err, edgeconfig.ErrUnsigned) || !strings.Contains(err.Error(), "for ed25519") {
+		t.Fatalf("ed25519 signature stripped: %v", err)
+	}
+	badEd := dualSign(t, testConfig(t, 5, origin.URL))
+	badEd.Signatures = append(badEd.Signatures, edgeconfig.Signature{KeyID: edgeconfig.KeyID(pub), Alg: edgeconfig.AlgEd25519, Sig: dual.Signatures[0].Sig})
+	if err := newOnly.Load(badEd); err == nil || !strings.Contains(err.Error(), "invalid signature by trusted key "+edgeconfig.KeyID(pub)) {
+		t.Fatalf("invalid ed25519 signature: %v", err)
+	}
+	mustLoad(t, newOnly, dual)
+}
+
+// Review finding trust-split-2: sig_alg_requirable describes the config
+// the last-known-good FILE holds, not the last good generation in memory.
+// When the LKG write of a dual-signed config fails (lkg_write_failed),
+// the file still holds the older ed25519-only config, so the alarm stays
+// sig_alg_unsigned: an edge restarted requiring the algorithm would
+// refuse that file (lkg_untrusted) and serve nothing until its source
+// answers. Once a dual-signed config is written, it is requirable.
+func TestSigAlgRequirableFollowsLKGFile(t *testing.T) {
+	origin := newOrigin(t, "a")
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	clock := newClock()
+	dir := filepath.Join(t.TempDir(), "state")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sign := func(rev uint64, dual bool) *edgeconfig.Config {
+		c := testConfig(t, rev, origin.URL)
+		if err := edgeconfig.Sign(c, priv); err != nil {
+			t.Fatal(err)
+		}
+		if dual {
+			dualSign(t, c)
+		}
+		return c
+	}
+	if err := configsync.WriteFile(filepath.Join(dir, lkgFile), sign(5, false)); err != nil {
+		t.Fatal(err)
+	}
+	unsigned := AlarmSigAlgUnsignedPrefix + edgeconfig.AlgTestHMAC
+	requirable := AlarmSigAlgRequirablePrefix + edgeconfig.AlgTestHMAC
+	e := newTestEdge(t, Options{Now: clock.Now, StateDir: dir, TrustedKeys: trustBoth(t, pub)})
+	if _, ok := e.loadLKG(); !ok {
+		t.Fatal("the ed25519-only LKG did not load")
+	}
+	mustLoad(t, e, sign(6, true))
+	if alarms := e.Status().Alarms; !slices.Contains(alarms, unsigned) {
+		t.Fatalf("dual-signed live config, ed25519-only LKG: %v", alarms)
+	}
+
+	// The state directory becomes unwritable (a regular file in its
+	// place): rev 6 passes its window, but its LKG write fails.
+	moved := dir + ".moved"
+	if err := os.Rename(dir, moved); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dir, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	markGood(t, e, clock)
+	alarms := e.Status().Alarms
+	if !slices.Contains(alarms, AlarmLKGWriteFailed) || !slices.Contains(alarms, unsigned) || slices.Contains(alarms, requirable) {
+		t.Fatalf("after the failed LKG write: alarms %v; want %s and %s (the file still holds rev 5, ed25519 only)", alarms, AlarmLKGWriteFailed, unsigned)
+	}
+	if u, r := e.optionalAlgStates(); u != 1 || r != 0 {
+		t.Fatalf("metrics: unsigned %d, requirable %d", u, r)
+	}
+	if err := os.Remove(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(moved, dir); err != nil {
+		t.Fatal(err)
+	}
+	// What acting on a requirable alarm then would have cost: an edge
+	// restarted requiring the algorithm refuses the file.
+	restarted := newTestEdge(t, Options{StateDir: dir, TrustedKeys: trustBoth(t, pub), RequiredSigAlgs: bothAlgs})
+	if _, ok := restarted.loadLKG(); ok || !slices.Contains(restarted.Status().Alarms, AlarmLKGUntrusted) {
+		t.Fatalf("restarted requiring the algorithm: LKG loaded %v, alarms %v", ok, restarted.Status().Alarms)
+	}
+
+	// The directory is writable again: the next dual-signed config written
+	// as LKG makes the algorithm requirable, and the file then holds it.
+	mustLoad(t, e, sign(7, true))
+	markGood(t, e, clock)
+	if alarms := e.Status().Alarms; slices.Contains(alarms, AlarmLKGWriteFailed) || !slices.Contains(alarms, requirable) {
+		t.Fatalf("after a dual-signed LKG write: %v", alarms)
+	}
+	again := newTestEdge(t, Options{StateDir: dir, TrustedKeys: trustBoth(t, pub), RequiredSigAlgs: bothAlgs})
+	if v, ok := again.loadLKG(); !ok || v.Rev != 7 {
+		t.Fatalf("restarted requiring the algorithm after the write: LKG loaded %v (rev %d), alarms %v", ok, v.Rev, again.Status().Alarms)
+	}
 }
 
 // Requiring an algorithm without a trusted key of it is a start error

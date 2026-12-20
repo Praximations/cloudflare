@@ -72,7 +72,7 @@ func setupCheckConfig(fs *flag.FlagSet, e *env) func(context.Context) int {
 	file := fs.String("config-file", "", "config `file` to check (JSON, optionally gzip-compressed)")
 	var keys, required stringList
 	fs.Var(&keys, "trusted-key-file", "public key `file` to verify signatures with (repeatable; none: signatures are not checked)")
-	fs.Var(&required, "require-sig-alg", "signature `algorithm` the edge requires, as `platform edge -require-sig-alg` (repeatable; default ed25519 when -trusted-key-file is set)")
+	fs.Var(&required, "require-sig-alg", "signature `algorithm` the edge requires, as `platform edge -require-sig-alg` (repeatable; default ed25519 when -trusted-key-file is set; ed25519 stays required while an ed25519 key is trusted)")
 	return func(context.Context) int {
 		if *file == "" {
 			return e.usageErr("check-config", "-config-file is required")

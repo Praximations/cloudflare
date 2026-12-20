@@ -136,9 +136,19 @@ func TestTrustPolicyRequiredAlgorithms(t *testing.T) {
 	if !slices.Equal(both.Required, []string{AlgEd25519, algTestHMAC}) || len(both.Optional()) != 0 {
 		t.Fatalf("required %v (want sorted, distinct), optional %v", both.Required, both.Optional())
 	}
-	testOnly, err := NewTrustPolicy(keys, []string{algTestHMAC})
+	// The last step of a migration off ed25519: its keys are no longer
+	// trusted, only the test algorithm is required. (While an ed25519 key
+	// is trusted, ed25519 stays required: TestTrustPolicyNamingKeepsDefault.)
+	testKeys := Keys{}
+	if _, err := testKeys.Add(algTestHMAC, b); err != nil {
+		t.Fatal(err)
+	}
+	testOnly, err := NewTrustPolicy(testKeys, []string{algTestHMAC})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if !slices.Equal(testOnly.Required, []string{algTestHMAC}) {
+		t.Fatalf("required %v", testOnly.Required)
 	}
 	for _, tc := range []struct {
 		policy TrustPolicy
@@ -154,8 +164,8 @@ func TestTrustPolicyRequiredAlgorithms(t *testing.T) {
 		{both, "test-alg and an invalid ed25519 signature", "invalid signature by trusted key " + idA},
 		{both, "relabelled revision", "invalid signature by trusted key "},
 		{both, "empty digest", "digest mismatch"},
-		// Only the test algorithm required (the last step of a migration
-		// off ed25519): ed25519 is trusted, not required.
+		// Only the test algorithm trusted and required (the last step of
+		// a migration off ed25519).
 		{testOnly, "test-alg only", ""},
 		{testOnly, "untrusted key and test-alg", ""},
 		{testOnly, "test-alg and an invalid ed25519 signature", ""},
@@ -236,6 +246,60 @@ func TestTrustPolicyAlgChecks(t *testing.T) {
 	byHand := TrustPolicy{Keys: NewKeys(edPub(a)), Required: []string{AlgEd25519, algTestHMAC}}
 	if _, err := byHand.Verify(cases["signed by both"]); !errors.Is(err, ErrUnsigned) || !strings.Contains(err.Error(), "for "+algTestHMAC+" (") {
 		t.Fatalf("required without a trusted key: %v", err)
+	}
+}
+
+// Review finding trust-split-1: naming the algorithms to require adds to
+// the default. While an ed25519 key is trusted, ed25519 stays required
+// whatever is named, so an operator who requires only the new algorithm
+// (as the edge's own hint, "require it once ... sig_alg_requirable:<alg>",
+// suggests) keeps the hybrid AND: a config signed with the new algorithm
+// alone, or with an invalid ed25519 signature beside it, is still
+// rejected. Before the fix the named list replaced the default and both
+// were accepted. To stop requiring ed25519, stop trusting it.
+func TestTrustPolicyNamingKeepsDefault(t *testing.T) {
+	a, b := key(t, 1), testHMACKey("key b")
+	idA := KeyID(edPub(a))
+	cases := map[string]*Config{}
+	for _, tc := range policyCases(t, a, b) {
+		cases[tc.name] = tc.c
+	}
+	p, err := NewTrustPolicy(trustBoth(t, a, b), []string{algTestHMAC})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(p.Required, []string{AlgEd25519, algTestHMAC}) || len(p.Optional()) != 0 {
+		t.Fatalf("only the new algorithm named, ed25519 trusted: required %v, optional %v; want ed25519 kept required", p.Required, p.Optional())
+	}
+	for name, want := range map[string]string{
+		"test-alg only": "no signature from a trusted key for ed25519 (a config must carry a valid signature for every required algorithm: ed25519, test-hmac-sha256)",
+		"test-alg and an invalid ed25519 signature": "invalid signature by trusted key " + idA,
+		"ed25519 only":   "no signature from a trusted key for test-hmac-sha256 (",
+		"signed by both": "",
+	} {
+		_, err := p.Verify(cases[name])
+		if want == "" {
+			if err != nil {
+				t.Errorf("%s: rejected: %v", name, err)
+			}
+			continue
+		}
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: Verify = %v, want an error containing %q", name, err, want)
+		}
+	}
+	// Naming ed25519 too changes nothing; without an ed25519 key, the
+	// named list is the required set.
+	named, err := NewTrustPolicy(trustBoth(t, a, b), []string{algTestHMAC, AlgEd25519})
+	if err != nil || !slices.Equal(named.Required, p.Required) {
+		t.Fatalf("both named: %v, %v", named.Required, err)
+	}
+	testKeys := Keys{}
+	if _, err := testKeys.Add(algTestHMAC, b); err != nil {
+		t.Fatal(err)
+	}
+	if q, err := NewTrustPolicy(testKeys, []string{algTestHMAC}); err != nil || !slices.Equal(q.Required, []string{algTestHMAC}) {
+		t.Fatalf("ed25519 not trusted: %v, %v", q.Required, err)
 	}
 }
 

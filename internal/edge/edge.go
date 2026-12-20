@@ -64,7 +64,8 @@ type Options struct {
 	TrustedKeys edgeconfig.Keys
 	// RequiredSigAlgs are the signature algorithms a config must carry a
 	// valid signature of (edgeconfig.TrustPolicy); nil or empty means
-	// edgeconfig.DefaultRequired (ed25519) when TrustedKeys is set.
+	// edgeconfig.DefaultRequired (ed25519) when TrustedKeys is set, and
+	// named ones add to ed25519 while TrustedKeys holds an ed25519 key.
 	// Trusting a key of an algorithm that is not required never rejects a
 	// config: its signatures are checked and reported (the sig_alg_*
 	// alarms) only. Each required algorithm needs a key in TrustedKeys,

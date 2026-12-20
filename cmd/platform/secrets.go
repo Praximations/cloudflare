@@ -341,11 +341,12 @@ func loadTrustedKeys(paths []string) (edgeconfig.Keys, error) {
 // algorithm this build verifies with a -trusted-key-file of it, so that
 // `platform edge` fails at start, naming the flags, instead of rejecting
 // every config. None means ed25519 (edgeconfig.DefaultRequired) when keys
-// are trusted.
+// are trusted; named ones add to ed25519, which stays required while an
+// ed25519 key is trusted (the result then includes it).
 func requiredSigAlgs(keys edgeconfig.Keys, algs []string) ([]string, error) {
 	p, err := edgeconfig.NewTrustPolicy(keys, algs)
 	if err != nil {
-		return nil, fmt.Errorf("-require-sig-alg: %w (every required algorithm needs a -trusted-key-file of it; without -require-sig-alg, %s is required when keys are trusted)",
+		return nil, fmt.Errorf("-require-sig-alg: %w (every required algorithm needs a -trusted-key-file of it; without -require-sig-alg, %s is required when keys are trusted, and it stays required while a key of it is trusted)",
 			err, strings.Join(edgeconfig.DefaultRequired(), ", "))
 	}
 	if len(algs) == 0 {

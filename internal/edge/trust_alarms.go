@@ -56,8 +56,10 @@ const (
 	// trusting the algorithm and dual-signing.
 	AlarmSigAlgUnsignedPrefix = "sig_alg_unsigned:"
 	// AlarmSigAlgRequirablePrefix + alg: alg is trusted but not required,
-	// and the live and the last-known-good config both carry a valid
-	// signature of it: it can be required now (restart the edge with it
+	// and the live config and the config the last-known-good file holds
+	// (read from it at start, or last written to it; not a config whose
+	// write failed) both carry a valid signature of it: it can be
+	// required now (restart the edge with it
 	// among Options.RequiredSigAlgs, -require-sig-alg), which is when it
 	// starts protecting anything (until then a config stripped of its
 	// signature is accepted). Make sure the control plane keeps signing
@@ -94,6 +96,11 @@ type trustState struct {
 	verdicts []sigVerdict
 	// logged is the last verdict logged per optional algorithm.
 	logged map[string]string
+	// lkg is the verdict of the config the last-known-good file holds:
+	// the one read from it at start, or the one last written to it (nil:
+	// none). Not Edge.good, which is set before the file is written and
+	// stays set when the write fails (lkg_write_failed).
+	lkg *sigVerdict
 	// unverified counts accepted configs without a valid signature of an
 	// optional algorithm (edge_config_sig_unverified_total{alg,reason}).
 	unverified *telemetry.CounterVec
@@ -137,7 +144,7 @@ func (e *Edge) initTrust(p edgeconfig.TrustPolicy) {
 	}
 	e.log.Info("config signature policy", "required", p.Required, "trusted", p.Keys.Algorithms(), "trusted_not_required", t.optional)
 	for _, alg := range t.optional {
-		e.log.Info("signature algorithm trusted but not yet required: configs without its signature are accepted; require it (-require-sig-alg) once every edge reports "+AlarmSigAlgRequirablePrefix+alg,
+		e.log.Info("signature algorithm trusted but not yet required: configs without its signature are accepted; require it (-require-sig-alg "+alg+", keeping the algorithms already required; ed25519 stays required while an ed25519 key is trusted) once every edge reports "+AlarmSigAlgRequirablePrefix+alg,
 			"alg", alg)
 	}
 }
@@ -234,6 +241,23 @@ func (t *trustState) noteInstalled(log *slog.Logger, g *generation) {
 	}
 }
 
+// notePersisted records that the last-known-good file holds the config
+// (ver, digest), verified by verifyTrust (loadLKG, writeLKG): its
+// optional algorithms' verdicts become the LKG side of the sig_alg
+// alarms. A config whose verdict is no longer kept counts as unsigned.
+func (t *trustState) notePersisted(ver configsync.Version, digest string) {
+	if len(t.optional) == 0 {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	v := sigVerdict{ver: ver, digest: digest, algs: make(map[string]string, len(t.optional))}
+	for _, alg := range t.optional {
+		v.algs[alg] = t.verdictOfLocked(ver, digest, alg)
+	}
+	t.lkg = &v
+}
+
 // optionalAlgStates counts the optional algorithms in each sig_alg alarm
 // (edge_sig_algs_unsigned, edge_sig_algs_requirable).
 func (e *Edge) optionalAlgStates() (unsigned, requirable int) {
@@ -253,25 +277,26 @@ func (e *Edge) optionalAlgStates() (unsigned, requirable int) {
 }
 
 // sigAlgAlarmsLocked returns the sig_alg alarms: one per optional
-// algorithm once a config is live; requirable when the live config and
-// the last good one (the last-known-good file, with a StateDir) carry a
-// valid signature of it. e.mu held.
+// algorithm once a config is live; requirable when the live config and,
+// with a StateDir, the config the last-known-good file holds (t.lkg; the
+// live one alone while the file holds none) carry a valid signature of
+// it. e.mu held.
 func (e *Edge) sigAlgAlarmsLocked() []string {
 	t := &e.trust
 	if len(t.optional) == 0 || e.cur == nil {
 		return nil
 	}
 	cur := e.cur.gen
-	var good *generation
-	if e.o.StateDir != "" {
-		good = e.good
-	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	var lkg *sigVerdict
+	if e.o.StateDir != "" {
+		lkg = t.lkg
+	}
 	out := make([]string, 0, len(t.optional))
 	for _, alg := range t.optional {
 		ok := t.verdictOfLocked(cur.ver, cur.cfg.Digest, alg) == sigVerified &&
-			(good == nil || t.verdictOfLocked(good.ver, good.cfg.Digest, alg) == sigVerified)
+			(lkg == nil || lkg.algs[alg] == sigVerified)
 		name := clip(alg, maxAlarmIDLen)
 		if ok {
 			out = append(out, AlarmSigAlgRequirablePrefix+name)
@@ -330,9 +355,18 @@ func (e *Edge) noteLKGCorrupt(path string, err error) {
 }
 
 // noteLKGWritten is called by writeLKG after a new last-known-good file
-// was written: lkg_corrupt clears.
-func (e *Edge) noteLKGWritten() {
+// holding gen was written: lkg_corrupt clears, and gen's verdicts become
+// the LKG side of the sig_alg alarms.
+func (e *Edge) noteLKGWritten(gen *generation) {
 	e.trust.lkgCorrupt.Store(false)
+	e.trust.notePersisted(gen.ver, gen.cfg.Digest)
+}
+
+// noteLKGLoaded is called by loadLKG after the last-known-good file's
+// config cfg was loaded: its verdicts become the LKG side of the sig_alg
+// alarms.
+func (e *Edge) noteLKGLoaded(cfg *edgeconfig.Config) {
+	e.trust.notePersisted(configsync.Of(cfg), cfg.Digest)
 }
 
 // noteVerifiedInstall is called by load after it installed a config that

@@ -99,7 +99,9 @@ func (k Keys) Algorithms() []string {
 
 // DefaultRequired returns the algorithms an edge requires when it names
 // none: ed25519, the algorithm of schema 1. An ed25519-only trust set
-// with it accepts and rejects exactly what Verify does.
+// with it accepts and rejects exactly what Verify does. NewTrustPolicy
+// also keeps each of them required, whatever else is named, for as long
+// as a key of it is trusted.
 func DefaultRequired() []string { return []string{AlgEd25519} }
 
 // TrustPolicy is an edge's acceptance rule: the keys it trusts and, decided
@@ -123,12 +125,17 @@ type TrustPolicy struct {
 }
 
 // NewTrustPolicy returns the policy of trust set keys requiring required
-// (DefaultRequired when empty). Each required algorithm must be
-// registered and have a key in keys: requiring an algorithm without a
-// trusted key, or removing an algorithm's last key from the trust set
-// while it is required, is an error, so an edge fails at start rather
-// than rejecting every config. Without keys, required must be empty
-// (verification disabled: the zero TrustPolicy).
+// (DefaultRequired when empty). Naming algorithms adds to the default:
+// an algorithm of DefaultRequired (ed25519) stays required while a key
+// of it is trusted, so requiring a new algorithm never drops ed25519 by
+// accident (a config signed with the new algorithm alone would then be
+// accepted); to stop requiring it, stop trusting it (remove its keys).
+// Each required algorithm must be registered and have a key in keys:
+// requiring an algorithm without a trusted key, or removing an
+// algorithm's last key from the trust set while it is named, is an
+// error, so an edge fails at start rather than rejecting every config.
+// Without keys, required must be empty (verification disabled: the zero
+// TrustPolicy).
 func NewTrustPolicy(keys Keys, required []string) (TrustPolicy, error) {
 	if len(keys) == 0 {
 		if len(required) > 0 {
@@ -136,14 +143,20 @@ func NewTrustPolicy(keys Keys, required []string) (TrustPolicy, error) {
 		}
 		return TrustPolicy{}, nil
 	}
+	trusted := keys.Algorithms()
 	defaulted := len(required) == 0
-	if defaulted {
-		required = DefaultRequired()
-	}
 	req := slices.Clone(required)
+	if defaulted {
+		req = DefaultRequired()
+	} else {
+		for _, alg := range DefaultRequired() {
+			if slices.Contains(trusted, alg) {
+				req = append(req, alg)
+			}
+		}
+	}
 	slices.Sort(req)
 	req = slices.Compact(req)
-	trusted := keys.Algorithms()
 	for _, alg := range req {
 		if _, ok := algorithms[alg]; !ok {
 			return TrustPolicy{}, fmt.Errorf("edgeconfig: required algorithm %q: unsupported signature algorithm", clipReported(alg))

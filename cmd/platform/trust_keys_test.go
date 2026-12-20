@@ -413,6 +413,13 @@ func TestCheckConfigAlgorithmReport(t *testing.T) {
 	if err := edgeconfig.SignWith(&dual, edgeconfig.NewTestHMACSigner(testKey)); err != nil {
 		t.Fatal(err)
 	}
+	// Signed with the new algorithm alone (what a forger of ed25519 would
+	// need to get accepted once ed25519 no longer counted).
+	newOnly := *cfg
+	newOnly.Signatures = nil
+	if err := edgeconfig.SignWith(&newOnly, edgeconfig.NewTestHMACSigner(testKey)); err != nil {
+		t.Fatal(err)
+	}
 	yes, no := true, false
 	ed := func(req, ok bool) sigAlgReport {
 		r := sigAlgReport{AlgCheck: edgeconfig.AlgCheck{Alg: edgeconfig.AlgEd25519, Required: req, Signed: true, Verified: ok}}
@@ -440,8 +447,12 @@ func TestCheckConfigAlgorithmReport(t *testing.T) {
 			[]sigAlgReport{ed(true, true), tst(true, false, nil)}},
 		{"new algorithm required, dual-signed", &dual, []string{edgeconfig.AlgEd25519, edgeconfig.AlgTestHMAC}, policyAccepted, nil,
 			[]sigAlgReport{ed(true, true), tst(true, true, nil)}},
-		{"only the new algorithm required, ed25519 trusted", &dual, []string{edgeconfig.AlgTestHMAC}, policyAccepted, nil,
-			[]sigAlgReport{ed(false, true), tst(true, true, nil)}},
+		// Review finding trust-split-1: naming only the new algorithm keeps
+		// ed25519 required while an ed25519 key is trusted.
+		{"only the new algorithm named, ed25519 trusted, dual-signed", &dual, []string{edgeconfig.AlgTestHMAC}, policyAccepted, nil,
+			[]sigAlgReport{ed(true, true), tst(true, true, nil)}},
+		{"only the new algorithm named, ed25519 trusted, signed with the new algorithm alone", &newOnly, []string{edgeconfig.AlgTestHMAC}, policyRejected, []string{edgeconfig.AlgEd25519},
+			[]sigAlgReport{{AlgCheck: edgeconfig.AlgCheck{Alg: edgeconfig.AlgEd25519, Required: true}}, tst(true, true, nil)}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p, err := edgeconfig.NewTrustPolicy(keys, tc.required)
@@ -450,8 +461,12 @@ func TestCheckConfigAlgorithmReport(t *testing.T) {
 			}
 			var res checkResult
 			verr := res.checkSignatures(tc.cfg, p)
+			wantRequired := []string{edgeconfig.AlgEd25519}
+			if slices.Contains(tc.required, edgeconfig.AlgTestHMAC) {
+				wantRequired = append(wantRequired, edgeconfig.AlgTestHMAC)
+			}
 			if res.SignaturePolicy != tc.policy || (verr == nil) != (tc.policy == policyAccepted) || !slices.Equal(res.MissingAlgorithms, tc.missing) ||
-				!slices.Equal(res.RequiredAlgorithms, p.Required) || len(res.Algorithms) != len(tc.algs) {
+				!slices.Equal(res.RequiredAlgorithms, wantRequired) || len(res.Algorithms) != len(tc.algs) {
 				t.Fatalf("policy %s (%v), missing %v, required %v, %d algorithms; want %s, %v",
 					res.SignaturePolicy, verr, res.MissingAlgorithms, res.RequiredAlgorithms, len(res.Algorithms), tc.policy, tc.missing)
 			}
@@ -539,5 +554,14 @@ func TestRequireSigAlgFlag(t *testing.T) {
 	}
 	if got, err := requiredSigAlgs(keys, []string{"ed25519", "ed25519"}); err != nil || !slices.Equal(got, []string{"ed25519"}) {
 		t.Fatalf("requiredSigAlgs(ed25519 twice) = %v, %v", got, err)
+	}
+	// Review finding trust-split-1: naming only a new algorithm while an
+	// ed25519 key is trusted keeps ed25519 required (edge.Options then gets
+	// both).
+	if _, err := keys.Add(edgeconfig.AlgTestHMAC, edgeconfig.TestHMACKey("second algorithm")); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := requiredSigAlgs(keys, []string{edgeconfig.AlgTestHMAC}); err != nil || !slices.Equal(got, []string{edgeconfig.AlgEd25519, edgeconfig.AlgTestHMAC}) {
+		t.Fatalf("requiredSigAlgs(only the new algorithm, ed25519 trusted) = %v, %v; want ed25519 kept", got, err)
 	}
 }

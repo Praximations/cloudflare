@@ -45,6 +45,7 @@ func (e *Edge) loadLKG() (configsync.Version, bool) {
 		e.log.Error("ignoring a last-known-good config that does not load", "path", path, "epoch", cfg.Epoch, "rev", cfg.Rev, "err", err)
 		return configsync.Version{}, false
 	}
+	e.noteLKGLoaded(cfg) // trust_alarms.go: what the file holds, for sig_alg_requirable
 	return configsync.Of(cfg), true
 }
 
@@ -64,7 +65,7 @@ func (e *Edge) writeLKG(gen *generation) {
 		e.log.Error("writing the last-known-good config failed", "path", path, "rev", gen.ver.Rev, "err", err)
 		return
 	}
-	e.noteLKGWritten() // trust_alarms.go: clears lkg_corrupt
+	e.noteLKGWritten(gen) // trust_alarms.go: clears lkg_corrupt; what the file holds, for sig_alg_requirable
 	e.log.Info("last-known-good config written", "path", path, "epoch", gen.ver.Epoch, "rev", gen.ver.Rev)
 }
 
