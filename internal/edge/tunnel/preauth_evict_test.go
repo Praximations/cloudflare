@@ -99,17 +99,21 @@ func checkPreAuth(t *testing.T, r *Registry) int {
 		if g.id != id || len(g.slots) == 0 {
 			t.Fatalf("group %s: id %s, %d slots", id, g.id, len(g.slots))
 		}
+		bounded := 0 // the group's slots counted against the per-address bounds (not exempt)
+		for _, pa := range g.slots {
+			if pa.gone || pa.group != g || pa.gid != id {
+				t.Fatalf("group %s holds a slot gone %v of group %v (%s)", id, pa.gone, pa.group, pa.gid)
+			}
+			if pa.key.IsValid() {
+				bounded++
+			}
+		}
 		want := r.preByKey[id]
 		if id.Addr().Is6() {
 			want = r.preByPrefix[id]
 		}
-		if len(g.slots) != want {
-			t.Fatalf("group %s holds %d slots, counted %d", id, len(g.slots), want)
-		}
-		for _, pa := range g.slots {
-			if pa.gone || pa.group != g || groupOf(pa) != id {
-				t.Fatalf("group %s holds a slot gone %v of group %v", id, pa.gone, pa.group)
-			}
+		if bounded != want {
+			t.Fatalf("group %s holds %d slots not exempt, counted %d", id, bounded, want)
 		}
 		if _, ok := r.preLevels[len(g.slots)][g]; !ok {
 			t.Fatalf("group %s (%d slots) is not on its level", id, len(g.slots))
@@ -224,28 +228,60 @@ func TestPreAuthEvictionIPv6(t *testing.T) {
 	s.expectRefusals(RefusedPreAuthEvicted+" 2001:db8:1::/48", RefusedPreAuthGlobal+" 2001:db8:1:9::/64")
 }
 
-// TestPreAuthExemptNotEvicted: exempt connections are never evicted; a new
-// exempt connection evicts like an address holding no slot.
-func TestPreAuthExemptNotEvicted(t *testing.T) {
-	s := newSlotTester(t, Options{PreAuthMax: 4, PreAuthPerIP: 4, PreAuthExempt: []netip.Prefix{netip.MustParsePrefix("198.51.100.0/24")}})
+// TestPreAuthExemptEvicted: exempt addresses skip the per-address and
+// per-/48 bounds, not fair eviction. They are grouped like the others
+// (IPv4 address, IPv6 /48, also mixed with addresses of the /48 that are
+// not exempt): an exempt address holding the most slots loses its oldest
+// to a newcomer, exempt or not, and exempt addresses holding one slot each
+// are not evicted (tunnel-preauth-exempt-unevictable).
+func TestPreAuthExemptEvicted(t *testing.T) {
+	exempt := []netip.Prefix{netip.MustParsePrefix("198.51.100.0/24"), netip.MustParsePrefix("2001:db8:5:1::/64")}
+	s := newSlotTester(t, Options{PreAuthMax: 4, PreAuthPerIP: 1, PreAuthExempt: exempt})
 	conns := map[string]net.Conn{}
-	conns["x0"], _ = s.admit("198.51.100.1:1000")
-	conns["x1"], _ = s.admit("198.51.100.1:1001")
+	for i := range 3 { // over PreAuthPerIP: exempt
+		conns[fmt.Sprintf("x%d", i)], _ = s.admit(fmt.Sprintf("198.51.100.1:%d", 1000+i))
+	}
 	conns["a0"], _ = s.admit("192.0.2.1:1000")
-	conns["a1"], _ = s.admit("192.0.2.1:1001")
-	if c, pa := s.admit("198.51.100.2:1000"); pa == nil {
-		t.Fatal("an exempt connection was refused while an address held 2 slots")
+	// Full: x holds 3 >= 0+2, so a new address takes x's oldest slot.
+	if c, pa := s.admit("192.0.2.2:1000"); pa == nil {
+		t.Fatal("refused while one exempt address held 3 of 4 slots")
 	} else {
-		conns["x2"] = c
+		conns["b0"] = c
+	}
+	// So does a new exempt address (x holds 2 >= 0+2).
+	if c, pa := s.admit("198.51.100.2:1000"); pa == nil {
+		t.Fatal("an exempt newcomer was refused while an exempt address held 2 of 4 slots")
+	} else {
+		conns["y0"] = c
+	}
+	// Four groups of one slot each: neither x's retry nor a new address
+	// evicts.
+	if _, pa := s.admit("198.51.100.1:1003"); pa != nil {
+		t.Fatal("an exempt address holding one slot evicted another holding one")
 	}
 	if _, pa := s.admit("192.0.2.9:1000"); pa != nil {
-		t.Fatal("a connection evicted an address holding one slot, or an exempt one")
+		t.Fatal("a connection evicted an exempt address holding one slot")
 	}
-	if _, pa := s.admit("198.51.100.3:1000"); pa != nil {
-		t.Fatal("an exempt connection evicted an address holding one slot, or an exempt one")
+	s.expectOpen(conns, "x2", "a0", "b0", "y0")
+	s.expectRefusals(RefusedPreAuthEvicted+" 198.51.100.1/32", RefusedPreAuthEvicted+" 198.51.100.1/32",
+		RefusedPreAuthGlobal+" 198.51.100.1/32", RefusedPreAuthGlobal+" 192.0.2.9/32")
+
+	// IPv6: an exempt /64 shares its /48's group with the /48's other
+	// /64s; the group's oldest (exempt) slot goes first.
+	s = newSlotTester(t, Options{PreAuthMax: 5, PreAuthPerIP: 1, PreAuthExempt: exempt})
+	conns = map[string]net.Conn{}
+	for i := range 3 {
+		conns[fmt.Sprintf("e%d", i)], _ = s.admit(fmt.Sprintf("[2001:db8:5:1::1]:%d", 1000+i))
 	}
-	s.expectOpen(conns, "x0", "x1", "x2", "a1")
-	s.expectRefusals(RefusedPreAuthEvicted+" 192.0.2.1/32", RefusedPreAuthGlobal+" 192.0.2.9/32", RefusedPreAuthGlobal+" 198.51.100.3/32")
+	conns["n0"], _ = s.admit("[2001:db8:5:2::1]:1000")
+	conns["a0"], _ = s.admit("192.0.2.1:1000")
+	if c, pa := s.admit("192.0.2.2:1000"); pa == nil {
+		t.Fatal("refused while one /48 held 4 of 5 slots, 3 of them exempt")
+	} else {
+		conns["b0"] = c
+	}
+	s.expectOpen(conns, "e1", "e2", "n0", "a0", "b0")
+	s.expectRefusals(RefusedPreAuthEvicted + " 2001:db8:5::/48")
 }
 
 // TestPreAuthEvictionBounds: under a random churn of admissions and
@@ -256,7 +292,8 @@ func TestPreAuthExemptNotEvicted(t *testing.T) {
 // given back.
 func TestPreAuthEvictionBounds(t *testing.T) {
 	const max, perIP = 16, 2
-	s := newSlotTester(t, Options{PreAuthMax: max, PreAuthPerIP: perIP, PreAuthExempt: []netip.Prefix{netip.MustParsePrefix("198.51.100.0/24")}})
+	exempt := []netip.Prefix{netip.MustParsePrefix("198.51.100.0/24"), netip.MustParsePrefix("2001:db8:3:3::/64")}
+	s := newSlotTester(t, Options{PreAuthMax: max, PreAuthPerIP: perIP, PreAuthExempt: exempt})
 	rng := rand.New(rand.NewPCG(1, 2))
 	var addrs []string
 	for i := range 40 {
@@ -277,14 +314,10 @@ func TestPreAuthEvictionBounds(t *testing.T) {
 			continue
 		}
 		addr := addrs[rng.IntN(len(addrs))]
-		pa := &preAuth{}
-		if a := netip.MustParseAddrPort(addr).Addr(); !s.r.preExempt.Contains(a) {
-			pa.key = connguard.Key(a)
-			pa.prefix = connguard.Aggregate(pa.key)
-		}
+		gid := groupOf(netip.MustParseAddrPort(addr).Addr())
 		s.r.preMu.Lock()
 		full, top, own := len(s.r.hsSem) == max, s.r.preTop, 0
-		if g := s.r.preGroups[groupOf(pa)]; g != nil {
+		if g := s.r.preGroups[gid]; g != nil {
 			own = len(g.slots)
 		}
 		oldest := map[*preAuth]bool{}
@@ -317,8 +350,8 @@ func TestPreAuthEvictionBounds(t *testing.T) {
 	s.r.preMu.Lock()
 	levels := len(s.r.preLevels)
 	s.r.preMu.Unlock()
-	if levels > perIP*connguard.PrefixFactor+1 {
-		t.Fatalf("%d levels for groups of at most %d slots", levels, perIP*connguard.PrefixFactor)
+	if levels > max+1 { // an exempt group may hold every slot
+		t.Fatalf("%d levels for groups of at most %d slots", levels, max)
 	}
 	for _, pa := range live {
 		if !s.r.leave(pa) {

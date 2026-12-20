@@ -64,8 +64,11 @@ func kexSetup(cfg *EdgeConfig) (*tlskex.Monitor, func(context.Context) error, er
 // returns the link's options for the edge's alarms:
 //   - no HTTPClient: a private transport (a clone of
 //     http.DefaultTransport, MaxIdleConnsPerHost 4);
-//   - an HTTPClient with an *http.Transport: that transport, observed in
-//     place (it must not be shared with another edge);
+//   - an HTTPClient with an *http.Transport: that transport. For an
+//     https:// ControlURL it is wrapped (tlskex.ObservedTransport) and
+//     modified in place only under ControlKexRequire; for http:// it is
+//     modified in place (tlskex.PlaintextTransport). Either way it must
+//     not be shared with another edge;
 //   - an HTTPClient with a nil Transport: a clone of http.DefaultTransport
 //     (the shared default is never modified);
 //   - any other Transport: nothing is recorded, one log line says so, and

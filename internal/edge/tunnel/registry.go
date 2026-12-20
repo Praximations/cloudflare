@@ -34,10 +34,10 @@
 // 4; IPv4 /32, IPv6 /64) and at most 4 times that from one IPv6 /48 (16:
 // so one IPv6 subscriber cannot take every slot with 64 of its /64s).
 // Addresses in PreAuthExempt (connectors behind one NAT) skip the
-// per-address and per-/48 bounds, never PreAuthMax. A connection over the
-// per-address or per-/48 bound is closed (reset) at once, so idle or slow
-// connections from a few addresses cannot keep a connector from
-// attaching; its connector retries.
+// per-address and per-/48 bounds, never PreAuthMax nor fair eviction
+// (below). A connection over the per-address or per-/48 bound is closed
+// (reset) at once, so idle or slow connections from a few addresses
+// cannot keep a connector from attaching; its connector retries.
 //
 // When all PreAuthMax slots are taken, a new connection whose client group
 // (IPv4 address, IPv6 /48) holds n slots takes the oldest slot of the group
@@ -47,13 +47,24 @@
 // redialled at once no longer keep a connector out: it takes one of their
 // slots on arrival. Clients holding one slot each (a reconnect storm after
 // an edge restart) are never evicted, so a storm still completes
-// handshakes. Exempt connections are never evicted. The bound left:
-// PreAuthMax distinct groups (1024 IPv4 addresses or IPv6 /48s by default)
-// each holding one idle connection, redialled within PreAuthTimeout, keep
-// new connectors out. One pre-auth connection costs about 11 KiB of Go
-// heap and stack idle and at most about 30 KiB in its TLS handshake
-// (go1.27.5, amd64), so 1024 slots stay within about 30 MiB, plus kernel
-// socket buffers.
+// handshakes. Exempt addresses are grouped the same way (exemption skips
+// only the per-address and per-/48 bounds), so one exempt address holding
+// every slot cannot keep a connector out either: it loses its oldest slot
+// to each newcomer. The bound left: PreAuthMax distinct groups (1024 IPv4
+// addresses or IPv6 /48s by default) each holding one idle connection,
+// redialled within PreAuthTimeout, keep new connectors out.
+//
+// Memory (Go heap and stack on the edge, go1.27.5 amd64): a pre-auth
+// connection costs about 11 KiB idle and up to about 35 KiB in or after
+// an ordinary TLS handshake. A client can make it cost about 570 KiB:
+// once the version is negotiated, crypto/tls buffers a handshake message
+// of type Certificate of up to 256 KiB before parsing it, even when no
+// client certificate was requested, so a client that completes the
+// ServerHello, sends all but the last byte of such a message and stalls
+// until PreAuthTimeout holds that much (a 64 KiB ClientHello stalled one
+// byte short costs about 175 KiB). So PreAuthMax slots take at most about
+// 570 KiB each: about 570 MiB at the default 1024 (about 140 MiB at 256),
+// plus kernel socket buffers.
 //
 // # Failure behaviour
 //
@@ -118,8 +129,10 @@ type Options struct {
 	// connguard.PrefixFactor (16).
 	PreAuthPerIP int
 	// PreAuthExempt lists client prefixes (connectors behind a shared
-	// NAT) that skip the per-address and per-/48 bounds, not PreAuthMax.
-	// At most connguard.MaxExempt entries are used.
+	// NAT) that skip the per-address and per-/48 bounds, not PreAuthMax:
+	// with every slot taken, an exempt IPv4 address or IPv6 /48 holding
+	// the most loses its oldest slot like any other (fair eviction). At
+	// most connguard.MaxExempt entries are used.
 	PreAuthExempt []netip.Prefix
 	// OnRefuse, if set, is called with RefusedPreAuthGlobal,
 	// RefusedPreAuthPerIP or RefusedPreAuthPerPrefix for each connection

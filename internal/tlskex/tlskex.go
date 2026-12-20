@@ -13,7 +13,8 @@
 //     Monitor with fixed-size counters, only once the handshake completed
 //     (ConnectionState.CurveID): on clients TraceHandshakes (net/http's
 //     TLSHandshakeDone with no error) and ObservedTransport for an
-//     http.Transport; on servers ObserveServer for an http.Server; on
+//     http.Transport (through an https:// proxy, the handshake with the
+//     target only); on servers ObserveServer for an http.Server; on
 //     either RecordConn after tls.Conn.Handshake; PlaintextDial for links
 //     that have no TLS at all;
 //   - runs a start-up self-test (SelfTest) that turns a silent downgrade

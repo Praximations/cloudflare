@@ -147,6 +147,38 @@ func TestPreAuthFloodIPv4(t *testing.T) {
 	}
 }
 
+// TestPreAuthFloodExempt (tunnel-preauth-exempt-unevictable): one address
+// in an exempt prefix (a CGNAT range, say: no per-address bound) holds all
+// 256 pre-auth slots with idle connections, more holders than slots
+// redialling as soon as the edge closes one. A connector from another
+// address attaches within floodAttachBound, and PreAuthMax holds.
+func TestPreAuthFloodExempt(t *testing.T) {
+	const id, secret, max = "tn_flood_exempt", "s", 256
+	var log refusalLog
+	exempt := []netip.Prefix{netip.MustParsePrefix("127.9.0.0/16")}
+	e := startEdgeWith(t, "127.0.0.1:0", Options{PreAuthTimeout: 5 * time.Second, PreAuthMax: max, PreAuthPerIP: 4, PreAuthExempt: exempt, OnRefuse: log.add}, nil, tun(id, secret))
+	d := &net.Dialer{Timeout: 5 * time.Second, LocalAddr: &net.TCPAddr{IP: net.IPv4(127, 9, 0, 1)}}
+	f := startFlood(t, []func(context.Context) (net.Conn, error){func(ctx context.Context) (net.Conn, error) { return d.DialContext(ctx, "tcp", e.addr) }}, max+20)
+	waitFor(t, "the flood to hold every pre-auth slot", func() bool { n, _ := preAuthSlots(e.r); return n == max })
+	checkPreAuthBounds(t, e.r, max, max)
+
+	start := time.Now()
+	startConnector(t, connector.Options{Edges: []string{e.addr}, TunnelID: id, Secret: secret, Service: "http://127.0.0.1:1"})
+	for !connected(e, id)() {
+		checkPreAuthBounds(t, e.r, max, max)
+		if time.Since(start) > floodAttachBound {
+			n, _ := preAuthSlots(e.r)
+			t.Fatalf("the connector did not attach within %v of a flood holding %d of %d pre-auth slots from one exempt address (%d redials)", floodAttachBound, n, max, f.redials.Load())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Logf("attached after %v", time.Since(start))
+	checkPreAuthBounds(t, e.r, max, max)
+	if !slices.Contains(log.get(), "preauth_evicted") {
+		t.Errorf("no eviction reported (refusals %d)", len(log.get()))
+	}
+}
+
 // TestPreAuthFloodIPv6 (CG-F3): 16 IPv6 /48s hold all 256 pre-auth slots
 // (16 each, from four /64s of 4), redialling as soon as the edge closes a
 // connection. A connector from another /48 authenticates and registers

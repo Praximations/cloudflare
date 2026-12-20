@@ -7,27 +7,33 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptrace"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
+	"weak"
 )
 
 // TraceHandshakes returns ctx with an httptrace.ClientTrace that records
 // in m, under path p, the key exchange of every TLS handshake an
 // http.Transport completes for a request made with the returned context.
-// net/http reports a handshake (TLSHandshakeDone) once per new connection,
-// after (*tls.Conn).HandshakeContext returned, and only a nil error is
+// net/http reports a handshake (TLSHandshakeDone) after
+// (*tls.Conn).HandshakeContext returned, and only a nil error is
 // recorded: a handshake that fails after the server's certificate chain
 // was accepted (a CertificateVerify signature that does not verify, as an
 // on-path party replaying the server's public chain without its key would
-// send; a bad Finished) is never counted. A request on a reused
-// connection (HTTP/1.1 keep-alive, a stream of an HTTP/2 connection)
-// records nothing; resumed handshakes are recorded (in TLS 1.3 Go resumes
-// with psk_dhe_ke only, so a resumption also negotiates a group). A
-// connection dialled for a request that was cancelled meanwhile is still
-// recorded (net/http finishes the dial with the request's context values).
-// A trace ctx already carries keeps running (httptrace composes them). A
-// nil m returns ctx.
+// send; a bad Finished) is never counted. A direct connection (or one
+// through an http:// or socks5 proxy) has one handshake, recorded once; a
+// request on a reused connection (HTTP/1.1 keep-alive, a stream of an
+// HTTP/2 connection) records nothing; resumed handshakes are recorded (in
+// TLS 1.3 Go resumes with psk_dhe_ke only, so a resumption also
+// negotiates a group). Through an https:// proxy net/http reports two
+// handshakes per connection, the proxy's and then the target's inside the
+// CONNECT tunnel, and both are recorded: ObservedTransport records the
+// target's only. A connection dialled for a request that was cancelled
+// meanwhile is still recorded (net/http finishes the dial with the
+// request's context values). A trace ctx already carries keeps running
+// (httptrace composes them). A nil m returns ctx.
 func TraceHandshakes(ctx context.Context, p Path, m *Monitor) context.Context {
 	if m == nil {
 		return ctx
@@ -48,21 +54,83 @@ func TraceHandshakes(ctx context.Context, p Path, m *Monitor) context.Context {
 // modified; CloseIdleConnections is passed on to it. Requests cost one
 // more context and one shallow copy of the request. A nil m returns t
 // itself. For http:// links use PlaintextTransport.
+//
+// A request that t.Proxy sends through an https:// proxy is observed
+// differently, since its connection has two handshakes (the proxy's, then
+// the target's inside the CONNECT tunnel): only the target's is recorded,
+// once per connection, when net/http first hands the connection to one of
+// the returned transport's requests (httptrace GotConn). So the proxy's
+// handshake is never counted, nor one that ended in a refused CONNECT,
+// and Last is always a target's. A target connection that net/http closes
+// before any request used it (a second HTTP/2 connection dialled by
+// concurrent requests) is not recorded through such a proxy. An http://
+// request through an https:// proxy records nothing (it has no handshake
+// with its target).
 func ObservedTransport(t *http.Transport, p Path, m *Monitor) http.RoundTripper {
 	if m == nil {
 		return t
 	}
-	return &observedTransport{t: t, p: p, m: m}
+	return &observedTransport{t: t, p: p, m: m, seen: map[weak.Pointer[tls.Conn]]struct{}{}}
 }
 
 type observedTransport struct {
 	t *http.Transport
 	p Path
 	m *Monitor
+
+	mu   sync.Mutex
+	seen map[weak.Pointer[tls.Conn]]struct{} // target connections through an https:// proxy already recorded
 }
 
 func (o *observedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	return o.t.RoundTrip(req.WithContext(TraceHandshakes(req.Context(), o.p, o.m)))
+	ctx := req.Context()
+	switch {
+	case !o.viaTLSProxy(req):
+		ctx = TraceHandshakes(ctx, o.p, o.m)
+	case req.URL.Scheme == "https":
+		ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: o.gotTargetConn})
+	}
+	return o.t.RoundTrip(req.WithContext(ctx))
+}
+
+// viaTLSProxy reports whether t sends req through an https:// proxy, as
+// net/http decides it (Transport.Proxy; an error fails the request).
+func (o *observedTransport) viaTLSProxy(req *http.Request) bool {
+	if o.t.Proxy == nil {
+		return false
+	}
+	u, err := o.t.Proxy(req)
+	return err == nil && u != nil && u.Scheme == "https"
+}
+
+// gotTargetConn records the handshake of a connection to the target
+// through an https:// proxy the first time a request gets it: on HTTP/1
+// and HTTP/2 the connection net/http reports is the target's *tls.Conn,
+// the proxy's being underneath it. Seen connections are forgotten once
+// garbage collected.
+func (o *observedTransport) gotTargetConn(info httptrace.GotConnInfo) {
+	tc, ok := info.Conn.(*tls.Conn)
+	if !ok {
+		return
+	}
+	k := weak.Make(tc)
+	o.mu.Lock()
+	_, dup := o.seen[k]
+	if !dup {
+		o.seen[k] = struct{}{}
+	}
+	o.mu.Unlock()
+	if dup {
+		return
+	}
+	runtime.AddCleanup(tc, o.forget, k)
+	RecordConn(tc, o.p, o.m)
+}
+
+func (o *observedTransport) forget(k weak.Pointer[tls.Conn]) {
+	o.mu.Lock()
+	delete(o.seen, k)
+	o.mu.Unlock()
 }
 
 // CloseIdleConnections closes the idle connections of the wrapped

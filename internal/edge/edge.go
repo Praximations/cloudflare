@@ -200,7 +200,9 @@ type Options struct {
 	// the /48 cap (CGNAT, a load balancer in front of the edge), and from
 	// the tunnel listener's per-address pre-auth bounds (connectors behind
 	// one NAT); at most MaxConnLimitExempt (1000). MaxConns and
-	// TunnelPreAuthMax still apply.
+	// TunnelPreAuthMax still apply, and so does the tunnel's fair
+	// eviction: an exempt IPv4 address or IPv6 /48 holding the most
+	// pre-auth slots loses its oldest when every slot is taken.
 	ConnLimitExempt []netip.Prefix
 	// ResponseWriteIdleTimeout bounds how long one write of a response to
 	// a visitor may stall (slow read, HTTP/2 zero window): the request then
@@ -218,7 +220,10 @@ type Options struct {
 	// 4 times that per IPv6 /48); a connection beyond them is reset at
 	// once, except that with every TunnelPreAuthMax slot taken it evicts
 	// the oldest pre-auth connection of the client group holding the most
-	// (package tunnel, fair eviction). Negative is an error.
+	// (package tunnel, fair eviction). Negative is an error. A pre-auth
+	// connection costs the edge at most about 570 KiB of memory (a client
+	// stalling a 256 KiB handshake message; see package tunnel), so about
+	// 570 MiB at 1024.
 	TunnelPreAuthMax, TunnelPreAuthPerIP int
 	// AdminTLS, if set, serves the admin listener over TLS (1.2 at least).
 	// Without it, an admin listener on a non-loopback address raises

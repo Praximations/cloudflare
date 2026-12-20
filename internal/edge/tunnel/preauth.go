@@ -22,17 +22,20 @@ import (
 // is refused. So a few addresses holding many idle connections cannot keep
 // a connector out (it takes one of their slots at once), while clients that
 // each hold one slot (a reconnect storm after an edge restart) are never
-// evicted: a storm cannot evict every handshake before it completes. Exempt
-// connections are never evicted; a new exempt connection evicts as a group
-// holding none. The bound left: PreAuthMax groups holding one idle slot each
-// (redialled within PreAuthTimeout) still keep new connectors out.
+// evicted: a storm cannot evict every handshake before it completes.
+// Exempt addresses are grouped the same way: they skip only the per-address
+// and per-/48 bounds, so one exempt address (in a CGNAT range, say) holding
+// every slot loses its oldest to each newcomer like any other group. The
+// bound left: PreAuthMax groups holding one idle slot each (redialled within
+// PreAuthTimeout) still keep new connectors out.
 
 // preAuth is one connection's pre-auth slot.
 type preAuth struct {
 	nc     net.Conn
 	key    netip.Prefix // client key counted against PreAuthPerIP; invalid when exempt or not IP
 	prefix netip.Prefix // IPv6 /48 counted against PreAuthPerIP*PrefixFactor; invalid otherwise
-	group  *preGroup    // fair-eviction group; nil when exempt or not IP
+	gid    netip.Prefix // fair-eviction group (groupOf), exempt or not; invalid when not IP
+	group  *preGroup    // the group of gid; nil when not IP
 	gone   bool         // the slot was given back or taken by eviction (preMu)
 }
 
@@ -47,29 +50,37 @@ type preGroup struct {
 // (fair eviction) while it was being authenticated.
 var errEvicted = errors.New("tunnel: pre-auth slot evicted")
 
-// groupOf returns the fair-eviction group of a slot's client: its /48 for
-// IPv6, its address for IPv4; invalid when it is not counted.
-func groupOf(pa *preAuth) netip.Prefix {
-	if pa.prefix.IsValid() {
-		return pa.prefix
+// groupOf returns the fair-eviction group of a client address, exempt or
+// not: its /48 for IPv6, the address (/32) for IPv4; invalid when a is.
+func groupOf(a netip.Addr) netip.Prefix {
+	k := connguard.Key(a)
+	if p := connguard.Aggregate(k); p.IsValid() {
+		return p
 	}
-	return pa.key
+	return k
 }
 
-// admit takes a pre-auth slot for nc: one of its client address's
-// PreAuthPerIP, one of its /48's PreAuthPerIP*connguard.PrefixFactor
-// (unless exempt), then one of PreAuthMax, taken from another client by
-// fair eviction when none is free. Without one, nc is reset at once and
-// OnRefuse told (before the reset); admit returns false. An evicted
-// connection is reported to OnRefuse (RefusedPreAuthEvicted, its group),
-// then reset.
-func (r *Registry) admit(nc net.Conn) (*preAuth, bool) {
-	a := connguard.AddrOf(nc.RemoteAddr())
-	pa := &preAuth{nc: nc}
+// newPreAuth returns the slot of a connection from a: counted against the
+// per-address and per-/48 bounds unless exempt, in its group either way.
+func (r *Registry) newPreAuth(nc net.Conn, a netip.Addr) *preAuth {
+	pa := &preAuth{nc: nc, gid: groupOf(a)}
 	if !r.preExempt.Contains(a) {
 		pa.key = connguard.Key(a)
 		pa.prefix = connguard.Aggregate(pa.key)
 	}
+	return pa
+}
+
+// admit takes a pre-auth slot for nc: one of its client address's
+// PreAuthPerIP, one of its /48's PreAuthPerIP*connguard.PrefixFactor
+// (unless exempt), then one of PreAuthMax, taken from another client group
+// (exempt or not) by fair eviction when none is free. Without one, nc is
+// reset at once and OnRefuse told (before the reset); admit returns false.
+// An evicted connection is reported to OnRefuse (RefusedPreAuthEvicted,
+// its group), then reset.
+func (r *Registry) admit(nc net.Conn) (*preAuth, bool) {
+	a := connguard.AddrOf(nc.RemoteAddr())
+	pa := r.newPreAuth(nc, a)
 	var victim *preAuth
 	reason, over := "", pa.key
 	r.preMu.Lock()
@@ -128,7 +139,7 @@ func (r *Registry) takeSlotLocked() bool {
 // slots, if it holds at least two more than pa's group; else nil.
 func (r *Registry) victimLocked(pa *preAuth) *preAuth {
 	n := 0
-	if g := r.preGroups[groupOf(pa)]; g != nil {
+	if g := r.preGroups[pa.gid]; g != nil {
 		n = len(g.slots)
 	}
 	if r.preTop < n+2 {
@@ -161,14 +172,13 @@ func (r *Registry) addLocked(pa *preAuth) {
 	if pa.prefix.IsValid() {
 		r.preByPrefix[pa.prefix]++
 	}
-	id := groupOf(pa)
-	if !id.IsValid() {
+	if !pa.gid.IsValid() {
 		return
 	}
-	g := r.preGroups[id]
+	g := r.preGroups[pa.gid]
 	if g == nil {
-		g = &preGroup{id: id}
-		r.preGroups[id] = g
+		g = &preGroup{id: pa.gid}
+		r.preGroups[pa.gid] = g
 	}
 	g.slots = append(g.slots, pa)
 	pa.group = g
