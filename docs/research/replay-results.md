@@ -10,6 +10,8 @@ Run it with `make replay`. The report goes to `bin/replay-report.md`. Alternativ
 
 **Status 2026-12-20, wave 2 start (uncommitted tree on top of `f6c1aba`).** An 18th scenario, [R8d](#r8d-adding-ml-dsa-65-dual-sign-trust-require), rehearses the move from Ed25519 to Ed25519 + ML-DSA-65 config signatures with the real ML-DSA-65 signer. On that tree `go test -race -p 2 -count=3 -v -run 'TestReplay/R8d$' ./internal/replay/` passed 3 of 3 runs and one normal-build run passed. The other 17 scenarios were not re-run on that tree.
 
+**Status 2026-12-22, wave 2 round 2 (the commits that follow `0fffb60`).** No scenario was added: connector keys, the rotation of the platform secret and HSTS are covered by end-to-end tests in `internal/e2e`, not by a replay, and `internal/replay` is unchanged since `80e418e`. On this tree one normal-build run, `go test -count=1 -v -run TestReplay ./internal/replay/`, passed all 18 scenarios (0 GAP, about 70 s). No `-race` run was made, so the flake counts below still stand for the trees they name.
+
 ## Summary
 
 | ID | Fault class (incident) | Protection under test | Result (4 of 4 runs) | At `8e7dc82` |
@@ -365,6 +367,7 @@ Added 2026-12-20, wave 2 start (`internal/replay/r8d_test.go`, registered after 
 - Dual-signed change to applied on every edge: 251 ms (normal run), 237 ms (last `-race` run); the implementer measured 228 ms.
 - Change without M to halted: 35 ms (normal run), 25 ms (last `-race` run); the implementer measured 945 ms.
 - Approvals to resume after restoring M: 2. `keys_since` 7 after the restart that added M.
+- Again on 2026-12-22 (one normal run), after a restart without a usable state file began to take a new revision: 0 of 1265 requests failed, the dual-signed change applied in 393 ms, 1 approval to resume after restoring M, `keys_since` 9 after the restart that added M.
 - R8d takes about 9.3 s (normal run) and 9.3 to 10.8 s under `-race`.
 
 **Verdict.** Supported for adding ML-DSA-65 with the product's own signer: the safe order applies with no failed request, the early `-require-sig-alg` is caught by the preflight and contained to the edge that took it, and once required a control plane without its ML-DSA key cannot move past the canary. Not shown: retiring Ed25519, edges of earlier builds (checked once by hand with real binaries, outside this harness), and timings at production stage lengths.

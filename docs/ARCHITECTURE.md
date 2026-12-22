@@ -136,11 +136,32 @@ changes only on restart: listen addresses, the state directory, tokens and
 keys (read only from files), the ACME directory, the edge's origin dial
 policy (`-origin-allow-*`, `-origin-deny-cidr`, §6c), its connection and
 DNS limits (§6b, §6h) and platform parameters (edge IPs, nameserver hosts,
-platform zone). One exception: the control plane's admin token files are
-re-read when they change (§7). Desired state is changed through
-the API and takes effect without a restart. Platform parameters are CP
-process config that the compiler copies into each snapshot, so all edges
-agree on them.
+platform zone). Two exceptions: the control plane's admin token files are
+re-read when they change (§7), and an account key rollover replaces the
+file behind `-acme-account-key-file` while the control plane runs (§6d).
+Desired state is changed through the API and takes effect without a
+restart. Platform parameters are CP process config that the compiler
+copies into each snapshot, so all edges agree on them.
+
+Flags that go into the compiled config (the platform parameters
+`-edge-addr`, `-nameserver`, `-platform-zone`, `-hostmaster`,
+`-proxied-ttl` and `-cdn-loop-token`, and `-zone-hsts`) reach the edges
+with the next write after the restart, not with the restart itself: a
+stable revision is not published again. While such a change is pending, a
+WARN at start and a line of `GET /config/status` say so: `zone hsts: ...`
+for `-zone-hsts` (§6c), `platform parameters: ...` for the others. For the
+latter the control plane compiles the revision it serves again at start,
+with its own flags and as of the time it was first compiled
+(`control/platform_pending.go`). A different digest means that a flag
+changed, or that this build compiles the same data differently; the line
+does not say which. Any write publishes it.
+
+The exception is a latest revision that was not stable yet when the control
+plane stopped: held, rolling or halted. The restart itself publishes what
+it compiles to now, as an ordinary rollout. If that differs from what some
+edges may run already, it takes a new revision number, because an edge
+never fetches a number again that it runs (§6e, "Restart safety";
+`control/rollout_renumber.go`).
 
 **How an edge degrades**
 
@@ -240,7 +261,8 @@ The Go source in `internal/model` is authoritative. In summary:
 
 - **Zone**: `name`, `status` (pending, active, moved), `nameservers` (assigned
   when the zone is created), typed `settings` (`ssl_mode`, `always_use_https`,
-  `min_tls_version`, `auto_certificates`, `cert_issuer`, `websockets`), and
+  `min_tls_version`, `auto_certificates`, `cert_issuer`, `websockets`,
+  `hsts` (§6c), and the security, cache and pool settings of §7), and
   `content_rev`, which is used as the SOA serial.
 - **Record**: `name` (canonical absolute), `type` (A, AAAA, CNAME, TXT, MX,
   NS, SRV, CAA), `content` (canonical RDATA), `ttl` (0 means auto, which is
@@ -257,10 +279,16 @@ The Go source in `internal/model` is authoritative. In summary:
   the API), validity window, `renew_after`, and retry bookkeeping.
 - **Challenge**: system-managed ACME material (http-01 or dns-01) that the
   compiler publishes to the edges.
+- **Tunnel**: `name`, `description`, the SHA-256 of its current secret and,
+  during a rotation's grace, of the previous one with its end; `auth`
+  (secret, secret_or_key or key) and up to 8 connector public keys
+  (§6k).
 
 **Versioning** works at five levels:
 
-1. The store **Rev** is global and increases by one per committed transaction.
+1. The store **Rev** is global and increases by one per committed
+   transaction. The store skips numbers that an edge names beyond its
+   latest, normally only after it was restored from a backup (§6e).
 2. Each object has a **Version**, used for the ETag and `If-Match`; a mismatch
    returns 412.
 3. A config's **Rev** is the store Rev it was compiled from. **Epoch** is the
@@ -268,6 +296,42 @@ The Go source in `internal/model` is authoritative. In summary:
 4. `edgeconfig.SchemaVersion` guards against version skew between the CP and
    the edges.
 5. The SOA serial is the zone's `ContentRev`.
+
+**Adding to the config contract.** `edgeconfig.Decode` decodes the fields
+its build knows and recomputes the config's digest from them. An older
+edge therefore does **not** ignore a field it does not know: a config in
+which such a field is non-empty is rejected whole (`edgeconfig: digest
+mismatch`), for every tenant, the edge keeps its last good config, and a
+staged rollout halts. (An empty new field with `omitempty` changes no
+byte and is safe.) New data therefore travels in one of two ways:
+
+- **Extension lines** (`internal/edgeconfig/ext.go`, D49): inside a string
+  field older edges already decode and treat as an opaque name.
+
+  ```
+  <name>
+  <ext-name> "/" <major> " " <body>
+  ```
+
+  The first line is the field's old meaning. Readers skip lines whose
+  ext-name they do not know; a reader that knows the name but not the
+  major (1 to 4 digits) refuses that extension only. A restricting change
+  bumps the major; an addition that is safe to ignore keeps it. What
+  "refuse" means is up to the extension and always the safe side.
+
+  | Carrier | Extension | Body | If it cannot be read |
+  |---|---|---|---|
+  | `Policy.Bot.Version` | `challenge-keys/1` (§6l) | `{"accept":["<base64 key>"]}`, at most 1024 bytes, 1 key | only the signing key is accepted; load warning `zone <name>: accept-only challenge keys ignored: ...` |
+  | `Tunnel.Name` | `tunnel-auth/1` (§6k) | JSON: `mode`, `previous_secret_sha256`, `previous_secret_expires_at`, `keys` (`id`, `alg`, `spki`); at most 64 KiB, 8 keys | the tunnel refuses every connector; it never falls back to the secret |
+
+  An entry without such data is byte-identical to what the previous build
+  compiled, so the first compile after an upgrade changes nothing.
+- **A real field behind an opt-in flag**, when no field works as a
+  carrier. `ZoneSettings.HSTS` is the only one so far (`-zone-hsts`, §6c,
+  D50).
+
+`edgeconfig.SchemaVersion` stays the last resort: a bump makes every older
+edge reject every config, visibly.
 
 ---
 
@@ -618,6 +682,41 @@ compiler re-checks only its size (at most 64 KiB).
   targets gets an `origin_ca_pem` (`TestOriginCAFieldsBreakOlderEdges`;
   capability gating is not built, §11).
 
+**HSTS** (`internal/edge/proxy/hsts.go`, `control/zone_hsts.go`; D50). A
+zone's `settings.hsts` (`enabled`, `max_age`, `include_subdomains`,
+`preload`; §7) becomes `edgeconfig.ZoneSettings.HSTS` when it is enabled
+**and** the control plane runs with `-zone-hsts` (default off; `platform
+dev` always on). HSTS protects only browsers that have already received
+the header over HTTPS, not a visitor's first visit (§11).
+
+- **The edge owns the header of a zone with a policy.** On every response
+  over TLS whose SNI is in the zone of the `Host` it sets
+  `Strict-Transport-Security: max-age=N[; includeSubDomains][; preload]`,
+  replacing the origin's: origin responses, cache hits (the header is set
+  when a response is served, never cached), redirects, blocks and the
+  edge's own errors. Everywhere else, plain HTTP included, it removes the
+  header. The SNI rule keeps an answer on a connection opened for another
+  zone's name from setting a policy.
+- **A zone without a policy** is served as before: an origin's header
+  passes through.
+- **Older edges.** `edgeconfig.ZoneSettings.HSTS` is a new field, and no
+  string field of a zone could carry it inertly, so an edge built before
+  it rejects every config in which a zone has a policy (proved against the
+  previous build's decoder: without the flag the config is byte-identical
+  and accepted, with it `edgeconfig: digest mismatch`). That is why the
+  flag exists.
+- **The flag changes the config, not the revision.** Changing it does not
+  publish a revision that edges already run again; the next write does. If
+  the latest revision never became stable, the restart itself publishes it
+  with the new flag value, under a new number (§2), and after a halted
+  rollout it is then held for approval. At start, and in the `zone hsts: ...` lines of `GET
+  /config/status` (§7), the control plane says when what it published does
+  not match the flag.
+- **Turning it off is a rollout too**: a downgraded edge whose last good
+  config carries HSTS cannot read its LKG file (alarm `lkg_corrupt`)
+  and serves nothing until a config without it arrives. The order is in
+  README, "HSTS".
+
 ### 6d. Certificate issuance and renewal
 
 The CP certificate manager handles managed certificates that are `pending`,
@@ -672,6 +771,47 @@ with at most 16 issuances in flight and at most 30 minutes per issuance.
 7. **Uploaded certificates** are validated (the key matches the leaf, the
    chain is ordered, every SAN is in the zone) and are never renewed.
 
+**Account key rollover** (`certs/acme_rollover.go`,
+`control/secret_acme.go`; RFC 8555 §7.3.5; D52). `POST
+/acme_account/rollover` replaces the account key; the account, its URL
+and all certificates stay. It is make-before-break on disk:
+
+1. Generate a key of the current key's type, write it to `<key
+   file>.pending` (0600, synced, never over an existing file).
+2. Send the key change to the CA (both keys sign it).
+3. The CA agreed: rename the pending file over the key file and use the
+   new key. The CA refused (a definite error): remove it; nothing changed.
+4. The answer is unknown (a transport error, a timeout, 5xx, 408, 409,
+   429): keep the pending file and ask the CA at once which key it knows
+   (below). If it knows the new one, the rollover succeeded (200, with a
+   warning). If the outcome stays open, the answer is 503
+   `acme_rollover_unresolved` and the check repeats every minute.
+
+A pending key is resolved by asking the CA which key it knows
+(`newAccount` with `onlyReturnExisting`), at start, every minute, and
+before an issuance if the last check is a minute old:
+
+| The CA knows | Result |
+|---|---|
+| the pending key | it becomes the account key |
+| only the current key | the current key stays in use; the pending one is removed by a check at least 5 minutes after the attempt (a request may still be in flight) |
+| neither | the same, and then the current key is registered again |
+| the check fails | unresolved; warning `acme_account_key_rollover_unresolved` in `GET /config/status` |
+
+No account is registered while a key is pending, so a rollover never
+leaves an orphaned account; issuance goes on with the current key once
+the CA confirms it. A pending file that cannot be read, or that holds a
+key this build cannot use, is kept, and read again at each check. One
+that was read in full and holds no complete PEM block never reached the
+CA and is removed (ERROR `acme: removed a pending account key file that
+holds no usable key (the rollover never reached the CA)`). A start with
+the key file missing and a pending file present fails: creating a fresh
+key there could lose the account. A symbolic link or a file that is not
+regular cannot be rolled over (409 `rollover_unavailable`), and neither
+can an account the CA does not have yet. The directory URL's userinfo,
+query and fragment are stripped from errors, logs and status, and texts
+any reader may see name the pending file by its base name only.
+
 The ACME path has been run end to end against Pebble, a test ACME CA
 (`internal/e2e/acme_pebble_test.go`, with `PLATFORM_PEBBLE` set to a Pebble
 binary; skipped otherwise): dns-01 for the automatic `[apex, *.apex]`
@@ -686,6 +826,11 @@ itself, and Pebble does not check CAA records.
 
 ### 6e. Config change propagation
 
+0. At start, before the first publish: if another build may have compiled
+   what the edges run, tunnels with keys, a mode or a grace are written
+   again in one revision (§6k, "Rollback and roll forward"). After it, a
+   WARN says when `-zone-hsts` or another flag that goes into the config
+   differs from what is published (§2, §6c).
 1. API write, then `store.Update`, which validates, dry-runs the compile,
    bumps the zone's `ContentRev` and commits revision N.
 2. The store's `Watch` fires. The single publisher goroutine compiles under a
@@ -754,6 +899,9 @@ itself, and Pebble does not check CAA records.
    - `immediate`: one 100% stage. It is the dev-mode lane
      (`-rollout-lane immediate`), and any revision whose content is the
      stable revision's completes in one immediate stage.
+   - None of the three shortcuts is taken while two or more live edges run
+     other content under the stable revision's number (Restart safety).
+     Such a revision takes the normal lane.
    - A revision with purge or challenge material **and** any other change
      takes the normal lane. `-rollout-lane` sets the default lane (normal,
      emergency or immediate); `Options.RolloutPlans` overrides a lane's
@@ -763,8 +911,9 @@ itself, and Pebble does not check CAA records.
    or halts. It carries every change made meanwhile (configs are full
    state). A held candidate (no edge runs it) is superseded at once, and a
    rolling one only by content identical to the stable revision's (a
-   revert). Without the train a steady stream of writes would restart the
-   rollout at the canary forever. A challenge-only revision waits too.
+   revert), unless the candidate has that content too and passes stages.
+   Without the train a steady stream of writes would restart the rollout at
+   the canary forever. A challenge-only revision waits too.
 6. **Halts.** The candidate halts, and every edge goes back to the stable
    revision, when:
    - an edge reports it rejected (`Status.Rejected`) or reverted it, or an
@@ -814,27 +963,121 @@ itself, and Pebble does not check CAA records.
 
 **Restart safety.** The rollout controller lives in memory; its state is
 saved in `-rollout-state-file` (default: the store file plus `.rollout`,
-mode 0600): the stable revision and its config, a halt, and the change
-budget's history and hold. Approvals are not saved: a candidate approved
-before a restart is held again. At start (lanes other than immediate) every
-edge is held for one report round (`-rollout-seed-wait`, 30s, at most 10m;
-longer if no edge has reported), then the stable revision is decided from
-what the live edges report:
+mode 0600): the stable revision and its config, a halt, the change budget's
+history and hold, and `compiler`, which numbers what the build that
+compiled the running configs puts into them (1: tunnel authentication). A
+build from before the member drops it when it rewrites the file, which is
+how this one notices that another ran in between (D56). `proposed` is the
+last revision proposed after the stable one, with its content digest and
+the time it was compiled as of: edges may run it. A control plane that
+compiles that revision differently at start, because a flag or the build
+changed, first takes a new revision (WARN `rollout: edges may run the
+latest revision with other content than this control plane compiles, ...`,
+with the reason in `why`; D59), so one number never stands for two
+contents. It does the same when nothing says how the latest revision was
+compiled: there is no usable state file, or an older build wrote it during
+a rollout, or most edges run the latest revision and the file does not tell
+of it. The new revision is staged like any change. It waits for an approval
+if most edges report other content for the latest revision than this start
+compiles and the file does not tell of theirs: that looks like a restored
+store (below), though a changed flag or build, or only time (a purge past
+its retention, an ended grace), may be all there is to it. If the edges run
+revision N and its config is not known, the rollout shows `stable` N with
+`stable_known` false until the new revision completes. The guard then
+compares the candidate with the config in the state file, if there is one,
+and with this process's own compile of the data of N. Edges have no way
+back meanwhile: when the candidate halts, those that run it keep it until a
+later revision is approved, and an edge that runs nothing yet waits for the
+stage that reaches it. The system item `recompiled` holds which revision
+took the new number, so another restart before it completes goes on in
+stages. It needs an approval if something was written since, or without a
+state file, because a halt may have been lost; the latter also takes one
+more revision. If the store refuses the new
+revision, nothing is published (`last_error` says so) until it accepts one;
+the rollout loop keeps trying. The file is not written before the first publish of a start, so
+a stop before it leaves the next start what the file said. A file that a
+start cannot use (another signing key, store epoch or format, or damage) is
+renamed to `<file>.unusable`: what that start publishes would make it wrong
+for the next one. Nothing reads that copy again; it holds a config with its
+private keys, so delete it once the cause is clear. Approvals are not
+saved: a candidate approved before a restart is held again. At start (lanes
+other than immediate) every edge is held for one report round
+(`-rollout-seed-wait`, 30s, at most 10m; longer if no edge has reported),
+then the stable revision is decided from what the live edges report:
 - The saved stable revision is trusted (its config re-signed with the
   current keys and published) unless most live edges of this epoch run
   newer revisions, which means the file is stale.
 - Otherwise, if every live edge runs the same revision of this epoch, that
   one. If they run different ones, the stable revision is unknown and the
-  next candidate is held for approval.
+  next candidate is held for approval, unless the revisions differ only in
+  their number (above). So it is if they all run a revision whose data the
+  store no longer has as its latest, or one that was halted: a halt that
+  the file records stays sticky although the edges run what it stopped.
 - If every live edge runs a revision of another store epoch, the store was
   reset: the latest revision completes at once.
 - **Seed hold.** If no live edge runs a revision of this epoch (a first
-  deployment, new edges) or some run revisions beyond the store's latest (a
-  store restored from a backup), nothing tells what the fleet runs: every
-  edge stays held, `GET /config/rollout` shows `seed_hold` with the reason,
+  deployment, new edges), or only ones that the store did not offer them
+  and has not skipped (below), nothing tells what the fleet runs: every edge
+  stays held, `GET /config/rollout` shows `seed_hold` with the reason,
   and the log says `rollout: SEED HOLD`. Approving the latest revision
   (`POST /config/rollout/approve {"rev":N}`) sends it to every edge at
   once. A first deployment without a state file needs that approval.
+
+**A store restored from a backup** (D59) counts again through numbers that
+edges know already, and an edge never fetches a number again that it runs,
+rejected or reverted. So the store skips them (`store.Tx.SkipTo`,
+`passNumbersInUse`): before anything is published if the state file names a
+revision (stable, proposed or halted) beyond the store's latest, otherwise
+once the edges' reports name one. After a start, that is before the stable
+revision is decided. What the store holds is then a change like any other:
+- With the state file, which has the config that the edges run, the guard
+  compares the two and the change rolls out in stages. If most edges run a
+  newer revision than the file's stable one, that one's config is unknown
+  and the change waits for approval.
+- Without the file it waits for approval too, as nothing tells the config
+  that the edges run. So it does if the file came back with the backup,
+  also after further starts or writes and if single edges run a revision
+  that the backup has: this process's own compile of the store's data
+  counts as what the edges run only if most of them do not say otherwise
+  (`mostRunOther`). Edges from before `applied_digest` cannot say it for a
+  number that the store has reached again, so with them a start or write
+  before the approval lets the restored data roll out in stages without
+  one. If the restored data was halted before the backup, the notice says
+  so.
+- If the store refuses the write, nothing is published or approved under a
+  number in use. `last_error` says so and every `RolloutTick` tries again.
+
+Edges report the digest of the config they run (`applied_digest`), so an
+edge that runs other content under the *latest* number is found too: it was
+away while the store was restored, or runs an older build's config that the
+state file does not tell of. The latest revision then takes a new number
+(WARN `rollout: edges know revisions that this store did not publish`, with
+the first edges and the number it goes on with, `skip_to`; so is every skip
+that a report causes). Edges from
+before `applied_digest` are found by the number alone.
+
+Reports must not be able to use up the numbers, or to keep the store
+writing and the fleet waiting (`noteReportsLocked`):
+- each edge has one turn per process;
+- a number more than 1,048,576 beyond the latest is logged, at most once an
+  hour, and otherwise ignored;
+- after a turn that moved the store the next one waits a minute, and twice
+  as long each time, up to an hour. This bounds the holder of a shared
+  edge token, who can report under ever new edge IDs. An honest edge that
+  reports meanwhile waits as long, but the highest number named is
+  remembered: the next write or turn skips it at once. It also refuses the
+  approval of a revision that is not beyond it (409, a later one follows),
+  at most once an hour, so that such a holder cannot refuse them all.
+
+Two more rules follow from other content under a number that is still in
+service. While two or more live edges run it under the stable number, every
+revision passes the stages of the normal lane, also one that changes
+nothing, challenge material or purges alone (`assessLocked`): for those
+edges it is a change. What holds a revision stays the same: a halt still
+does not hold a revert or a challenge. One edge alone, which may not tell
+the truth, has no such effect. And `GET /config/status` warns
+`other_content:` with the edges, while their target is what they run
+already; the next revision that completes its rollout replaces it.
 
 **Stage membership after a restart** (D41). The controller works out each
 stage, the canary included, from the edges and cohorts of its last
@@ -870,8 +1113,10 @@ Cost: one `Hub.EdgesWithoutSummary` snapshot (O(edges), with the cohort
 and target hooks per edge) per unheld proposal, per approval and per
 loop run, taken under the rollout lock, so API calls that need that lock
 can wait that much longer once per `RolloutTick`. Lock order:
-rollout → Hub → fleet (read) → controller. No new flag, metric, alarm,
-endpoint or log line; the state file format is unchanged (format 1).
+rollout → Hub → fleet (read) → controller. That change added no flag,
+metric, alarm, endpoint or log line. The state file is still format 1; it
+has since gained the optional members `compiler` and `proposed` (above),
+which an older build ignores and drops when it rewrites the file.
 
 **Endpoints** (`GET /config/rollout` and `POST /config/preview` need the
 read permission; approve and abort need the rollout permission, held by
@@ -879,10 +1124,15 @@ the approver and admin roles, §7):
 
 - `GET /config/rollout`: the state (`phase` idle, held, rolling, complete or
   halted; `candidate`, `stable`, `lane`, `stage`, `held` violations,
-  `halt`, `deferred`, `seeding`, `seed_hold`, `restored`, `budget`), plus
-  each edge's target and applied revision.
+  `halt`, `sticky_halt` (a halt that still holds later revisions although
+  the phase is another one, for example after a restart on the halted
+  revision), `deferred`, `seeding`, `seed_hold`, `restored`, `budget`), plus
+  each edge's target and applied revision, and `signing_keys` with
+  `signing_key_algs` (§6j).
 - `POST /config/rollout/approve {"rev":N}`: 409 `rollout_conflict` unless N
-  is the held candidate (or, under a seed hold, the latest revision).
+  is the held candidate (or, under a seed hold, the latest revision), and
+  if edges know N with other content (above): the same data follows under a
+  later number, which is the one to approve.
 - `POST /config/rollout/abort` (optionally `{"rev":N}`): 409 unless a
   candidate is held or rolling.
 - `POST /config/preview`: compiles without publishing. It returns
@@ -1063,6 +1313,12 @@ edges can watch a file).
   what it runs and reports `Status.Rejected` (the version the envelope or
   the response headers claim) and `Status.Error`. Transport errors, HTTP
   errors and bodies cut short are not rejections; they are retried.
+- `HTTPSource` reads the edge's own clock (`HTTPSourceOptions.Now`, which
+  `assemble` sets to `edge.Options.Now`; the system clock otherwise). The
+  send time `sent` (below), the last contact behind `stale` and the pause
+  after a 404 therefore all move with a skewed edge, as its summaries do.
+  Before, a clock given to the edge did not reach the source, which only
+  tests could see (D57).
 - `configsync.FileSource` (`platform edge -config-file`) checks the file
   every second. A file that cannot be read or decoded is skipped (the last
   good config keeps serving); if it is still the same file at the next
@@ -1078,7 +1334,7 @@ edges can watch a file).
 
 **Reports (C2).** Every 15s (`ReportInterval`) the edge sends
 `POST /edge/v1/report` with its `configsync.Status`: applied and rejected
-versions, gate counters since the applied revision, unhealthy origins,
+versions, the applied config's digest (`applied_digest`), gate counters since the applied revision, unhealthy origins,
 connected tunnels, alarms, the telemetry summary of the interval (C5, at
 most 64 KiB) and `summary_dropped`, the count of summaries it dropped for
 size since it started (drops are counted, never silent). The first
@@ -1165,6 +1421,16 @@ DNS defenses (§6b) add `edge_dns_rrl_dropped_total`,
 `edge_dns_rrl_slipped_total`, `edge_dns_udp_shed_total` (counters, no
 labels) and `edge_dns_cookies_total{result}` (`valid`, `invalid`, `new`,
 `malformed`; all four at 0 from start, absent with cookies off).
+
+Tunnel authentication (§6k) adds, with every series at 0 from the start:
+`edge_tunnel_auth_total{method}` (counter: authenticated hellos; `secret`,
+`secret_previous`, `key`), `edge_tunnel_auth_failures_total{reason}`
+(counter: hellos refused after TLS; `malformed`, `alpn`, `version`,
+`unknown_tunnel`, `bad_secret`, `previous_expired`, `secret_not_allowed`,
+`key_not_allowed`, `unknown_key`, `bad_signature`, `no_exporter`,
+`too_many`, `shutting_down`) and `edge_tunnel_connections{auth}` (gauge:
+live connections by the same three methods, as the current config sees
+them). They have no tunnel label. No alarm was added.
 
 Config signatures (§6j) add `edge_config_sig_unverified_total{alg,reason}`
 (counter: configs accepted without a valid signature of a trusted
@@ -1581,11 +1847,13 @@ limitations.
 **Tunnel HTTP/2** (`internal/edge/tunnel`, `internal/connector`; D43).
 After the hello both sides run net/http's own HTTP/2 with prior knowledge
 (`http.Protocols` with only `UnencryptedHTTP2`) over the authenticated
-TLS connection; ALPN is still `platform-tunnel/1`. No product code uses
+TLS connection. That change left ALPN at `platform-tunnel/1`; since then
+a connector with a key negotiates `platform-tunnel/2`, which differs only
+in the hello (§6k). No product code uses
 the deprecated `x/net/http2` Server, ConfigureServer, ServeConn,
 Transport or ClientConn any more (the connector's and registry's tests
-still drive fake peers with `http2.Transport`/`ClientConn`). No flag,
-metric, endpoint or alarm changed. The
+still drive fake peers with `http2.Transport`/`ClientConn`). D43 changed
+no flag, metric, endpoint or alarm. The
 settings carried over, x/net name first:
 
 | Side | Before (x/net) | Now (net/http) |
@@ -2216,8 +2484,11 @@ the first config:
   signing key (algorithm OID 2.16.840.1.101.3.4.3.18)`.
 - `platform control` logs its keys at start as `signing_keys=<id>(ed25519),<id>(mldsa65)`
   in the `control plane serving` line (bare IDs before);
-  `GET /api/v1/config/rollout` `signing_keys` still lists bare IDs in
-  signing order.
+  `GET /api/v1/config/rollout` `signing_keys` lists bare IDs in signing
+  order, and `signing_key_algs` the algorithm of each, in the same order
+  (`ed25519`, `mldsa65`; both are `[]` without signing keys). The same two
+  members are in the answers of approve and abort and in
+  `GET /config/status` under `rollout`.
 
 **Control-plane check.** `signer.sign` ends by verifying the signed
 config with the signing keys' public halves, under the same AND policy,
@@ -2337,9 +2608,10 @@ fleet from Ed25519 to Ed25519 + ML-DSA-65"; rehearsed by replay R8d and
 the e2e tests):
 1. `platform keygen -alg mldsa65`, then restart the control plane with a
    second `-signing-key-file` (keep the Ed25519 one) while the rollout is
-   complete (the restart caveat above). Every config is dual-signed from
-   the next change on; edges already running the restored stable
-   revision keep their Ed25519-only copy until then (`keys_since`).
+   complete (the restart caveat above). That restart cannot use the state
+   file, so it takes a new, dual-signed revision and rolls it out in stages
+   (§6e); every later config is dual-signed too. Edges keep their
+   Ed25519-only copy until their stage (`keys_since`).
    Edges that trust Ed25519 alone, of this build or of earlier ones,
    ignore the ML-DSA signature (an unknown key ID is skipped) and accept
    the configs; earlier builds refuse an ML-DSA trust file at start
@@ -2432,6 +2704,329 @@ key would fail to parse at start (`x509.ParsePKIXPublicKey` in
 signing key presumably stops the control plane at start the same way.
 Neither is tested.
 
+### 6k. Tunnel authentication and connector keys
+
+A connector proves to every edge it dials that it belongs to a tunnel,
+with the tunnel's secret (protocol v1) or with a key pair whose public
+half is registered on the tunnel (protocol v2; D53). Code: `model/tunnel.go`,
+`control/tunnel_auth.go` and `tunnel_edges.go`, `edgeconfig/tunnelauth.go`,
+`edge/tunnel/auth.go` and `internal/connector`, which keeps its own copy of
+the protocol (it imports no platform package).
+
+**Protocol.** ALPN chooses the hello. The edge offers `platform-tunnel/2`
+and `platform-tunnel/1` and prefers v2; a connector offers v2 only when it
+has a key, and v1 only when it has the secret or, with a key alone, to
+learn that it met an older edge. TLS authenticates the choice, so the
+connector knows which kind of edge it met before it sends anything.
+
+| | v1 | v2 |
+|---|---|---|
+| hello, one JSON line | at most 4 KiB: `v` 1, `tunnel_id`, `secret`, `connector_id`, `version` | at most 8 KiB: `v` 2, `tunnel_id`, `connector_id`, `version`, `alg`, `key_id`, `sig` |
+| credential on the wire | the secret, reusable by whoever reads it at an edge | a signature valid for this TLS connection only |
+| reply | `{"ok":true}` or `{"ok":false,"error":"..."}` | the same |
+
+A v2 hello that has a `secret` member is refused as malformed, so a
+connector that leaks its secret there is noticed. What follows the hello
+(HTTP/2, §6h) is the same.
+
+Keys protect the credential, not the traffic. The edge ends the tunnel's
+TLS, so whoever controls an edge reads, and can change, the requests and
+responses that pass through it. Whoever copies a connector's private key
+file can attach a connector until the key is deleted and that change has
+reached every edge.
+
+**What the signature covers.** `"platform-tunnel-auth-v2\x00"` followed by
+32 bytes of keying material that both ends export from the TLS connection
+(RFC 5705; RFC 8446 §7.5) under the label
+`EXPERIMENTAL-platform-tunnel-auth`. The exporter context is the byte 2,
+then tunnel ID, connector ID, algorithm and key ID, each preceded by its
+length as 16 bits, big-endian. Keying material differs on every
+connection, so a hello that was captured or relayed, by another edge too,
+opens nothing. Algorithms: `ed25519` and `mldsa65` (FIPS 204, context
+string `platform-tunnel-auth-v2`). The prefix and the context string keep
+these signatures apart from config signatures (§6j), even if one key were
+used for both. That is refused twice, at registration (422) and by the
+edge, which ignores a tunnel key it also trusts for configs (ERROR
+`ignoring a tunnel key that is also trusted to sign this edge's configs:
+...`); a key that became a signing key later shows in the tunnel's warning
+`key_signs_configs`, in the `tunnel_key_signs_configs` line of `GET
+/config/status` and in the crypto report. Keys for which anyone can make
+signatures (small-order Ed25519 points, an ML-DSA key with t1 zero) are
+refused too.
+
+**Modes.** `auth` of the tunnel, as each edge's current config has it:
+
+| `auth` | v1 secret | v2 key | stored and published secret digest |
+|---|---|---|---|
+| `secret` (default) | yes | no (`key_not_allowed`) | the secret's |
+| `secret_or_key` | yes | yes | the secret's |
+| `key` | no (`secret_not_allowed`) | yes | 64 zeros (`NoTunnelSecret`): no secret hashes to it, and an older control plane, which refuses to publish an empty digest, still accepts the record |
+
+The mode, the keys and a previous secret travel in the `tunnel-auth/1`
+extension line of `Tunnel.Name` (§4). An entry in mode `secret` without a
+grace has no extension. An extension an edge cannot read (malformed, an
+unknown major or mode, given twice) makes it leave the tunnel out and
+refuse its connectors: the extension only ever restricts, so falling back
+to the secret could admit what the operator has shut out. An entry costs
+about 125 bytes of config plus its name; an Ed25519 key adds 179 bytes, an
+ML-DSA-65 key 2,751, eight of those 21,623. (First ML-DSA-65 keys for all
+of a platform's tunnels in one rollout pass the guard's growth rule, §6e,
+on platforms of up to about 360 tunnels, and for about 330 of 1,000 or 250
+of 5,000; the figures shift a little with the length of the names.)
+
+**Who is refused, and what they learn.** An edge checks a credential by
+one rule at the hello, again at registration, at every config change and
+every ping (15s). The reasons are the labels of
+`edge_tunnel_auth_failures_total` (§6g); the edge's log line gives each in
+words (`bad secret`, `unknown tunnel`). The connector is told only
+`authentication failed` for every reason that concerns the tunnel or the
+credential, and otherwise `malformed hello`, `unsupported protocol
+version`, `tls alpn platform-tunnel/1 required`, `too many connections for
+this tunnel` (16 per edge) or `edge shutting down`. Both digests are
+always compared, in constant time, and a hello for
+an unknown tunnel or key is verified against a key nobody holds, so the
+time of a refusal does not tell either whether it exists. A live
+connection whose credential is no longer good is detached, with the reason
+`tunnel removed from config`, `tunnel secret rotated`, `previous tunnel
+secret expired`, `tunnel key removed` or `tunnel authentication changed`.
+
+**Secret rotation** (D54). `rotate_secret` makes a new secret and keeps
+the digest of the replaced one until an absolute time, `grace` after the
+request (default 24h, `0s`, or 1s to 168h). Only one previous secret
+exists: another rotation with a grace is 409 `grace_active`, and one with
+`0s` revokes both.
+
+- The *edges* enforce the end, each by its own clock plus one minute, and
+  detach what still uses the previous secret at the next ping. A
+  connection on the old secret becomes `secret_previous` without being
+  touched.
+- The *compiler* leaves an expired previous secret out of whatever it
+  publishes next. That revokes it even on an edge with a slow clock. The
+  control plane does not publish only for that.
+- `end_secret_grace` is that at once.
+
+**Connections, as the control plane knows them.** Edges report for each
+tunnel how many connections use which credential class (`Status.tunnel_auth`:
+`id`, `secret`, `secret_previous`, `key`; at most 128 KiB, tunnels beyond
+that left out; older control planes ignore the field). `GET
+/tunnels/{id}` sums the last reports of the live edges (one every 15s; an
+edge counts as live for 90s after it was last heard from): `connections`
+`{edges, secret, secret_previous, key, pending_edges, unreported_edges}`,
+absent when there is no connection and nothing pending. `pending_edges`
+counts the live edges
+that run a revision older than the tunnel's last change;
+`unreported_edges` those that have connections but do not sort them
+(older builds). For one live window (90s) after a control-plane start
+edges may be missing, which the warning `connections_incomplete` says.
+
+**Warnings** (`{kind, field, message}` on `GET` of the tunnel and on
+every change; `connections_cut` and `secret_still_valid` only in the
+answer to the change that causes them; they never refuse anything):
+`previous_secret_valid`,
+`grace_old_edges`, `key_auth_old_edges`, `no_keys`, `keys_unused`,
+`key_not_published`, `connections_cut`, `secret_still_valid`,
+`edges_pending`, `grace_too_short`, `connections_incomplete`,
+`key_signs_configs`. The state machine of a migration is therefore
+
+```
+secret --(keys registered, PATCH secret_or_key)--> secret_or_key, edges pending
+       --(pending_edges gone)--> connectors restarted with -key-file, one by one
+       --(secret, secret_previous, pending_edges, unreported_edges gone)--> PATCH key
+key    --(PATCH secret_or_key or secret: a new secret, shown once)--> back
+```
+
+and each arrow waits on what `GET` shows. Restarting a connector with a
+key before `pending_edges` is gone cuts it off from the edges that do not
+have the change yet. Measured with real processes, 3 edges, the default
+lane, one connector and one request a second through each edge: from
+registering the key and `secret_or_key` until the connector ran on its key
+on every edge took 364s, with no failed request (its replacement was
+started before the old process was stopped). The last step (`PATCH key`)
+was not part of that run; it is another rollout of about 6 minutes.
+
+**The connector.** With a key it signs on v2 and never sends the secret to
+an edge that speaks v2, nor after a refusal: a refused key would otherwise
+be a way to ask for the secret (ERROR `edge refused the connector's key:
+...`). On an edge that speaks only v1 it sends the secret if it has one,
+with WARN `edge does not support key authentication: sending the tunnel
+secret`, or ERROR `edge supported key authentication before and does not
+now: was it downgraded? ...` if that edge spoke v2 to it earlier; without
+a secret it sends nothing (`edge does not support key authentication (it
+is older than this connector): ...`). A `-key-file` that cannot be read or
+holds no usable private key stops it at start. A key the tunnel does not
+have is refused by the edges and retried (pauses up to 30s), with the
+ERROR above.
+
+**Compatibility** (old means a build from before this section):
+
+| Control plane | Edge | Connector | Result |
+|---|---|---|---|
+| new | old | any | the edge accepts the configs; it takes the current secret only, refuses the previous one at once, and refuses every connector of a `key` tunnel |
+| new | new | old, or new with a secret | works in `secret` and `secret_or_key` |
+| new | new | new with a key | works in `secret_or_key` and `key` |
+| old | new | old, or new with a secret | works, without graces |
+| old | new | new with a key | refused: an old control plane publishes no keys |
+
+**Rollback and roll forward** (D56). An old control plane does not know
+the extension. Its first write publishes every tunnel without it, which
+ends graces and key authentication on upgraded edges, `secret_or_key`
+included, and a tunnel record it rewrites loses mode and keys. README,
+"Upgrade notes", has the steps to take first. When this build starts and
+the rollout state file says that another build may have compiled what the
+edges run (`compiler`, §6e), `restampTunnels` writes every tunnel whose
+entry has an extension again, unchanged, in one revision, except those the
+saved config already carries when it is the store's latest revision (WARN
+`tunnels: another build may have compiled what the edges run, ...:
+published them again`). It takes the configured lane and the guards like
+any change, and
+a pending `-zone-hsts` change goes out with it. Without this step the
+edges would keep the shorter entries, since an edge never fetches a
+revision it already runs.
+
+**Costs** (another machine than §6j's table, a shared 4-vCPU 2.1 GHz Xeon,
+go1.27.5; config signing takes about as long there): Ed25519 signs in
+about 0.04 ms and verifies in about 0.1 ms, ML-DSA-65 in about 1.1 ms and
+0.3 ms, per attachment; `GET
+/tunnels/{id}` reads the Hub in about 0.67 ms with 1,000 edges and 1,000
+tunnels.
+
+### 6l. Platform secret rotation
+
+The platform secret derives every zone's challenge key (§7, Secrets), with
+which edges sign clearances and challenges. A rotation (D51;
+`control/secret_rotation.go`) replaces it make-before-break:
+
+```
+ (no rotation)
+     | POST rotation
+     v
+ accept   edges sign with the old key, accept old and new
+     |  \-- POST abort --> (no rotation), the old key stays
+     | settled
+     v
+ sign     edges sign with the new key, accept new and old <--+
+     | settled, and 37m since it was in place on every live  |
+     | edge; if one runs an older config meanwhile ----------+
+     v         (settled_at cleared, the 37m start over)
+ (no rotation)   edges sign with and accept the new key only
+```
+
+- **On the wire** the signing key stays in `Policy.ChallengeKey`; the
+  other key is the `challenge-keys/1` extension line of
+  `Policy.Bot.Version` (§4). An edge checks a clearance, and the proof of
+  work of a challenge, against the signing key and then the accept-only
+  key; with two keys to try, a guessed challenge answer passes twice as
+  often during a rotation.
+- **A phase settles** when its revision is published, the rollout's stable
+  revision is at least it, every live edge runs it or a later one, this
+  process compiled a revision that is in place too, edges had one live
+  window (90s) to report since the control plane started, and all that has
+  held for 90s (`waiting_for` says which is missing). The hold covers an
+  edge's watchdog, which can revert a revision after the rollout counted
+  it stable.
+- **The retire grace** is the life of what the old key signed: clearance
+  30m + challenge 5m + 2m for clocks. It counts from the moment `sign` was
+  in place on every live edge (`settled_at`, the start of its 90s hold).
+- **Fall-backs.** In phase `sign`, a live edge that runs an older config
+  signs with the previous key again. The Hub remembers the last 8 other
+  configs of each edge (`configsync/past.go`), so an edge that caught up
+  between two looks is noticed as well. Before the phase has settled,
+  either only starts the 90s hold over. After that it clears `settled_at`
+  in the store, sets `fell_back_at`, and the full 37 minutes start over
+  once the revision is in place again (WARN `platform secret rotation:
+  edges sign with the previous key again; ...`). Edges that are not live
+  are not waited for:
+  one lost edge would otherwise keep the old key forever.
+- **Loop.** It checks every 5s and, while a settled `sign` waits to retire
+  the old key, also when edges report (at most every 250ms). Its state is
+  in the store (each change is a compare-and-swap on
+  id, phase and revision), so it continues after a restart; only the 90s
+  hold starts anew. A phase that has waited an hour raises
+  `platform_secret_rotation_stalled`.
+- **Duration** in the default lane: two rollouts of about 6 minutes, the
+  90s of `accept` and 37m, so the old key is retired after about 51
+  minutes. The retirement is a revision too: the last edge stops accepting
+  the old key when it runs it, about 6 minutes later (about 57 in all;
+  `previous_key_accepted_by` names the live edges that still do).
+
+`GET /platform_secret/rotation` answers `rotation` (`null` or `id`,
+`phase`, `started_at`, `phase_since`, `phase_rev`, `next_phase`,
+`next_phase_due`, `settled_at`, `fell_back_at`, `waiting_for`, `stalled`,
+`stalled_since`), `last_rotation` (`id`, `started_at`, `completed_at` or
+`aborted_at`, `rev`), `last_completed_rotation`,
+`previous_key_accepted_by` (edges that still run a config that accepts
+the retired key), `secret_since`, `unreadable`, `retire_grace` and
+`stall_after`. No secret, nor a digest or key ID of one, is in any answer
+or log line.
+
+**Older builds.** An older edge ignores the extension line and knows the
+signing key only: it accepts every config, accepts only clearances made
+with the signing key of the config it runs (in phase `accept` that is the
+old key, so a leaked one still works there), and challenges visitors who
+come with a clearance of the other key again, which ends with the
+retirement. An older control plane keeps compiling
+from the signing secret and leaves the rotation where it is; this build
+continues it, and begins the phase's wait anew. A rotation written by a
+newer build that this one cannot read is not touched
+(`platform_secret_rotation_unreadable`, 409 `rotation_unreadable`).
+
+### 6m. The crypto report
+
+`Service.CryptoReport` (`GET /crypto`) and `control.OfflineCryptoReport`
+(`platform control -crypto-report`) build the same inventory
+(`control/cryptoreport*.go`; D58): which keys and algorithms the control
+plane knows of, until when, and whether they are post-quantum. The offline
+form reads the flags, key files and store as a start does and refuses what
+a start refuses; it writes nothing and opens no connection, so it has no
+edge reports (section `edges`) and no observed handshakes; nodes, their
+tokens and join tokens come from the store.
+
+- **Format 1**: `format`, `source` (`live` or `offline`), `generated_at`,
+  `summary` (`status` and the counts `ok`, `warn`, `bad`, `post_quantum`,
+  `hybrid`, `not_post_quantum`), `items` and `notes`.
+- **Sections**, in this order: `signing`, `api_listener`, `dev_ca`,
+  `acme`, `zone_certificates`, `edge_identity`, `admin_tokens`,
+  `audit_log`, `tunnels`, `access`, `platform_secret`, `key_exchange`,
+  `edges`, `toolchain`, `report_process`.
+- **Status** follows what an operator must do, from a fixed set of rules
+  (one `bad` item makes the offline form exit 1). The main rules:
+
+  | Item | `warn` | `bad` |
+  |---|---|---|
+  | any key | a type, curve or algorithm the report cannot classify | RSA under 2048 bits |
+  | dev CA | ends within 365 days | within 30 days; cannot be decoded |
+  | API listener | the certificate ends within 30 days; its chain ends before the leaf | plain HTTP on a non-loopback address; the certificate is expired or not valid yet |
+  | zone certificates | end within max(7 days, min(25% of the validity, 30 days)); issuance failed 3 times or more in a row; certificates the edges skip | a name without a certificate that is valid now |
+  | edge identity | a shared edge token is set; an expired token of a node that is not disabled | |
+  | admin tokens | legacy, expired or ending within 7 days | |
+  | config signing | unsigned; a signing key that is also a connector key | |
+  | platform secret rotation | stalled, unreadable, or a retired key still accepted over an hour after its retirement | |
+  | ACME account key | a pending key (§6d) | |
+  | key exchange | TLS defaults without a hybrid group (self-test, API listener on `prefer`); the self-test did not run; the ACME directory is plain `http://` | the self-test failed |
+  | process | GODEBUG settings that weaken cryptography (`tlsmlkem=0`) or have no effect; `fips140=only` | |
+  | edges | edges that stopped reporting; enrolled nodes that have sent no report for 90s since the control plane started or the node was enrolled (counted, not named: only admins may list nodes) | |
+  | edges' alarms | `unsigned_config`, `pq_unavailable`, `control_link_classical`, `tunnel_kex_classical`, `cert_expiring`, `sig_alg_unsigned` | `lkg_untrusted`, `lkg_corrupt`, `control_link_plaintext`, `admin_plaintext`, `control_kex_refused`, `cert_expired` |
+
+- **Quantum class** (`post_quantum`, `hybrid`, `not_post_quantum`,
+  `symmetric`, or absent). A classical **signature or certificate** never
+  raises a status: it is the known state of the platform, not a fault, and
+  a report that is always red is not read. A classical **key exchange** of
+  the platform's own does (`warn`): it offers a hybrid group everywhere,
+  so losing it is a fault (self-test, listener, `tlsmlkem=0`,
+  `control_link_classical`, `tunnel_kex_classical`, `pq_unavailable`).
+  Peers that connect with a classical group are only counted.
+- **What it leaves out.** Private material is never decoded; tokens and
+  secrets appear as counts. Node, join, admin and shared edge tokens and
+  file paths are only for roles with the fleet permission (admin). `notes`
+  (absent when there is nothing to say) names what the caller's role, the
+  offline mode or `platform dev` left out. For one live window (90s) after
+  a control-plane start, edges that have not reported yet are missing from
+  section `edges`, and so are their alarms: a note and the reason of the
+  item `edges` say so. That alone does not raise the item's status. After
+  that window an enrolled node that has sent no report does (`warn`). An
+  edge with the shared edge token has no stored record: it stays missing
+  until it reports.
+
 ---
 
 ## 7. Control-plane REST API (`/api/v1`)
@@ -2462,6 +3057,11 @@ GET                  /fleet/feed           GET /fleet/plan
 GET                  /analytics?since=15m&until=0m&step=1m
 GET                  /zones/{zone_id}/analytics?since=15m&step=1m
 GET                  /tls                  the control plane's key-exchange report (§6i)
+GET                  /crypto               the crypto report (§6m)
+GET|POST             /platform_secret/rotation        status; POST starts one -> 202 (§6l)
+POST                 /platform_secret/rotation/abort  phase accept only
+GET                  /acme_account         the ACME account and its key's thumbprint (§6d)
+POST                 /acme_account/rollover           {"expect_key_thumbprint"?}
 GET    /healthz                            at the root, not under /api/v1; no auth
 ```
 
@@ -2489,14 +3089,14 @@ the grace window (§6f).
   | 403 | `forbidden`: a token whose role or zones do not allow the route (before the handler runs, the same answer whether the object exists or not), `activate` outside dev mode, `activation_check` without a delegation resolver |
   | 404 | not found (`not_found`), or a feature not configured (`not_configured`) |
   | 405 | method not allowed, with an `Allow` header |
-  | 409 | `already_exists` (or overlaps), `in_use`, `rollout_conflict` |
+  | 409 | `already_exists` (or overlaps), `in_use`, `rollout_conflict`; `grace_active` (§6k); `rotation_in_progress`, `rotation_unreadable`, `no_rotation`, `rotation_not_abortable` (§6l); `rollover_unavailable`, `acme_rollover_in_progress`, `acme_key_changed` (§6d) |
   | 412 | `If-Match` failed |
   | 413 | `too_large`: request body over its bound (1 MiB for most writes) |
   | 422 | validation failed |
   | 429 | `rate_limited` (enrollment, rotation) |
-  | 502 | `config_rejected`: `wait_rev` saw an edge reject the revision |
-  | 503 | `canceled`: the request was canceled (e.g. at shutdown); `unavailable`: no control service configured; `audit_unavailable`: the audit log cannot be written, so the change was refused and nothing changed |
-  | 504 | `timeout`: `wait_rev` timed out |
+  | 502 | `config_rejected`: `wait_rev` saw an edge reject the revision; `acme_ca_error`: the CA refused the account key change, or could not be asked about the account before it; nothing changed |
+  | 503 | `canceled`: the request was canceled (e.g. at shutdown); `unavailable`: no control service configured; `audit_unavailable`: the audit log cannot be written, so the change was refused and nothing changed; `acme_rollover_unresolved`: the outcome of an account key change is not known yet (§6d) |
+  | 504 | `timeout`: `wait_rev` timed out, or an account key rollover waited 2 minutes for a running account registration or key check (nothing was sent to the CA) |
 
 - `ETag` carries the object Version. Every write returns `X-Config-Revision`.
 - **Auth:** bearer tokens with a role and optionally zones, compared in
@@ -2517,10 +3117,25 @@ on `ssl_mode` full with a route to a pool holding a non-tunnel origin:
 zones (origin_unverified)`. These lines follow the published config, so
 they change only when a revision is published. Then `configs are
 published unsigned: edges cannot verify them (unsigned_config)` when the
-control plane has no signing keys and at least one edge is known (§6j),
+control plane has no signing keys, whether or not an edge is known (§6j),
 and the admin token file lines (`admin_tokens_stale`,
-`admin_tokens_conflict`, `admin_tokens_empty`; see "Reload." below). It
-carries no per-edge telemetry summary.
+`admin_tokens_conflict`, `admin_tokens_empty`; see "Reload." below), the
+`zone hsts: ...` lines (below), `platform parameters: ...` while a changed
+flag waits for the next write (§2), the platform secret's and the ACME
+account key's: `platform_secret_rotation_stalled`,
+`platform_secret_previous_key_accepted`,
+`platform_secret_rotation_unreadable` (§6l) and
+`acme_account_key_rollover_unresolved` (§6d), and
+`tunnel_key_signs_configs` for a config signing key that is also a
+connector key (§6k). It carries no per-edge telemetry summary.
+
+The `zone hsts:` lines (§6c) say when what is published does not match
+`-zone-hsts`: the flag is off and the published config still carries HSTS
+(make a write), or only the rollout's stable revision still does (wait);
+the flag is on and zones enable HSTS but the published config carries none
+(the next write publishes it); an edge rejected a revision with `digest
+mismatch` while HSTS is published, so its build most likely predates it
+(at most 20 such lines, then a count).
 `?wait_rev=N` waits until every live edge has applied N (`timeout` default
 30s, at most 60s; 504 `timeout`, 502 `config_rejected`).
 
@@ -2561,8 +3176,11 @@ https health checks already do.
 /zones/{zone_id}/settings` add, for a zone on `ssl_mode` full,
 `"warnings":[{"kind":"origin_unverified","field":"settings.ssl_mode","message":...}]`
 (full encrypts to the origin but does not verify its certificate; use
-strict, with the pool's `origin_ca_pem` for a private CA). The key is
-absent otherwise, and on zone create and zone list.
+strict, with the pool's `origin_ca_pem` for a private CA). The HSTS
+warnings (`hsts_not_published`, `hsts_without_always_use_https`,
+`hsts_subdomains_not_https`, `hsts_preload`, `hsts_withdrawn`; "Zone
+settings" below) are in the same list, and also on zone create. The key is
+absent without warnings, and on zone list.
 
 **Analytics** (`GET /analytics`, `GET /zones/{zone_id}/analytics`, the
 read permission): platform totals, per-minute series, and top zones,
@@ -2672,7 +3290,7 @@ apart:
 | admin | yes | yes | yes | yes | yes, and routes missing from the table |
 
 **The permission table** (`routePermissions` in `internal/api/auth.go`):
-79 entries keyed `METHOD PATTERN` exactly as registered, each naming the
+91 entries keyed `METHOD PATTERN` exactly as registered, each naming the
 permission and the path parameter of its zone; HEAD follows GET. The
 route registration looks each route up and wraps it with the check, so no
 route is served without one; a route missing from the table needs admin
@@ -2683,18 +3301,23 @@ on an unmapped route and on an entry that is not registered.
 - **read:** the zone reads (the zone, records, routes, certificates,
   rulesets, access, service tokens, zone analytics) and `POST
   .../rulesets/{phase}` (it serves only `rulesets/test`, which changes
-  nothing); the global reads (pools and their health, lists, tunnels,
-  managed rulesets, `dev_ca`, analytics, `tls`, config status and rollout) and
+  nothing); the global reads (pools and their health, lists, tunnels and
+  their keys, managed rulesets, `dev_ca`, analytics, `tls`, `crypto` (some
+  items for admins only, §6m), the platform secret rotation's status, the
+  ACME account, config status and rollout) and
   `POST /config/preview` (it compiles and publishes nothing); `GET /zones`.
 - **zone_write:** zone settings, `activation_check` and `activate`,
   records, routes, certificates (create, delete, renew), ruleset PUT and
   DELETE, access, service tokens (create, delete, rotate), cache purges.
 - **global_write:** creating and deleting zones, pools, lists and their
-  items, sharing pools and lists with zones (`PATCH`), tunnels and
-  `rotate_secret`.
+  items, sharing pools and lists with zones (`PATCH`), tunnels: create,
+  delete, `PATCH` (auth), `rotate_secret`, `end_secret_grace` and keys.
 - **rollout:** `POST /config/rollout/approve` and `/abort`.
 - **fleet:** join tokens, nodes (with drain, undrain and `rotate_token`),
   `GET /fleet/feed` and `GET /fleet/plan`.
+- **admin only:** starting and aborting a platform secret rotation, and
+  `POST /acme_account/rollover`. No other role may touch what every zone
+  or certificate depends on.
 
 **Zone scope.** A token limited to zones (a viewer with zones, every
 editor) may call only the routes whose `{zone_id}` is one of its zones,
@@ -2951,15 +3574,29 @@ GET|PUT|DELETE       /zones/{zone_id}/access                    PUT creates (201
 GET|POST             /zones/{zone_id}/service_tokens            POST -> {client_id, client_secret, service_token}
 GET|DELETE           /zones/{zone_id}/service_tokens/{token_id}
 POST                 /zones/{zone_id}/service_tokens/{token_id}/rotate   -> new client_secret
-GET|POST             /tunnels                                   POST -> {tunnel_id, tunnel_secret, tunnel}
-GET|DELETE           /tunnels/{tunnel_id}
-POST                 /tunnels/{tunnel_id}/rotate_secret         -> new tunnel_secret
+GET|POST             /tunnels                                   POST {name, description?, auth?} -> {tunnel_id, tunnel_secret?, tunnel}
+GET|PATCH|DELETE     /tunnels/{tunnel_id}                       PATCH {"auth"}
+POST                 /tunnels/{tunnel_id}/rotate_secret         {"grace"?} -> new tunnel_secret
+POST                 /tunnels/{tunnel_id}/end_secret_grace
+GET|POST             /tunnels/{tunnel_id}/keys                  POST {"public_key_pem"} -> {key, tunnel, warnings}
+GET|DELETE           /tunnels/{tunnel_id}/keys/{key_id}         DELETE -> 204, or 200 {warnings}
 POST                 /zones/{zone_id}/purge_cache               exactly one selector
 GET                  /managed_rulesets                          managed WAF rules (IDs, paranoia, tags)
 ```
 
 **Zone settings** (`PATCH /zones/{zone_id}/settings`; nested objects merge):
 
+- `hsts` `{enabled (false), max_age (31536000), include_subdomains (false),
+  preload (false)}` (§6c). `max_age` 0 to 63072000 seconds; `preload`
+  needs `include_subdomains` and a `max_age` of at least 31536000;
+  `enabled` is refused on `ssl_mode` off. An `hsts` object that is all
+  zero normalises to the defaults, so "disabled with max_age 0" cannot be
+  stored: a policy is withdrawn with `enabled` true and `max_age` 0.
+  Warnings: `hsts_not_published` (no `-zone-hsts`),
+  `hsts_without_always_use_https`, `hsts_subdomains_not_https` (at most 5
+  names, each with the reason: not proxied, delegated, no certificate, an
+  expired one), `hsts_preload`, and on the PATCH that ends or narrows a
+  published policy `hsts_withdrawn`.
 - `security.fail_mode` `open` (default) | `closed`.
 - `security.bot` `{mode: off|log|challenge|block, threshold: 1..99 (30)}`. A
   mode other than `off` appends the implicit rule `platform-bot`
@@ -3159,8 +3796,11 @@ answer 204, or 200 with `{"warnings": [...]}` when they leave such rules.
 `GET /zones/{zone_id}/access` is 404 while only service tokens exist.
 
 **Tunnels** (global): names DNS-label-like and unique; the connector secret
-(32 random bytes, base64url) is shown only on create and `rotate_secret`;
-only its SHA-256 is stored and published. Pool origins `tunnel:<id>` must
+(32 random bytes, base64url) is shown only on create, on `rotate_secret`
+and by a `PATCH` that leaves auth `key`; only its SHA-256 is stored and
+published, and no answer carries that. Public keys, modes, the grace and
+the warnings are in §6k. Every change honours `If-Match` with the tunnel's
+ETag, key changes included. Pool origins `tunnel:<id>` must
 name an existing tunnel (pool writes and dry runs check); deleting a
 referenced tunnel is 409 `in_use`. All tunnels are published.
 
@@ -3193,7 +3833,7 @@ decoding limit): the edges keep the previous config and
 **Secrets**: the platform secret (32 random bytes, a system item created on
 first start) derives each zone's challenge key
 (`base64(HMAC-SHA256(secret, "challenge|" + zone_id))`); it is never
-returned or logged. Service token and tunnel secrets appear only in their
+returned or logged, and it is replaced by a rotation (§6l). Service token and tunnel secrets appear only in their
 create/rotate responses — never in GET or list responses, and never in logs.
 
 ---
@@ -3274,7 +3914,26 @@ create/rotate responses — never in GET or list responses, and never in logs.
   edges still count as live for the live window.
 - **ACME against a real CA:** `internal/e2e/acme_pebble_test.go` runs the
   control plane, edges and Pebble together (§6d). It needs a Pebble binary
-  in `PLATFORM_PEBBLE` and is skipped otherwise.
+  in `PLATFORM_PEBBLE` and is skipped otherwise. The same holds for the
+  account key rollover (`TestACMEPebbleAccountKeyRollover`, and the CA's
+  view of both keys in `internal/certs`).
+- **Skewed edge clocks:** `TestAnalyticsSkewedEdgeWholeClock` runs edges
+  whose whole clock is off, send times included, against a real control
+  plane.
+- **Credentials and rotations (§6k, §6l):** `internal/e2e` migrates a
+  tunnel from its secret to keys under traffic (`TestTunnelKeyMigration`),
+  rotates its secret with a grace (`TestTunnelSecretGrace`), and runs a
+  platform secret rotation with short timers, a fall-back included
+  (`TestFeatureSecretRotation`, `TestFeatureSecretRotationFallBack`).
+  `TestWireCarriesNoReusableCredential` relays a key hello and opens
+  nothing with it.
+- **Older edges:** unit tests check that the extension lines leave the
+  digest that an 80e418e edge computes unchanged: tunnel entries through a
+  frozen copy of its `Tunnel` struct (`TestTunnelEntriesSurviveOldEdges`),
+  challenge keys against configs and digests that build wrote
+  (`TestChallengeAcceptFrozenFixture`, `internal/edgeconfig/testdata`).
+  The build itself was run by hand, not in CI: it accepts both and rejects
+  the HSTS field, as §6c says.
 - **Incident replays:** `internal/replay` (`make replay`) replays the fault
   classes behind past large-scale outages against an in-process fleet with
   real listeners, the real long-poll sync, API and rollout gates: a panic
@@ -3325,6 +3984,11 @@ create/rotate responses — never in GET or list responses, and never in logs.
 | Rollout gate | 5xx delta 0.02 over the control group, from 200 requests per group; apply timeout 2m |
 | Node tokens | 720h lifetime, rotation at half-life, previous token valid up to 24h after a rotation |
 | ACME issuance | 16 in flight, 30 min each, retries from 1m to 24h; 64 challenges per batch |
+| ACME account key rollover (§6d) | 2 minutes per request, plus up to 2 more to check with the CA after an unknown answer; a pending key checked with the CA every minute and given up at the earliest 5 minutes after the attempt; pending file at most 64 KiB |
+| HSTS (§6c) | `max_age` 0 to 63,072,000 s (default 31,536,000; preload needs at least that); warnings name 5 subdomains; 20 rejecting edges listed in the config status |
+| Tunnel authentication (§6k) | 8 keys per tunnel, PEM at most 8 KiB, extension body 64 KiB; hello 4 KiB (v1) or 8 KiB (v2); secret grace 0s or 1s to 168h (default 24h), one at a time, accepted 1 minute longer by the edge's clock; `Status.tunnel_auth` 128 KiB |
+| Platform secret rotation (§6l) | checked every 5s, and on edge reports (at most every 250ms) while the old key waits to retire; settle hold 90s; retire grace 37m; stalled after 1h; 5 edges named in a message; 8 earlier configs remembered per edge |
+| Crypto report (§6m) | format 1; computed per request; exit 1 with a `bad` item |
 | Edge summaries queued at the Hub | 4 per edge besides the newest, 32 MiB in all; none without a reader |
 | Analytics window | 60m (at most 3h), collected every 5s (at most 15s); 2 boots kept per edge, and the boots of at most 10,000 forgotten edges; a first sight above `seq` 1 judged within 45s; boot IDs clipped to 64 bytes; edge send times more than 24h from arrival ignored; placement moved to the control plane's clock when an edge is more than 1s off |
 | Edge stop | a report in flight 2s more, the drain 10s, the final report 3s (retried from 50ms to 500ms): about 15.5s at worst |
@@ -3346,10 +4010,12 @@ contract). Status at this revision:
 |---|---|
 | Authoritative DNS, proxied names, steering | Built (§6b). No anycast: the platform hands out edge addresses by DNS; the operator provides the edges' networking |
 | HTTP(S) proxy, routing, load balancing, health | Built (§6c) |
-| Certificates | Dev CA built. ACME built and run end to end against Pebble (§6d), not yet against Let's Encrypt itself |
+| Certificates | Dev CA built. ACME built and run end to end against Pebble (§6d), not yet against Let's Encrypt itself. The ACME account key can be replaced in place (§6d, D52); the dev CA cannot |
 | Caching / CDN | Built: a `cache` stage between the router and the forwarder; purges travel in the snapshot as data (rollout latency; a fast purge channel is future work) |
 | WAF, rate limiting, bot, access | Built: a small, typed, cost-bounded policy language (`internal/policy`) shared by the CP (validation, cost) and the edge (evaluation, budgets). Modules contribute **signals** (bot score, identity) and **actions**; rules make the **decisions**. The managed WAF is small (51 rules) |
-| Secure tunnels | Built: outbound-only connectors (`platform connector`); `tunnel:<id>` origins dispatched over multiplexed HTTP/2, net/http's own on both sides (§6h, D43) |
+| Secure tunnels | Built: outbound-only connectors (`platform connector`); `tunnel:<id>` origins dispatched over multiplexed HTTP/2, net/http's own on both sides (§6h, D43). Connectors authenticate with the tunnel's secret, which rotates with a grace, or with registered keys (Ed25519 or ML-DSA-65) bound to the TLS connection (§6k, D53-D55) |
+| HSTS | Built: per-zone policy, off by default and published only behind `-zone-hsts` because older edges reject the field (§6c, D50) |
+| Key rotation and inventory | Built: the platform secret behind the zones' challenge keys rotates in phases (§6l, D51), and a report lists the keys and algorithms the control plane knows of, with their expiry; of the edges it shows only what their alarms say, not their own listener certificates or toolchains (§6m, D58) |
 | Traffic analytics | Built: mergeable per-edge summaries in `Status`, numbered per edge boot, folded into a rolling window on the CP; losses are prevented where possible and counted otherwise, also an edge's first summaries and a boot that stops without its final summary (§6g, §7). Edges stamp their send time, so a skewed edge clock is corrected (D47). Older edges are judged by time only. A disabled collector answers 404 `not_configured` (D48) |
 | Post-quantum key exchange | Built: hybrid ML-KEM offered first on every TLS link (Go's defaults), measured per path; `require` per platform-owned link, the control-plane hop only through an `https://` proxy (§6i, D46); the self-test works under every GODEBUG `tlsauth` setting (D44); an enrolling edge shows on its admin address why it cannot enroll (D45). TLS authentication stays classical |
 | Config signatures | Built: Ed25519 and, optionally next to it, post-quantum ML-DSA-65 (D42); trusting a key is separate from requiring its algorithm (AND across required algorithms, `-require-sig-alg`), with alarms that say when an algorithm can be required, and a `check-config` preflight (§6j). Config authenticity is post-quantum only on edges that require `mldsa65`; unsigned configs are still accepted with `unsigned_config` |
@@ -3412,9 +4078,78 @@ oversight.
   recomputes the digest from the fields it knows, so an edge built before
   a field was added rejects every config that carries it (`edgeconfig:
   digest mismatch`), keeps its last good config and halts the rollout
-  (§6c, Older edges). `origin_ca_pem` is the first such field. Until
-  capability gating lands (`docs/research/modern-defenses.md` §4.7), every
-  edge must be upgraded before any config uses a new field.
+  (§4, "Adding to the config contract"). `origin_ca_pem` was the first
+  such field and `ZoneSettings.HSTS` is the second; tunnel authentication and
+  challenge-key rotation avoid it with extension lines (D49). Edges do not
+  report their build or features, so before a zone gets an origin CA or
+  `-zone-hsts` is set the operator has to know that every edge is
+  upgraded: capability gating (`docs/research/modern-defenses.md` §4.7) is
+  not built.
+- **Changed platform parameters wait for a write (§2).** After a restart
+  with another `-edge-addr`, `-nameserver` or other platform parameter, the
+  edges keep the old value until the next write, unless the latest revision
+  was not stable yet. `GET /config/status` and a
+  WARN at start say so, but not which parameter it is.
+- **Tunnel authentication (§6k).**
+  - Keys protect the credential, not the traffic: the edge ends the
+    tunnel, so whoever controls an edge sees and can change what passes
+    through it. A copied private key file attaches a connector until the
+    key is deleted.
+  - A revocation (a deleted key, a rotation with `0s`,
+    `end_secret_grace`) has no fast lane: it reaches the last edges with
+    the ordinary rollout, about 6 minutes in the default lane.
+  - An edge with a slow clock accepts the previous secret that much
+    longer, until the next publish, which leaves the expired secret out.
+    No alarm shows an edge's clock skew.
+  - Connections of a revoked credential are detached without a GOAWAY to
+    the connector first; it sees the connection close and dials again.
+  - Edges report connections by credential class, not by key: deleting
+    one of several keys cannot say how many connections used that one.
+    The counts are up to 15s old, or up to 90s for an edge that has fallen
+    silent, and only on a tunnel's own GET, not in the list.
+    `key_not_published` names a tunnel, not the key.
+  - An ML-DSA-65 key makes the connector's identity post-quantum, not the
+    edge's: the tunnel listener's certificate is still classical (§6i).
+  - A connector given both a key and the secret, for a mixed fleet, sends
+    the secret to any holder of an edge certificate that answers like an
+    older edge.
+- **Platform secret rotation (§6l).**
+  - No emergency variant: an attacker who has the old secret can forge
+    clearances until every edge runs the retirement, about 57 minutes in
+    the default lane. Phase `sign` cannot be aborted.
+  - Edges of earlier builds know one key: during a rotation they challenge
+    again visitors whose clearance was signed with the other key.
+  - An edge that is cut off past the retirement goes on issuing
+    clearances with the old key, which the others refuse.
+  - The settle hold is 90s whatever watchdog window an edge runs with; a
+    fall back in a longer one is still noticed in phase `sign` (it
+    restarts the grace), but not one shorter than about 250ms under
+    constant writes.
+  - No metric, on the control plane or the edges; nothing shows how many
+    clearances still use the accepted key.
+- **HSTS (§6c).** It does not protect a visitor's first visit, or a visit
+  after `max_age` has passed: the browser learns the policy from an HTTPS
+  response. Only the browsers' preload list covers that; `preload` sets
+  the directive, and submitting the name is up to the operator. A policy
+  that reached a browser can be withdrawn only when that browser visits
+  again over HTTPS and gets `max_age` 0. The warnings judge the names the
+  platform knows (records, routes, certificates); hosts elsewhere under
+  the zone are the operator's to check. Turning a zone that has just
+  disabled HSTS to `ssl_mode` off in a later request warns about nothing.
+  The flag cannot tell whether every edge is new enough.
+- **ACME account key (§6d).** Rollover is an API call only: no schedule,
+  no command. The operator has to copy the new key file to wherever the
+  old one is kept.
+- **The dev CA has no rotation without a break.** Edges, and clients that
+  trust `devca.pem`, know one CA. The crypto report and a WARN at start
+  announce its end a year ahead; `GET /config/status` does not.
+- **Crypto report (§6m).** Edges report neither their build nor which
+  signature algorithms they require, so the report cannot tell that an
+  algorithm is required everywhere. Of the edges it knows only what their
+  alarms say: it lists neither their own listener certificates and keys
+  nor their toolchains, nor private origin CAs (`origin_ca_pem`). For 90s
+  after a control-plane start it can show no edges and no edge alarms with
+  status `ok`; only a note and that item's reason say why.
 - **Admin tokens and the audit log.**
   - A stolen admin token, or an operator token (every zone), is not
     contained: two-person approval is not built.
@@ -3521,8 +4256,7 @@ oversight.
     An ML-DSA-65 private key holds about 96 KiB of heap; signing takes
     about 0.57 ms per publish, verifying both algorithms about 0.2 ms per
     config on an edge.
-  - `GET /config/rollout` `signing_keys` lists IDs without their
-    algorithm (the start log shows `id(alg)`). No test rehearses
+  - No test rehearses
     retiring `ed25519`, and an edge under `GOFIPS140=v1.0.0` with an
     ML-DSA key is untested (§6j).
   - The per-algorithm state is in alarms, metrics and log lines only;

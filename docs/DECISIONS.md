@@ -1652,3 +1652,474 @@ one INFO line at start. A pass run by hand makes them answer again.
 **Consequences.** No response shows figures that were never collected.
 An enabled collector before its first pass still answers 200 with
 `partial` true and `passes` 0.
+
+---
+
+## D49. New config data travels in extension lines of string fields older edges already decode
+
+**Status:** adopted (tunnel-keys, secret-rotation); generalises the
+old-edge note of D28. It does not replace capability gating, which is not
+built.
+
+**Context.** `edgeconfig.Decode` recomputes the digest from the fields its
+build knows, so an older edge does not ignore an unknown field: it rejects
+the whole config (`edgeconfig: digest mismatch`), for every tenant, and a
+staged rollout halts. The plan for this round assumed the opposite. Two of
+its features, connector keys and challenge-key rotation, are used while a
+fleet is being upgraded, so their data must reach old and new edges in one
+config.
+
+**Decision.** Such data goes into a string field that every edge decodes
+and none interprets, as lines after the field's own value: `<name>`, then
+`<ext-name>/<major> <body>` per line (`internal/edgeconfig/ext.go`).
+`Policy.Bot.Version` carries `challenge-keys/1`, `Tunnel.Name` carries
+`tunnel-auth/1`. The digest and the signatures cover it. Readers skip
+extensions they do not know. An unknown major of a known extension refuses
+that extension only, and each extension fails to its safe side: without the
+accept-only key a visitor is challenged again, and a tunnel whose
+authentication cannot be read refuses every connector. An entry without
+such data is byte-identical to the previous build's.
+
+**Alternatives considered.**
+- A field outside the digest. Rejected: nothing would authenticate it, and
+  configs are meant to pass through mirrors that are not trusted.
+- A second digest and a second signature set for new fields. Not chosen: a
+  general extension mechanism that touches trust policy, alarms and the
+  limit of 8 signatures. It belongs with capability gating.
+- "Upgrade every edge first" for each feature, as D28 does for origin CAs.
+  Not enough here: one tenant's or operator's change would freeze every
+  tenant on each edge that was missed.
+- Bump `SchemaVersion`. Rejected: it makes older edges reject every
+  config, used or not.
+
+**Consequences.** An 80e418e edge accepts every config of these two
+features (tested with its decoder and with fixtures it wrote). Two string
+fields are no longer plain names; code that shows them must use
+`VersionName` and `DisplayName`, and `/debug/config` of an older edge shows
+the raw value. The method works only where such an inert field exists; for
+zone data none did (D50).
+
+---
+
+## D50. HSTS is a real config field behind an opt-in flag, and the edge owns the header
+
+**Status:** adopted (hsts); an exception to D49; for the origin's header it
+decides what earlier decisions left to pass-through
+
+**Context.** Zones needed a `Strict-Transport-Security` setting. No string
+field of a zone can carry it without changing its own meaning, so an older
+edge rejects a config in which any zone has a policy (measured with the
+80e418e decoder). Unlike an origin CA, a zone's settings can be written by
+any editor of that zone, so one tenant could halt the rollout for all.
+
+**Decision.** The setting can always be stored, with warnings, but the
+compiler emits it only under `platform control -zone-hsts` (default off).
+By setting it the operator states that every edge is upgraded. For a zone
+with a policy the edge writes the header itself on every TLS response whose
+SNI belongs to the zone, and removes it everywhere else; without a policy
+the origin's header passes through as before. `max_age` 0 with `enabled`
+true withdraws a policy.
+
+**Alternatives considered.**
+- No flag, only documentation (as for `origin_ca_pem`). Rejected: any zone
+  editor could freeze the fleet, and an edge downgrade would have no way
+  back.
+- Refuse the setting in the API. Rejected: it would not stop publishing
+  zones that had already enabled it.
+- A rendered header string in the config. Rejected: edges would copy
+  arbitrary text into a security header.
+- Outside the digest. Rejected: a mirror could add a two-year,
+  subdomain-wide policy to every zone.
+- Strip the origin's header before caching. Rejected: a zone that disables
+  HSTS later would lose the origin's own on cache hits.
+
+**Consequences.** Without the flag nothing changes on the wire. The aim
+that older edges accept these configs is not met; they fail closed and
+visibly instead. The flag changes compiled content but not the store's
+revision, so it takes effect with the next write, in both directions, and
+the config status says while it is pending. The exception is a latest
+revision that never became stable (a halted rollout): the restart itself
+publishes it with the new flag value, under a new number (D59). Going back needs a revision without
+HSTS on every edge before one is downgraded. HSTS does not protect a
+visitor's first visit, or one after `max_age` has passed: only the
+browsers' preload list does, and the platform submits nothing to it.
+
+---
+
+## D51. The platform secret rotates in phases that wait for every live edge
+
+**Status:** adopted (secret-rotation)
+
+**Context.** Every zone's challenge key derives from one platform secret
+that could not be changed. Replacing it in one step would invalidate every
+clearance, and during a staged rollout edges with different keys would
+challenge the same visitor over and over.
+
+**Decision.** `POST /platform_secret/rotation` starts a state machine in
+the store: `accept` (sign with the old key, also accept the new), `sign`
+(sign with the new, also accept the old), retire. A phase advances only
+when its revision is stable and has run on every live edge for 90 seconds
+(the settle hold, for an edge's watchdog). The old key retires 37 minutes
+after `sign` was in place on every live edge: 30 for a clearance, 5 for a
+challenge, 2 for clocks.
+If a live edge runs an older config in between, even briefly, it has
+signed with the old key again, and the 37 minutes start over. Edges that
+are not live are not waited for. Abort works in `accept` only.
+
+**Alternatives considered.**
+- Switch the signing key in the revision that introduces it. Rejected:
+  edges that have not applied it yet would refuse what the others sign.
+- Advance when the rollout reports the revision stable. Changed in review:
+  the watchdog can revert after that, and an edge restarted from its last
+  good config signs with the old key.
+- An emergency mode that drops the old key at once. Not built: its cost is
+  a new challenge for every cleared visitor and a mixed fleet during the
+  rollout; it stays an open decision.
+- A key hint in the challenge. Rejected: it would change a form that older
+  edges check.
+- Wait for edges that are not live. Rejected: one lost edge would keep an
+  old, possibly leaked, key valid without end.
+
+**Consequences.** About 51 minutes to the retirement in the default lane,
+and one more rollout (about 6 minutes) until the last edge has it,
+unattended, across restarts. A leaked secret works until then. With two
+keys to try, a guessed challenge answer passes twice as often during a
+rotation. An edge that is away past the retirement issues clearances the
+others refuse. Older edges challenge some visitors again; they accept only
+what their one signing key made, which is the old key until phase `sign`
+reaches them.
+
+---
+
+## D52. The ACME account key is replaced in place, with the new key on disk before the CA hears of it
+
+**Status:** adopted (secret-rotation)
+
+**Context.** The ACME account key was made once and used without end. A
+key change (RFC 8555 §7.3.5) can be lost half-way: if the CA has switched
+and the control plane has not stored the new key, the account is gone.
+
+**Decision.** `POST /acme_account/rollover` writes the new key to
+`<key file>.pending` before it sends the change, and renames it over the
+key file when the CA agrees. When the outcome is unknown, the pending file
+stays and the CA is asked which key it knows, at start and every minute;
+the platform follows the answer, gives a pending key up only 5 minutes or
+more after the attempt, and registers no account until it is settled. A
+start with the key file missing and a pending file present fails. Admin
+only; an API call, no command and no schedule.
+
+**Alternatives considered.**
+- Register a new account with a new key. Not chosen: the account URL
+  changes, and the old key stays valid for the old account.
+- A command that edits the key file. Rejected: a running control plane
+  resolves pending keys on the same files, and losing that race could
+  delete the only copy of a key the CA had already accepted.
+- After a crash, promote or drop the pending key without asking. Rejected:
+  only the CA knows which key it has.
+
+**Consequences.** Certificates are untouched and issuance continues during
+an unresolved change as long as the CA knows the current key. The operator
+has to copy the new key file to wherever the old one is kept. Key files
+behind symbolic links cannot be rolled over.
+
+---
+
+## D53. A connector key signs the TLS connection it is used on
+
+**Status:** adopted (tunnel-keys); completes D43, which left the tunnel's
+hello as it was
+
+**Context.** A connector sent the tunnel's secret to every edge it dialled.
+Whoever controls one edge, or reads the file, can attach a connector and
+receive the tunnel's traffic.
+
+**Decision.** A tunnel may hold up to 8 public keys (Ed25519 or ML-DSA-65,
+the config-signature code of D42). A connector with a key negotiates ALPN
+`platform-tunnel/2` and signs keying material exported from that TLS
+connection (RFC 5705), bound to the tunnel, connector, algorithm and key
+IDs. A tunnel chooses `secret`, `secret_or_key` or `key`; in `key` there is
+no secret at all. Config signing keys are refused as connector keys, at
+registration and at the edge, and the signed messages differ in prefix and
+context.
+
+**Alternatives considered.**
+- Put the key hello on `platform-tunnel/1` (the first design). Changed in
+  review: the connector then learns only from a refusal that an edge is
+  old, after it has sent its hello; with a protocol of its own TLS says so
+  before anything is sent.
+- A time in the signed message. Not needed: the keying material already
+  makes a signature good for one connection, and no clock takes part.
+- Publish an empty secret digest for a `key` tunnel. Rejected: a control
+  plane rolled back to the previous build refuses to publish such a record
+  and would stop publishing altogether; 64 zeros are a digest no secret
+  has.
+
+**Consequences.** An edge where a connector used its key, and anyone who
+recorded that hello, hold nothing that attaches a connector elsewhere (a
+connector on `platform-tunnel/1` still sends the secret, D55). Keys
+protect the credential, not the traffic: the edge ends the tunnel, so
+whoever controls an edge still sees, and can change, the requests and
+responses that pass through it. Whoever copies the private key file can
+attach a connector until the key is deleted and that change has reached
+every edge. The edge itself still proves its identity with its
+certificate. TLS 1.2 without extended master secret has no keying material
+to export and is refused (`no_exporter`). The hello grows to 8 KiB for an
+ML-DSA-65 signature.
+
+---
+
+## D54. A rotated tunnel secret stays valid for a grace, 24 hours by default, one at a time
+
+**Status:** adopted (tunnel-keys); changes the behaviour of `rotate_secret`
+
+**Context.** `rotate_secret` cut every connector off as the new secret
+reached each edge, so a rotation meant an outage for every connector that
+had not been restarted with the new secret first.
+
+**Decision.** The replaced secret stays valid until an absolute time:
+`grace` after the request, 24h by default, 168h at most; `0s` revokes it at
+once. Edges enforce the end by their own clock plus a minute, and check
+live connections at each ping. The compiler drops an expired secret from
+whatever is published next. A second rotation with a grace during one is
+refused (409 `grace_active`); one with `0s` revokes both.
+
+**Alternatives considered.**
+- Keep revoking at once unless a grace is asked for. Not chosen: the
+  default should be the rotation that cuts nobody off, and the leak case an
+  explicit `0s`.
+- Chain rotations (the oldest is dropped). Rejected: a second call would
+  silently cut off connectors that had not moved yet.
+- End the grace with a revision published at that moment. Not done: edges
+  end it by themselves, and a revision would add rollouts nobody asked for.
+
+**Consequences.** Scripts that rotate because of a leak must send
+`{"grace":"0s"}`. The grace counts from the request, so a short one can end
+before the rollout reached the last edge (`grace_too_short` warns). An edge
+with a slow clock accepts the secret longer. The first revision after the
+end leaves the secret out. The rollout does not count that as a change
+(`withoutEndedGraces`), so an ACME challenge, a purge or a revert in that
+revision keeps its lane.
+
+---
+
+## D55. A connector with a key never falls back to the secret after a refusal
+
+**Status:** adopted (tunnel-keys)
+
+**Context.** During a migration a connector can hold a key and the secret.
+The first design fell back to the secret when an edge refused the key.
+
+**Decision.** The secret is sent only to an edge that negotiates
+`platform-tunnel/1`, that is, one that cannot speak v2. An edge that speaks
+v2 and refuses the key gets nothing more; the connector logs an ERROR that
+says what to check and how to use the secret (restart without `-key-file`).
+If an edge that spoke v2 before negotiates v1, the connector sends the
+secret but logs an ERROR.
+
+**Alternatives considered.**
+- Fall back after `authentication failed`. Changed in review: any edge
+  could collect the secret by refusing the key, which is what keys are
+  meant to prevent, and a deleted key would keep working through the
+  secret.
+- Never send the secret from a connector that has a key. Rejected: in a
+  mixed fleet the connector would lose every older edge.
+
+**Consequences.** The order of a migration matters: a connector restarted
+with a key before its edge knows it is refused there until the config
+arrives, although it holds a valid secret. While `-secret-file` is given,
+the holder of an edge certificate can still ask for the secret by posing as
+an older edge, so remove it once the fleet is upgraded.
+
+---
+
+## D56. After another build ran, tunnels are published again; the rollout state file says when
+
+**Status:** adopted (tunnel-keys)
+
+**Context.** After a rollback, the older control plane publishes tunnels
+without the extension line. When the newer build returns it compiles the
+same store revision with the lines, but edges never fetch a revision they
+already run, so connectors with keys stay refused with nothing to show it.
+
+**Decision.** The rollout state file records which generation of config
+content the build that compiled the running configs writes (`compiler`, 1).
+An older build drops the member when it rewrites the file. When it is
+missing or lower at start, each tunnel whose entry has an extension,
+unless the saved latest config already carries it, is written again,
+unchanged, in one new revision, before the first publish.
+
+**Alternatives considered.**
+- Tell the operator to make a write. Kept only for the case in which that
+  revision cannot be stored: nothing would remind them.
+- Republish the same revision with new content. Rejected: edges identify a
+  config by epoch and revision.
+- Do the same for every kind of object, `-zone-hsts` included. Not done: a
+  changed flag should not roll out by a restart alone.
+
+**Consequences.** Roll forward needs no manual step; it is one ordinary
+rollout, and the versions of those tunnels advance once (one 412 for an
+older `If-Match`). A later feature that adds content raises the number.
+
+---
+
+## D57. One clock per edge, and the rollout names its signature algorithms
+
+**Status:** adopted (followups); completes D47 and D42
+
+**Context.** D47 corrects an edge's clock from the send time in its
+reports, but the source stamped that time with the system clock even when
+the edge ran on a given one (`edge.Options.Now`), so a skewed edge could
+not be tested end to end. And `GET /config/rollout` listed signing key IDs
+without their algorithms, which D42 left to the start log.
+
+**Decision.** `configsync.HTTPSourceOptions.Now` takes the edge's clock,
+and `assemble` passes it on; the send time, the last contact behind `stale`
+and the pause after a 404 use it. The rollout answers gain
+`signing_key_algs`, in the order of `signing_keys`, which stays as it was.
+
+**Alternatives considered.**
+- Change `signing_keys` to `id(alg)` as in the log. Rejected: it breaks
+  clients that compare IDs.
+
+**Consequences.** `TestAnalyticsSkewedEdgeWholeClock` covers an edge whose
+whole clock is off. With the default clock nothing changes. Long-poll
+spacing and network deadlines still use elapsed time.
+
+---
+
+## D58. The crypto report is read-only, and classical signatures do not raise its status
+
+**Status:** adopted (crypto-report)
+
+**Context.** Keys and algorithms are spread over flags, files, the store
+and the edges. Moving to post-quantum algorithms, and noticing what
+expires, needs one list.
+
+**Decision.** One builder makes the inventory for `GET /crypto` and for
+`platform control -crypto-report`, which works without a running control
+plane, writes nothing and exits 1 when an item is `bad`. `status` says
+what needs an operator (expiry, broken or untrusted state, plaintext
+links). `quantum` classifies the algorithm: a classical signature or
+certificate does not raise the status, a classical key exchange on the
+platform's own links is `warn`, since they all offer a hybrid.
+Any global read token may read it, but the items on admin, node, join and
+shared edge tokens and the file paths are for admins.
+
+**Alternatives considered.**
+- Mark classical algorithms `warn`. Rejected: certificates and most
+  signatures are classical today and the platform cannot change that alone,
+  so the report would always be yellow and real warnings lost in it.
+- Admin only. Rejected: auditors and monitoring would need the most
+  powerful token for data that holds no secret.
+
+**Consequences.** A cron job can alert on the exit code. It is an
+inventory of what the control plane knows, not an audit: `notes` says what
+the caller's role or the offline mode left out, and for one live window
+after a start that edges may be missing. It cannot tell which algorithms
+edges require, since they do not report that. A new kind of key has to be
+added to the builder by hand.
+
+---
+
+## D59. A revision number never stands for two contents
+
+**Status:** adopted (review of the platform parameter warning)
+
+**Context.** What a revision compiles to depends on the store, on the
+flags that go into the config, and on the build. An edge never fetches a
+number again that it runs. A control plane that restarted with a changed
+flag while the latest revision was still rolling out compiled that number
+again with other content: the edges that ran it kept the old content for
+good, the rollout completed as if they had the new one, and that content
+was saved as stable, so later changes were compared with something no edge
+ran. Nothing warned.
+
+**Decision.** The rollout state file also records the last revision
+proposed after the stable one: its number, content digest and compile time.
+At start the control plane compiles that revision again as of that time.
+If the digest differs, or if nothing says how the revision was compiled (no
+usable state file, or one that an older build wrote during a rollout), it
+takes a new revision by writing the system item `recompiled`, which nothing
+but later starts read. The new content takes the way of any change: it is
+staged, and held after a halt or by the guard. When most edges run the
+renumbered revision, its content is not known; the guard then compares
+with the last saved stable config and with this process's own compile of
+the same data, because the first shows what a flag or a build changed and
+the second what was written since. If they report other content for it than
+this process compiles, and the file does not tell of theirs, the new one
+waits for an approval. A stable latest revision whose config is saved is
+left alone: a changed flag still waits for the next write (§2).
+A state file that a start cannot use is set aside, so that a later start
+does not trust it again after others were published.
+
+A store restored from a backup breaks the rule from the other side: it
+counts again through numbers that edges know with other content. The store
+skips every number that the state file or an edge names beyond its latest,
+whether the edge runs, rejected or reverted it, and does so before it
+decides what is stable. Edges report the digest of what they run, so that
+one which was away, or which no file tells of, is found when it reports.
+What the store holds then is compared with the saved config if the edges
+run that, and waits for an approval otherwise: the control plane's own
+compile of the restored data says nothing about what the edges run.
+What reports can cause is bounded: one turn per edge and process, a widening
+wait between turns, and a limit on how far one may move the store (§6e).
+
+**Alternatives considered.**
+- Always take a new revision when the latest one is not stable. Rejected:
+  every restart during a rollout would start it again.
+- Only warn, and ask for a write, when nothing says how the revision was
+  compiled. Rejected after trying it: the warning has to outlive restarts,
+  and the write it asks for was compared with this control plane's own
+  compile, so a changed flag reached every edge without a bake.
+- Keep serving the recorded content. Rejected: the file would have to hold
+  a second whole config, and a halted revision would come back.
+- Let edges fetch the same number when its digest differs. Rejected: older
+  edges would not do it, and a revision number would name two contents in
+  every log and report.
+- Give a restored store a new epoch. Rejected: every edge would then run a
+  revision of another epoch, which completes at once instead of in stages.
+- Hold a restored store until an operator approves. Rejected after two
+  reviews: the hold had to outlive restarts and writes, and each way around
+  it left edges on the undone change with a status that said complete.
+- Believe every report at any time. Rejected after a review: one edge that
+  named a higher number in each report kept the store writing and every
+  edge waiting for the stable revision.
+
+**Consequences.** A flag changed during a rollout costs one revision, and so
+does a start without a usable state file, whose rollout then takes the
+stages of a change although often nothing changed. That one starts without
+an approval only if most edges report what this start compiles: a lost file
+together with a changed flag or build, or with a purge or grace that ended
+since, looks the same as a restored store. Meanwhile an edge that runs
+nothing (new, or wiped) waits for its stage, and a halt cannot take an edge
+back: it keeps the candidate until a later revision is approved. A restored
+store costs one revision, and an approval and mostly a second revision if
+the state file is lost or was restored with it. Whoever holds an edge token
+can make the store take spare revisions of unchanged data: in the long run
+one an hour, and one with each write. They reach every edge at once, as a
+new number of what it runs. For the same reason a candidate that waits for
+an approval can get a new number with each write meanwhile, and one approval
+an hour can be refused. Two
+edges that claim other content under the stable number make every revision
+take the stages of the normal lane while they do.
+
+Not covered:
+- Edges from before `applied_digest`, if the store has counted up to their
+  number again when they report: they were away while the store was
+  restored, or the state file is lost and the lane is immediate, which
+  publishes before any edge reports. They keep the undone content until the
+  next write.
+- The same edges, if the control plane starts again or something is written
+  between the restore and the approval, while the state file is lost or came
+  back with the backup. The restored data then rolls out in stages without an
+  approval, compared only with this control plane's own compile.
+- A store that already stands exactly at the state file's stable number when
+  the control plane starts, because something else wrote to it after the
+  restore. It is taken for that revision; `platform parameters:` warns, and
+  the next write corrects the edges.
+- A store that stands exactly at a number that an edge rejected or reverted,
+  with a state file that does not tell of it. The rollout halts with the
+  edge's old reason. The next write takes a new number, but waits for an
+  approval, as every change after a halt does.
+- If an edge with other content under the candidate's number is the canary,
+  that stage proves nothing about the candidate; the later stages do.

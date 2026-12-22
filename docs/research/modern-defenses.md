@@ -830,6 +830,9 @@ only at start.
     - The cookie format is unchanged.
   - **ACME account key.** Rollover with `AccountKeyRollover`
     (x/crypto `acme/acme.go:318`), tested against Pebble.
+  - Status 2026-12-22: implemented, all
+    three parts; the rollover is tested against Pebble (DECISIONS D51, D52,
+    D54). Open: no emergency rotation, no fast lane for revocations.
 - **pq-defaults.** Release N+1 flips, each a user decision:
   - internal links default to `require`;
   - unsigned configs are refused unless `-insecure-accept-unsigned-config`
@@ -848,6 +851,9 @@ only at start.
   - Snapshots carry public keys only.
   - Migration through `auth=secret_or_key`.
   - A `KeyLogWriter` test proves the wire carries no reusable credential.
+  - Status 2026-12-22: implemented with
+    Ed25519 or ML-DSA-65 keys and ALPN `platform-tunnel/2` (DECISIONS D53,
+    D55). Open: the edge's certificate on that link stays classical.
 - **ja4.**
   - Compute JA4 in `GetConfigForClient`, store it per connection, and expose
     it as a gated policy field.
@@ -861,10 +867,15 @@ only at start.
   link can require PQ without affecting admin tools.
 - **hsts.** A per-zone `Strict-Transport-Security` option. An old edge that
   ignores it only omits the header.
+  - Status 2026-12-22: implemented (0fffb60), published only under
+    `platform control -zone-hsts`: an old edge does not ignore the field, it
+    rejects every config that carries a policy (DECISIONS D50).
 - **crypto-report.**
   - `platform control -crypto-report` prints the algorithm inventory.
   - Dev-CA rotation must be make-before-break. Shortening the CA lifetime
     without rotation creates an outage.
+  - Status 2026-12-22: the report is implemented, also as `GET /api/v1/crypto` (DECISIONS D58). Open: the dev CA
+    has no rotation; the report and a WARN at start only announce its end.
 
 ### 4.8 Wave 3: research only
 
@@ -930,6 +941,7 @@ only at start.
 | 3 | Make config signatures mandatory? | refuse unsigned in N+1 with an explicit override flag; alarm only | Refuse in N+1. |
 | 4 | `ssl_mode strict` for new zones? | yes, once per-pool CA bundles ship; keep `full` | Yes, after origin-hygiene. |
 | 5 | Capability gating mechanism? | schema 2 + `Requires`; API 409 only; schema bump per feature | Schema 2 + `Requires`, plus the 409. |
+|   | Status 2026-12-22, decision 5: still open | measured: every new non-empty config field makes an older edge reject the whole config (it recomputes the digest from the fields it knows), not only policy fields | This round gated nothing by capability: tunnel authentication and challenge keys travel as extension lines inside string fields older edges already decode (DECISIONS D49), and HSTS, which no such field can carry, waits behind `-zone-hsts` (D50). |
 | 6 | Two-person approval? | opt-in; off; on by default | Opt-in. |
 | 7 | Edge admin plaintext on non-loopback? | refuse in N+1; warn forever | Refuse in N+1. |
 | 8 | Snapshot secret confidentiality? | research per-edge HPKE or keyless; accept the risk | Research (wave 3). |
