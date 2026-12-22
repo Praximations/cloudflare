@@ -7,6 +7,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -15,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"golang.org/x/crypto/acme"
@@ -120,10 +122,13 @@ type AccountStatus struct {
 	// KeyFile is ACMEOptions.AccountKeyFile ("" disables rollover).
 	KeyFile string
 	// Pending: a rollover's outcome is not known yet; the pending key is
-	// kept in KeyFile+".pending" and no account is registered.
+	// kept in PendingFile and no account is registered.
 	Pending bool
+	// PendingFile is the pending key's path ("" unless Pending).
+	PendingFile string
 	// UnresolvedSince and Unresolved say since when and why (zero and ""
-	// while a rollover's own request runs).
+	// while a rollover's own request runs). Unresolved names no directory
+	// and no credential of a URL: callers with any role may see it.
 	UnresolvedSince time.Time
 	Unresolved      string
 	// LastRollover is this process's last completed rollover, or nil.
@@ -138,7 +143,7 @@ type LastAccountRollover struct {
 
 // pendingKey is a new account key whose rollover outcome is not known.
 type pendingKey struct {
-	key crypto.Signer // nil: the file could not be read
+	key crypto.Signer // nil: the file cannot be used (broken)
 	// since is when its key change could last have been in flight (zero
 	// while this process's own request runs).
 	since time.Time
@@ -158,6 +163,10 @@ type accountState struct {
 
 func (a *ACMEIssuer) pendingPath() string { return a.keyFile + pendingSuffix }
 
+// pendingName is the pending file's name without its directory, for
+// messages that callers who may not see file paths read.
+func (a *ACMEIssuer) pendingName() string { return filepath.Base(a.pendingPath()) }
+
 // setAccountURL records the account URL for AccountStatus.
 func (a *ACMEIssuer) setAccountURL(u string) {
 	if u == "" {
@@ -175,8 +184,10 @@ func (a *ACMEIssuer) accountURL() string {
 }
 
 // setPending records the pending state for AccountStatus and
-// AccountWarnings: reason "" clears it.
+// AccountWarnings: reason "" clears it. Both are shown to callers who may
+// not see file paths, so the pending file goes by its base name in reason.
 func (a *ACMEIssuer) setPending(pending bool, reason string) {
+	reason = strings.ReplaceAll(reason, a.pendingPath(), a.pendingName())
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.status.pending = pending
@@ -223,10 +234,12 @@ var openPendingFile = os.Open
 // there is none. A file that cannot be examined or read in full (an Lstat,
 // open or read error, not a regular file, larger than any key file) comes
 // back broken: it may hold the key the CA now binds to the account, so it
-// is kept. garbage is set instead when the whole file was read and holds no
-// usable key: a pending file is complete and synced before the CA is
-// asked, so such a file never reached the CA. Errors name the file, never
-// its content.
+// is kept. So does a file that holds a complete PEM block this build cannot
+// use as an account key (another build may have written it). garbage is set
+// instead when the whole file was read and holds no complete PEM block (it
+// is empty or cut short): a pending file is complete and synced before the
+// CA is asked, so such a file never reached the CA. Errors name the file,
+// never its content.
 func examinePending(path string) (p *pendingKey, garbage error) {
 	fi, err := os.Lstat(path)
 	switch {
@@ -249,7 +262,11 @@ func examinePending(path string) (p *pendingKey, garbage error) {
 		err = checkAccountKey(key)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", path, err)
+		err = fmt.Errorf("%s: %w", path, err)
+		if block, _ := pem.Decode(b); block != nil {
+			return &pendingKey{broken: err.Error()}, nil
+		}
+		return nil, err
 	}
 	// The key change was sent right after the file was written, and
 	// abandoned at most one request timeout later.
@@ -297,7 +314,8 @@ func (a *ACMEIssuer) resolveDue() bool {
 }
 
 // unresolvedErr is the error of an issuance or rollover blocked by a
-// pending key. Callers hold regSem.
+// pending key (an issuance's is shown to the zone's readers). Callers hold
+// regSem.
 func (a *ACMEIssuer) unresolvedErr() error {
 	a.mu.Lock()
 	reason := a.status.unresolved
@@ -305,7 +323,7 @@ func (a *ACMEIssuer) unresolvedErr() error {
 	if reason == "" {
 		reason = "not checked with the CA yet"
 	}
-	return fmt.Errorf("%w (%s; the pending key is kept in %s, and no account is registered meanwhile)", ErrRolloverUnresolved, reason, a.pendingPath())
+	return fmt.Errorf("%w (%s; the pending key is kept in %s, next to the account key file, and no account is registered meanwhile)", ErrRolloverUnresolved, reason, a.pendingName())
 }
 
 // ResolvePendingAccountKey checks a pending account key with the CA (see
@@ -357,6 +375,7 @@ func (a *ACMEIssuer) resolveLocked(ctx context.Context) error {
 			return nil
 		case np.broken != "":
 			a.pending = np
+			a.confirmCurrentLocked(ctx)
 			return a.unresolved(errors.New(brokenPendingReason(np)))
 		}
 		a.log.Info("acme: the pending account key file can be read now; resolving it with the CA", "file", path)
@@ -418,6 +437,20 @@ func (a *ACMEIssuer) resolveLocked(ctx context.Context) error {
 	return nil
 }
 
+// confirmCurrentLocked lets issuances go on with the current key while the
+// pending key file cannot be used, if the CA still has the account of the
+// current key. Once it does, nothing is asked again until an issuance finds
+// the account gone (forgetAccount). Callers hold regSem.
+func (a *ACMEIssuer) confirmCurrentLocked(ctx context.Context) {
+	if a.registered {
+		return
+	}
+	if url, found, err := a.probe(ctx, a.cur.Load().client.Key); err == nil && found {
+		a.registered = true
+		a.setAccountURL(url)
+	}
+}
+
 // unresolved records a failed check and returns err.
 func (a *ACMEIssuer) unresolved(err error) error {
 	a.mu.Lock()
@@ -438,7 +471,7 @@ func (a *ACMEIssuer) probe(ctx context.Context, key crypto.Signer) (url string, 
 	case errors.Is(err, acme.ErrNoAccount):
 		return "", false, nil
 	case err != nil:
-		return "", false, err
+		return "", false, a.redact(err)
 	}
 	return acct.URI, true, nil
 }
@@ -532,7 +565,7 @@ func (a *ACMEIssuer) RolloverAccountKey(ctx context.Context, expectThumbprint st
 	a.setPending(true, "")
 	rc := a.newClient(cur.client.Key, kid)
 	rc.RetryBackoff = noRetry // one request: an error is that request's
-	err = keyChange(ctx, rc, newKey)
+	err = a.redact(keyChange(ctx, rc, newKey))
 	res := &AccountRollover{AccountURL: kid, KeyType: KeyType(newKey), PreviousKeyThumbprint: oldTP, Warnings: []string{}}
 	res.KeyThumbprint, _ = acme.JWKThumbprint(newKey.Public())
 	switch {
@@ -696,6 +729,10 @@ func syncDir(dir string) {
 	}
 }
 
+// AccountPublicKey returns the public half of the account key in use: after
+// a rollover that is the new key.
+func (a *ACMEIssuer) AccountPublicKey() crypto.PublicKey { return a.cur.Load().client.Key.Public() }
+
 // AccountStatus returns the account's public facts.
 func (a *ACMEIssuer) AccountStatus() AccountStatus {
 	cur := a.cur.Load()
@@ -704,7 +741,9 @@ func (a *ACMEIssuer) AccountStatus() AccountStatus {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	st.AccountURL = a.status.accountURL
-	st.Pending = a.status.pending
+	if st.Pending = a.status.pending; st.Pending {
+		st.PendingFile = a.pendingPath()
+	}
 	st.UnresolvedSince, st.Unresolved = a.status.unresolvedSince, a.status.unresolved
 	if r := a.status.lastRollover; r != nil {
 		c := *r
@@ -721,6 +760,6 @@ func (a *ACMEIssuer) AccountWarnings() []string {
 	if !a.status.pending || a.status.unresolved == "" {
 		return nil
 	}
-	return []string{fmt.Sprintf("ACME account key rollover unresolved since %s: %s; the pending key is kept in %s, and no ACME account is registered meanwhile (acme_account_key_rollover_unresolved)",
-		a.status.unresolvedSince.Format(time.RFC3339), a.status.unresolved, a.pendingPath())}
+	return []string{fmt.Sprintf("ACME account key rollover unresolved since %s: %s; the pending key is kept in %s, next to the account key file, and no ACME account is registered meanwhile (acme_account_key_rollover_unresolved)",
+		a.status.unresolvedSince.Format(time.RFC3339), a.status.unresolved, a.pendingName())}
 }

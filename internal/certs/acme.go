@@ -57,7 +57,9 @@ const (
 
 // ACMEOptions configures an ACMEIssuer.
 type ACMEOptions struct {
-	// DirectoryURL is the CA's ACME directory (http or https URL).
+	// DirectoryURL is the CA's ACME directory (http or https URL). Its
+	// userinfo and query may carry credentials: no error or log line of the
+	// issuer shows them.
 	DirectoryURL string
 	// AccountKey is the ACME account key (ECDSA or RSA). It is registered
 	// with the CA on first use.
@@ -239,9 +241,53 @@ func NewACMEHTTPClient(roots *x509.CertPool) *http.Client {
 func checkDirectoryURL(s string) error {
 	u, err := url.Parse(s)
 	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
-		return fmt.Errorf("certs: invalid ACME directory URL %q", s)
+		return fmt.Errorf("certs: invalid ACME directory URL %q", RedactURL(s))
 	}
 	return nil
+}
+
+// RedactURL returns u without userinfo, query and fragment, which may carry
+// credentials.
+func RedactURL(u string) string {
+	p, err := url.Parse(u)
+	if err != nil {
+		return "(unparsable URL)"
+	}
+	p.User, p.RawQuery, p.ForceQuery, p.Fragment, p.RawFragment = nil, "", false, "", ""
+	return p.String()
+}
+
+// redactedError is err with another text.
+type redactedError struct {
+	msg string
+	err error
+}
+
+func (e *redactedError) Error() string { return e.msg }
+func (e *redactedError) Unwrap() error { return e.err }
+
+// redact returns err, an ACME client's, without the credentials the
+// directory URL may carry: the HTTP client's errors quote the URL they are
+// about (net/http masks the password only), and a server may quote the
+// query in its answer. Certificates' last errors and the account's status,
+// which hold these texts, are shown to every reader.
+func (a *ACMEIssuer) redact(err error) error {
+	if err == nil {
+		return nil
+	}
+	msg := err.Error()
+	if ue := (*url.Error)(nil); errors.As(err, &ue) {
+		clean := *ue
+		clean.URL = RedactURL(ue.URL)
+		msg = strings.ReplaceAll(msg, ue.Error(), clean.Error())
+	}
+	if u, perr := url.Parse(a.client.DirectoryURL); perr == nil && u.RawQuery != "" {
+		msg = strings.ReplaceAll(msg, "?"+u.RawQuery, "?REDACTED")
+	}
+	if msg == err.Error() {
+		return err
+	}
+	return &redactedError{msg, err}
 }
 
 func checkAccountKey(k crypto.Signer) error {
@@ -347,7 +393,7 @@ func (a *ACMEIssuer) issue(ctx context.Context, req IssueRequest) (*Issued, uint
 	}
 	acct := a.cur.Load()
 	iss, err := (&issuance{ACMEIssuer: a, client: acct.client}).run(ctx, req)
-	return iss, acct.gen, err
+	return iss, acct.gen, a.redact(err)
 }
 
 func (a *issuance) run(ctx context.Context, req IssueRequest) (*Issued, error) {
@@ -419,7 +465,7 @@ func (a *ACMEIssuer) ensureAccount(ctx context.Context) error {
 	case errors.Is(err, acme.ErrAccountAlreadyExists):
 		a.log.Debug("acme: using existing account")
 	default:
-		return fmt.Errorf("certs: register ACME account: %w", err)
+		return fmt.Errorf("certs: register ACME account: %w", a.redact(err))
 	}
 	a.setAccountURL(string(c.KID))
 	a.registered = true
@@ -634,7 +680,7 @@ func (a *issuance) recoverFinalize(ctx context.Context, orderURL string, cause e
 	if err != nil {
 		return nil, fmt.Errorf("download certificate: %w", err)
 	}
-	a.log.Debug("acme: certificate downloaded after polling the finalized order", "after", cause)
+	a.log.Debug("acme: certificate downloaded after polling the finalized order", "after", a.redact(cause))
 	return der, nil
 }
 

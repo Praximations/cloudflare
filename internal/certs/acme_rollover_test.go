@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
 	"errors"
@@ -487,7 +488,7 @@ func TestACMERolloverUnresolvedNoRegister(t *testing.T) {
 		t.Fatal("an account was registered while a pending key is unresolved")
 	}
 	ws := e.issuer().AccountWarnings()
-	if len(ws) != 1 || !strings.Contains(ws[0], "acme_account_key_rollover_unresolved") || !strings.Contains(ws[0], e.keyFile+".pending") {
+	if len(ws) != 1 || !strings.Contains(ws[0], "acme_account_key_rollover_unresolved") || !strings.Contains(ws[0], filepath.Base(e.keyFile)+".pending") {
 		t.Fatalf("warnings %q", ws)
 	}
 	if _, err := e.issuer().RolloverAccountKey(t.Context(), ""); !errors.Is(err, ErrRolloverUnresolved) {
@@ -744,5 +745,94 @@ func TestACMERolloverUnreadablePendingKept(t *testing.T) {
 	e.start(t)
 	if !e.pendingExists() || !e.issuer().AccountStatus().Pending {
 		t.Fatal("a pending file that was not read in full was removed")
+	}
+}
+
+// TestACMERolloverPendingFileStates: what a start does with each state of
+// the pending file. Only a file read in full that holds no complete PEM
+// block is removed (empty or cut short: the crash came before the file was
+// synced, so before the CA was asked). Everything else may hold the key the
+// CA binds to the account and is kept with the alarm: a directory, a
+// symbolic link, a file that fails to read midway, and a complete key this
+// build cannot use. An issuance goes on with the current key once the CA
+// confirmed it still has that account, and never registers one.
+func TestACMERolloverPendingFileStates(t *testing.T) {
+	full, err := EncodeKeyPEM(mustECKey(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, edKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := EncodeKeyPEM(edKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write := func(b []byte) func(t *testing.T, path string) {
+		return func(t *testing.T, path string) {
+			if err := os.WriteFile(path, b, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for _, c := range []struct {
+		name  string
+		make  func(t *testing.T, path string)
+		kept  bool
+		cause string // in the alarm, when kept
+	}{
+		{"empty", write(nil), false, ""},
+		{"zeros", write(make([]byte, len(full))), false, ""},
+		{"cut short", write(full[:len(full)/2]), false, ""},
+		{"cut inside the end line", write(full[:len(full)-3]), false, ""},
+		{"unsupported key", write(other), true, "unsupported ACME account key type"},
+		{"directory", func(t *testing.T, path string) {
+			if err := os.Mkdir(path, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}, true, "not a regular file"},
+		{"symbolic link", func(t *testing.T, path string) {
+			target := path + ".elsewhere"
+			write(full)(t, target)
+			if err := os.Symlink(target, path); err != nil {
+				t.Fatal(err)
+			}
+		}, true, "not a regular file"},
+		{"read error", func(t *testing.T, path string) {
+			write(full)(t, path)
+			// The file opens but reading it fails (EISDIR stands in for EIO).
+			openPendingFile = func(string) (*os.File, error) { return os.Open(filepath.Dir(path)) }
+			t.Cleanup(func() { openPendingFile = os.Open })
+		}, true, "reading"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			e := newRolloverEnv(t, mustECKey(t))
+			if err := e.issue(t); err != nil {
+				t.Fatal(err)
+			}
+			_, regs := e.caAccounts()
+			c.make(t, e.keyFile+pendingSuffix)
+			e.start(t)
+			st := e.issuer().AccountStatus()
+			if e.pendingExists() != c.kept || st.Pending != c.kept {
+				t.Fatalf("file kept %v, pending %v (%s), want %v", e.pendingExists(), st.Pending, st.Unresolved, c.kept)
+			}
+			if ws := e.issuer().AccountWarnings(); c.kept && (len(ws) != 1 || !strings.Contains(ws[0], c.cause)) || !c.kept && len(ws) != 0 {
+				t.Fatalf("warnings %q, want %q", ws, c.cause)
+			}
+			if err := e.issue(t); err != nil {
+				t.Fatalf("issue with the current key, whose account the CA has: %v", err)
+			}
+			if _, regs2 := e.caAccounts(); c.kept && regs2 != regs {
+				t.Fatalf("%d registrations, want %d", regs2, regs)
+			}
+			if e.pendingExists() != c.kept || (len(e.issuer().AccountWarnings()) != 0) != c.kept {
+				t.Fatal("the issuance changed what is kept")
+			}
+			if _, err := e.issuer().RolloverAccountKey(t.Context(), ""); errors.Is(err, ErrRolloverUnresolved) != c.kept {
+				t.Fatalf("rollover: %v", err)
+			}
+		})
 	}
 }
