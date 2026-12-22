@@ -37,12 +37,17 @@ func (v Version) OlderThan(c *edgeconfig.Config) bool {
 // rollout gates, health aggregation and fleet views. All fields except
 // EdgeID are optional so older edges stay compatible.
 type Status struct {
-	EdgeID    string    `json:"edge_id"`
-	Applied   Version   `json:"applied"`             // config currently serving
-	Rejected  *Version  `json:"rejected,omitempty"`  // last config that failed to load or was reverted by the watchdog
-	Error     string    `json:"error,omitempty"`     // why Rejected failed
-	Unhealthy []string  `json:"unhealthy,omitempty"` // origin keys currently considered down
-	Reported  time.Time `json:"reported"`
+	EdgeID  string  `json:"edge_id"`
+	Applied Version `json:"applied"` // config currently serving
+	// AppliedDigest is the digest of that config: the control plane sees by
+	// it whether the edge runs what it means by that revision (a store that
+	// was restored from a backup counts through the same numbers again).
+	// Older edges omit it.
+	AppliedDigest string    `json:"applied_digest,omitempty"`
+	Rejected      *Version  `json:"rejected,omitempty"`  // last config that failed to load or was reverted by the watchdog
+	Error         string    `json:"error,omitempty"`     // why Rejected failed
+	Unhealthy     []string  `json:"unhealthy,omitempty"` // origin keys currently considered down
+	Reported      time.Time `json:"reported"`
 
 	// Cohort is the rollout cohort ("canary" or "" for default ordering).
 	Cohort string `json:"cohort,omitempty"`
@@ -58,6 +63,11 @@ type Status struct {
 	Reverted *Revert `json:"reverted,omitempty"`
 	// Tunnels lists tunnel IDs with at least one live connector on this edge.
 	Tunnels []string `json:"tunnels,omitempty"`
+	// TunnelAuth says, for each of Tunnels, how many connections it has by
+	// what their connectors authenticated with, sorted by ID. Edges that
+	// predate tunnel keys report Tunnels alone, and control planes that do
+	// ignore it.
+	TunnelAuth []TunnelAuthCount `json:"tunnel_auth,omitempty"`
 	// Summary is the edge's telemetry summary for the last reporting
 	// interval (contract C5: mergeable sketches with sample rates). Opaque
 	// here; bounded to 64 KiB by the edge. Analytics aggregation decodes it.

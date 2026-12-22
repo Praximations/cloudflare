@@ -295,6 +295,18 @@ func (t *tx) run(fn func(Tx) error) error {
 // Rev implements Tx.
 func (t *tx) Rev() model.Rev { return t.rev }
 
+// SkipTo implements Tx.
+func (t *tx) SkipTo(rev model.Rev) error {
+	if err := t.checkWritable(); err != nil {
+		return err
+	}
+	if len(t.pending) != 0 || rev < t.rev {
+		return fmt.Errorf("store: cannot skip from revision %d to %d", t.rev, rev)
+	}
+	t.rev = rev
+	return nil
+}
+
 // Get implements Tx. The returned Data is a private copy.
 func (t *tx) Get(kind, id string) (Doc, error) {
 	if t.done {

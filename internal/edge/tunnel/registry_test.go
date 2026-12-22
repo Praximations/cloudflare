@@ -536,22 +536,26 @@ func TestReservations(t *testing.T) {
 	r.Update([]edgeconfig.Tunnel{tun("tn_a", "s")})
 	h := hello{V: 1, TunnelID: "tn_a", Secret: "s"}
 
-	secret, why, _ := r.authenticate(h)
-	if why != "" || secret != [32]byte(mustHex(t, hashHex("s"))) {
+	authenticate := func() (cred credential, why string) {
+		cred, _, reason := r.authenticateSecret(h)
+		return cred, refusals[reason].wire
+	}
+	secret, why := authenticate()
+	if why != "" || secret.digest != [32]byte(mustHex(t, hashHex("s"))) {
 		t.Fatalf("first: %q", why)
 	}
-	if _, why, _ := r.authenticate(h); why != rejTooMany {
+	if _, why := authenticate(); why != rejTooMany {
 		t.Fatalf("second while the first is pending: %q", why)
 	}
 	r.unreserve("tn_a")
-	if _, why, _ := r.authenticate(h); why != "" {
+	if _, why := authenticate(); why != "" {
 		t.Fatalf("after unreserve: %q", why)
 	}
 
 	// The secret rotates while the handshake finishes: registration fails
 	// and the reservation is still released.
 	r.Update([]edgeconfig.Tunnel{tun("tn_a", "rotated")})
-	if err := r.register(&conn{tunnelID: "tn_a", secret: secret}); !errors.Is(err, errRevoked) {
+	if err := r.register(&conn{tunnelID: "tn_a", cred: secret}); !errors.Is(err, errRevoked) {
 		t.Fatalf("register after rotation = %v", err)
 	}
 	if n := r.pending["tn_a"]; n != 0 {
@@ -561,11 +565,11 @@ func TestReservations(t *testing.T) {
 		t.Fatalf("Connected = %v", got)
 	}
 	r.Update(nil)
-	if err := r.register(&conn{tunnelID: "tn_a", secret: secret}); !errors.Is(err, errRevoked) {
+	if err := r.register(&conn{tunnelID: "tn_a", cred: secret}); !errors.Is(err, errRevoked) {
 		t.Fatalf("register after removal = %v", err)
 	}
 	_ = r.Close()
-	if _, why, _ := r.authenticate(h); why != rejShuttingDown {
+	if _, why := authenticate(); why != rejShuttingDown {
 		t.Fatalf("after Close: %q", why)
 	}
 }

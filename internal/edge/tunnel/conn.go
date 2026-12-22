@@ -18,7 +18,9 @@ type conn struct {
 	connectorID string
 	version     string
 	remote      string
-	secret      [32]byte // sha256 the connector authenticated with
+	cred        credential // what the connector authenticated with
+	authed      string     // the method at the hello (AuthMethods)
+	method      string     // the method as the current config sees cred; guarded by Registry.mu
 	since       time.Time
 
 	cc *clientConn
@@ -47,7 +49,11 @@ func (c *conn) hasCapacity() bool { return c.cc.cc.Available() > 0 }
 // revoked or the registry closes. It always leaves c detached and closed.
 func (r *Registry) run(c *conn) {
 	log := r.log.With("tunnel", c.tunnelID, "connector", c.connectorID, "conn", c.id, "remote", c.remote)
-	log.Info("tunnel connector attached", "version", c.version)
+	attrs := []any{"version", c.version, "auth", c.authed}
+	if c.cred.keyID != "" {
+		attrs = append(attrs, "key_id", c.cred.keyID)
+	}
+	log.Info("tunnel connector attached", attrs...)
 
 	reason, graceful := r.supervise(c)
 	r.remove(c) // detach before closing so no new request picks it
@@ -62,7 +68,9 @@ func (r *Registry) run(c *conn) {
 // requests deserve a drain. Every PingInterval it pings c, whatever traffic
 // c carries: a connector that still sends (a streaming response) but no
 // longer answers is caught too, which a ping only after read silence
-// (net/http's HTTP/2 health check) would miss.
+// (net/http's HTTP/2 health check) would miss. Each tick also checks that
+// the credential c authenticated with is still good: nothing else happens
+// when the grace of a previous secret ends.
 func (r *Registry) supervise(c *conn) (reason string, graceful bool) {
 	ticker := time.NewTicker(r.o.PingInterval)
 	defer ticker.Stop()
@@ -75,6 +83,9 @@ func (r *Registry) supervise(c *conn) (reason string, graceful bool) {
 		case <-c.wc.dead:
 			return "connection closed", false
 		case <-ticker.C:
+			if why := r.recheck(c); why != "" {
+				return detachReason(why), true
+			}
 			// A connection that can no longer open streams (stream IDs
 			// exhausted, retired) stays useless forever: the connector
 			// only reconnects once it is gone. Retire it.

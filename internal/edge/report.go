@@ -109,8 +109,8 @@ func (e *Edge) baseStatus(now time.Time) configsync.Status {
 	return st
 }
 
-// buildStatus is baseStatus; truncated reports that Unhealthy or Tunnels
-// were cut to their bounds.
+// buildStatus is baseStatus; truncated reports that Unhealthy, Tunnels or
+// TunnelAuth were cut to their bounds.
 func (e *Edge) buildStatus(now time.Time) (configsync.Status, bool) {
 	e.mu.Lock()
 	st := e.baseStatusLocked(now)
@@ -129,7 +129,7 @@ func (e *Edge) baseStatusLocked(now time.Time) configsync.Status {
 		Labels:   maps.Clone(e.o.Labels),
 	}
 	if e.cur != nil {
-		st.Applied = e.cur.gen.ver
+		st.Applied, st.AppliedDigest = e.cur.gen.ver, e.cur.gen.cfg.Digest
 		st.Gate = e.gateLocked()
 	}
 	if e.rejected != nil {
@@ -148,10 +148,11 @@ func (e *Edge) baseStatusLocked(now time.Time) configsync.Status {
 // addRuntimeLists adds what the long-lived runtimes know (unhealthy origins,
 // connected tunnels), bounded; it reports whether a list was truncated.
 func (e *Edge) addRuntimeLists(st *configsync.Status) (truncated bool) {
-	var t1, t2 bool
+	var t1, t2, t3 bool
 	st.Unhealthy, t1 = boundList(e.checker.Unhealthy(), maxUnhealthy, maxUnhealthyBytes)
 	st.Tunnels, t2 = boundList(e.tunnels.Connected(), maxTunnels, maxTunnelsBytes)
-	return t1 || t2
+	st.TunnelAuth, t3 = e.tunnelAuthStatus() // tunnel_auth_wiring.go
+	return t1 || t2 || t3
 }
 
 // boundList returns the longest prefix of l with at most n entries whose

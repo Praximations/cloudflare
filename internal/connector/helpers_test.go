@@ -38,6 +38,11 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
+// leakMarkers identify goroutines that must not outlive a finished
+// connector. HTTP/2 runs in net/http's internal package
+// (golang.org/x/net/http2 is what the fake edge uses).
+var leakMarkers = []string{"internal/connector.", "golang.org/x/net/http2.", "net/http/internal/http2."}
+
 func waitForLeaks(d time.Duration) string {
 	deadline := time.Now().Add(d)
 	for {
@@ -57,8 +62,11 @@ func leakedStacks() string {
 		if strings.Contains(s, "testing.(*M).Run") || strings.Contains(s, "testing.tRunner") {
 			continue
 		}
-		if strings.Contains(s, "internal/connector.") || strings.Contains(s, "golang.org/x/net/http2.") {
-			leaks = append(leaks, s)
+		for _, m := range leakMarkers {
+			if strings.Contains(s, m) {
+				leaks = append(leaks, s)
+				break
+			}
 		}
 	}
 	return strings.Join(leaks, "\n\n")
@@ -122,8 +130,12 @@ type fakeEdge struct {
 	// after takes over an accepted connection instead of the default HTTP/2
 	// client (nil: http2.Transport.NewClientConn).
 	after func(tc *tls.Conn)
-	// alpn overrides the negotiated protocols.
+	// alpn overrides the negotiated protocols ([]string{ALPN}: an edge that
+	// predates key authentication).
 	alpn []string
+	// onLine, if set, sees every hello line as it arrived, and the
+	// connection it arrived on.
+	onLine func(n int, tc *tls.Conn, line []byte)
 
 	hellos chan hello
 	ccs    chan *http2.ClientConn
@@ -199,10 +211,13 @@ func (e *fakeEdge) serve(n int, nc net.Conn) {
 		_ = nc.Close()
 		return
 	}
-	line, err := readLine(tc, maxLineSize)
+	line, err := readLine(tc, maxKeyLineSize)
 	if err != nil {
 		_ = nc.Close()
 		return
+	}
+	if e.onLine != nil {
+		e.onLine(n, tc, line)
 	}
 	var h hello
 	if err := json.Unmarshal(line, &h); err != nil {

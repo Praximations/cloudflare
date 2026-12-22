@@ -948,7 +948,7 @@ func (f *features) record(zc *zoneCompiler) {
 
 // finish adds the global feature sections to cfg: the lists referenced by
 // compiled rules, the managed rulesets zones execute, and every tunnel.
-func (f *features) finish(cfg *edgeconfig.Config) error {
+func (f *features) finish(cfg *edgeconfig.Config, now time.Time) error {
 	for _, name := range slices.Sorted(maps.Keys(f.usedLists)) {
 		l := f.lists[name]
 		if l == nil {
@@ -971,7 +971,7 @@ func (f *features) finish(cfg *edgeconfig.Config) error {
 		cfg.ManagedRulesets = append(cfg.ManagedRulesets, rs)
 	}
 	for _, t := range f.tunnels {
-		cfg.Tunnels = append(cfg.Tunnels, edgeconfig.Tunnel{ID: t.ID, Name: t.Name, SecretSHA256: t.SecretSHA256})
+		cfg.Tunnels = append(cfg.Tunnels, compileTunnel(t, now)) // tunnel.go
 	}
 	return nil
 }

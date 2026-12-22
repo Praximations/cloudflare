@@ -645,6 +645,7 @@ func TestWorstCaseStatusFitsAPoll(t *testing.T) {
 	}
 	st.Unhealthy, _ = boundList(list, maxUnhealthy, maxUnhealthyBytes)
 	st.Tunnels, _ = boundList(list, maxTunnels, maxTunnelsBytes)
+	st.TunnelAuth, _ = boundTunnelAuth(worstTunnelAuth(), maxTunnels, maxTunnelAuthBytes)
 	b, err := json.Marshal(st)
 	if err != nil {
 		t.Fatal(err)

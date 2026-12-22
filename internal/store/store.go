@@ -65,6 +65,10 @@ type Doc struct {
 type Tx interface {
 	// Rev is the revision this transaction reads at (View) or will commit as (Update).
 	Rev() model.Rev
+	// SkipTo makes an Update transaction that has written nothing yet commit
+	// as revision rev, which must not be lower than Rev(): the numbers in
+	// between are never used.
+	SkipTo(rev model.Rev) error
 	// Get returns ErrNotFound if absent.
 	Get(kind, id string) (Doc, error)
 	// List returns all documents of kind (in scope, unless scope == ""), ordered by ID.

@@ -466,6 +466,7 @@ func TestStatusBoundsAreTheHubs(t *testing.T) {
 	}
 	st.Unhealthy, _ = boundList(list, maxUnhealthy, maxUnhealthyBytes)
 	st.Tunnels, _ = boundList(list, maxTunnels, maxTunnelsBytes)
+	st.TunnelAuth, _ = boundTunnelAuth(worstTunnelAuth(), maxTunnels, maxTunnelAuthBytes)
 	hub := configsync.NewHub(configsync.HubOptions{Logger: quietLogger()})
 	if err := hub.Report(context.Background(), st); err != nil {
 		t.Fatalf("the hub refused a status at the edge's bounds: %v", err)

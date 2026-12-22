@@ -271,6 +271,12 @@ type certSummary struct {
 type tunnelSummary struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`
+	// Auth is secret_or_key or key; omitted for a tunnel on its secret,
+	// "unreadable" for one whose connectors this edge refuses because it
+	// cannot read how they authenticate.
+	Auth                    string     `json:"auth,omitempty"`
+	Keys                    int        `json:"keys,omitempty"` // registered public keys
+	PreviousSecretExpiresAt *time.Time `json:"previous_secret_expires_at,omitempty"`
 }
 
 type platformSummary struct {
@@ -340,7 +346,7 @@ func redactedConfig(g *generation) configSummary {
 			s.TunnelsOmitted = len(c.Tunnels) - i
 			break
 		}
-		s.Tunnels = append(s.Tunnels, tunnelSummary{ID: t.ID, Name: t.Name})
+		s.Tunnels = append(s.Tunnels, summarizeTunnel(t)) // tunnel_auth_wiring.go
 	}
 	return s
 }

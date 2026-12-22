@@ -37,6 +37,15 @@ func entries(n, size int) []string {
 	return out
 }
 
+// tunnelAuths are n tunnel auth counts with IDs of size bytes.
+func tunnelAuths(n, size int) []TunnelAuthCount {
+	out := make([]TunnelAuthCount, n)
+	for i := range out {
+		out[i] = TunnelAuthCount{ID: strings.Repeat("t", size), Secret: 1}
+	}
+	return out
+}
+
 // summaryOf is a valid JSON summary of exactly n bytes (n >= 2).
 func summaryOf(n int) json.RawMessage {
 	return json.RawMessage(`"` + strings.Repeat("s", n-2) + `"`)
@@ -77,6 +86,12 @@ func statusLimitCases() []struct {
 		{"too many tunnels", Status{Tunnels: entries(MaxTunnels+1, 1)}, false},
 		{"tunnel entry at limit", Status{Tunnels: entries(1, MaxStatusEntryLen)}, true},
 		{"tunnel entry over", Status{Tunnels: entries(1, MaxStatusEntryLen+1)}, false},
+		{"tunnel auth at limit", Status{TunnelAuth: tunnelAuths(MaxTunnels, 1)}, true},
+		{"too many tunnel auths", Status{TunnelAuth: tunnelAuths(MaxTunnels+1, 1)}, false},
+		{"tunnel auth id at limit", Status{TunnelAuth: tunnelAuths(1, MaxStatusEntryLen)}, true},
+		{"tunnel auth id over", Status{TunnelAuth: tunnelAuths(1, MaxStatusEntryLen+1)}, false},
+		{"negative tunnel auth count", Status{TunnelAuth: []TunnelAuthCount{{ID: "tn", Key: -1}}}, false},
+		{"tunnel auth count over", Status{TunnelAuth: []TunnelAuthCount{{ID: "tn", Secret: maxTunnelAuthCount + 1}}}, false},
 		{"unhealthy entry at limit", Status{Unhealthy: entries(1, MaxStatusEntryLen)}, true},
 		{"unhealthy entry over", Status{Unhealthy: entries(1, MaxStatusEntryLen+1)}, false},
 		{"summary at limit", Status{Summary: summaryOf(MaxSummaryBytes)}, true},

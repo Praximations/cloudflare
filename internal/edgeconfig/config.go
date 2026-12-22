@@ -290,10 +290,17 @@ type ServiceToken struct {
 
 // Tunnel is a secure tunnel that outbound-only connectors attach to.
 // Origins address it as "tunnel:<ID>".
+//
+// Do not add fields: edges built before the field reject every config in
+// which it carries a value (ext.go). The authentication mode, the previous
+// secret and the public keys travel as an extension line in Name
+// (tunnelauth.go: Auth, SetAuth); show DisplayName, never Name.
 type Tunnel struct {
-	ID           string `json:"id"`
-	Name         string `json:"name"`
-	SecretSHA256 string `json:"secret_sha256"` // hex; connectors present the secret
+	ID   string `json:"id"`
+	Name string `json:"name"` // plus extension lines
+	// SecretSHA256 (hex) is the digest of the secret connectors present;
+	// NoTunnelSecret for a tunnel that accepts only keys.
+	SecretSHA256 string `json:"secret_sha256"`
 }
 
 // ZoneSettings is the edge-relevant subset of zone settings.

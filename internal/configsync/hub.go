@@ -42,10 +42,11 @@ const (
 	MaxLabelValueLen = 256
 	// MaxAlarms bounds Status.Alarms.
 	MaxAlarms = 64
-	// MaxTunnels bounds Status.Tunnels.
+	// MaxTunnels bounds Status.Tunnels and Status.TunnelAuth.
 	MaxTunnels = 4096
 	// MaxStatusEntryLen bounds each entry of Status.Unhealthy,
-	// Status.Tunnels and Status.Alarms, in bytes.
+	// Status.Tunnels and Status.Alarms, and the IDs of Status.TunnelAuth,
+	// in bytes.
 	MaxStatusEntryLen = 256
 	// MaxSummaryBytes bounds Status.Summary (the telemetry summary), in
 	// bytes; it must be valid JSON.
@@ -54,6 +55,7 @@ const (
 	// Unexported names kept for brevity inside the package.
 	maxStatusError = MaxStatusError
 	maxUnhealthy   = MaxUnhealthy
+	maxDigestLen   = 128 // Status.AppliedDigest; longer than any digest
 )
 
 // Defaults for HubOptions.
@@ -158,6 +160,7 @@ type edgeRecord struct {
 	// first (summaries.go); the newest shares its bytes with st.Summary
 	// until a status without a summary replaces st.
 	sums []queuedSummary
+	past []pastVersion // what the edge ran before st.Applied, oldest first (past.go)
 }
 
 // EdgeState is what the Hub knows about one edge.
@@ -341,6 +344,7 @@ func (h *Hub) report(st Status, sent time.Time) error {
 		h.edges[st.EdgeID] = rec
 	}
 	h.queueSummaryLocked(rec, &rec.st, &st, sent)
+	rec.noteApplied(st.Applied, now)
 	rec.st = st
 	rec.lastSeen = now
 	h.notifyLocked()
@@ -470,8 +474,9 @@ func (h *Hub) appliedLocked(rev uint64, now time.Time) (bool, error) {
 // summary received.
 func (h *Hub) Edges() []EdgeState { return h.edgeStates(true) }
 
-// EdgesWithoutSummary is Edges with Status.Summary left nil (the
-// summary-drop counter, SummaryDropped, is kept). It is for callers that
+// EdgesWithoutSummary is Edges with Status.Summary and Status.TunnelAuth
+// left nil (TunnelEdges reads the latter; the summary-drop counter,
+// SummaryDropped, is kept). It is for callers that
 // run often and never read summaries (the rollout and fleet loops, status
 // endpoints): copying up to 64 KiB per edge is most of the cost of Edges
 // on a large fleet (BenchmarkHubEdges).
@@ -486,6 +491,7 @@ func (h *Hub) edgeStates(summaries bool) []EdgeState {
 		st := rec.st
 		if !summaries {
 			st.Summary = nil // before the copy: cloneStatus clones it
+			st.TunnelAuth = nil
 		}
 		out = append(out, EdgeState{
 			Status:   cloneStatus(st),
@@ -561,6 +567,9 @@ func checkStatus(st *Status) error {
 	if len(st.Tunnels) > MaxTunnels {
 		return fail("%d tunnels (limit %d)", len(st.Tunnels), MaxTunnels)
 	}
+	if err := checkTunnelAuth(st.TunnelAuth, fail); err != nil { // tunnelauth.go
+		return err
+	}
 	for _, l := range []struct {
 		what string
 		list []string
@@ -585,12 +594,14 @@ func checkStatus(st *Status) error {
 func sanitizeStatus(st Status) Status {
 	st = cloneStatus(st)
 	st.Error = clipText(st.Error, maxStatusError)
+	st.AppliedDigest = clipText(st.AppliedDigest, maxDigestLen)
 	if st.Reverted != nil {
 		st.Reverted.Reason = clipText(st.Reverted.Reason, maxStatusError)
 	}
 	if len(st.Unhealthy) > maxUnhealthy {
 		st.Unhealthy = st.Unhealthy[:maxUnhealthy:maxUnhealthy]
 	}
+	slices.SortFunc(st.TunnelAuth, compareTunnelAuth) // for TunnelEdges
 	return st
 }
 
@@ -617,6 +628,7 @@ func cloneStatus(st Status) Status {
 		st.Reverted = &r
 	}
 	st.Tunnels = slices.Clone(st.Tunnels)
+	st.TunnelAuth = slices.Clone(st.TunnelAuth)
 	st.Summary = slices.Clone(st.Summary)
 	return st
 }

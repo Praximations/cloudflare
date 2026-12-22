@@ -512,7 +512,7 @@ func New(o Options) (*Edge, error) {
 	e.checker = health.NewChecker(health.Options{Logger: o.Logger, RootCAs: o.OriginRootCAs, OriginGuard: guard, DialTimeout: 5 * time.Second, Jitter: true, TLSKex: e.kex.mon})
 	e.outliers = health.NewOutliers(o.Now)
 	e.cg = newConnGuard(e)
-	e.tunnels = tunnel.NewRegistry(e.kex.tunnelOptions(e.cg.tunnelOptions(tunnel.Options{Logger: o.Logger, TLSConfig: o.TunnelTLS, Now: o.Now})))
+	e.tunnels = tunnel.NewRegistry(e.tunnelAuthOptions(e.kex.tunnelOptions(e.cg.tunnelOptions(tunnel.Options{Logger: o.Logger, TLSConfig: o.TunnelTLS, Now: o.Now}))))
 	e.rts = runtimes{
 		proxy: proxy.NewRuntime(proxy.Options{
 			Logger:        o.Logger,

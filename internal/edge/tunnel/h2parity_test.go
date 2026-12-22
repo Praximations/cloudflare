@@ -32,10 +32,6 @@ import (
 	"github.com/Praximations/cloudflare/internal/edgeconfig"
 )
 
-// net/http runs the HTTP/2 client and server goroutines now (x/net/http2
-// only wrapped it): TestMain's leak check looks for those too.
-func init() { leakMarkers = append(leakMarkers, "net/http/internal/http2.") }
-
 // h2Peer plays a connector's HTTP/2 server by hand: it acknowledges
 // SETTINGS, answers PINGs (unless mute) and reports or handles the streams
 // the edge opens.

@@ -8,19 +8,34 @@ import (
 	"time"
 )
 
-// ALPN is the TLS application protocol of tunnel protocol v1. The edge's
-// tunnel listener negotiates only this protocol.
-const ALPN = "platform-tunnel/1"
+// TLS application protocols of the tunnel listener, which negotiates
+// nothing else.
+const (
+	// ALPN is tunnel protocol v1: the hello carries the tunnel's secret.
+	ALPN = "platform-tunnel/1"
+	// ALPN2 is tunnel protocol v2: the hello carries a signature by a key
+	// registered on the tunnel, valid for this TLS connection only. The
+	// listener prefers it. An edge that predates key authentication
+	// negotiates ALPN, so a connector knows which edge it talks to (TLS
+	// authenticates the choice) before it sends anything.
+	ALPN2 = "platform-tunnel/2"
+)
 
 const (
-	protocolVersion = 1
+	protocolVersion    = 1
+	keyProtocolVersion = 2
 
 	// maxHelloSize bounds the hello line, newline included. The reply obeys
 	// the same bound.
 	maxHelloSize = 4 << 10
-	maxIDLen     = 128  // tunnel and connector IDs
-	maxSecretLen = 1024 // bytes
-	maxVerLen    = 64   // connector software version
+	// maxKeyHelloSize bounds the v2 hello line, newline included: an
+	// ML-DSA-65 signature takes 4412 bytes of it.
+	maxKeyHelloSize = 8 << 10
+	maxIDLen        = 128  // tunnel and connector IDs
+	maxSecretLen    = 1024 // bytes
+	maxVerLen       = 64   // connector software version
+	maxAlgLen       = 32   // signature algorithm name
+	maxKeyIDLen     = 64   // key ID
 )
 
 // hello is the first message on a tunnel connection, sent by the connector
@@ -31,6 +46,21 @@ type hello struct {
 	Secret      string `json:"secret"`
 	ConnectorID string `json:"connector_id"`
 	Version     string `json:"version"`
+}
+
+// keyHello is the first message on a v2 connection, one JSON line. Sig
+// signs authMessage (auth.go).
+type keyHello struct {
+	V           int    `json:"v"`
+	TunnelID    string `json:"tunnel_id"`
+	ConnectorID string `json:"connector_id"`
+	Version     string `json:"version"`
+	Alg         string `json:"alg"`
+	KeyID       string `json:"key_id"`
+	Sig         []byte `json:"sig"` // base64
+	// Secret is never sent on v2: a hello that carries one is refused, so
+	// that a connector that leaks its secret here is noticed.
+	Secret string `json:"secret"`
 }
 
 // reply is the edge's answer to a hello, one JSON line. On failure the edge
@@ -111,6 +141,28 @@ func parseHello(line []byte) (hello, string) {
 		return hello{}, rejMalformed
 	case !printable(h.Version, maxVerLen):
 		return hello{}, rejMalformed
+	}
+	return h, ""
+}
+
+// parseKeyHello is parseHello for v2.
+func parseKeyHello(line []byte) (keyHello, string) {
+	var h keyHello
+	if err := json.Unmarshal(line, &h); err != nil {
+		return keyHello{}, rejMalformed
+	}
+	if h.V != keyProtocolVersion {
+		return keyHello{}, rejVersion
+	}
+	switch {
+	case !printable(h.TunnelID, maxIDLen) || h.TunnelID == "",
+		!printable(h.ConnectorID, maxIDLen),
+		!printable(h.Version, maxVerLen),
+		!printable(h.Alg, maxAlgLen) || h.Alg == "",
+		!printable(h.KeyID, maxKeyIDLen) || h.KeyID == "",
+		len(h.Sig) == 0,
+		h.Secret != "":
+		return keyHello{}, rejMalformed
 	}
 	return h, ""
 }

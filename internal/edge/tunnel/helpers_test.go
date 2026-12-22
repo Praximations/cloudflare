@@ -2,6 +2,7 @@ package tunnel
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -45,8 +46,9 @@ func TestMain(m *testing.M) {
 }
 
 // leakMarkers identify goroutines that must not outlive a closed registry
-// or a finished connector.
-var leakMarkers = []string{"internal/edge/tunnel.", "internal/connector.", "golang.org/x/net/http2."}
+// or a finished connector. HTTP/2 runs in net/http's internal package
+// (golang.org/x/net/http2 is what the raw peers of these tests use).
+var leakMarkers = []string{"internal/edge/tunnel.", "internal/connector.", "golang.org/x/net/http2.", "net/http/internal/http2."}
 
 func waitForLeaks(d time.Duration) string {
 	deadline := time.Now().Add(d)
@@ -76,6 +78,25 @@ func leakedStacks() string {
 		}
 	}
 	return strings.Join(leaks, "\n\n")
+}
+
+// syncBuffer is a bytes.Buffer for concurrent use.
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.b.Write(p)
+}
+func (b *syncBuffer) String() string { b.mu.Lock(); defer b.mu.Unlock(); return b.b.String() }
+
+// serveText is a local service that answers every request with body.
+func serveText(t *testing.T, body string) string {
+	t.Helper()
+	return newLocalServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, body) }))
 }
 
 func quietLogger() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }

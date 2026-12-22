@@ -22,8 +22,10 @@ import (
 )
 
 // Rev is a global store revision. Every committed write transaction
-// increments it by exactly one. Compiled edge configs carry the Rev they were
-// built from.
+// increments it by exactly one, except that the store skips numbers that an
+// edge names beyond its latest, normally because it was restored from a
+// backup and the edges know them already (store.Tx.SkipTo). Compiled edge
+// configs carry the Rev they were built from.
 type Rev uint64
 
 // Meta is embedded in every persisted object.

@@ -4,14 +4,29 @@
 //
 // Run keeps one connection to every configured edge (attach to at least two
 // edges in different cells, so losing one edge loses no traffic). Each
-// connection is TLS with ALPN "platform-tunnel/1"; after the hello exchange
-// the connector is the HTTP/2 SERVER (prior knowledge, net/http) and the
-// edge the client, and every request is reverse-proxied to Service with
+// connection is TLS with ALPN "platform-tunnel/2" when the connector has a
+// key and the edge supports it, else "platform-tunnel/1"; after the hello
+// exchange the connector is the HTTP/2 SERVER (prior knowledge, net/http)
+// and the edge the client, and every request is reverse-proxied to Service with
 // Host and X-Forwarded-* kept as the edge sent them. The hello is sent only
 // on TLS that HTTP/2 permits (TLS 1.2 or later; on TLS 1.2 an ECDHE suite
 // with AES-GCM or ChaCha20-Poly1305, RFC 9113 §9.2). Lost connections are
 // re-established with jittered exponential backoff, forever: a rejected
 // hello (for example a tunnel not yet in the edge's config) is retried too.
+//
+// # Authentication
+//
+// With Options.Key the connector proves it holds a private key by signing a
+// value bound to the TLS connection; nothing it sends can be used again by
+// whoever sees it. With Options.Secret it sends the tunnel's secret.
+//
+// With both, the key is used with every edge that supports it, and the
+// secret is sent only to an edge that does not (an older one, which
+// negotiates "platform-tunnel/1"). An edge that supports keys and refuses
+// this one never gets the secret: the refusal is logged as an error and
+// retried. Configure both only while edges are being upgraded: until the
+// secret is taken away, any holder of an edge certificate can ask for it by
+// posing as an older edge.
 //
 // Shutdown is graceful: when ctx ends the connector sends GOAWAY on every
 // connection, so edges stop sending new requests, lets in-flight requests
@@ -60,8 +75,12 @@ type Options struct {
 	// only: it lets anyone impersonate an edge.
 	InsecureSkipVerify bool
 
-	TunnelID    string
-	Secret      string
+	TunnelID string
+	// Secret is the tunnel's secret. Optional with Key (package doc).
+	Secret string
+	// Key authenticates the connector with a private key registered on the
+	// tunnel (edgeconfig.NewTunnelAuthSigner makes one).
+	Key         KeySigner
 	ConnectorID string // empty: a random ID per Run
 
 	// Service is the local origin, e.g. "http://127.0.0.1:8080". A path is
@@ -83,6 +102,16 @@ type Options struct {
 	// exchange). It must not block or use the connection; a panic in it
 	// is recovered.
 	OnHandshake func(*tls.Conn)
+}
+
+// KeySigner signs with a connector's private key.
+type KeySigner interface {
+	// Alg is the signature algorithm: "ed25519" or "mldsa65".
+	Alg() string
+	// KeyID is the ID the control plane registers the public key under.
+	KeyID() string
+	// SignTunnelAuth signs a tunnel authentication message.
+	SignTunnelAuth(msg []byte) ([]byte, error)
 }
 
 const (
@@ -119,7 +148,7 @@ type runner struct {
 	o       Options
 	log     *slog.Logger
 	edges   []string
-	hello   []byte
+	hello   []byte     // the v1 hello line; nil without a secret
 	h2      h2Settings // HTTP/2 server settings of every tunnel connection
 	errLog  *log.Logger
 	handler http.Handler
@@ -127,6 +156,7 @@ type runner struct {
 
 	mu      sync.Mutex
 	servers map[*http.Server]*connListener // one per connection being served
+	keyed   map[string]bool                // edges that negotiated ALPN2 before
 
 	// Test seams.
 	randN func(int64) int64 // uniform in [0, n)
@@ -160,12 +190,15 @@ func newRunner(o Options) (*runner, error) {
 		return nil, err
 	}
 	target, _ := url.Parse(o.Service) // validated
-	line, err := encodeHello(hello{
-		V: protocolVersion, TunnelID: o.TunnelID, Secret: o.Secret,
-		ConnectorID: o.ConnectorID, Version: helloVersion(Version),
-	})
-	if err != nil {
-		return nil, err
+	var line []byte
+	if o.Secret != "" {
+		line, err = encodeHello(hello{
+			V: protocolVersion, TunnelID: o.TunnelID, Secret: o.Secret,
+			ConnectorID: o.ConnectorID, Version: helloVersion(Version),
+		})
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	log := o.Logger.With("component", "connector", "tunnel", o.TunnelID, "connector", o.ConnectorID)
@@ -193,6 +226,7 @@ func newRunner(o Options) (*runner, error) {
 		},
 		errLog:  slog.NewLogLogger(log.Handler(), slog.LevelWarn),
 		servers: map[*http.Server]*connListener{},
+		keyed:   map[string]bool{},
 		handler: newHandler(target, origin, log),
 		origin:  origin,
 		randN:   mathrand.Int64N,
@@ -236,8 +270,13 @@ func validate(o *Options) ([]string, error) {
 	if !printable(o.ConnectorID, maxIDLen) {
 		return nil, errors.New("connector: connector ID must be at most 128 printable ASCII characters")
 	}
-	if o.Secret == "" || len(o.Secret) > maxSecretLen {
+	if (o.Secret == "" && o.Key == nil) || len(o.Secret) > maxSecretLen {
 		return nil, errors.New("connector: secret must be 1-1024 bytes")
+	}
+	if k := o.Key; k != nil {
+		if k.Alg() == "" || !printable(k.Alg(), maxAlgLen) || k.KeyID() == "" || !printable(k.KeyID(), maxKeyIDLen) {
+			return nil, errors.New("connector: invalid key: it has no algorithm or key ID")
+		}
 	}
 	u, err := url.Parse(o.Service)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
@@ -363,13 +402,17 @@ func (r *runner) session(ctx context.Context, edge string, log *slog.Logger) (es
 	}
 	r.onHandshake(tc, log)
 	cs := tc.ConnectionState()
-	if cs.NegotiatedProtocol != ALPN {
+	if p := cs.NegotiatedProtocol; p != ALPN && (p != ALPN2 || r.o.Key == nil) {
 		return fail(fmt.Errorf("edge did not negotiate %s", ALPN))
 	}
 	if err := h2TLSError(cs); err != nil {
 		return fail(err) // before the hello: the secret is not sent either
 	}
-	if _, err := tc.Write(r.hello); err != nil {
+	hello, auth, err := r.helloFor(edge, &cs, log)
+	if err != nil {
+		return fail(err)
+	}
+	if _, err := tc.Write(hello); err != nil {
 		return fail(fmt.Errorf("send hello: %w", err))
 	}
 	line, err := readLine(tc, maxLineSize)
@@ -381,6 +424,13 @@ func (r *runner) session(ctx context.Context, edge string, log *slog.Logger) (es
 		return fail(err)
 	}
 	if !rep.OK {
+		if auth == authKey && rep.Error == rejAuth {
+			msg := keyRefused
+			if r.hello != nil {
+				msg += keyRefusedNoFallback
+			}
+			log.Error(msg, "key_id", r.o.Key.KeyID(), "alg", r.o.Key.Alg(), "reason", rep.Error)
+		}
 		return fail(&rejectedError{reason: rep.Error})
 	}
 	if !stop() {
@@ -391,10 +441,63 @@ func (r *runner) session(ctx context.Context, edge string, log *slog.Logger) (es
 	// Force-close at the end of the shutdown grace period.
 	stopKill := context.AfterFunc(r.baseCtx, func() { _ = raw.Close() })
 	defer stopKill()
-	log.Info("tunnel connected")
+	log.Info("tunnel connected", "auth", auth)
 	r.serveHTTP2(tc)
 	_ = raw.Close()
 	return true, nil
+}
+
+// What a connection authenticated with, in logs.
+const (
+	authSecret = "secret"
+	authKey    = "key"
+)
+
+// What a refused key can mean, and what the operator of a connector that
+// also holds the tunnel's secret must know: it is not sent instead, not even
+// when the control plane was rolled back to a release that publishes no
+// keys, after which the secret alone would work.
+const (
+	keyRefused = "edge refused the connector's key: register it on the tunnel, and check that the tunnel's auth is secret_or_key or key; " +
+		"after a change of either, the edge may not have received it yet (GET /api/v1/tunnels/{id}: pending_edges)"
+	keyRefusedNoFallback = ". The tunnel secret is not sent instead: to use it, restart the connector without its key (-key-file)"
+)
+
+// errKeyUnsupported is a key-only connector's answer to an older edge. It
+// has sent nothing by then.
+var errKeyUnsupported = errors.New("edge does not support key authentication (it is older than this connector): upgrade the edge, " +
+	"or give the connector the tunnel secret too while the tunnel's auth is secret_or_key")
+
+// helloFor returns the hello for the connection to edge with TLS state cs,
+// and what it authenticates with. The negotiated protocol decides: the
+// secret never goes to an edge that supports keys if the connector has one.
+func (r *runner) helloFor(edge string, cs *tls.ConnectionState, log *slog.Logger) (line []byte, auth string, err error) {
+	if cs.NegotiatedProtocol == ALPN2 {
+		r.mu.Lock()
+		r.keyed[edge] = true
+		r.mu.Unlock()
+		k := r.o.Key
+		line, err = encodeKeyHello(cs, keyHello{
+			V: keyProtocolVersion, TunnelID: r.o.TunnelID, ConnectorID: r.o.ConnectorID,
+			Version: helloVersion(Version), Alg: k.Alg(), KeyID: k.KeyID(),
+		}, k)
+		return line, authKey, err
+	}
+	if r.o.Key == nil {
+		return r.hello, authSecret, nil
+	}
+	if r.hello == nil {
+		return nil, "", errKeyUnsupported
+	}
+	r.mu.Lock()
+	before := r.keyed[edge]
+	r.mu.Unlock()
+	if before {
+		log.Error("edge supported key authentication before and does not now: was it downgraded? If not, somebody else answers at its address. Sending the tunnel secret")
+	} else {
+		log.Warn("edge does not support key authentication: sending the tunnel secret")
+	}
+	return r.hello, authSecret, nil
 }
 
 // h2Settings are the HTTP/2 server settings of tunnel connections, read
@@ -558,6 +661,11 @@ func (r *runner) tlsConfig(edge string) *tls.Config {
 		InsecureSkipVerify: r.o.InsecureSkipVerify, //nolint:gosec // explicit development option
 		NextProtos:         []string{ALPN},
 		MinVersion:         tls.VersionTLS12,
+	}
+	if r.o.Key != nil {
+		// ALPN is offered even without a secret: an older edge then says
+		// what it is (errKeyUnsupported) instead of failing the handshake.
+		c.NextProtos = []string{ALPN2, ALPN}
 	}
 	if f := r.o.ConfigureTLS; f != nil {
 		f(c)

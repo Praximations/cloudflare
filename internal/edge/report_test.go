@@ -214,7 +214,7 @@ func TestReportLoopReportsOnSwap(t *testing.T) {
 	mustLoad(t, e, testConfig(t, 1, origin.URL))
 	waitFor(t, 5*time.Second, "a report after the swap", func() bool { return src.nReports() == 1 })
 	st, _ := src.lastReport()
-	if st.Applied.Rev != 1 || st.EdgeID != "edge-1" {
+	if st.Applied.Rev != 1 || st.AppliedDigest != testConfig(t, 1, origin.URL).Digest || st.AppliedDigest == "" || st.EdgeID != "edge-1" {
 		t.Fatalf("report = %+v", st)
 	}
 	_ = e.Load(testConfig(t, 2, origin.URL, func(c *edgeconfig.Config) { c.Pools = append(c.Pools, c.Pools[0]) }))

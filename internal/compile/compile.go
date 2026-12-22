@@ -106,7 +106,7 @@ func (p Platform) WithDefaults() Platform {
 type Input struct {
 	Epoch      string    // store identity
 	Rev        model.Rev // store revision the input was read at
-	Now        time.Time // the only clock the compiler uses (challenge expiry, Generated)
+	Now        time.Time // the only clock the compiler uses (challenge and tunnel secret expiry, Generated)
 	Platform   Platform
 	Zones      []*model.Zone
 	Records    []*model.Record
@@ -179,7 +179,7 @@ func Compile(in *Input) (*edgeconfig.Config, error) {
 		Certs:          compileCerts(in.Certs, known),
 		HTTPChallenges: compileHTTPChallenges(in.Challenges, known, in.Now),
 	}
-	if err := feats.finish(cfg); err != nil {
+	if err := feats.finish(cfg, in.Now); err != nil {
 		return nil, err
 	}
 	cfg.Digest = edgeconfig.ComputeDigest(cfg)

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -112,6 +113,55 @@ func TestTxRev(t *testing.T) {
 			}
 			return nil
 		})
+	}
+}
+
+func TestTxSkipTo(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "store.json")
+	s, err := OpenFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	mustUpdate(t, s, func(tx Tx) error { return tx.Put(doc("a", 1, `{}`), 0) })
+	if err := s.View(ctx, func(tx Tx) error { return tx.SkipTo(9) }); !errors.Is(err, ErrReadOnly) {
+		t.Fatalf("in a read-only transaction: %v", err)
+	}
+	if _, err := s.Update(ctx, func(tx Tx) error { return tx.SkipTo(1) }); err == nil {
+		t.Fatal("skipped back")
+	}
+	if _, err := s.Update(ctx, func(tx Tx) error {
+		if err := tx.Put(doc("b", 1, `{}`), 0); err != nil {
+			return err
+		}
+		return tx.SkipTo(9)
+	}); err == nil {
+		t.Fatal("skipped after a write, which holds the old number")
+	}
+	// Without a write nothing commits.
+	if rev := mustUpdate(t, s, func(tx Tx) error { return tx.SkipTo(9) }); rev != 1 || s.Rev() != 1 {
+		t.Fatalf("an empty transaction took revision %d, the store is at %d", rev, s.Rev())
+	}
+	watch := s.Watch(ctx)
+	rev := mustUpdate(t, s, func(tx Tx) error {
+		if err := tx.SkipTo(9); err != nil {
+			return err
+		}
+		if tx.Rev() != 9 {
+			t.Errorf("tx rev = %d after the skip", tx.Rev())
+		}
+		return tx.Put(doc("b", 1, `{}`), 0)
+	})
+	if got := <-watch; rev != 9 || s.Rev() != 9 || got != 9 {
+		t.Fatalf("Update returned %d, Rev() = %d, watched %d, want 9", rev, s.Rev(), got)
+	}
+	s.Close()
+	if s, err = OpenFile(path); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if next := mustUpdate(t, s, func(tx Tx) error { return tx.Put(doc("c", 1, `{}`), 0) }); next != 10 {
+		t.Fatalf("after a restart the next revision is %d, want 10", next)
 	}
 }
 

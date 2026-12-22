@@ -6,18 +6,41 @@
 // Registry.RoundTripper, which multiplexes them as HTTP/2 streams over a
 // connector's connection.
 //
-// # Protocol v1
+// # Protocol
 //
-//  1. The connector dials the edge tunnel listener over TLS with ALPN
-//     "platform-tunnel/1" and verifies the edge certificate.
-//  2. It sends one JSON line (at most 4 KiB):
+//  1. The connector dials the edge tunnel listener over TLS and verifies the
+//     edge certificate. ALPN selects how it authenticates:
+//     "platform-tunnel/1" (v1) with the tunnel's secret,
+//     "platform-tunnel/2" (v2) with a key registered on the tunnel. The
+//     edge prefers v2 when both are offered.
+//  2. It sends one JSON line, on v1 (at most 4 KiB)
 //     {"v":1,"tunnel_id":…,"secret":…,"connector_id":…,"version":…}
-//  3. The edge checks sha256(secret) against Tunnel.SecretSHA256 of a tunnel
-//     in its current config (constant-time) and answers {"ok":true} or
+//     and on v2 (at most 8 KiB)
+//     {"v":2,"tunnel_id":…,"connector_id":…,"version":…,"alg":…,"key_id":…,"sig":…}
+//  3. The edge authenticates it (below) and answers {"ok":true} or
 //     {"ok":false,"error":…}, closing the connection on failure.
 //  4. Roles then flip relative to the TCP direction: the EDGE is the HTTP/2
 //     client and the CONNECTOR the HTTP/2 server, so the edge opens a stream
 //     per proxied request.
+//
+// # Authentication
+//
+// The tunnel in the edge's current config says what it accepts
+// (edgeconfig.Tunnel.Auth): its secret, a registered key, or either.
+//
+// A secret is compared, as SHA-256 and in constant time, with the tunnel's
+// current secret and with the previous one, which a rotation keeps valid
+// until an absolute time. An edge refuses the previous secret from one
+// minute after that time by its own clock (graceSkew: so an edge whose
+// clock is a little ahead does not cut connectors off early), and detaches
+// the connections that use it at their next ping. A config without the
+// previous secret (the grace was ended early, or the control plane
+// published after its end) revokes it whatever the edge's clock says.
+//
+// A key never crosses the wire, nor does anything reusable: "sig" signs
+// keying material exported from this TLS connection for this tunnel,
+// connector ID, algorithm and key ID (authMessage). A hello captured or
+// relayed by anyone, another edge included, opens no other connection.
 //
 // The edge pings every connection (HTTP/2 PING, default every 15s),
 // whatever traffic it carries. A failed ping (no answer within
@@ -75,8 +98,10 @@
 // # Failure behaviour
 //
 // Authentication fails closed: before the first Update no tunnel exists and
-// every connector is rejected. Removing a tunnel or rotating its secret
-// detaches its connections (draining in-flight requests briefly). A tunnel
+// every connector is rejected, and a tunnel whose authentication this edge
+// cannot read refuses every connector. Removing a tunnel, a key or a secret
+// detaches the connections that used it (draining in-flight requests
+// briefly). A tunnel
 // with no usable connection is reported as not connected, so the proxy
 // answers 502 (or tries another origin); the edge never waits for the
 // control plane or for a connector to come back.
@@ -87,10 +112,7 @@ package tunnel
 
 import (
 	"context"
-	"crypto/sha256"
-	"crypto/subtle"
 	"crypto/tls"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -111,8 +133,8 @@ import (
 type Options struct {
 	Logger *slog.Logger
 	// TLSConfig is the server config of the tunnel listener (certificates).
-	// Serve requires it. NextProtos is replaced by ALPN, also in configs
-	// returned by GetConfigForClient, so the proxy's SNI-based config can be
+	// Serve requires it. NextProtos is replaced by ALPN2 and ALPN, also in
+	// configs returned by GetConfigForClient, so the proxy's SNI-based config can be
 	// shared.
 	TLSConfig *tls.Config
 	// PreAuthTimeout bounds the TLS handshake plus the hello exchange.
@@ -153,9 +175,28 @@ type Options struct {
 	PingInterval time.Duration
 	// MaxConnsPerTunnel bounds the connections of one tunnel. Default 16.
 	MaxConnsPerTunnel int
-	// Now is used for informational timestamps only; network deadlines use
-	// the real clock. Default time.Now.
+	// ConfigKeys are the keys this edge trusts to sign its configs. One of
+	// them registered on a tunnel is ignored there (and logged), and its
+	// connector refused: the holder of a connector's key file must not be
+	// able to sign configs.
+	ConfigKeys edgeconfig.Keys
+	// Now is the clock the end of a secret rotation's grace is compared
+	// with, and of informational timestamps; network deadlines use the real
+	// clock. Default time.Now.
 	Now func() time.Time
+
+	// OnAuth, if set, is called with the method (AuthMethods) of every
+	// authenticated hello, and OnAuthFailure with the reason
+	// (AuthFailureReasons) of every hello refused once TLS is up. A client
+	// that sends no complete hello is neither. They must not block; a panic
+	// in them is recovered.
+	OnAuth        func(method string)
+	OnAuthFailure func(reason string)
+	// OnConnections, if set, is called with the live connections by what
+	// they authenticated with whenever that may have changed: a connection
+	// came or went, or a new config sees its credential differently. It
+	// must not block nor call the registry; a panic in it is recovered.
+	OnConnections func(AuthCounts)
 
 	// TLSKex, if set, records the key exchange of every completed TLS
 	// handshake of the listener (path tunnel; kex.go), once the client's
@@ -242,9 +283,10 @@ type Registry struct {
 
 	mu        sync.Mutex
 	closed    bool
-	tunnels   map[string][32]byte // current config: tunnel ID -> sha256(secret)
-	conns     map[string][]*conn  // live connections per tunnel
-	pending   map[string]int      // authenticated handshakes not yet registered
+	tunnels   map[string]*tunnelAuth // current config, by tunnel ID
+	conns     map[string][]*conn     // live connections per tunnel
+	byAuth    AuthCounts             // conns by their method
+	pending   map[string]int         // authenticated handshakes not yet registered
 	rr        map[string]*atomic.Uint64
 	listeners map[net.Listener]struct{}
 	nextID    uint64
@@ -299,7 +341,7 @@ func NewRegistry(o Options) *Registry {
 		pingTimeout:   min(max(o.PingInterval, time.Second), 15*time.Second),
 		headerTimeout: defaultResponseHeaderTimeout,
 		drainTimeout:  defaultDrainTimeout,
-		tunnels:       map[string][32]byte{},
+		tunnels:       map[string]*tunnelAuth{},
 		conns:         map[string][]*conn{},
 		pending:       map[string]int{},
 		rr:            map[string]*atomic.Uint64{},
@@ -315,7 +357,7 @@ func NewRegistry(o Options) *Registry {
 }
 
 // listenerConfig derives the tunnel listener's TLS config from base: only
-// ALPN is negotiated, and TLS 1.2 is the floor.
+// ALPN2 and ALPN are negotiated, and TLS 1.2 is the floor.
 func listenerConfig(base *tls.Config) *tls.Config {
 	c := tunnelOnly(base)
 	if get := base.GetConfigForClient; get != nil {
@@ -332,60 +374,57 @@ func listenerConfig(base *tls.Config) *tls.Config {
 
 func tunnelOnly(base *tls.Config) *tls.Config {
 	c := base.Clone()
-	c.NextProtos = []string{ALPN}
+	c.NextProtos = []string{ALPN2, ALPN} // the first one the client offers too is chosen
 	if c.MinVersion < tls.VersionTLS12 {
 		c.MinVersion = tls.VersionTLS12
 	}
 	return c
 }
 
-// Update installs the tunnels of a new snapshot. Connections of tunnels that
-// disappeared, or whose secret changed, are detached immediately (no new
-// requests) and closed after a short drain. Entries with an invalid ID or
-// secret hash are ignored (and logged): their connectors are rejected.
+// Update installs the tunnels of a new snapshot. Connections whose
+// credential the new config no longer accepts (the tunnel or its key is
+// gone, its secret was replaced without a grace, its mode changed) are
+// detached immediately (no new requests) and closed after a short drain.
+// Entries with an invalid ID, secret hash or authentication extension are
+// ignored (and logged): their connectors are rejected.
 func (r *Registry) Update(tunnels []edgeconfig.Tunnel) {
-	next := make(map[string][32]byte, len(tunnels))
-	for _, t := range tunnels {
-		if t.ID == "" || !printable(t.ID, maxIDLen) {
-			r.log.Warn("ignoring tunnel with an invalid ID", "tunnel", truncate(t.ID, maxIDLen))
-			continue
-		}
-		b, err := hex.DecodeString(t.SecretSHA256)
-		if err != nil || len(b) != sha256.Size {
-			r.log.Warn("ignoring tunnel with an invalid secret hash", "tunnel", t.ID)
-			continue
-		}
-		next[t.ID] = [32]byte(b)
-	}
+	r.mu.Lock()
+	former := r.tunnels
+	r.mu.Unlock()
+	next := r.tunnelAuths(tunnels, former) // auth.go; parses outside the lock
 
 	type revoked struct {
 		c      *conn
 		reason string
 	}
 	var kill []revoked
+	now := r.o.Now()
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
 		return
 	}
 	r.tunnels = next
+	r.byAuth = AuthCounts{}
 	for id, cs := range r.conns {
-		want, ok := next[id]
 		for _, c := range cs {
-			switch {
-			case !ok:
-				kill = append(kill, revoked{c, "tunnel removed from config"})
-			case c.secret != want:
-				kill = append(kill, revoked{c, "tunnel secret rotated"})
+			method, reason := next[id].check(c.cred, now)
+			if reason != "" {
+				kill = append(kill, revoked{c, detachReason(reason)})
+				continue
 			}
+			c.method = method // a rotation makes it AuthSecretPrevious
+			r.byAuth.add(method, 1)
 		}
 	}
 	for _, k := range kill {
+		k.c.method = "" // no longer counted
 		r.removeLocked(k.c)
 	}
 	if len(kill) > 0 {
 		r.publishLocked()
 	}
+	r.reportCountsLocked()
 	r.mu.Unlock()
 
 	for _, k := range kill {
@@ -515,38 +554,21 @@ func (r *Registry) handshake(nc net.Conn, pa *preAuth) (*conn, error) {
 		return fail(err)
 	}
 	r.recordKex(tc) // kex.go
-	if tc.ConnectionState().NegotiatedProtocol != ALPN {
-		r.log.Info("tunnel connection rejected", "remote", remote, "reason", "alpn not negotiated")
-		refuse(tc, rejALPN)
-		return fail(errors.New(rejALPN))
-	}
-	line, err := readLine(tc, maxHelloSize)
+	in, reason, err := r.readHello(tc, remote)
 	if err != nil {
-		r.log.Info("tunnel connection rejected", "remote", remote, "reason", "bad hello", "error", err)
-		if errors.Is(err, errLineTooLong) {
-			refuse(tc, rejMalformed)
-		}
 		return fail(err)
 	}
-	h, why := parseHello(line)
-	if why != "" {
-		r.log.Info("tunnel connection rejected", "remote", remote, "reason", why)
-		refuse(tc, why)
-		return fail(errors.New(why))
+	if reason != "" {
+		refuse(tc, refusals[reason].wire)
+		return fail(errors.New(refusals[reason].wire))
 	}
-	log := r.log.With("tunnel", h.TunnelID, "connector", h.ConnectorID, "remote", remote)
-	secret, why, detail := r.authenticate(h)
-	if why != "" {
-		log.Warn("tunnel connection rejected", "reason", detail)
-		refuse(tc, why)
-		return fail(errors.New(why))
-	}
+	log := in.log
 	// From here a connection slot is reserved: register consumes it, every
 	// other way out (a panic included) gives it back.
 	reserved := true
 	defer func() {
 		if reserved {
-			r.unreserve(h.TunnelID)
+			r.unreserve(in.tunnelID)
 		}
 	}()
 	// Authenticated: the pre-auth slot is no longer needed, nor can it be
@@ -573,11 +595,12 @@ func (r *Registry) handshake(nc net.Conn, pa *preAuth) (*conn, error) {
 	}
 	reserved = false // register consumes the reservation
 	c := &conn{
-		tunnelID:    h.TunnelID,
-		connectorID: h.ConnectorID,
-		version:     h.Version,
+		tunnelID:    in.tunnelID,
+		connectorID: in.connectorID,
+		version:     in.version,
 		remote:      remote,
-		secret:      secret,
+		cred:        in.cred,
+		authed:      in.method,
 		since:       r.o.Now(),
 		cc:          cc,
 		wc:          wc,
@@ -592,28 +615,72 @@ func (r *Registry) handshake(nc net.Conn, pa *preAuth) (*conn, error) {
 	return c, nil
 }
 
-// authenticate checks h against the current config and reserves a
-// connection slot. On failure it returns the wire reason and a log detail.
-func (r *Registry) authenticate(h hello) (secret [32]byte, why, detail string) {
-	got := sha256.Sum256([]byte(h.Secret))
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.closed {
-		return secret, rejShuttingDown, "registry closed"
+// authenticated is an accepted hello: who the connector says it is, what it
+// proved, and a reserved connection slot of its tunnel.
+type authenticated struct {
+	tunnelID, connectorID, version string
+	cred                           credential
+	method                         string // at the time of the hello
+	log                            *slog.Logger
+}
+
+// readHello reads and authenticates the hello on tc, as the negotiated
+// protocol requires. reason says why it is refused; it has been logged and
+// reported. err is a failure to read one at all.
+func (r *Registry) readHello(tc *tls.Conn, remote string) (in authenticated, reason string, err error) {
+	cs := tc.ConnectionState()
+	size := maxHelloSize
+	switch cs.NegotiatedProtocol {
+	case ALPN:
+	case ALPN2:
+		size = maxKeyHelloSize
+	default:
+		r.log.Info("tunnel connection rejected", "remote", remote, "reason", refusals[FailALPN].detail)
+		r.refused(FailALPN)
+		return in, FailALPN, nil
 	}
-	want, known := r.tunnels[h.TunnelID]
-	// Compare even for unknown tunnels so both failures cost the same.
-	match := subtle.ConstantTimeCompare(got[:], want[:]) == 1
-	switch {
-	case !known:
-		return secret, rejAuth, "unknown tunnel"
-	case !match:
-		return secret, rejAuth, "bad secret"
-	case len(r.conns[h.TunnelID])+r.pending[h.TunnelID] >= r.o.MaxConnsPerTunnel:
-		return secret, rejTooMany, "connection limit reached"
+	line, err := readLine(tc, size)
+	if err != nil {
+		r.log.Info("tunnel connection rejected", "remote", remote, "reason", "bad hello", "error", err)
+		if errors.Is(err, errLineTooLong) {
+			r.refused(FailMalformed)
+			return in, FailMalformed, nil
+		}
+		return in, "", err
 	}
-	r.pending[h.TunnelID]++
-	return want, "", ""
+	malformed := func(why string) (authenticated, string, error) {
+		r.log.Info("tunnel connection rejected", "remote", remote, "reason", why)
+		reason := FailMalformed
+		if why == rejVersion {
+			reason = FailVersion
+		}
+		r.refused(reason)
+		return authenticated{}, reason, nil
+	}
+	if cs.NegotiatedProtocol == ALPN2 {
+		h, why := parseKeyHello(line)
+		if why != "" {
+			return malformed(why)
+		}
+		in = authenticated{tunnelID: h.TunnelID, connectorID: h.ConnectorID, version: h.Version}
+		in.log = r.log.With("tunnel", h.TunnelID, "connector", h.ConnectorID, "remote", remote, "alg", h.Alg, "key_id", h.KeyID)
+		in.cred, in.method, reason = r.authenticateKey(&cs, h)
+	} else {
+		h, why := parseHello(line)
+		if why != "" {
+			return malformed(why)
+		}
+		in = authenticated{tunnelID: h.TunnelID, connectorID: h.ConnectorID, version: h.Version}
+		in.log = r.log.With("tunnel", h.TunnelID, "connector", h.ConnectorID, "remote", remote)
+		in.cred, in.method, reason = r.authenticateSecret(h)
+	}
+	if reason != "" {
+		in.log.Warn("tunnel connection rejected", "reason", refusals[reason].detail)
+		r.refused(reason)
+		return in, reason, nil
+	}
+	r.accepted(in.method)
+	return in, "", nil
 }
 
 func (r *Registry) unreserve(tunnelID string) {
@@ -630,25 +697,30 @@ func (r *Registry) unreserveLocked(tunnelID string) {
 	}
 }
 
-var errRevoked = errors.New("tunnel removed or secret rotated during handshake")
+var errRevoked = errors.New("tunnel removed or its credentials changed during handshake")
 
 // register makes c available to requests, consuming its reservation. It
 // re-checks the config: an Update may have revoked the credentials while
 // the handshake was finishing.
 func (r *Registry) register(c *conn) error {
+	now := r.o.Now()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.unreserveLocked(c.tunnelID)
 	if r.closed {
 		return ErrClosed
 	}
-	if want, ok := r.tunnels[c.tunnelID]; !ok || want != c.secret {
+	method, reason := r.tunnels[c.tunnelID].check(c.cred, now)
+	if reason != "" {
 		return errRevoked
 	}
+	c.method = method
+	r.byAuth.add(method, 1)
 	r.nextID++
 	c.id = r.nextID
 	r.conns[c.tunnelID] = append(slices.Clip(r.conns[c.tunnelID]), c)
 	r.publishLocked()
+	r.reportCountsLocked()
 	return nil
 }
 
@@ -656,7 +728,9 @@ func (r *Registry) register(c *conn) error {
 func (r *Registry) remove(c *conn) {
 	r.mu.Lock()
 	if r.removeLocked(c) {
+		r.byAuth.add(c.method, -1)
 		r.publishLocked()
+		r.reportCountsLocked()
 	}
 	r.mu.Unlock()
 }
@@ -724,7 +798,9 @@ func (r *Registry) Close() error {
 		}
 		clear(r.conns)
 		clear(r.pending)
+		r.byAuth = AuthCounts{}
 		r.publishLocked()
+		r.reportCountsLocked()
 	}
 	r.mu.Unlock()
 	r.wg.Wait()
