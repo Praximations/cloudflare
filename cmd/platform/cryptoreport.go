@@ -12,7 +12,6 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -189,13 +188,16 @@ func reportACMEFacts(e *env, f *controlFlags) (*control.CryptoACME, error) {
 			return nil, err
 		}
 	}
-	a := &control.CryptoACME{Directory: redactURL(f.acmeDirectory), KeyFile: f.acmeKey}
+	a := &control.CryptoACME{Directory: certs.RedactURL(f.acmeDirectory), KeyFile: f.acmeKey}
 	var key crypto.Signer
 	b, err := readPrivateFile(e.log, "acme-account-key-file", f.acmeKey)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 		// A start creates an ECDSA P-256 key: check the rest with one
 		// that is never written.
+		if err := checkNoPendingACMEKey(f.acmeKey); err != nil {
+			return nil, err
+		}
 		a.KeyMissing = true
 		if key, err = certs.GenerateKey(); err != nil {
 			return nil, err
@@ -207,6 +209,9 @@ func reportACMEFacts(e *env, f *controlFlags) (*control.CryptoACME, error) {
 			return nil, fmt.Errorf("-acme-account-key-file %s: %w", f.acmeKey, err)
 		}
 		a.Public = key.Public()
+		if p := f.acmeKey + ".pending"; pathExists(p) {
+			a.Pending = p
+		}
 	}
 	// The issuer's own checks (directory URL, key type, email); it does no
 	// I/O when built.
@@ -228,16 +233,6 @@ func (reportSolver) Present(context.Context, certs.Challenge) error {
 	return errors.New("crypto report: no challenge is solved")
 }
 func (reportSolver) CleanUp(context.Context, certs.Challenge) error { return nil }
-
-// redactURL returns u without userinfo, query and fragment.
-func redactURL(u string) string {
-	p, err := url.Parse(u)
-	if err != nil {
-		return "(unparsable URL)"
-	}
-	p.User, p.RawQuery, p.ForceQuery, p.Fragment, p.RawFragment = nil, "", false, "", ""
-	return p.String()
-}
 
 // cryptoListener describes the API listener of the flags.
 func cryptoListener(f *controlFlags, tlsConfig *tls.Config) *control.CryptoListener {
@@ -269,7 +264,7 @@ func liveCryptoFacts(f *controlFlags, cfg *assemble.ControlConfig, tlsConfig *tl
 		Listener: cryptoListener(f, tlsConfig),
 	}
 	if a := cfg.ACME; a != nil && a.AccountKey != nil {
-		facts.ACME = &control.CryptoACME{Directory: redactURL(a.DirectoryURL), KeyFile: f.acmeKey, Public: a.AccountKey.Public()}
+		facts.ACME = &control.CryptoACME{Directory: certs.RedactURL(a.DirectoryURL), KeyFile: f.acmeKey, Public: a.AccountKey.Public()}
 	}
 	return facts
 }

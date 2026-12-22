@@ -131,8 +131,10 @@ func TestPlatformSecretRotateStatusCodes(t *testing.T) {
 		r.header.Get("X-Config-Revision") != strconv.FormatUint(st.Rotation.PhaseRev, 10) {
 		t.Fatalf("rotation %+v, revision header %q", st.Rotation, r.header.Get("X-Config-Revision"))
 	}
-	if len(st.Warnings) != 2 || !strings.Contains(st.Warnings[0], "never accept a forged clearance") ||
-		!strings.Contains(st.Warnings[0], "signed with the new key") || !strings.Contains(st.Warnings[0], "signed with the previous key") {
+	// Every edge accepts what the previous key signs until the rotation
+	// takes that key from it: no warning may promise otherwise.
+	if len(st.Warnings) != 3 || !strings.Contains(st.Warnings[0], "signed with the new key") || !strings.Contains(st.Warnings[0], "signed with the previous key") ||
+		!strings.Contains(st.Warnings[1], "forged with the previous key pass until") || strings.Contains(strings.Join(st.Warnings, " "), "never accept") {
 		t.Fatalf("warnings %q", st.Warnings)
 	}
 	id := st.Rotation.ID

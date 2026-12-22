@@ -42,12 +42,18 @@ type apiEnv struct {
 // running, dev CA registered) behind the API on 127.0.0.1.
 func newAPI(t *testing.T, tokens ...string) *apiEnv {
 	t.Helper()
+	return newAPIWith(t, func(*control.Options) {}, tokens...)
+}
+
+// newAPIWith is newAPI with mod applied to the control plane's options.
+func newAPIWith(t *testing.T, mod func(*control.Options), tokens ...string) *apiEnv {
+	t.Helper()
 	if tokens == nil {
 		tokens = []string{"other-token", testToken}
 	}
 	st := store.NewMemory()
 	hub := configsync.NewHub(configsync.HubOptions{Logger: quietLogger()})
-	svc, err := control.New(control.Options{
+	o := control.Options{
 		Store: st,
 		Hub:   hub,
 		Platform: compile.Platform{
@@ -61,7 +67,9 @@ func newAPI(t *testing.T, tokens ...string) *apiEnv {
 		DevMode:          true,
 		CertLoopInterval: 20 * time.Millisecond,
 		Logger:           quietLogger(),
-	})
+	}
+	mod(&o)
+	svc, err := control.New(o)
 	if err != nil {
 		t.Fatal(err)
 	}

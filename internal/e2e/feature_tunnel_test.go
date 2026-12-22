@@ -63,8 +63,8 @@ func (c *runningConnector) stop(t *testing.T) {
 // every edge's tunnel listener. A hostname routed to tunnel:<id> is served
 // through the connector; with the connector stopped the edges answer 502
 // tunnel_unavailable; a restarted connector recovers; rotating the secret
-// through the API detaches the running connector, which the edges then
-// reject, until one with the new secret attaches.
+// with no grace through the API detaches the running connector, which the
+// edges then reject, until one with the new secret attaches.
 func TestFeatureTunnel(t *testing.T) {
 	env := testenv.Start(t, testenv.Options{
 		Edges: 2,
@@ -165,13 +165,14 @@ func TestFeatureTunnel(t *testing.T) {
 	connected(true)
 	served("connector restarted")
 
-	// Rotating the secret detaches the running connector; its reconnects
-	// with the old secret are rejected by every edge.
+	// Rotating the secret with no grace (the default keeps the old secret
+	// for a day: TestTunnelSecretGrace) detaches the running connector; its
+	// reconnects with the old secret are rejected by every edge.
 	var rotated struct {
 		TunnelSecret string `json:"tunnel_secret"`
 	}
 	rejected := logs.count("edge rejected the connector")
-	rev = env.Call("POST", "/api/v1/tunnels/"+id+"/rotate_secret", nil, &rotated)
+	rev = env.Call("POST", "/api/v1/tunnels/"+id+"/rotate_secret", map[string]any{"grace": "0s"}, &rotated)
 	if rev == 0 || rotated.TunnelSecret == "" || rotated.TunnelSecret == secret {
 		t.Fatalf("rotate: rev %d, a new secret: %v", rev, rotated.TunnelSecret != "" && rotated.TunnelSecret != secret)
 	}

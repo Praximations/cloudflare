@@ -56,7 +56,9 @@ func rotationWarnings(st control.PlatformSecretStatus) []string {
 	return []string{
 		"edges built before platform secret rotation support ignore the keys a rotation adds: until they run phase sign they " +
 			"re-challenge visitors whose clearance was signed with the new key (by edges already in phase sign), afterwards those " +
-			"whose clearance was signed with the previous key, for up to " + st.RetireGrace.String() + "; they never accept a forged clearance",
+			"whose clearance was signed with the previous key, for up to " + st.RetireGrace.String(),
+		"after a leak, clearances forged with the previous key pass until an edge stops accepting that key: when it runs phase sign " +
+			"on edges built before rotation support, when it runs the revision that retires the key on others",
 		"the rotation advances once each phase's revision reaches every live edge (and the rollout's stable revision), then keeps " +
 			"the previous key accepted for " + st.RetireGrace.String() + "; a phase that waits longer than " + st.StallAfter.String() +
 			" raises platform_secret_rotation_stalled (GET /api/v1/config/status)",

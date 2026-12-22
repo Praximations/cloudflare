@@ -456,6 +456,23 @@ func (f *controlFlags) acmeConfig(e *env) (*assemble.ACMEConfig, error) {
 	}, nil
 }
 
+// checkNoPendingACMEKey refuses the missing ACME account key file path when
+// the pending key of an interrupted account key rollover is next to it.
+func checkNoPendingACMEKey(path string) error {
+	if !pathExists(path + ".pending") {
+		return nil
+	}
+	return fmt.Errorf("-acme-account-key-file %s does not exist but %s.pending does (an interrupted account key rollover): "+
+		"restore the key file, or move the pending key to it if the CA holds that key for the account", path, path)
+}
+
+// pathExists reports whether something is at path, a dangling symbolic link
+// included.
+func pathExists(path string) bool {
+	_, err := os.Lstat(path)
+	return err == nil
+}
+
 // loadOrCreateACMEKey reads the ACME account key, creating a new ECDSA
 // P-256 key (mode 0600) when the file does not exist yet. It refuses to
 // create one next to the pending key of an interrupted account key
@@ -464,9 +481,8 @@ func (f *controlFlags) acmeConfig(e *env) (*assemble.ACMEConfig, error) {
 func loadOrCreateACMEKey(e *env, path string) (crypto.Signer, error) {
 	b, err := readPrivateFile(e.log, "acme-account-key-file", path)
 	if errors.Is(err, fs.ErrNotExist) {
-		if _, perr := os.Lstat(path + ".pending"); perr == nil {
-			return nil, fmt.Errorf("-acme-account-key-file %s does not exist but %s.pending does (an interrupted account key rollover): "+
-				"restore the key file, or move the pending key to it if the CA holds that key for the account", path, path)
+		if err := checkNoPendingACMEKey(path); err != nil {
+			return nil, err
 		}
 		key, err := certs.GenerateKey()
 		if err != nil {

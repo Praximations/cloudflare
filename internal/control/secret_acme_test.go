@@ -124,7 +124,8 @@ func TestACMEAccountLoop(t *testing.T) {
 	st := store.NewMemory()
 	t.Cleanup(func() { st.Close() })
 	hub := configsync.NewHub(configsync.HubOptions{Logger: quietLogger(), LiveWindow: 20 * time.Millisecond})
-	svc, err := New(Options{Store: st, Hub: hub, Platform: testPlatform(), Logger: quietLogger(), SecretRotationTick: 5 * time.Millisecond})
+	svc, err := New(Options{Store: st, Hub: hub, Platform: testPlatform(), Logger: quietLogger(), SecretRotationTick: 5 * time.Millisecond,
+		SecretRotationSettleHold: -1})
 	if err != nil {
 		t.Fatal(err)
 	}

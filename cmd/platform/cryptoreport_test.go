@@ -538,6 +538,66 @@ func TestControlCryptoReportMissingACMEKey(t *testing.T) {
 	}
 }
 
+// The pending key of an interrupted ACME account key rollover: the offline
+// report shows it next to the key, and without the key it fails as a start
+// does (TestControlRefusesMissingKeyWithPending), with the same text. It
+// touches neither file.
+func TestControlCryptoReportPendingACMEKey(t *testing.T) {
+	dir := t.TempDir()
+	tok := writeFile(t, filepath.Join(dir, "admin-token"), "admin-secret-token-0123456789abcdef\n", 0o600)
+	keyFile := filepath.Join(dir, "acme.key")
+	key, err := certs.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pemBytes, err := certs.EncodeKeyPEM(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, keyFile, string(pemBytes), 0o600)
+	args := []string{"control", "-listen", "127.0.0.1:0", "-store-file", filepath.Join(dir, "store.json"), "-admin-token-file", tok,
+		"-acme-directory", "https://127.0.0.1:1/directory", "-acme-account-key-file", keyFile}
+	report := append(slices.Clone(args), "-crypto-report")
+	item := func() control.CryptoItem {
+		t.Helper()
+		code, stdout, stderr := runCmd(report...)
+		if code != exitOK {
+			t.Fatalf("exit %d: %s", code, stderr)
+		}
+		return reportItem(t, decodeReport(t, stdout), "acme_account_key")
+	}
+	if it := item(); it.Status != control.CryptoOK || strings.Contains(it.Reason, "pending") {
+		t.Errorf("without a pending key: %+v", it)
+	}
+
+	writeFile(t, keyFile+".pending", "pending key\n", 0o600)
+	before := dirState(t, dir)
+	if it := item(); it.Status != control.CryptoWarn || it.Fingerprint == "" || !strings.Contains(it.Reason, "a key rollover is pending ("+keyFile+".pending)") {
+		t.Errorf("with a pending key: %+v", it)
+	}
+	if after := dirState(t, dir); after != before {
+		t.Fatalf("the report changed files:\n%s\nwas\n%s", after, before)
+	}
+
+	if err := os.Remove(keyFile); err != nil {
+		t.Fatal(err)
+	}
+	before = dirState(t, dir)
+	code, stdout, stderr := runCmd(report...)
+	const why = "does not exist but "
+	if code != exitFail || stdout != "" || !strings.Contains(stderr, keyFile+" "+why+keyFile+".pending does (an interrupted account key rollover)") {
+		t.Errorf("without the key: exit %d, stdout %q, stderr %s", code, stdout, stderr)
+	}
+	if after := dirState(t, dir); after != before {
+		t.Fatalf("the report changed files:\n%s\nwas\n%s", after, before)
+	}
+	reason := func(stderr string) string { _, r, _ := strings.Cut(stderr, "-acme-account-key-file"); return r }
+	startCode, _, startErr := runCmd(args...)
+	if startCode != code || reason(startErr) != reason(stderr) {
+		t.Errorf("a start: exit %d %q; the report: exit %d %q", startCode, startErr, code, stderr)
+	}
+}
+
 // A dev CA that ends within DevCAWarnBefore: a start logs one WARN line
 // with its end, and the report rates it warn; a fresh dev CA logs nothing.
 func TestControlDevCAExpiryWarning(t *testing.T) {

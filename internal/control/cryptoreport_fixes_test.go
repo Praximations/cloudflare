@@ -214,22 +214,29 @@ func TestCryptoReportPlatformSecretSince(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	check := func(step string, since time.Time, days int) {
+	// alarm: the document's rotation members are unusable
+	// (platform_secret_rotation_unreadable), so platform_secret_rotation is
+	// warn, and with it the row.
+	check := func(step string, since time.Time, days int, alarm bool) {
 		t.Helper()
 		it := crItem(t, crReport(t, e.svc, CryptoLive{}), "platform_secret")
 		want := "current secret since " + since.UTC().Format(time.DateOnly) + " (" + strconv.Itoa(days) + " days)"
-		if it.Reason != want || !it.CreatedAt.Equal(since) || it.Status != CryptoOK {
+		status := CryptoOK
+		if alarm {
+			want, status = want+"; rows of this group: 1 warn", CryptoWarn
+		}
+		if it.Reason != want || !it.CreatedAt.Equal(since) || it.Status != status {
 			t.Errorf("%s: reason %q created_at %v, want %q and %v", step, it.Reason, it.CreatedAt, want, since)
 		}
 	}
 	clk.mu.Lock()
 	clk.t = created.Add(400*day + time.Hour)
 	clk.mu.Unlock()
-	check("no secret_since", created, 400)
+	check("no secret_since", created, 400, false)
 
 	rotated := clk.Now()
 	setData(`{"secret":"` + secret(2) + `","secret_since":"` + rotated.Format(time.RFC3339Nano) + `","previous_secret":"` + secret(1) + `"}`)
-	check("rotated", rotated, 0)
+	check("rotated", rotated, 0, true)
 	// The rotation members are secrets (cryptoFieldClasses): never shown.
 	secrets := storedSecrets(t, e.store)
 	if _, ok := secrets["system/"+platformSecretItemID+".previous_secret"]; !ok {
@@ -241,8 +248,10 @@ func TestCryptoReportPlatformSecretSince(t *testing.T) {
 	}
 	assertNoSecrets(t, "the report after a rotation", out, secrets)
 	clk.Advance(3*day + time.Hour)
-	check("3 days after the rotation", rotated, 3)
+	check("3 days after the rotation", rotated, 3, true)
+	setData(`{"secret":"` + secret(2) + `","secret_since":"` + rotated.Format(time.RFC3339Nano) + `"}`)
+	check("3 days after the rotation, without its members", rotated, 3, false)
 
 	setData(`{"secret":"` + secret(2) + `","secret_since":"yesterday"}`)
-	check("unreadable secret_since", created, 403)
+	check("unreadable secret_since", created, 403, true)
 }

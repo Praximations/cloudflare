@@ -161,6 +161,15 @@ var routePermissions = map[string]routeRule{
 	"POST /api/v1/platform_secret/rotation/abort": adminOnly,
 	"GET /api/v1/acme_account":                    globalRead,
 	"POST /api/v1/acme_account/rollover":          adminOnly,
+
+	// Tunnel authentication (tunnels_auth.go): a key grants a connector
+	// access to the tunnel, as its secret does.
+	"PATCH /api/v1/tunnels/{tunnel_id}":                 globalWrite,
+	"POST /api/v1/tunnels/{tunnel_id}/end_secret_grace": globalWrite,
+	"GET /api/v1/tunnels/{tunnel_id}/keys":              globalRead,
+	"POST /api/v1/tunnels/{tunnel_id}/keys":             globalWrite,
+	"GET /api/v1/tunnels/{tunnel_id}/keys/{key_id}":     globalRead,
+	"DELETE /api/v1/tunnels/{tunnel_id}/keys/{key_id}":  globalWrite,
 }
 
 // zoneScoped reports whether p is limited to its zones: a viewer with

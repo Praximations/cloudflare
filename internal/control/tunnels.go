@@ -13,11 +13,15 @@ import (
 type TunnelRequest struct {
 	Name        string `json:"name"`
 	Description string `json:"description,omitempty"`
+	// Auth is what connectors authenticate with (model.TunnelAuth...);
+	// "" is "secret". A tunnel created on "key" has no secret, and no
+	// connector attaches until a key is registered.
+	Auth string `json:"auth,omitempty"`
 }
 
 // CreateTunnel creates a tunnel. It returns the tunnel without its secret
-// hash and the connector secret, which is not stored and cannot be shown
-// again. Names are unique.
+// hash and the connector secret ("" on auth "key"), which is not stored and
+// cannot be shown again. Names are unique.
 func (s *Service) CreateTunnel(ctx context.Context, req TunnelRequest) (*model.Tunnel, string, model.Rev, error) {
 	secret, err := newClientSecret()
 	if err != nil {
@@ -28,6 +32,10 @@ func (s *Service) CreateTunnel(ctx context.Context, req TunnelRequest) (*model.T
 		Name:         req.Name,
 		Description:  req.Description,
 		SecretSHA256: sha256Hex(secret),
+		Auth:         req.Auth,
+	}
+	if req.Auth == model.TunnelAuthKey {
+		secret, t.SecretSHA256 = "", model.NoTunnelSecret
 	}
 	t.Normalize()
 	if err := t.Validate(); err != nil {
@@ -51,24 +59,24 @@ func (s *Service) CreateTunnel(ctx context.Context, req TunnelRequest) (*model.T
 	if err != nil {
 		return nil, "", 0, err
 	}
-	s.log.Info("tunnel created", "tunnel_id", t.ID, "name", t.Name)
-	return t.Redacted(), secret, rev, nil
+	s.logTunnel(ctx, "tunnel created", t.ID, "name", t.Name, "auth", t.AuthMode())
+	return t.View(s.now()), secret, rev, nil
 }
 
-// GetTunnel returns tunnel id without its secret hash.
+// GetTunnel returns tunnel id without its secrets' hashes and its keys' PEM.
 func (s *Service) GetTunnel(ctx context.Context, id string) (*model.Tunnel, error) {
 	var out *model.Tunnel
 	err := s.store.View(ctx, func(tx store.Tx) error {
 		t, err := store.Get[*model.Tunnel](tx, model.KindTunnel, id)
 		if err == nil {
-			out = t.Redacted()
+			out = t.View(s.now())
 		}
 		return err
 	})
 	return out, err
 }
 
-// ListTunnels returns every tunnel without secret hashes, ordered by ID.
+// ListTunnels returns every tunnel as GetTunnel does, ordered by ID.
 func (s *Service) ListTunnels(ctx context.Context) ([]*model.Tunnel, error) {
 	var out []*model.Tunnel
 	err := s.store.View(ctx, func(tx store.Tx) error {
@@ -76,9 +84,10 @@ func (s *Service) ListTunnels(ctx context.Context) ([]*model.Tunnel, error) {
 		if err != nil {
 			return err
 		}
+		now := s.now()
 		out = make([]*model.Tunnel, len(all))
 		for i, t := range all {
-			out[i] = t.Redacted()
+			out[i] = t.View(now)
 		}
 		return nil
 	})
@@ -87,34 +96,14 @@ func (s *Service) ListTunnels(ctx context.Context) ([]*model.Tunnel, error) {
 
 // RotateTunnelSecret replaces the connector secret of tunnel id and returns
 // the new secret (shown once). Connectors using the old secret are refused
-// once the change reaches the edges. version is the expected version (0 =
-// unconditional).
+// once the change reaches the edges (RotateTunnelSecretGrace keeps it valid
+// for a while). version is the expected version (0 = unconditional).
 func (s *Service) RotateTunnelSecret(ctx context.Context, id string, version uint64) (*model.Tunnel, string, model.Rev, error) {
-	secret, err := newClientSecret()
+	c, err := s.RotateTunnelSecretGrace(ctx, id, version, 0)
 	if err != nil {
 		return nil, "", 0, err
 	}
-	var out *model.Tunnel
-	rev, err := s.store.Update(ctx, func(tx store.Tx) error {
-		t, err := store.Get[*model.Tunnel](tx, model.KindTunnel, id)
-		if err != nil {
-			return err
-		}
-		if err := checkVersion(version, t.Version); err != nil {
-			return err
-		}
-		t.SecretSHA256 = sha256Hex(secret)
-		if err := store.Update(tx, model.KindTunnel, t); err != nil {
-			return err
-		}
-		out = t.Redacted()
-		return nil
-	})
-	if err != nil {
-		return nil, "", 0, err
-	}
-	s.log.Info("tunnel secret rotated", "tunnel_id", id)
-	return out, secret, rev, nil
+	return c.Tunnel, c.Secret, c.Rev, nil
 }
 
 // DeleteTunnel deletes tunnel id. version is the expected version (0 =

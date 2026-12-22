@@ -28,8 +28,11 @@ func (s *server) featureRoutes(mux *http.ServeMux) {
 	s.handle(mux, zone+"/service_tokens/{token_id}/rotate", methods{"POST": s.rotateServiceToken})
 
 	s.handle(mux, "/api/v1/tunnels", methods{"GET": s.listTunnels, "POST": s.createTunnel})
-	s.handle(mux, "/api/v1/tunnels/{tunnel_id}", methods{"GET": s.getTunnel, "DELETE": s.deleteTunnel})
+	s.handle(mux, "/api/v1/tunnels/{tunnel_id}", methods{"GET": s.getTunnel, "PATCH": s.patchTunnel, "DELETE": s.deleteTunnel})
 	s.handle(mux, "/api/v1/tunnels/{tunnel_id}/rotate_secret", methods{"POST": s.rotateTunnelSecret})
+	s.handle(mux, "/api/v1/tunnels/{tunnel_id}/end_secret_grace", methods{"POST": s.endTunnelSecretGrace})
+	s.handle(mux, "/api/v1/tunnels/{tunnel_id}/keys", methods{"GET": s.listTunnelKeys, "POST": s.addTunnelKey})
+	s.handle(mux, "/api/v1/tunnels/{tunnel_id}/keys/{key_id}", methods{"GET": s.getTunnelKey, "DELETE": s.deleteTunnelKey})
 
 	s.handle(mux, zone+"/purge_cache", methods{"POST": s.purgeCache})
 	s.handle(mux, "/api/v1/managed_rulesets", methods{"GET": s.listManagedRulesets})

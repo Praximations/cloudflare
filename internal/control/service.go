@@ -132,13 +132,15 @@ type Options struct {
 	// the newest is not trusted (it may be a canary) and the stable one is
 	// the one most of the others run, while the stable content is unknown,
 	// so the next change is held for approval. When the reports cannot
-	// tell (every edge runs nothing or another store's revision, e.g. a
-	// first deployment, or an edge runs a revision the store does not
-	// have) the latest revision is held as a seed hold until an operator
-	// approves it (RolloutState.SeedHold, ApproveRollout with the latest
-	// revision); it then completes at once. After a store reset (every
-	// reporting edge runs another epoch) the first revision completes at
-	// once.
+	// tell (some edges run nothing and the others another store's
+	// revision, e.g. a first deployment) the latest revision is held as a
+	// seed hold until an operator approves it (RolloutState.SeedHold,
+	// ApproveRollout with the latest revision); it then completes at once.
+	// After a store reset (every reporting edge runs another epoch) the
+	// first revision completes at once. If the file or an edge names a
+	// revision beyond the store's latest (the store was restored from a
+	// backup), it skips those numbers, and what it holds rolls out as a
+	// change (rollout_renumber.go).
 	RolloutStateFile string
 	// RolloutSeedWait is the length of that report round after a start.
 	// If no edge has reported by its end, the rollout waits for the first
@@ -239,6 +241,12 @@ type Options struct {
 	// (30m) plus the challenge TTL (5m) plus 2m of clock allowance; less
 	// re-challenges visitors whose clearance is still valid. For tests.
 	SecretRotationRetireGrace time.Duration
+	// SecretRotationSettleHold is how long the revision of a phase must
+	// have run on every live edge before the phase counts as settled. An
+	// edge that falls back to an older config starts it over. Default 90s:
+	// the edges' watchdog window (60s), in which they can still revert the
+	// revision, and time to report that; negative: none. For tests.
+	SecretRotationSettleHold time.Duration
 }
 
 // Defaults and limits.
@@ -267,11 +275,14 @@ type Service struct {
 	running   atomic.Bool
 	certNudge chan struct{} // capacity 1: wakes the certificate manager
 
-	mu          sync.Mutex
-	issuers     map[string]certs.Issuer
-	publishErr  string               // last publisher error, "" after a successful publish
-	inFlight    map[string]bool      // certificate IDs being issued
-	lastChecked map[string]time.Time // zone ID -> time of the last delegation check
+	mu         sync.Mutex
+	issuers    map[string]certs.Issuer
+	publishErr string // last publisher error, "" after a successful publish
+	// platformPending: the published config waits for a write to take this
+	// process's flags (platform_pending.go).
+	platformPending platformPending
+	inFlight        map[string]bool      // certificate IDs being issued
+	lastChecked     map[string]time.Time // zone ID -> time of the last delegation check
 
 	fleet *fleetState // node registry, auth index and health feed (fleet.go)
 
@@ -373,6 +384,7 @@ func New(o Options) (*Service, error) {
 		crypto:          newCryptoState(o.Crypto),
 		secrets:         newSecretState(o),
 	}
+	ro.startRev = uint64(o.Store.Rev()) // before anything here writes
 	// Share the lists and pools an earlier version stored with the zones
 	// that use them, before anything is served (sharing.go).
 	if err := svc.shareStoredObjects(context.Background()); err != nil {

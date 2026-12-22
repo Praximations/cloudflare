@@ -19,8 +19,10 @@ import (
 // revision and its config (which can no longer be compiled from the store
 // once later revisions are committed), the content digest of a candidate
 // halted after it, so that a restart does not roll the same content out
-// again, and the change budget's history (budget.go), so that a restart
-// does not reset the budget. It is written atomically with mode 0600
+// again, the content digest of the last proposed revision, so that a restart
+// does not publish other content under its number (rollout_renumber.go), and
+// the change budget's history (budget.go), so that a restart does not reset
+// the budget. It is written atomically with mode 0600
 // (configs carry private keys) whenever any of them changes. It is not part
 // of the store: a store write would itself be a new revision to roll out.
 //
@@ -30,6 +32,11 @@ import (
 
 // rolloutFileFormat is the version of the file layout.
 const rolloutFileFormat = 1
+
+// rolloutFileCompiler numbers what the configs of this build carry that
+// those of an earlier one leave out, for rolloutFile.Compiler: 1 is tunnel
+// authentication (keys, auth modes, secret graces).
+const rolloutFileCompiler = 1
 
 // maxRolloutFile bounds what is read back: one config plus a small header.
 const maxRolloutFile = edgeconfig.MaxEncodedSize + 64<<10
@@ -41,12 +48,23 @@ type rolloutFile struct {
 	Stable uint64 `json:"stable"`
 	// Halted is set while a candidate newer than Stable is halted.
 	Halted *rolloutHalt `json:"halted,omitempty"`
+	// Proposed is the last revision proposed after Stable: edges may run it
+	// (rollout_renumber.go). A build from before the member ignores it and
+	// drops it when it rewrites the file.
+	Proposed *rolloutProposed `json:"proposed,omitempty"`
 	// Config is the stable revision's config, as edgeconfig.Encode writes it.
 	Config json.RawMessage `json:"config"`
 	// Budget is the change budget's history and its sticky hold (nil:
 	// none saved). It is not covered by the config's signature;
 	// RestoreBudget checks its shape.
 	Budget *rollout.BudgetState `json:"budget,omitempty"`
+	// Compiler is the rolloutFileCompiler of the build that compiled what
+	// the edges run. A build from before the member ignores it and drops it
+	// when it rewrites the file, which it does before edges get anything it
+	// compiled, unless it did not know the stable config either (README,
+	// upgrade notes). Below rolloutFileCompiler the edges may run a revision that
+	// lacks what this build puts into it (tunnel_restamp.go).
+	Compiler int `json:"compiler,omitempty"`
 }
 
 // rolloutHalt identifies a halted candidate by revision and content.
@@ -150,6 +168,8 @@ func readRolloutFile(path string) (*rolloutFile, *edgeconfig.Config, error) {
 			path, cfg.Epoch, cfg.Rev, f.Epoch, f.Stable)
 	case f.Halted != nil && f.Halted.Rev <= f.Stable:
 		return nil, nil, errors.New("control: rollout state " + path + ": halted revision is not newer than the stable one")
+	case f.Proposed != nil && f.Proposed.Rev <= f.Stable:
+		return nil, nil, errors.New("control: rollout state " + path + ": proposed revision is not newer than the stable one")
 	}
 	return &f, cfg, nil
 }

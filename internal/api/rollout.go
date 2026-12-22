@@ -20,7 +20,9 @@ import (
 // sends it to every edge at once.
 //
 // Approve and abort answer 409 rollout_conflict when the rollout is not in
-// the state they need (nothing held, another revision, nothing in flight).
+// the state they need (nothing held, another revision, nothing in flight),
+// and approve if edges know N with other content, from before the store was
+// restored from a backup: the same data follows under a later number.
 //
 // The state (GET, and the answers of approve and abort) lists the key ids
 // every published config is signed with in signing_keys and, in the same

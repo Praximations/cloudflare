@@ -139,8 +139,9 @@ var cryptoFieldClasses = map[string]string{
 	"Tunnel.name": fieldIrrelevant, "Tunnel.description": fieldIrrelevant, "Tunnel.secret_sha256": fieldDigest,
 	// Package tunnel-keys (read when present: crTunnelDoc).
 	"Tunnel.auth": fieldReported, "Tunnel.previous_secret_sha256": fieldDigest, "Tunnel.previous_secret_expires_at": fieldReported,
-	"Tunnel.keys":  fieldReported,
-	"TunnelKey.id": fieldIrrelevant, "TunnelKey.alg": fieldReported, "TunnelKey.fingerprint": fieldIrrelevant,
+	"Tunnel.previous_secret_rev": fieldIrrelevant,
+	"Tunnel.keys":                fieldReported,
+	"TunnelKey.id":               fieldReported, "TunnelKey.alg": fieldReported, "TunnelKey.fingerprint": fieldIrrelevant,
 	"TunnelKey.public_key_pem": fieldIrrelevant, "TunnelKey.created_at": fieldIrrelevant,
 
 	"ServiceToken.zone_id": fieldIrrelevant, "ServiceToken.name": fieldIrrelevant, "ServiceToken.secret_sha256": fieldDigest,
@@ -153,11 +154,12 @@ var cryptoFieldClasses = map[string]string{
 	"devCAData.cert_pem": fieldReported, "devCAData.key_pem": fieldSecret,
 	"platformSecretData.secret": fieldSecret,
 	// Package secret-rotation (secret.go). secret_since dates the current
-	// secret (platform_secret's age); rotation and last_rotation hold
-	// phases and times only and are not reported yet.
+	// secret (platform_secret's age); rotation, last_rotation and
+	// last_completed hold phases, times and revisions only
+	// (platform_secret_rotation).
 	"platformSecretData.secret_since": fieldReported, "platformSecretData.next_secret": fieldSecret,
-	"platformSecretData.previous_secret": fieldSecret, "platformSecretData.rotation": fieldIrrelevant,
-	"platformSecretData.last_rotation": fieldIrrelevant,
+	"platformSecretData.previous_secret": fieldSecret, "platformSecretData.rotation": fieldReported,
+	"platformSecretData.last_rotation": fieldReported, "platformSecretData.last_completed": fieldReported,
 }
 
 // cryptoElemTypes names the element type of the slice fields above.
@@ -165,7 +167,7 @@ var cryptoElemTypes = map[string]string{"Tunnel.keys": "TunnelKey", "AccessConfi
 
 // cryptoSystemItems classes the system items (KindSystem) a running
 // Service stores.
-var cryptoSystemItems = map[string]string{devCAItemID: fieldReported, platformSecretItemID: fieldReported}
+var cryptoSystemItems = map[string]string{devCAItemID: fieldReported, platformSecretItemID: fieldReported, recompiledItemID: fieldIrrelevant}
 
 // metaFields are model.Meta's fields: never about keys.
 var metaFields = []string{"id", "version", "mod_rev", "created_at", "updated_at"}

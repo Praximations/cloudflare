@@ -490,7 +490,8 @@ func hstsStatusLines(t *testing.T, svc *Service) []string {
 // An edge built before HSTS support rejects a config that carries it with
 // a digest mismatch, which halts the rollout; ConfigStatus names the cause.
 // After a restart without -zone-hsts the store's latest revision compiles
-// without HSTS, but the halt record still holds it for approval.
+// without HSTS: it takes a new number, since the edges rejected the old one
+// (rollout_renumber.go), and the halt record holds it for approval.
 func TestHSTSOldEdgeRejectsAndBackOut(t *testing.T) {
 	ctx := context.Background()
 	file := filepath.Join(t.TempDir(), "rollout.json")
@@ -548,10 +549,10 @@ func TestHSTSOldEdgeRejectsAndBackOut(t *testing.T) {
 	b.endRound()
 	b.tick()
 	cur := b.hub.Current()
-	if cur.Rev != cand.Rev || hstsZones(cur) != 0 {
-		t.Fatalf("after the restart the hub serves rev %d with %d HSTS zones; want rev %d without", cur.Rev, hstsZones(cur), cand.Rev)
+	if cur.Rev != cand.Rev+1 || hstsZones(cur) != 0 {
+		t.Fatalf("after the restart the hub serves rev %d with %d HSTS zones; want rev %d without", cur.Rev, hstsZones(cur), cand.Rev+1)
 	}
-	s := b.wantPhase(t, rollout.PhaseHeld, cand.Rev)
+	s := b.wantPhase(t, rollout.PhaseHeld, cur.Rev)
 	if len(s.Held) == 0 || !strings.Contains(s.Held[0].Message, fmt.Sprintf("candidate %d was halted", cand.Rev)) {
 		t.Fatalf("held for %+v, want the halt notice", s.Held)
 	}
@@ -561,12 +562,12 @@ func TestHSTSOldEdgeRejectsAndBackOut(t *testing.T) {
 	if l := hstsStatusLines(t, b.svc); l != nil {
 		t.Fatalf("status lines after the back-out: %q", l)
 	}
-	if _, err := b.svc.ApproveRollout(ctx, cand.Rev); err != nil {
+	if _, err := b.svc.ApproveRollout(ctx, cur.Rev); err != nil {
 		t.Fatal(err)
 	}
 	b.tick()
-	if tg, _ := b.svc.RolloutTarget("edge-canary", ""); tg != cand.Rev {
-		t.Fatalf("canary target %d after approval, want %d", tg, cand.Rev)
+	if tg, _ := b.svc.RolloutTarget("edge-canary", ""); tg != cur.Rev {
+		t.Fatalf("canary target %d after approval, want %d", tg, cur.Rev)
 	}
 }
 

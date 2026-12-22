@@ -20,8 +20,8 @@ import (
 )
 
 // secretEnv is a control plane without rollout targets on a fake clock
-// (the Hub's production live window); tests drive the publisher, the
-// edges' reports and the rotation loop by hand.
+// (the Hub's production live window) and without the settle hold; tests
+// drive the publisher, the edges' reports and the rotation loop by hand.
 type secretEnv struct {
 	*testEnv
 	clk  *fakeClock
@@ -38,7 +38,7 @@ func newSecretEnv(t *testing.T, st *store.Memory, clk *fakeClock, mod ...func(*O
 		clk = newFakeClock()
 	}
 	hub := configsync.NewHub(configsync.HubOptions{Logger: quietLogger(), Now: clk.Now})
-	o := Options{Store: st, Hub: hub, Platform: testPlatform(), Logger: quietLogger(), Now: clk.Now}
+	o := Options{Store: st, Hub: hub, Platform: testPlatform(), Logger: quietLogger(), Now: clk.Now, SecretRotationSettleHold: -1}
 	for _, m := range mod {
 		m(&o)
 	}
@@ -320,6 +320,7 @@ func TestSecretRotationWaitsForStable(t *testing.T) {
 		// Any growth is held for approval.
 		o.RolloutLimits = rollout.Limits{MaxGrowFactor: 1, MinGrowBytes: -1, MinArtifactBytes: -1}
 		o.SecretRotationStallAfter = 30 * time.Minute
+		o.SecretRotationSettleHold = -1
 		o.Logger = slog.New(slog.NewTextHandler(&logs, nil))
 	})
 	z, _, err := e.svc.CreateZone(ctx, "example.com", botSettings())

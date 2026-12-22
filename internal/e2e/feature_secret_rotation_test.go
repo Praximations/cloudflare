@@ -39,6 +39,7 @@ func TestFeatureSecretRotation(t *testing.T) {
 		Edge: func(_ int, cfg *assemble.EdgeConfig) { cfg.PollWait = time.Second },
 		Control: func(o *control.Options) {
 			o.SecretRotationTick = 50 * time.Millisecond
+			o.SecretRotationSettleHold = 500 * time.Millisecond
 			o.SecretRotationRetireGrace = 3 * time.Second
 		},
 	})

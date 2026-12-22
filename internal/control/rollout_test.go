@@ -96,7 +96,7 @@ func (e *rolloutEnv) start(t *testing.T) {
 	if tm := e.svc.rolloutStart(); tm != nil {
 		tm.Stop()
 	}
-	e.svc.publish(context.Background())
+	e.svc.startPublishing(context.Background())
 }
 
 // endRound ends the first report round after a start, as the publisher's

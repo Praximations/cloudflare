@@ -257,7 +257,8 @@ func TestRolloutSeedHoldApproval(t *testing.T) {
 	}
 
 	// An edge on a revision beyond the store's (a store restored from a
-	// backup) holds every edge too, even next to edges that do tell.
+	// backup): the store skips it, and what follows is held, since nothing
+	// tells what that edge runs.
 	f := newRolloutEnv(t, nil)
 	f.zone(t, "example.com")
 	top := uint64(f.store.Rev())
@@ -265,8 +266,14 @@ func TestRolloutSeedHoldApproval(t *testing.T) {
 	f.report(t, "edge-b", "", top+5)
 	f.start(t)
 	f.endRound()
-	if s := f.state(); !strings.Contains(s.SeedHold, "beyond its latest revision") || s.Phase != rollout.PhaseIdle {
-		t.Fatalf("with an edge ahead of the store: %+v", s)
+	if got := uint64(f.store.Rev()); got != top+6 || f.state().SeedHold != "" {
+		t.Fatalf("with an edge ahead of the store it is at %d, want %d; %+v", got, top+6, f.state())
+	}
+	next := f.publish(t)
+	f.wantPhase(t, rollout.PhaseHeld, next.Rev)
+	f.tick()
+	if tg := f.targets(); tg[next.Rev] != 0 {
+		t.Fatalf("targets %v before an approval", tg)
 	}
 }
 
@@ -391,6 +398,10 @@ func TestRolloutRestartStaleStateFile(t *testing.T) {
 
 	a := newRolloutEnv(t, st, withFile)
 	a.zone(t, "example.com")
+	tunnel, _ := a.tunnel(t, "office", "")
+	if _, err := a.svc.RotateTunnelSecretGrace(context.Background(), tunnel, 0, 7*24*time.Hour); err != nil {
+		t.Fatal(err)
+	}
 	s0 := a.publish(t)
 	for _, id := range ids {
 		a.report(t, id, cohortOf(id), s0.Rev)
@@ -424,11 +435,24 @@ func TestRolloutRestartStaleStateFile(t *testing.T) {
 		t.Fatalf("after a restart with a stale file: %+v", s)
 	}
 	b.tick()
-	if tg := b.targets(); tg[s1.Rev] != len(ids) {
-		t.Fatalf("targets %v: edges on %d are sent elsewhere (the stale file's %d?)", tg, s1.Rev, s0.Rev)
+	if tg := b.targets(); s.StableKnown || tg[0] != len(ids) {
+		t.Fatalf("targets %v, stable known %t: want every edge to keep %d (the stale file's is %d), whose content nothing tells", tg, s.StableKnown, s1.Rev, s0.Rev)
 	}
-	if f, _, err := readRolloutFile(file); err != nil || f.Stable != s1.Rev {
-		t.Fatalf("state file after the restart: %+v, %v; want it rewritten for %d", f, err, s1.Rev)
+	// So it takes a new number, which is staged.
+	s2 := b.publish(t)
+	if s2.Rev != s1.Rev+1 {
+		t.Fatalf("published rev %d, want %d", s2.Rev, s1.Rev+1)
+	}
+	// An older build may have compiled s1, without the tunnel's grace: until
+	// the new revision reaches them the edges count as pending for it.
+	if tn, err := b.svc.GetTunnel(context.Background(), tunnel); err != nil || uint64(tn.ModRev) != s2.Rev {
+		t.Fatalf("the tunnel is of revision %d, %v; want %d", tn.ModRev, err, s2.Rev)
+	}
+	b.wantPhase(t, rollout.PhaseRolling, s2.Rev)
+	b.wantOnlyCanary(t, s2.Rev, ids...)
+	walkRollout(t, b, s2.Rev)
+	if f, _, err := readRolloutFile(file); err != nil || f.Stable != s2.Rev {
+		t.Fatalf("state file afterwards: %+v, %v; want it rewritten for %d", f, err, s2.Rev)
 	}
 }
 
@@ -508,10 +532,11 @@ func TestRolloutPersistFailureRemovesFile(t *testing.T) {
 	b.report(t, "edge-1", "", s1.Rev)
 	b.start(t)
 	b.endRound()
-	if s := b.wantPhase(t, rollout.PhaseComplete, s1.Rev); s.Restored != RestoredFromEdges {
+	// Nothing tells how s1 was compiled: it is rolled out under a new number.
+	if s := b.wantPhase(t, rollout.PhaseRolling, s1.Rev+1); s.Restored != RestoredFromEdges || s.Stable != s1.Rev {
 		t.Fatalf("restart after the failure: %+v", s)
 	}
-	if tg, _ := b.svc.RolloutTarget("edge-1", ""); tg != s1.Rev {
+	if tg, _ := b.svc.RolloutTarget("edge-1", ""); tg != 0 && tg < s1.Rev {
 		t.Fatalf("edge-1 (on %d) targets %d after the restart", s1.Rev, tg)
 	}
 
@@ -576,10 +601,11 @@ func TestRolloutRestartTamperedStateFile(t *testing.T) {
 	if s := b.state(); s.Restored == RestoredFromFile {
 		t.Fatalf("a tampered state file was used: %+v", s)
 	}
-	for _, c := range []*edgeconfig.Config{b.hub.Retained(configsync.Of(s1)), b.hub.Current()} {
-		if c == nil || c.Platform.CDNLoopToken == "attacker" {
-			t.Fatalf("the Hub serves %+v", c)
-		}
+	if c := b.hub.Current(); c == nil || c.Platform.CDNLoopToken == "attacker" {
+		t.Fatalf("the Hub serves %+v", c)
+	}
+	if c := b.hub.Retained(configsync.Of(s1)); c != nil {
+		t.Fatalf("the Hub still holds revision %d of the tampered file: %+v", s1.Rev, c)
 	}
 }
 

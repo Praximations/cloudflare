@@ -63,6 +63,17 @@ type platformSecretData struct {
 	// LastRotation is the most recent finished rotation (completed or
 	// aborted).
 	LastRotation *RotationRecord `json:"last_rotation,omitempty"`
+	// LastCompleted is the most recent completed rotation when LastRotation
+	// is a later, aborted one: edges may still accept the key it retired.
+	LastCompleted *RotationRecord `json:"last_completed,omitempty"`
+}
+
+// lastCompleted returns the most recent completed rotation, or nil.
+func (d *platformSecretData) lastCompleted() *RotationRecord {
+	if l := d.LastRotation; l != nil && !l.CompletedAt.IsZero() {
+		return l
+	}
+	return d.LastCompleted
 }
 
 // secretRotationFormat is the format of the rotation member this build
@@ -87,10 +98,14 @@ type secretRotation struct {
 	// PhaseRev is the revision that began the phase: the configs that
 	// must reach every live edge before the next phase.
 	PhaseRev uint64 `json:"phase_rev"`
-	// SettledAt is when phase sign's revision had settled; RetireAt when
-	// the previous secret retires (SettledAt plus the retire grace).
+	// SettledAt is since when phase sign's settled revision has been in
+	// place on every live edge; RetireAt when the previous secret retires
+	// (SettledAt plus the retire grace). Both are cleared when an edge
+	// falls back to an older config before that.
 	SettledAt time.Time `json:"settled_at,omitzero"`
 	RetireAt  time.Time `json:"retire_at,omitzero"`
+	// FellBackAt is when that first happened in this rotation.
+	FellBackAt time.Time `json:"fell_back_at,omitzero"`
 }
 
 // RotationRecord describes a finished platform secret rotation.
@@ -99,6 +114,9 @@ type RotationRecord struct {
 	StartedAt   time.Time `json:"started_at"`
 	CompletedAt time.Time `json:"completed_at,omitzero"` // the previous secret retired
 	AbortedAt   time.Time `json:"aborted_at,omitzero"`   // aborted in phase accept
+	// Rev is the revision that ended the rotation. An edge refuses the
+	// retired (or, aborted, the never used) key once it runs it.
+	Rev uint64 `json:"rev,omitempty"`
 }
 
 // secretDoc is the decoded platform secret item.
@@ -200,8 +218,8 @@ func (d *secretDoc) checkRotation() string {
 		if d.next = decodeSecret(data.NextSecret); d.next == nil || data.PreviousSecret != "" {
 			return "phase accept needs a next secret of 32 base64 bytes and no previous one"
 		}
-		if !r.SettledAt.IsZero() || !r.RetireAt.IsZero() {
-			return "phase accept has a settle or retire time"
+		if !r.SettledAt.IsZero() || !r.RetireAt.IsZero() || !r.FellBackAt.IsZero() {
+			return "phase accept has a settle, retire or fall back time"
 		}
 	case rotationPhaseSign:
 		if d.prev = decodeSecret(data.PreviousSecret); d.prev == nil || data.NextSecret != "" {
@@ -235,7 +253,7 @@ func writeSecretDoc(tx store.Tx, d *secretDoc, data platformSecretData) error {
 	if err := json.Unmarshal(raw, &known); err != nil {
 		return err
 	}
-	for _, k := range []string{"secret", "secret_since", "next_secret", "previous_secret", "rotation", "last_rotation"} {
+	for _, k := range []string{"secret", "secret_since", "next_secret", "previous_secret", "rotation", "last_rotation", "last_completed"} {
 		if v, ok := known[k]; ok {
 			members[k] = v
 		} else {

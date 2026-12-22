@@ -23,6 +23,7 @@ import (
 
 func setupKeygen(fs *flag.FlagSet, e *env) func(context.Context) int {
 	out := fs.String("out", "", "`file` for the private key (mode 0600; the public key goes to FILE.pub); never overwritten")
+	purpose := fs.String("purpose", keyForSigning, "what the key is `for`: "+keyForSigning+" (the control plane signs configs with it) or "+keyForConnector+" (a tunnel connector authenticates with it); never use one key for both")
 	alg := fs.String("alg", edgeconfig.AlgEd25519, "signature `algorithm`: "+strings.Join(signingAlgs, " or ")+" (ML-DSA-65, post-quantum; add it next to an ed25519 key: control dual-signs first, then edges trust it, then require it)")
 	return func(context.Context) int {
 		if *out == "" {
@@ -31,16 +32,25 @@ func setupKeygen(fs *flag.FlagSet, e *env) func(context.Context) int {
 		if !slices.Contains(signingAlgs, *alg) {
 			return e.usageErr("keygen", "-alg %q: want one of %s", *alg, strings.Join(signingAlgs, ", "))
 		}
-		return keygen(e, *out, *alg)
+		if *purpose != keyForSigning && *purpose != keyForConnector {
+			return e.usageErr("keygen", "-purpose %q: want %s or %s", *purpose, keyForSigning, keyForConnector)
+		}
+		return keygen(e, *out, *alg, *purpose)
 	}
 }
 
-// keygen writes a new signing key of algorithm alg to path (PKCS#8 PEM,
+// Values of keygen -purpose: which instructions it prints with the key.
+const (
+	keyForSigning   = "signing"
+	keyForConnector = "connector"
+)
+
+// keygen writes a new key of algorithm alg to path (PKCS#8 PEM,
 // 0600) and its public key to path.pub (PKIX PEM, 0644), refusing to
 // overwrite either, and prints the public key (an ML-DSA-65 key's
 // SHA-256 fingerprint: it is 1952 bytes), its key id with its algorithm
-// and the flags that use them.
-func keygen(e *env, path, alg string) int {
+// and how to use them for purpose.
+func keygen(e *env, path, alg, purpose string) int {
 	pubPath := path + ".pub"
 	for _, p := range []string{path, pubPath} {
 		if _, err := os.Lstat(p); err == nil {
@@ -67,6 +77,17 @@ func keygen(e *env, path, alg string) int {
 			return a
 		}
 		return p
+	}
+	if purpose == keyForConnector {
+		fp, err := edgeconfig.PublicKeyFingerprint(alg, pub)
+		if err != nil {
+			return e.fail(fmt.Errorf("keygen: %w", err))
+		}
+		fmt.Fprintf(e.stdout, "key id:      %s (%s)\n", id, alg)
+		fmt.Fprintf(e.stdout, "fingerprint: %s\n", fp)
+		fmt.Fprintf(e.stdout, "register:    POST /api/v1/tunnels/{tunnel_id}/keys with {\"public_key_pem\": the content of %s}\n", abs(pubPath))
+		fmt.Fprintf(e.stdout, "connector:   -key-file %s\n", abs(path))
+		return exitOK
 	}
 	if ed, ok := pub.(ed25519.PublicKey); ok {
 		fmt.Fprintf(e.stdout, "public key: %s\n", base64.StdEncoding.EncodeToString(ed))

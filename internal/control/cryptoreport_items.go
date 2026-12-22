@@ -15,7 +15,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"net/url"
 	"slices"
 	"strings"
 	"time"
@@ -65,10 +64,24 @@ type cryptoDevCA struct {
 // cryptoSecret is the stored platform secret's metadata (never the value).
 type cryptoSecret struct {
 	since time.Time // when the current secret became current
+	// rotation is the rotation in progress as stored; nil when none (or
+	// when it does not decode). The live report shows
+	// PlatformSecretStatus instead.
+	rotation *crRotation
+}
+
+// crRotation is what the report reads of a stored secretRotation.
+type crRotation struct {
+	Format     int       `json:"format"`
+	Phase      string    `json:"phase"`
+	StartedAt  time.Time `json:"started_at"`
+	PhaseSince time.Time `json:"phase_since"`
+	RetireAt   time.Time `json:"retire_at"`
 }
 
 type cryptoNode struct {
 	id, state  string
+	created    time.Time
 	hasToken   bool
 	tokenUntil time.Time
 }
@@ -79,8 +92,10 @@ type cryptoJoinToken struct {
 }
 
 type cryptoTunnel struct {
+	id         string
 	auth       string   // "" (secret) or the tunnel-keys auth mode
 	keyAlgs    []string // registered public keys' algorithms
+	keyIDs     []string // and IDs
 	graceUntil time.Time
 }
 
@@ -143,19 +158,22 @@ type (
 		State          string    `json:"state"`
 		Token          present   `json:"token_sha256"`
 		TokenExpiresAt time.Time `json:"token_expires_at"`
+		CreatedAt      time.Time `json:"created_at"`
 	}
 	crJoinTokenDoc struct {
 		ExpiresAt time.Time `json:"expires_at"`
 		MaxUses   int       `json:"max_uses"`
 		Uses      int       `json:"uses"`
 	}
-	// crTunnelDoc reads the auth mode, the registered keys' algorithms and
-	// the previous secret's grace end that package tunnel-keys adds to
-	// model.Tunnel ("" and none in older records).
+	// crTunnelDoc reads the auth mode, the registered keys' IDs and
+	// algorithms and the previous secret's grace end that package
+	// tunnel-keys adds to model.Tunnel ("" and none in older records).
 	crTunnelDoc struct {
+		ID             string    `json:"id"`
 		Auth           string    `json:"auth"`
 		PreviousExpiry time.Time `json:"previous_secret_expires_at"`
 		Keys           []struct {
+			ID  string `json:"id"`
 			Alg string `json:"alg"`
 		} `json:"keys"`
 	}
@@ -240,6 +258,12 @@ func readCryptoStoreFacts(ctx context.Context, st store.Store, cache map[[32]byt
 			if json.Unmarshal(v.Data, &data) == nil && !data.SecretSince.IsZero() {
 				f.secret.since = data.SecretSince
 			}
+			var rot struct {
+				Rotation *crRotation `json:"rotation"`
+			}
+			if json.Unmarshal(v.Data, &rot) == nil {
+				f.secret.rotation = rot.Rotation
+			}
 		case !isNotFound(err):
 			return err
 		}
@@ -248,7 +272,7 @@ func readCryptoStoreFacts(ctx context.Context, st store.Store, cache map[[32]byt
 			return err
 		}
 		for _, n := range nodes {
-			f.nodes = append(f.nodes, cryptoNode{id: n.ID, state: n.State, hasToken: bool(n.Token), tokenUntil: n.TokenExpiresAt})
+			f.nodes = append(f.nodes, cryptoNode{id: n.ID, state: n.State, created: n.CreatedAt, hasToken: bool(n.Token), tokenUntil: n.TokenExpiresAt})
 		}
 		jts, err := crDecodeAll[crJoinTokenDoc](tx, model.KindJoinToken)
 		if err != nil {
@@ -262,9 +286,9 @@ func readCryptoStoreFacts(ctx context.Context, st store.Store, cache map[[32]byt
 			return err
 		}
 		for _, t := range tns {
-			ct := cryptoTunnel{auth: t.Auth, graceUntil: t.PreviousExpiry}
+			ct := cryptoTunnel{id: t.ID, auth: t.Auth, graceUntil: t.PreviousExpiry}
 			for _, k := range t.Keys {
-				ct.keyAlgs = append(ct.keyAlgs, k.Alg)
+				ct.keyAlgs, ct.keyIDs = append(ct.keyAlgs, k.Alg), append(ct.keyIDs, k.ID)
 			}
 			f.tunnels = append(f.tunnels, ct)
 		}
@@ -608,6 +632,13 @@ func (b *cryptoBuilder) signing() {
 		case QuantumPost:
 			rows[i].Reason = "post-quantum; protects only edges that require mldsa65 (-require-sig-alg mldsa65)"
 		}
+		// AddTunnelKey refuses this control plane's signing keys, but a key
+		// can become one after it was registered.
+		if on := b.tunnelsWithKey(rows[i].KeyID); on != "" {
+			rows[i].Status = CryptoWarn
+			rows[i].Reason = "also a connector key of " + on + ": whoever has that connector's key file can sign configs for every edge; " +
+				"give the connector a key of its own and replace this one; " + rows[i].Reason
+		}
 	}
 	parent.Algorithm = strings.Join(names, " + ")
 	switch {
@@ -650,6 +681,29 @@ func (b *cryptoBuilder) signing() {
 	for _, r := range rows {
 		b.add(r)
 	}
+}
+
+// tunnelsWithKey names the tunnels connector key id is registered on, ""
+// when there is none.
+func (b *cryptoBuilder) tunnelsWithKey(id string) string {
+	const named = 3
+	var on []string
+	n := 0
+	for _, t := range b.src.store.tunnels {
+		if slices.Contains(t.keyIDs, id) {
+			if n++; n <= named {
+				on = append(on, t.id)
+			}
+		}
+	}
+	if n == 0 {
+		return ""
+	}
+	out := "tunnel " + strings.Join(on, ", ")
+	if n > named {
+		out += fmt.Sprintf(" and %d more", n-named)
+	}
+	return out
 }
 
 // ---- the API listener ------------------------------------------------------------
@@ -761,7 +815,7 @@ func (b *cryptoBuilder) acme() {
 	if !b.src.crypto.Known || a == nil {
 		return
 	}
-	used := "ACME account at " + redactCryptoURL(a.Directory)
+	used := "ACME account at " + certs.RedactURL(a.Directory)
 	if p := b.path(a.KeyFile); p != "" {
 		used += " (key file " + p + ")"
 	}
@@ -804,21 +858,15 @@ func (b *cryptoBuilder) acme() {
 		if p == "" {
 			p = "next to the key file"
 		}
-		reasons = append(reasons, "a key rollover is pending ("+p+"): the account key may already be the pending key; the next start decides")
+		who := "a running control plane"
+		if b.src.source == CryptoSourceLive {
+			who = "the control plane"
+		}
+		reasons = append(reasons, "a key rollover is pending ("+p+"): the CA may already hold the pending key instead; "+who+
+			" asks it at start and then every minute, and settles on the key it knows (GET /api/v1/acme_account)")
 	}
 	it.Reason = strings.Join(reasons, "; ")
 	b.add(it)
-}
-
-// redactCryptoURL returns u without userinfo, query and fragment (a
-// directory URL may carry credentials).
-func redactCryptoURL(u string) string {
-	p, err := url.Parse(u)
-	if err != nil {
-		return "(unparsable URL)"
-	}
-	p.User, p.RawQuery, p.ForceQuery, p.Fragment, p.RawFragment = nil, "", false, "", ""
-	return p.String()
 }
 
 // ---- zone certificates -------------------------------------------------------------
@@ -1370,12 +1418,13 @@ func (b *cryptoBuilder) tunnels() {
 		UsedFor: "tunnel connectors authenticate to the edges", Count: len(f.tunnels), Counts: modes,
 		Quantum: QuantumSymmetric, Status: CryptoOK,
 		Reason: "connectors present a secret; only its SHA-256 is stored and published"}
-	if modes["secret"] == 0 && len(keys) > 0 {
+	switch n := modes["key"] + modes["secret_or_key"]; {
+	case modes["key"] == uint64(len(f.tunnels)):
 		it.Algorithm = "public keys"
 		it.Quantum = ""
-	}
-	if n := modes["key"] + modes["secret_or_key"]; n > 0 {
-		it.Reason += fmt.Sprintf("; %d tunnels accept connector keys", n)
+		it.Reason = "connectors sign with registered keys; no tunnel has a secret"
+	case n > 0:
+		it.Reason += fmt.Sprintf("; %d tunnels accept connector keys, %d of them nothing else", n, modes["key"])
 	}
 	b.add(it)
 	for _, alg := range slices.Sorted(maps.Keys(keys)) {
@@ -1474,6 +1523,67 @@ func (b *cryptoBuilder) platformSecret() {
 	since := s.since
 	it.CreatedAt = since.UTC()
 	it.Reason = fmt.Sprintf("current secret since %s (%d days)", since.UTC().Format(time.DateOnly), max(0, int(b.src.now.Sub(since)/(24*time.Hour))))
+	b.add(it)
+	b.secretRotation()
+}
+
+// secretRotation adds the item of a platform secret rotation in progress, of
+// one this build cannot use, or of a retired secret whose key edges still
+// accept. It is warn when config/status raises the alarm for it.
+func (b *cryptoBuilder) secretRotation() {
+	it := CryptoItem{Section: "platform_secret", Name: "platform_secret_rotation", Group: "platform_secret", Algorithm: "HMAC-SHA256", Params: "256-bit key",
+		UsedFor: "rotation of the platform secret: count is the number of secrets whose keys edges accept", Quantum: QuantumSymmetric, Status: CryptoOK}
+	const unusable = "configs carry the current secret's keys only and the rotation does not advance"
+	var reasons []string
+	inProgress := func(phase string, started, since time.Time) {
+		it.Count, it.CreatedAt = 2, started.UTC()
+		reasons = append(reasons, fmt.Sprintf("phase %s since %s", phase, since.UTC().Format(time.RFC3339)))
+	}
+	retires := func(at time.Time) {
+		b.expiry(&it, at)
+		reasons = append(reasons, "the previous secret retires at "+at.UTC().Format(time.RFC3339))
+	}
+	if st := b.src.secretStatus; st != nil {
+		if st.Unreadable != "" {
+			it.Status = CryptoWarn
+			reasons = append(reasons, "this build cannot use the stored rotation ("+st.Unreadable+"): "+unusable)
+		}
+		if r := st.Rotation; r != nil {
+			inProgress(r.Phase, r.StartedAt, r.PhaseSince)
+			if r.Stalled {
+				it.Status = CryptoWarn
+				reasons = append(reasons, "stalled")
+			}
+			if r.NextPhaseDue != nil {
+				retires(*r.NextPhaseDue)
+			}
+			if r.WaitingFor != "" {
+				reasons = append(reasons, "waiting for "+r.WaitingFor)
+			}
+		}
+		if st.PreviousKeyAcceptedBy != "" {
+			if st.previousKeyOverdue(b.src.now) {
+				it.Status = CryptoWarn
+			}
+			reasons = append(reasons, fmt.Sprintf("the secret retired at %s is still accepted by %s",
+				st.lastCompleted().CompletedAt.UTC().Format(time.RFC3339), st.PreviousKeyAcceptedBy))
+		}
+	} else if r := b.src.store.secret.rotation; r != nil {
+		if r.Format == secretRotationFormat && (r.Phase == rotationPhaseAccept || r.Phase == rotationPhaseSign) {
+			inProgress(r.Phase, r.StartedAt, r.PhaseSince)
+			if !r.RetireAt.IsZero() {
+				retires(r.RetireAt)
+			}
+			reasons = append(reasons, "as stored: GET /api/v1/platform_secret/rotation on the running control plane says what it waits for")
+		} else {
+			it.Status = CryptoWarn
+			reasons = append(reasons, "this build cannot use the stored rotation: "+unusable)
+		}
+	}
+	if len(reasons) == 0 {
+		return
+	}
+	it.Reason = strings.Join(reasons, "; ")
 	b.add(it)
 }
 
@@ -1650,7 +1760,9 @@ func (b *cryptoBuilder) edges() {
 	}
 	var live []configsync.EdgeState
 	var silent []string
+	known := map[string]bool{}
 	for _, e := range b.src.edges {
+		known[e.EdgeID] = true
 		if e.Live {
 			live = append(live, e)
 			continue
@@ -1663,13 +1775,39 @@ func (b *cryptoBuilder) edges() {
 		}
 		silent = append(silent, e.EdgeID)
 	}
+	// The Hub knows an edge from its first report since the control plane
+	// started. An enrolled node that had its time and sent none is not live
+	// either; before that it may still be on its way. Its ID is only for
+	// roles that may list nodes, so the item gives the number.
+	waiting, unheard := false, 0
+	if started := b.src.started; !started.IsZero() {
+		waiting = b.src.now.Before(started.Add(b.src.reportWindow))
+		for _, n := range b.src.store.nodes {
+			from := started
+			if n.created.After(from) {
+				from = n.created
+			}
+			if n.state != string(model.NodeDisabled) && !known[n.id] && !b.src.now.Before(from.Add(b.src.reportWindow)) {
+				unheard++
+			}
+		}
+	}
 	it := CryptoItem{Section: "edges", Name: "edges", UsedFor: "the edges' reports (Status.Alarms)", Count: len(live),
-		Counts: map[string]uint64{"live": uint64(len(live)), "not_live": uint64(len(silent))}, Status: CryptoOK,
+		Counts: map[string]uint64{"live": uint64(len(live)), "not_live": uint64(len(silent) + unheard)}, Status: CryptoOK,
 		Reason: "edges do not report which algorithms they require: an edge that requires an algorithm raises no sig_alg alarm for it"}
+	if unheard > 0 {
+		it.Status = CryptoWarn
+		it.Reason = fmt.Sprintf("%d enrolled nodes have not reported since the control plane started (GET /api/v1/nodes shows them without observed); ", unheard) + it.Reason
+	}
 	if len(silent) > 0 {
 		it.Status = CryptoWarn
 		it.Reason = fmt.Sprintf("%d edges stopped reporting (%s): an edge whose control link fails the require handshake (control_kex_refused, "+
 			"-control-kex require with a failed self-test) or that is down appears only as not live; ", len(silent), firstIDs(silent)) + it.Reason
+	}
+	if waiting {
+		it.Reason = "edges that have not reported since the control plane started are missing; " + it.Reason
+		b.note("the control plane started at %s: until %s edges that have not reported since then are missing from section edges, and so are their alarms",
+			b.src.started.UTC().Format(time.RFC3339), b.src.started.Add(b.src.reportWindow).UTC().Format(time.RFC3339))
 	}
 	b.add(it)
 

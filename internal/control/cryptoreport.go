@@ -221,15 +221,22 @@ type CryptoACME struct {
 	// Public is the account key's public half as loaded at start (live)
 	// or read from KeyFile (offline); nil with KeyMissing. The live report
 	// prefers the issuer's current key when the issuer exposes one
-	// (AccountPublicKey).
+	// (acmeCurrentKey).
 	Public crypto.PublicKey
 	// KeyMissing: KeyFile does not exist (offline; a start creates an
 	// ECDSA P-256 key there).
 	KeyMissing bool
 	// Pending is the path of a pending key rollover file next to KeyFile
-	// ("" when there is none).
+	// ("" when there is none). The live report asks the issuer
+	// (certs.AccountStatus) instead.
 	Pending string
 }
+
+// acmeCurrentKey is the ACME issuer's account key in use: not the one
+// loaded at start any more after a rollover.
+type acmeCurrentKey interface{ AccountPublicKey() crypto.PublicKey }
+
+var _ acmeCurrentKey = (*certs.ACMEIssuer)(nil)
 
 // clone returns a copy of f whose slices are its own.
 func (f CryptoFacts) clone() CryptoFacts {
@@ -359,13 +366,23 @@ func (s *Service) CryptoReport(ctx context.Context, live CryptoLive) (*CryptoRep
 		edges:        s.hub.EdgesWithoutSummary(),
 		process:      currentCryptoProcess(),
 	}
+	if started, by := s.reportWindow(); !started.IsZero() { // tunnel_edges.go
+		src.started, src.reportWindow = started, by.Sub(started)
+	}
 	s.rollout.mu.Lock()
 	src.keysSince = s.rollout.keysSince
 	s.rollout.mu.Unlock()
-	if k, ok := s.issuer("acme").(interface{ AccountPublicKey() crypto.PublicKey }); ok {
+	if k, ok := s.issuer("acme").(acmeCurrentKey); ok {
 		if pub := k.AccountPublicKey(); pub != nil {
 			src.acmeCurrent = pub
 		}
+	}
+	if k := s.acmeKeys(); k != nil && src.crypto.ACME != nil {
+		src.crypto = src.crypto.clone()
+		src.crypto.ACME.Pending = k.AccountStatus().PendingFile
+	}
+	if st, err := s.PlatformSecretStatus(ctx); err == nil {
+		src.secretStatus = &st
 	}
 	return buildCryptoReport(src), nil
 }
@@ -542,11 +559,19 @@ type cryptoSources struct {
 	rotateGrace  time.Duration
 	live         CryptoLive
 	// Live only.
-	haveEdges   bool
-	edges       []configsync.EdgeState
-	keysSince   configsync.Version
-	acmeCurrent crypto.PublicKey // the ACME issuer's current account key, if it exposes it
-	process     cryptoProcess
+	haveEdges bool
+	edges     []configsync.EdgeState
+	// started is when the control plane's loops started (zero: they do not
+	// run). An edge has reportWindow from then, or from its enrollment, to
+	// report: the Hub does not know one that has not.
+	started      time.Time
+	reportWindow time.Duration
+	keysSince    configsync.Version
+	acmeCurrent  crypto.PublicKey // the ACME issuer's current account key, if it exposes it
+	// secretStatus is the platform secret rotation's state; nil offline or
+	// when the stored secret is unusable.
+	secretStatus *PlatformSecretStatus
+	process      cryptoProcess
 }
 
 // cryptoSections is the order of the report's sections.

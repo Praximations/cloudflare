@@ -4,12 +4,14 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
 
 	"github.com/Praximations/cloudflare/internal/connector"
+	"github.com/Praximations/cloudflare/internal/edgeconfig"
 	"github.com/Praximations/cloudflare/internal/tlskex"
 )
 
@@ -17,7 +19,8 @@ func setupConnector(fs *flag.FlagSet, e *env) func(context.Context) int {
 	var edges stringList
 	fs.Var(&edges, "edge", "edge tunnel endpoint `host:port` (repeatable; the connector attaches to every one, use at least two)")
 	tunnelID := fs.String("tunnel-id", "", "tunnel `ID` (from POST /api/v1/tunnels)")
-	secretFile := fs.String("secret-file", "", "`file` holding the tunnel secret")
+	secretFile := fs.String("secret-file", "", "`file` holding the tunnel secret (with -key-file: sent only to edges of releases without key authentication, which log a warning here)")
+	keyFile := fs.String("key-file", "", "`file` holding the connector's private key (PEM, ed25519 or ML-DSA-65: platform keygen -purpose connector), whose public key is registered on the tunnel; no reusable credential is sent to the edges then")
 	origin := fs.String("origin", "", "local service `URL` requests are forwarded to, e.g. http://127.0.0.1:3000")
 	caFile := fs.String("ca-file", "", "PEM `file` of CAs that verify the edges' certificates (default: the system pool)")
 	serverName := fs.String("server-name", "", "TLS server `name` to verify on the edges (default: the host of each -edge)")
@@ -30,16 +33,21 @@ func setupConnector(fs *flag.FlagSet, e *env) func(context.Context) int {
 			return e.usageErr("connector", "at least one -edge is required")
 		case *tunnelID == "":
 			return e.usageErr("connector", "-tunnel-id is required")
-		case *secretFile == "":
-			return e.usageErr("connector", "-secret-file is required")
+		case *secretFile == "" && *keyFile == "":
+			return e.usageErr("connector", "-key-file or -secret-file is required")
 		case *origin == "":
 			return e.usageErr("connector", "-origin is required")
 		}
-		secret, err := readSecretFile(e.log, "secret-file", *secretFile)
-		if err != nil {
-			return e.fail(fmt.Errorf("connector: %w", err))
+		var (
+			secret string
+			err    error
+			roots  *x509.CertPool
+		)
+		if *secretFile != "" {
+			if secret, err = readSecretFile(e.log, "secret-file", *secretFile); err != nil {
+				return e.fail(fmt.Errorf("connector: %w", err))
+			}
 		}
-		var roots *x509.CertPool
 		if *caFile != "" {
 			if roots, err = loadCertPool("ca-file", *caFile); err != nil {
 				return e.fail(fmt.Errorf("connector: %w", err))
@@ -51,7 +59,7 @@ func setupConnector(fs *flag.FlagSet, e *env) func(context.Context) int {
 		if connector.Version == "dev" {
 			connector.Version = version
 		}
-		e.log.Info("connector starting", "tunnel", *tunnelID, "edges", len(edges), "origin", *origin, "kex", kex.String())
+		attrs := []any{"tunnel", *tunnelID, "edges", len(edges), "origin", *origin, "kex", kex.String()}
 		o := connector.Options{
 			Edges:       edges,
 			ServerName:  *serverName,
@@ -65,11 +73,56 @@ func setupConnector(fs *flag.FlagSet, e *env) func(context.Context) int {
 		if kex.require() {
 			o.ConfigureTLS = tlskex.Require
 		}
+		if *keyFile == "" {
+			attrs = append(attrs, "auth", "secret")
+		} else {
+			key, err := loadConnectorKey(e.log, *keyFile)
+			if err != nil {
+				return e.fail(fmt.Errorf("connector: %w", err))
+			}
+			auth := "key"
+			if secret != "" {
+				auth = "key+secret"
+			}
+			o.Key = key
+			attrs = append(attrs, "auth", auth, "key_id", key.KeyID(), "alg", key.Alg())
+		}
+		e.log.Info("connector starting", attrs...)
 		if err := connector.Run(ctx, o); err != nil {
 			return e.fail(fmt.Errorf("connector: %w", err))
 		}
 		return exitOK
 	}
+}
+
+// loadConnectorKey reads the private key of -key-file. Errors name the
+// key's algorithm and never show key material.
+func loadConnectorKey(log *slog.Logger, path string) (*edgeconfig.TunnelAuthSigner, error) {
+	b, err := readPrivateFile(log, "key-file", path)
+	if err != nil {
+		return nil, err
+	}
+	const newKey = "platform keygen -purpose connector"
+	block, _ := pem.Decode(b)
+	switch {
+	case block != nil && block.Type == pemPublicKey:
+		return nil, fmt.Errorf("-key-file: %s holds a public key: give the connector the private key, and register the public key on the tunnel", path)
+	case block == nil || block.Type != pemPrivateKey:
+		return nil, fmt.Errorf("-key-file: %s holds no PEM %q block (make a key with %s)", path, pemPrivateKey, newKey)
+	}
+	k, err := x509.ParsePKCS8PrivateKey(block.Bytes)
+	if err != nil {
+		err = unparsedKeyError("connector", pkcs8AlgorithmOID(block.Bytes), err)
+		if mldsaKeyWithoutSeed(block.Bytes) {
+			err = fmt.Errorf("%w; the key holds only the expanded form, without the seed: make a new key with %s", err, newKey)
+		}
+		return nil, fmt.Errorf("-key-file: %s: %w", path, err)
+	}
+	s, err := edgeconfig.NewTunnelAuthSigner(k)
+	if err != nil {
+		return nil, fmt.Errorf("-key-file: %s: %w", path, err)
+	}
+	return s, nil
 }
 
 // kexMode is the value of the -kex, -control-kex and -tunnel-kex flags:

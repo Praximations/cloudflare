@@ -44,7 +44,7 @@ func (s *Service) runPublisher(ctx context.Context) {
 		defer t.Stop()
 		seed = t.C
 	}
-	s.publish(ctx)
+	s.startPublishing(ctx)
 	s.warnHSTSPending(ctx) // zone_hsts.go: a -zone-hsts change waits for the next write
 	for {
 		select {
@@ -62,11 +62,27 @@ func (s *Service) runPublisher(ctx context.Context) {
 	}
 }
 
+// startPublishing makes the first publish of a start, once the saved stable
+// revision is loaded. The edges may run what another process compiled, with
+// other flags or by another build.
+func (s *Service) startPublishing(ctx context.Context) {
+	saved := s.hub.Current()
+	s.renumberLatest(ctx) // rollout_renumber.go: the latest revision, if edges may run it with other content
+	s.publish(ctx)
+	s.checkPlatformPending(ctx, saved) // platform_pending.go: a stable one waits for the next write
+}
+
 // publish compiles the latest committed state, signs it and hands it to the
 // Hub and the rollout controller, which decides which edges run it
 // (rollout.go). On failure the Hub keeps the last published config and the
 // error is kept for ConfigStatus.
 func (s *Service) publish(ctx context.Context) {
+	if err := s.passNumbersInUse(ctx); err != nil { // rollout_renumber.go
+		if ctx.Err() == nil {
+			s.setPublishErr(err)
+		}
+		return
+	}
 	in, err := s.loadInput(ctx)
 	if err != nil {
 		if ctx.Err() == nil {
@@ -75,7 +91,12 @@ func (s *Service) publish(ctx context.Context) {
 		return
 	}
 	if cur := s.hub.Current(); cur != nil && cur.Epoch == in.Epoch && cur.Rev >= uint64(in.Rev) {
+		s.releaseRolloutFile()
 		return // already published
+	}
+	if err := s.blockedErr(uint64(in.Rev)); err != nil {
+		s.setPublishErr(err)
+		return
 	}
 	cfg, err := compile.Compile(in)
 	if err == nil {
@@ -188,7 +209,10 @@ func (s *Service) ConfigStatus(ctx context.Context) (ConfigStatus, error) {
 	st.Warnings = append(st.Warnings, originUnverifiedWarnings(s.hub.Current())...) // origin_ca.go
 	st.Warnings = append(st.Warnings, s.signer.warnings(len(st.Edges))...)          // signing.go: unsigned_config
 	st.Warnings = append(st.Warnings, s.hstsStatusWarnings(ctx, st.Edges)...)       // zone_hsts.go
+	st.Warnings = append(st.Warnings, s.otherContentWarnings(st.Edges)...)          // rollout_renumber.go
+	st.Warnings = append(st.Warnings, s.platformPendingWarnings()...)               // platform_pending.go
 	st.Warnings = append(st.Warnings, s.secretWarnings(ctx)...)                     // secret_rotation.go, secret_acme.go
+	st.Warnings = append(st.Warnings, s.tunnelKeyWarnings(ctx)...)                  // tunnel_signing_key.go
 	ro := s.rolloutState()
 	st.Rollout = &ro
 	return st, nil
