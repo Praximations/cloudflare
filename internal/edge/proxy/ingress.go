@@ -79,6 +79,16 @@ func (v *View) Ingress(next http.Handler) http.Handler {
 			// Set before any answer so every request of a known host is
 			// attributed to its zone (access log, OnComplete).
 			info.ZoneID, info.ZoneName, info.HostMatch = hv.zone.id, hv.zone.name, hv.name
+			if hv.zone.hsts != "" {
+				// The zone has an HSTS policy, so it owns the header of
+				// every response to this request (hsts.go): its value over
+				// HTTPS on a connection set up for the zone, none otherwise
+				// (plain HTTP, or another zone's connection: 421 below).
+				rec.stsOwn = true
+				if info.TLS && v.zoneFor(info.SNI) == hv.zone {
+					rec.stsValue = hv.zone.hsts
+				}
+			}
 		}
 		if status := v.checkBounds(r); status != 0 {
 			writeEdgeError(rec, r, info, status, reqctx.ErrRequestTooLarge)
@@ -310,23 +320,32 @@ func writeEdgeError(w http.ResponseWriter, r *http.Request, info *reqctx.Info, s
 // responseRecorder captures the status and body size for the access log,
 // Stats and OnComplete. It forwards Flush and Hijack (and exposes Unwrap for
 // http.ResponseController) so streaming and protocol upgrades keep working.
+// It also owns Strict-Transport-Security for zones with an HSTS policy
+// (applySTS, hsts.go): set just before each status line goes out.
 type responseRecorder struct {
 	http.ResponseWriter
 	status   int
 	bytes    int64
 	hijacked bool
 	relayed  atomic.Int64 // bytes written to the hijacked connection
+
+	stsOwn   bool   // the request's zone has an HSTS policy (Ingress)
+	stsValue string // its value over HTTPS; "" removes the header
 }
 
 func (w *responseRecorder) WriteHeader(code int) {
-	if w.status == 0 && code >= 200 {
-		w.status = code
+	if w.status == 0 {
+		w.applySTS() // before every status line, 1xx included
+		if code >= 200 {
+			w.status = code
+		}
 	}
 	w.ResponseWriter.WriteHeader(code)
 }
 
 func (w *responseRecorder) Write(b []byte) (int, error) {
 	if w.status == 0 {
+		w.applySTS() // an implicit 200
 		w.status = http.StatusOK
 	}
 	n, err := w.ResponseWriter.Write(b)
@@ -336,12 +355,19 @@ func (w *responseRecorder) Write(b []byte) (int, error) {
 
 func (w *responseRecorder) Flush() {
 	if w.status == 0 {
+		w.applySTS() // an implicit 200
 		w.status = http.StatusOK
 	}
 	_ = http.NewResponseController(w.ResponseWriter).Flush()
 }
 
 func (w *responseRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	if w.status == 0 {
+		// The hijacker writes its own status line (ReverseProxy's 101)
+		// from this header map; the origin's Strict-Transport-Security
+		// was removed by the forwarder (modifyResponse).
+		w.applySTS()
+	}
 	c, brw, err := http.NewResponseController(w.ResponseWriter).Hijack()
 	if err == nil {
 		w.hijacked = true

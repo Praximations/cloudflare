@@ -349,7 +349,7 @@ func (b *builder) buildZone(z *edgeconfig.Zone) *zoneView {
 	if p.Bot != nil {
 		s, dropped := bot.NewScorer(p.Bot)
 		if dropped > 0 {
-			v.warnf("zone %s: bot config %s: %d bad user agent entries skipped (empty, longer than 256 bytes or over the limit)", zv.name, p.Bot.Version, dropped)
+			v.warnf("zone %s: bot config %s: %d bad user agent entries skipped (empty, longer than 256 bytes or over the limit)", zv.name, p.Bot.VersionName(), dropped)
 		}
 		zv.scorer = s
 	}
@@ -380,7 +380,8 @@ func (b *builder) buildZone(z *edgeconfig.Zone) *zoneView {
 			zv.cacheCreds = refs.auth || refs.cleared
 		}
 	}
-	zv.challenger = bot.NewChallenger(zv.id, b.challengeKey(zv, p.ChallengeKey, usesChallenge), v.rt.opts.ChallengeDifficulty)
+	zv.challenger = bot.NewChallengerKeys(zv.id, b.challengeKey(zv, p.ChallengeKey, usesChallenge), b.acceptKeys(zv, p.Bot),
+		v.rt.opts.ChallengeDifficulty)
 	return zv
 }
 
@@ -416,6 +417,46 @@ func (b *builder) challengeKey(zv *zoneView, enc string, used bool) []byte {
 		b.v.warnf("zone %s: no challenge_key; clearance is local to this edge", zv.name)
 	}
 	return b.fallbackKey(zv.id)
+}
+
+// acceptKeys decodes the zone's accept-only challenge keys (a platform
+// secret rotation in progress: edgeconfig.BotConfig.ChallengeAccept). They
+// come from the same signed config as the sign key, so they are honoured
+// even when the sign key fell back to the edge-local one. An unusable
+// extension or key is ignored with a warning that never shows the value:
+// visitors cleared with it are then only re-challenged.
+func (b *builder) acceptKeys(zv *zoneView, cfg *edgeconfig.BotConfig) [][]byte {
+	encs, err := cfg.ChallengeAccept()
+	if err != nil {
+		b.v.warnf("zone %s: accept-only challenge keys ignored: %v", zv.name, err)
+		return nil
+	}
+	var keys [][]byte
+	for i, enc := range encs {
+		k := decodeChallengeKey(enc)
+		if k == nil {
+			b.v.warnf("zone %s: accept-only challenge key %d ignored (not base64 of at least %d bytes)", zv.name, i+1, bot.MinKeyLen)
+			continue
+		}
+		keys = append(keys, k)
+	}
+	return keys
+}
+
+// decodeChallengeKey decodes a base64 challenge key (any of the four
+// encodings), or returns nil if it is not one of at least bot.MinKeyLen
+// bytes.
+func decodeChallengeKey(enc string) []byte {
+	enc = strings.TrimSpace(enc)
+	for _, e := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {
+		if k, err := e.DecodeString(enc); err == nil {
+			if len(k) >= bot.MinKeyLen {
+				return k
+			}
+			return nil
+		}
+	}
+	return nil
 }
 
 func (b *builder) fallbackKey(zoneID string) []byte {

@@ -115,6 +115,7 @@ func goldenCases() []goldenCase {
 		{"challenges", challengesInput},
 		{"certs", certsInput},
 		{"platform_zone", platformZoneInput},
+		{"hsts", hstsInput}, // hsts_test.go
 	}
 }
 

@@ -156,12 +156,15 @@ func (s *server) routes(mux *http.ServeMux) {
 
 	s.handle(mux, "/api/v1/config/status", methods{"GET": s.configStatus})
 	s.handle(mux, "/api/v1/tls", methods{"GET": s.getTLS}) // tls.go
+	// The crypto inventory (crypto.go).
+	s.handle(mux, "/api/v1/crypto", methods{"GET": s.getCrypto})
 
 	// Feature groups register their endpoints in their own files.
 	s.fleetRoutes(mux)
 	s.featureRoutes(mux)
 	s.rolloutRoutes(mux)
 	s.analyticsRoutes(mux)
+	s.secretRoutes(mux) // secrets.go
 
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "no such endpoint: "+r.URL.Path, nil)

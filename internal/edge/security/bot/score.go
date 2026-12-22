@@ -60,7 +60,7 @@ func NewScorer(cfg *edgeconfig.BotConfig) (s *Scorer, dropped int) {
 	if cfg == nil {
 		return nil, 0
 	}
-	s = &Scorer{version: cfg.Version}
+	s = &Scorer{version: cfg.VersionName()} // never the extension lines: they carry keys
 	for _, b := range cfg.BadUserAgents {
 		b = strings.ToLower(strings.TrimSpace(b))
 		if b == "" || len(b) > maxBadUALen || len(s.bad) >= maxBadUserAgents {
@@ -72,7 +72,8 @@ func NewScorer(cfg *edgeconfig.BotConfig) (s *Scorer, dropped int) {
 	return s, dropped
 }
 
-// Version returns the BotConfig version the scorer was built from.
+// Version returns the BotConfig version the scorer was built from, without
+// its extension lines (edgeconfig.BotConfig.VersionName).
 func (s *Scorer) Version() string {
 	if s == nil {
 		return ""

@@ -17,6 +17,8 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/crypto/acme"
@@ -74,21 +76,63 @@ type ACMEOptions struct {
 	// Logger receives progress and cleanup-failure logs; nil means
 	// slog.Default().
 	Logger *slog.Logger
+	// AccountKeyFile is the file AccountKey was read from. It enables
+	// account key rollover (RolloverAccountKey), which writes the new key
+	// to AccountKeyFile+".pending" and then renames it over the file, and
+	// the recovery of a rollover interrupted by a crash: a pending key
+	// found at construction is resolved against the CA before any
+	// account is registered (ResolvePendingAccountKey). Empty disables
+	// both.
+	AccountKeyFile string
 }
 
 // ACMEIssuer obtains certificates from an RFC 8555 CA such as Let's Encrypt.
 // It is safe for concurrent use.
 type ACMEIssuer struct {
+	// client holds the settings every account client is made from (HTTP
+	// client, directory, retries, user agent). It has no key and sends no
+	// request.
 	client       *acme.Client
 	email        string
 	solvers      map[string]Solver
 	defaultPrefs []string // solver types in configuration order
 	log          *slog.Logger
+	keyFile      string // ACMEOptions.AccountKeyFile
 
-	// regSem is a one-slot semaphore guarding registered. It is a channel
-	// rather than a mutex so that waiting for it honours the context.
+	// cur is the account client issuances use: each takes it once and
+	// uses it throughout. A key change replaces it (gen + 1); a client is
+	// never changed once stored, except for the account URL x/crypto
+	// caches in it.
+	cur atomic.Pointer[acmeAccount]
+	// rolling is set while a rollover runs.
+	rolling atomic.Bool
+
+	// regSem is a one-slot semaphore guarding registered and pending. It is
+	// a channel rather than a mutex so that waiting for it honours the
+	// context.
 	regSem     chan struct{}
 	registered bool
+	// pending is a new account key whose rollover outcome at the CA is
+	// not known yet (acme_rollover.go); while it is set no account is
+	// registered.
+	pending *pendingKey
+	// lastResolve is when pending was last checked with the CA.
+	lastResolve time.Time
+	// confirmDelay is how long after a key change could last have reached
+	// the CA a check must happen before a pending key is given up
+	// (pendingConfirmDelay; tests shorten it).
+	confirmDelay time.Duration
+
+	// mu guards status, which AccountStatus and AccountWarnings read
+	// without waiting for regSem.
+	mu     sync.Mutex
+	status accountState
+}
+
+// acmeAccount is one account client and the generation of its key.
+type acmeAccount struct {
+	client *acme.Client
+	gen    uint64
 }
 
 var _ Issuer = (*ACMEIssuer)(nil)
@@ -135,9 +179,8 @@ func NewACMEIssuer(o ACMEOptions) (*ACMEIssuer, error) {
 	if hc == nil {
 		hc = NewACMEHTTPClient(nil)
 	}
-	return &ACMEIssuer{
+	a := &ACMEIssuer{
 		client: &acme.Client{
-			Key:          o.AccountKey,
 			HTTPClient:   hc,
 			DirectoryURL: o.DirectoryURL,
 			RetryBackoff: retryBackoff,
@@ -147,8 +190,26 @@ func NewACMEIssuer(o ACMEOptions) (*ACMEIssuer, error) {
 		solvers:      solvers,
 		defaultPrefs: prefs,
 		log:          log.With("issuer", "acme"),
+		keyFile:      o.AccountKeyFile,
 		regSem:       make(chan struct{}, 1),
-	}, nil
+		confirmDelay: pendingConfirmDelay,
+	}
+	a.cur.Store(&acmeAccount{client: a.newClient(o.AccountKey, "")})
+	a.loadPending() // acme_rollover.go: a rollover a crash interrupted
+	return a, nil
+}
+
+// newClient returns an account client for key with the issuer's settings;
+// kid is the account URL if known.
+func (a *ACMEIssuer) newClient(key crypto.Signer, kid string) *acme.Client {
+	return &acme.Client{
+		Key:          key,
+		KID:          acme.KeyID(kid),
+		HTTPClient:   a.client.HTTPClient,
+		DirectoryURL: a.client.DirectoryURL,
+		RetryBackoff: a.client.RetryBackoff,
+		UserAgent:    a.client.UserAgent,
+	}
 }
 
 // NewACMEHTTPClient returns an HTTP client for an ACME CA: TLS 1.2 or
@@ -230,15 +291,25 @@ func (a *ACMEIssuer) Issue(ctx context.Context, req IssueRequest) (*Issued, erro
 	if err := checkRequest(req); err != nil {
 		return nil, err
 	}
-	iss, err := a.issue(ctx, req)
-	if err != nil && accountGone(err) && ctx.Err() == nil {
+	iss, gen, err := a.issue(ctx, req)
+	switch {
+	case err == nil || ctx.Err() != nil:
+	case a.cur.Load().gen != gen:
+		// The account key changed during this issuance (a rollover): its
+		// key authorizations and signatures used the previous key. Retry
+		// once with the current one.
+		a.log.Info("acme: the account key changed during an issuance; retrying with the new key", "err", err)
+		iss, _, err = a.issue(ctx, req)
+	case accountGone(err) && !a.rolling.Load():
 		// The CA no longer knows the account this issuer registered (a CA
 		// reset, as Pebble's on restart or a staging wipe, or an account
 		// deleted by its operator): register the key again and retry once,
 		// rather than failing every issuance until the process restarts.
+		// ensureAccount registers nothing while a rollover's outcome is
+		// not known (acme_rollover.go).
 		a.log.Warn("acme: the CA no longer knows the account; registering it again", "err", err)
 		a.forgetAccount()
-		iss, err = a.issue(ctx, req)
+		iss, _, err = a.issue(ctx, req)
 	}
 	if err != nil {
 		return nil, asRetryAfter(err)
@@ -261,10 +332,25 @@ func (a *ACMEIssuer) forgetAccount() {
 	a.registered = false
 }
 
-func (a *ACMEIssuer) issue(ctx context.Context, req IssueRequest) (*Issued, error) {
+// issuance is one issuance: the issuer and the account client it uses
+// throughout.
+type issuance struct {
+	*ACMEIssuer
+	client *acme.Client
+}
+
+// issue runs one order with the current account; gen is the account key
+// generation it used.
+func (a *ACMEIssuer) issue(ctx context.Context, req IssueRequest) (*Issued, uint64, error) {
 	if err := a.ensureAccount(ctx); err != nil {
-		return nil, err
+		return nil, a.cur.Load().gen, err
 	}
+	acct := a.cur.Load()
+	iss, err := (&issuance{ACMEIssuer: a, client: acct.client}).run(ctx, req)
+	return iss, acct.gen, err
+}
+
+func (a *issuance) run(ctx context.Context, req IssueRequest) (*Issued, error) {
 	order, err := a.client.AuthorizeOrder(ctx, acme.DomainIDs(req.Hostnames...))
 	if err != nil {
 		return nil, fmt.Errorf("certs: create ACME order: %w", err)
@@ -281,7 +367,7 @@ func (a *ACMEIssuer) issue(ctx context.Context, req IssueRequest) (*Issued, erro
 	}
 	var todo []pendingAuthz
 	for _, u := range order.AuthzURLs {
-		p, err := a.pending(ctx, u, prefs)
+		p, err := a.fetchAuthz(ctx, u, prefs)
 		if err != nil {
 			return nil, err
 		}
@@ -300,7 +386,11 @@ func (a *ACMEIssuer) issue(ctx context.Context, req IssueRequest) (*Issued, erro
 }
 
 // ensureAccount registers the account key with the CA once per issuer. A
-// failed registration is retried by the next call.
+// failed registration is retried by the next call. While a pending account
+// key's rollover outcome is not known it is resolved first, and nothing is
+// registered: a registration then could create a second account under the
+// key the CA may have replaced. An account of the current key the CA
+// confirmed meanwhile is used.
 func (a *ACMEIssuer) ensureAccount(ctx context.Context) error {
 	select {
 	case a.regSem <- struct{}{}:
@@ -308,14 +398,21 @@ func (a *ACMEIssuer) ensureAccount(ctx context.Context) error {
 		return ctx.Err()
 	}
 	defer func() { <-a.regSem }()
+	if a.pending != nil && a.resolveDue() {
+		a.resolveLocked(ctx)
+	}
 	if a.registered {
 		return nil
+	}
+	if a.pending != nil {
+		return a.unresolvedErr()
 	}
 	acct := &acme.Account{}
 	if a.email != "" {
 		acct.Contact = []string{"mailto:" + a.email}
 	}
-	_, err := a.client.Register(ctx, acct, acme.AcceptTOS)
+	c := a.cur.Load().client
+	_, err := c.Register(ctx, acct, acme.AcceptTOS)
 	switch {
 	case err == nil:
 		a.log.Info("acme: registered account")
@@ -324,6 +421,7 @@ func (a *ACMEIssuer) ensureAccount(ctx context.Context) error {
 	default:
 		return fmt.Errorf("certs: register ACME account: %w", err)
 	}
+	a.setAccountURL(string(c.KID))
 	a.registered = true
 	return nil
 }
@@ -336,9 +434,9 @@ type pendingAuthz struct {
 	ch    Challenge // the material to publish
 }
 
-// pending fetches the authorization at authzURL and chooses its challenge.
-// It returns nil for an authorization that is already valid.
-func (a *ACMEIssuer) pending(ctx context.Context, authzURL string, prefs []string) (*pendingAuthz, error) {
+// fetchAuthz fetches the authorization at authzURL and chooses its
+// challenge. It returns nil for an authorization that is already valid.
+func (a *issuance) fetchAuthz(ctx context.Context, authzURL string, prefs []string) (*pendingAuthz, error) {
 	authz, err := a.client.GetAuthorization(ctx, authzURL)
 	if err != nil {
 		return nil, fmt.Errorf("certs: get ACME authorization: %w", err)
@@ -376,7 +474,7 @@ func (a *ACMEIssuer) pending(ctx context.Context, authzURL string, prefs []strin
 // every live edge serves the material, through the rollout lane); a
 // BatchSolver publishes all of its type in one step. The material is
 // always withdrawn afterwards, even if ctx has been cancelled.
-func (a *ACMEIssuer) solve(ctx context.Context, todo []pendingAuthz) error {
+func (a *issuance) solve(ctx context.Context, todo []pendingAuthz) error {
 	var presented []Challenge // attempted, so withdrawn
 	defer func() { a.cleanUp(ctx, presented) }()
 	for _, typ := range typesOf(todo) {
@@ -432,7 +530,7 @@ func typesOf(todo []pendingAuthz) []string {
 	return types
 }
 
-func (a *ACMEIssuer) challengeValue(chal *acme.Challenge) (string, error) {
+func (a *issuance) challengeValue(chal *acme.Challenge) (string, error) {
 	var (
 		v   string
 		err error
@@ -454,7 +552,7 @@ func (a *ACMEIssuer) challengeValue(chal *acme.Challenge) (string, error) {
 // cleanUp withdraws challenge material, by type (in one step for a
 // BatchSolver), on a fresh context with its own timeout, so that it runs
 // even when the issuance context is done.
-func (a *ACMEIssuer) cleanUp(ctx context.Context, chs []Challenge) {
+func (a *issuance) cleanUp(ctx context.Context, chs []Challenge) {
 	if len(chs) == 0 {
 		return
 	}
@@ -486,7 +584,7 @@ func (a *ACMEIssuer) cleanUp(ctx context.Context, chs []Challenge) {
 
 // finalize submits a CSR for req to the ready order at orderURL and
 // returns the issued chain.
-func (a *ACMEIssuer) finalize(ctx context.Context, orderURL, finalizeURL string, req IssueRequest) (*Issued, error) {
+func (a *issuance) finalize(ctx context.Context, orderURL, finalizeURL string, req IssueRequest) (*Issued, error) {
 	tmpl := &x509.CertificateRequest{DNSNames: req.Hostnames}
 	csr, err := x509.CreateCertificateRequest(rand.Reader, tmpl, req.Key)
 	if err != nil {
@@ -521,7 +619,7 @@ func (a *ACMEIssuer) finalize(ctx context.Context, orderURL, finalizeURL string,
 // effect. So the order is polled at the URL we know: once it is valid,
 // its certificate is downloaded; if it is not (still ready, or invalid),
 // cause stands.
-func (a *ACMEIssuer) recoverFinalize(ctx context.Context, orderURL string, cause error) ([][]byte, error) {
+func (a *issuance) recoverFinalize(ctx context.Context, orderURL string, cause error) ([][]byte, error) {
 	if ctx.Err() != nil {
 		return nil, cause
 	}

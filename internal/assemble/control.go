@@ -143,6 +143,11 @@ type ACMEConfig struct {
 	Email string
 	// AccountKey is the ACME account key (ECDSA or RSA). Required.
 	AccountKey crypto.Signer
+	// AccountKeyFile is the file AccountKey was read from; it enables
+	// account key rollover (POST /api/v1/acme_account/rollover), which
+	// replaces the file, and the resolution of a rollover a crash
+	// interrupted (certs.ACMEOptions.AccountKeyFile). Empty disables both.
+	AccountKeyFile string
 	// HTTPClient talks to the CA; nil means certs.NewACMEHTTPClient(nil)
 	// (bounded, verified against the system roots). To trust a private
 	// ACME CA, pass certs.NewACMEHTTPClient with that CA's roots (as
@@ -289,6 +294,8 @@ func NewControl(ctx context.Context, cfg ControlConfig) (*Control, error) {
 			HTTPClient:   a.HTTPClient,
 			Solvers:      svc.Solvers(),
 			Logger:       log,
+			// Rollover replaces this file (secret_acme.go, acme_rollover.go).
+			AccountKeyFile: a.AccountKeyFile,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("assemble: ACME issuer: %w", err)

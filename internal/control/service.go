@@ -217,6 +217,28 @@ type Options struct {
 	// they refuse by default is saved with a warning (PoolWarnings). The
 	// zero value is the edges' production default.
 	EdgeOrigins EdgeOriginPolicy
+
+	// Crypto holds facts about the control plane's keys that only the
+	// composition root knows (API listener certificate, ACME account key,
+	// shared edge token, audit log), for the crypto report
+	// (cryptoreport.go). It holds public material only and never changes
+	// a published config. The zero value omits the items that need it.
+	Crypto CryptoFacts
+
+	// ---- platform secret rotation (secret_rotation.go) ----
+
+	// SecretRotationTick is how often the rotation loop checks whether a
+	// rotation's phase can advance. Default 5s.
+	SecretRotationTick time.Duration
+	// SecretRotationStallAfter is how long a phase may wait before the
+	// alarm platform_secret_rotation_stalled is raised (ConfigStatus
+	// warning, one WARN log line, stalled in the status). Default 1h.
+	SecretRotationStallAfter time.Duration
+	// SecretRotationRetireGrace is how long the previous secret's keys stay
+	// accepted after phase sign settled. Default 37m: the clearance TTL
+	// (30m) plus the challenge TTL (5m) plus 2m of clock allowance; less
+	// re-challenges visitors whose clearance is still valid. For tests.
+	SecretRotationRetireGrace time.Duration
 }
 
 // Defaults and limits.
@@ -263,6 +285,10 @@ type Service struct {
 	analytics *analytics // rolling network analytics window (analytics.go)
 
 	origins originPolicy // the edges' origin dial policy, for pool saves (origins.go)
+
+	crypto *cryptoState // Options.Crypto and the crypto report's cache (cryptoreport.go)
+
+	secrets *secretState // platform secret rotation loop state (secret_rotation.go)
 }
 
 // New validates o and returns a Service.
@@ -344,6 +370,8 @@ func New(o Options) (*Service, error) {
 		signer:          sign,
 		analytics:       an,
 		origins:         origins,
+		crypto:          newCryptoState(o.Crypto),
+		secrets:         newSecretState(o),
 	}
 	// Share the lists and pools an earlier version stored with the zones
 	// that use them, before anything is served (sharing.go).
@@ -423,6 +451,9 @@ func (s *Service) Run(ctx context.Context) error {
 	if s.checkDelegation != nil {
 		start(s.runActivation)
 	}
+	s.markSecretsStarted()
+	start(s.runSecrets)     // secret_rotation.go
+	start(s.runACMEAccount) // secret_acme.go
 	<-ctx.Done()
 	wg.Wait()
 	return nil

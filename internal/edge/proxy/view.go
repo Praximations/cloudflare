@@ -105,6 +105,9 @@ type zoneView struct {
 	mode     sslMode
 	settings edgeconfig.ZoneSettings
 	tls      *tls.Config
+	// hsts is the zone's Strict-Transport-Security value (hsts.go); ""
+	// means no policy: the header of its responses is left alone.
+	hsts string
 
 	// mTLS: set when the zone has usable Access.ClientCAs. tls then
 	// requests (and verifies, if given) client certificates and carries
@@ -247,6 +250,7 @@ func (v *View) buildZones(zones []edgeconfig.Zone) error {
 			v.warnf("zone %s: unknown min_tls_version %q, using 1.2", name, z.Settings.MinTLSVersion)
 		}
 		zv := &zoneView{id: z.ID, name: name, mode: mode, settings: z.Settings}
+		zv.hsts = v.hstsValue(name, z.Settings.HSTS) // hsts.go
 		zv.tls = &tls.Config{
 			MinVersion:     minVer,
 			NextProtos:     []string{"h2", "http/1.1"},

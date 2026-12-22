@@ -376,6 +376,16 @@ func (f *forwarder) modifyResponse(res *http.Response) error {
 	if st.info.ID != "" {
 		res.Header.Set(headerEdgeRequestID, st.info.ID)
 	}
+	if res.StatusCode == http.StatusSwitchingProtocols {
+		if z := f.v.zones[st.info.ZoneName]; z != nil && z.hsts != "" {
+			// ReverseProxy writes the 101 itself after the hijack and adds
+			// the origin's header to the map Ingress's recorder already
+			// set (hsts.go): drop the origin's, or the visitor would get
+			// two values (or one over plain HTTP). Other responses go
+			// through the recorder, which replaces the value.
+			res.Header.Del(headerSTS)
+		}
+	}
 	return nil
 }
 

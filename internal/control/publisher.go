@@ -45,6 +45,7 @@ func (s *Service) runPublisher(ctx context.Context) {
 		seed = t.C
 	}
 	s.publish(ctx)
+	s.warnHSTSPending(ctx) // zone_hsts.go: a -zone-hsts change waits for the next write
 	for {
 		select {
 		case <-ctx.Done():
@@ -97,9 +98,14 @@ func (s *Service) publish(ctx context.Context) {
 func (s *Service) loadInput(ctx context.Context) (*compile.Input, error) {
 	in := &compile.Input{Epoch: s.store.Epoch(), Platform: s.platform, PurgeBudget: s.limits.purgeBudget}
 	var nodes []*model.Node
+	secretFound := false
 	err := s.store.View(ctx, func(tx store.Tx) error {
 		var err error
 		in.Rev = tx.Rev()
+		// The challenge secrets of this revision, rotation included (secret.go).
+		if secretFound, err = s.loadSecretInput(tx, in); err != nil {
+			return err
+		}
 		if in.Zones, err = store.List[*model.Zone](tx, model.KindZone, ""); err != nil {
 			return err
 		}
@@ -128,8 +134,11 @@ func (s *Service) loadInput(ctx context.Context) (*compile.Input, error) {
 	if err == nil {
 		// Static edge addresses plus those of the fleet's nodes (fleet_nodes.go).
 		in.Platform.EdgeAddrs = s.fleetInputs(in.Rev, nodes)
-		// Zones' challenge keys derive from the platform secret (secret.go).
-		in.Platform.Secret, err = s.platformSecret(ctx)
+		// Zones' challenge keys derive from the platform secret (secret.go),
+		// created here if the store has none yet.
+		if !secretFound {
+			in.Platform.Secret, err = s.platformSecret(ctx)
+		}
 	}
 	return in, err
 }
@@ -178,6 +187,8 @@ func (s *Service) ConfigStatus(ctx context.Context) (ConfigStatus, error) {
 	}
 	st.Warnings = append(st.Warnings, originUnverifiedWarnings(s.hub.Current())...) // origin_ca.go
 	st.Warnings = append(st.Warnings, s.signer.warnings(len(st.Edges))...)          // signing.go: unsigned_config
+	st.Warnings = append(st.Warnings, s.hstsStatusWarnings(ctx, st.Edges)...)       // zone_hsts.go
+	st.Warnings = append(st.Warnings, s.secretWarnings(ctx)...)                     // secret_rotation.go, secret_acme.go
 	ro := s.rolloutState()
 	st.Rollout = &ro
 	return st, nil

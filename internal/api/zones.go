@@ -45,7 +45,9 @@ func (s *server) createZone(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
-	created(w, r, z.ID, rev, z.Version, z)
+	// Only the hsts warnings (control.HSTSWarnings): a create without HSTS
+	// answers the bare zone, as it always did.
+	created(w, r, z.ID, rev, z.Version, zoneResponse{Zone: z, Warnings: s.svc.HSTSWarnings(r.Context(), z)})
 }
 
 func (s *server) listZones(w http.ResponseWriter, r *http.Request) {
@@ -60,7 +62,9 @@ func (s *server) listZones(w http.ResponseWriter, r *http.Request) {
 // zoneResponse is the GET /zones/{zone_id} and PATCH
 // /zones/{zone_id}/settings response: the zone plus, when there are any,
 // its warnings (control.ZoneWarnings, e.g. origin_unverified on ssl_mode
-// full).
+// full, then control.HSTSWarnings; a PATCH then adds
+// control.HSTSChangeWarnings). POST /zones answers it with the hsts
+// warnings only.
 type zoneResponse struct {
 	*model.Zone
 	Warnings []control.ZoneWarning `json:"warnings,omitempty"`
@@ -72,7 +76,7 @@ func (s *server) getZone(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
-	writeObject(w, http.StatusOK, z.Version, zoneResponse{Zone: z, Warnings: s.svc.ZoneWarnings(z)})
+	writeObject(w, http.StatusOK, z.Version, zoneResponse{Zone: z, Warnings: s.zoneWarnings(r, z)})
 }
 
 func (s *server) deleteZone(w http.ResponseWriter, r *http.Request) {
@@ -104,8 +108,9 @@ func (s *server) patchZoneSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	id := r.PathValue("zone_id")
 	var (
-		out *model.Zone
-		rev model.Rev
+		out  *model.Zone
+		rev  model.Rev
+		prev model.ZoneSettings // the settings the update replaced (its version is checked)
 	)
 	err = patchRetry(want, func() error {
 		cur, err := s.svc.GetZone(r.Context(), id)
@@ -115,6 +120,7 @@ func (s *server) patchZoneSettings(w http.ResponseWriter, r *http.Request) {
 		if want != 0 && cur.Version != want {
 			return store.ErrConflict
 		}
+		prev = cur.Settings
 		st := cur.Settings
 		if err := decodeStrict(body, &st); err != nil {
 			return err
@@ -127,7 +133,16 @@ func (s *server) patchZoneSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	setRevision(w, rev)
-	writeObject(w, http.StatusOK, out.Version, zoneResponse{Zone: out, Warnings: s.svc.ZoneWarnings(out)})
+	// A change that withdraws a published HSTS policy is only seen here
+	// (control.HSTSChangeWarnings, after the zone's own warnings).
+	ws := append(s.zoneWarnings(r, out), s.svc.HSTSChangeWarnings(prev, out)...)
+	writeObject(w, http.StatusOK, out.Version, zoneResponse{Zone: out, Warnings: ws})
+}
+
+// zoneWarnings returns the warnings of zone z for its GET and PATCH
+// responses: control.ZoneWarnings, then control.HSTSWarnings.
+func (s *server) zoneWarnings(r *http.Request, z *model.Zone) []control.ZoneWarning {
+	return append(s.svc.ZoneWarnings(z), s.svc.HSTSWarnings(r.Context(), z)...)
 }
 
 func (s *server) checkActivation(w http.ResponseWriter, r *http.Request) {

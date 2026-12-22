@@ -1340,6 +1340,12 @@ type RolloutState struct {
 	PersistError string `json:"persist_error,omitempty"`
 	// SigningKeys are the KeyIDs every published config is signed with.
 	SigningKeys []string `json:"signing_keys"`
+	// SigningKeyAlgs is the signature algorithm of each key of
+	// SigningKeys, in the same order (edgeconfig.AlgEd25519 "ed25519",
+	// edgeconfig.AlgMLDSA65 "mldsa65"): the algorithms every published
+	// config is signed with. SigningKeys stays a list of key ids for the
+	// clients that read it; both are empty lists without signing keys.
+	SigningKeyAlgs []string `json:"signing_key_algs"`
 	// KeysSince is the first revision this control plane compiled and
 	// signed with every key of SigningKeys (0: none yet). An edge that runs
 	// an older revision may run a copy signed by other keys (a stable
@@ -1409,7 +1415,18 @@ func (s *Service) rolloutStateLocked() RolloutState {
 	if out.SigningKeys == nil {
 		out.SigningKeys = []string{}
 	}
+	out.SigningKeyAlgs = signingKeyAlgs(s.signer)
 	return out
+}
+
+// signingKeyAlgs returns the algorithm of each signing key, in the order
+// of g.keyIDs (RolloutState.SigningKeyAlgs); never nil.
+func signingKeyAlgs(g signer) []string {
+	algs := make([]string, len(g.signers))
+	for i, k := range g.signers {
+		algs[i] = k.Alg()
+	}
+	return algs
 }
 
 // rolloutState returns the current RolloutState.

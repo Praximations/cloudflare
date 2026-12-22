@@ -79,6 +79,12 @@ func TestRoutePermissionTableComplete(t *testing.T) {
 		"GET /api/v1/zones":                             {perm: PermRead, zoneList: true},
 		"GET /api/v1/analytics":                         {perm: PermRead},
 		"POST /api/v1/zones/{zone_id}/rulesets/{phase}": {perm: PermRead, zoneParam: "zone_id"},
+		// Secrets and the ACME account key: unscoped admin only (secrets.go).
+		"GET /api/v1/platform_secret/rotation":        {perm: PermRead},
+		"POST /api/v1/platform_secret/rotation":       {perm: permUnmapped},
+		"POST /api/v1/platform_secret/rotation/abort": {perm: permUnmapped},
+		"GET /api/v1/acme_account":                    {perm: PermRead},
+		"POST /api/v1/acme_account/rollover":          {perm: permUnmapped},
 	} {
 		if got := routePermissions[k]; got != want {
 			t.Errorf("%s = %+v, want %+v", k, got, want)

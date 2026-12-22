@@ -216,6 +216,12 @@ type ManagedRule struct {
 // BotConfig parameterises the heuristic bot scorer. It is a generated
 // artifact like any other and goes through the same rollout gates.
 type BotConfig struct {
+	// Version names the scorer version. It may carry extension lines after
+	// a '\n' (ext.go), such as the accept-only challenge keys of a platform
+	// secret rotation (challengekeys.go): read the name with VersionName,
+	// never print the raw value. Those keys reach edges only through this
+	// field, so a zone whose Policy has a ChallengeKey must also have a Bot
+	// (the compiler refuses otherwise).
 	Version       string   `json:"version"`
 	BadUserAgents []string `json:"bad_user_agents,omitempty"` // lowercase substrings indicating automation
 }
@@ -296,7 +302,29 @@ type ZoneSettings struct {
 	AlwaysUseHTTPS bool   `json:"always_use_https"`
 	MinTLSVersion  string `json:"min_tls_version"` // "1.2" | "1.3"
 	WebSockets     bool   `json:"websockets"`
+	// HSTS, when set, is the zone's Strict-Transport-Security policy: the
+	// edge sends it on every response to an HTTPS request for the zone's
+	// hosts (proxied, cached and edge-generated, replacing an origin's)
+	// and removes the header from responses to plain HTTP. nil: the edge
+	// leaves the header alone (an origin's passes through). Omitted when
+	// nil, so a config without one is byte-identical to one from a control
+	// plane that predates the field. An edge that predates it does not
+	// ignore it: Decode recomputes the digest from the fields it knows, so
+	// such an edge rejects every config that carries one (digest
+	// mismatch). The control plane publishes it only with -zone-hsts.
+	HSTS *HSTS `json:"hsts,omitempty"`
 }
+
+// HSTS is a zone's Strict-Transport-Security policy (RFC 6797).
+type HSTS struct {
+	MaxAge            int64 `json:"max_age"`                      // seconds, 0..MaxHSTSMaxAge; 0 tells browsers to forget the policy
+	IncludeSubdomains bool  `json:"include_subdomains,omitempty"` // includeSubDomains directive
+	Preload           bool  `json:"preload,omitempty"`            // preload directive
+}
+
+// MaxHSTSMaxAge bounds HSTS.MaxAge: two years, in seconds. An edge clamps
+// a larger value to it.
+const MaxHSTSMaxAge = 63072000
 
 // ProxiedName is a DNS name answered with edge addresses.
 type ProxiedName struct {

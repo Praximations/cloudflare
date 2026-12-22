@@ -77,6 +77,12 @@ type controlFlags struct {
 
 	// Post-quantum key exchange on the API listener (cmd_connector.go: kexMode).
 	kex kexMode
+
+	// zoneHSTS publishes the zones' hsts settings (control.ControlOptionZoneHSTS).
+	zoneHSTS bool
+
+	// report: -crypto-report prints the crypto inventory and exits (cryptoreport.go).
+	report cryptoReportFlags
 }
 
 // minAuditLogMaxBytes is the smallest -audit-log-max-bytes.
@@ -134,6 +140,11 @@ func (f *controlFlags) define(fs *flag.FlagSet) {
 	fs.BoolVar(&f.originAllowLoopback, "origin-allow-loopback", false, "the edges run with -origin-allow-loopback: pool origins on loopback addresses are saved without a warning")
 	fs.Var(&f.originAllow, "origin-allow-cidr", "`CIDR` the edges' -origin-allow-cidr allows: pool origins it covers are neither refused nor warned about (repeatable)")
 	fs.Var(&f.originDeny, "origin-deny-cidr", "`CIDR` the edges' -origin-deny-cidr refuses: pool origins it covers are refused (repeatable)")
+
+	fs.BoolVar(&f.zoneHSTS, strings.TrimPrefix(control.ControlOptionZoneHSTS, "-"), false,
+		"every edge runs a build that supports zone HSTS: publish the zones' hsts settings (edges built before it "+
+			"reject every config that carries one and keep their last good config; a change takes effect with the next write)")
+	f.report.define(fs) // cryptoreport.go
 }
 
 func setupControl(fs *flag.FlagSet, e *env) func(context.Context) int {
@@ -176,6 +187,9 @@ func runControl(ctx context.Context, e *env, f *controlFlags) int {
 	opts, err := f.options()
 	if err != nil {
 		return e.usageErr(cmd, "%v", err)
+	}
+	if f.report.enabled {
+		return runCryptoReport(ctx, e, f, opts) // cryptoreport.go: reads, never serves or creates
 	}
 	cfg := assemble.ControlConfig{StoreFile: f.storeFile, Options: opts, DevCA: f.devCA, Logger: e.log}
 	cfg.KexRequire, cfg.KexSelfTest = f.kex.require(), kexSelfTest // NewControl runs the self-test
@@ -220,6 +234,7 @@ func runControl(ctx context.Context, e *env, f *controlFlags) int {
 			return e.fail(err)
 		}
 	}
+	cfg.Options.Crypto = liveCryptoFacts(f, &cfg, tlsConfig) // cryptoreport.go
 
 	ln, err := net.Listen("tcp", f.listen)
 	if err != nil {
@@ -252,6 +267,9 @@ func runControl(ctx context.Context, e *env, f *controlFlags) int {
 	if caFile != "" {
 		e.log.Info("dev CA certificate written (also served at GET /api/v1/dev_ca)", "file", caFile)
 	}
+	logDevCAExpiry(e.log, ctl.DevCA) // cryptoreport.go
+	// Zone HSTS (-zone-hsts): how many zones it publishes, for review.
+	ctl.Service.LogZoneHSTS(ctx)
 	if !f.devCA && f.acmeDirectory == "" {
 		e.log.Warn("no certificate issuer: zones get no certificates, so HTTPS does not work; set -dev-ca or -acme-directory")
 	}
@@ -279,6 +297,9 @@ func writeDevCAFile(storeFile string, certPEM []byte) (string, error) {
 // check validates the flag values that control.New would refuse (and a
 // few it would accept but that cannot work), naming the flag.
 func (f *controlFlags) check() error {
+	if err := f.report.check(); err != nil {
+		return err
+	}
 	switch rollout.Lane(f.rolloutLane) {
 	case "", rollout.LaneNormal, rollout.LaneEmergency, rollout.LaneImmediate:
 	default:
@@ -367,6 +388,7 @@ func (f *controlFlags) build() (control.Options, error) {
 			Hostmaster:   f.hostmaster,
 			ProxiedTTL:   uint32(f.proxiedTTL),
 			CDNLoopToken: f.cdnToken,
+			ZoneHSTS:     f.zoneHSTS,
 		},
 	}
 	if o.DefaultIssuer == "" && f.acmeDirectory != "" && !f.devCA {
@@ -428,14 +450,24 @@ func (f *controlFlags) acmeConfig(e *env) (*assemble.ACMEConfig, error) {
 		Email:        f.acmeEmail,
 		AccountKey:   key,
 		HTTPClient:   certs.NewACMEHTTPClient(roots),
+		// Account key rollover replaces the file (POST
+		// /api/v1/acme_account/rollover).
+		AccountKeyFile: f.acmeKey,
 	}, nil
 }
 
 // loadOrCreateACMEKey reads the ACME account key, creating a new ECDSA
-// P-256 key (mode 0600) when the file does not exist yet.
+// P-256 key (mode 0600) when the file does not exist yet. It refuses to
+// create one next to the pending key of an interrupted account key
+// rollover: the CA may hold that key for the account, which a new key
+// would lose.
 func loadOrCreateACMEKey(e *env, path string) (crypto.Signer, error) {
 	b, err := readPrivateFile(e.log, "acme-account-key-file", path)
 	if errors.Is(err, fs.ErrNotExist) {
+		if _, perr := os.Lstat(path + ".pending"); perr == nil {
+			return nil, fmt.Errorf("-acme-account-key-file %s does not exist but %s.pending does (an interrupted account key rollover): "+
+				"restore the key file, or move the pending key to it if the CA holds that key for the account", path, path)
+		}
 		key, err := certs.GenerateKey()
 		if err != nil {
 			return nil, err

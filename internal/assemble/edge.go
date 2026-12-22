@@ -20,6 +20,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Praximations/cloudflare/internal/configsync"
@@ -249,6 +250,7 @@ func NewEdge(ctx context.Context, cfg EdgeConfig) (_ *Edge, err error) {
 	}
 	var controlKex edge.ControlKexOptions
 	id := cfg.EdgeID
+	clock := new(edgeClock) // the HTTP source's clock: edge.Options.Now, set after Tune
 	var feed configsync.FeedSource
 	switch {
 	case cfg.Hub != nil:
@@ -284,6 +286,7 @@ func NewEdge(ctx context.Context, cfg EdgeConfig) (_ *Edge, err error) {
 			Client:        cfg.HTTPClient,
 			Wait:          cfg.PollWait,
 			AllowInsecure: cfg.AllowInsecure,
+			Now:           clock.Now,
 		})
 		if err != nil {
 			return nil, err
@@ -331,6 +334,7 @@ func NewEdge(ctx context.Context, cfg EdgeConfig) (_ *Edge, err error) {
 		cfg.Tune(&o)
 		o.Listeners = cfg.Listeners // NewEdge owns them; Tune cannot swap them
 	}
+	clock.set(o.Now)
 	ed, err := edge.New(o)
 	if err != nil {
 		return nil, err
@@ -726,4 +730,31 @@ func DefaultEdgeID(h string) string {
 		h = h[:i]
 	}
 	return h
+}
+
+// edgeClock is the clock of an edge's HTTP source
+// (configsync.HTTPSourceOptions.Now): edge.Options.Now as NewEdge passes it
+// to edge.New, after Tune, so that the source stamps its requests with the
+// clock the edge writes its telemetry summaries and contact checks on. The
+// control plane then measures a skewed edge's offset from those stamps and
+// files its traffic on its own clock. The source is built before Tune
+// runs, so the clock is set afterwards, before the edge runs; until then,
+// and when Options.Now is nil (edge.New's default), it reads time.Now.
+type edgeClock struct {
+	now atomic.Pointer[func() time.Time]
+}
+
+// set makes now the clock; nil keeps time.Now.
+func (c *edgeClock) set(now func() time.Time) {
+	if now != nil {
+		c.now.Store(&now)
+	}
+}
+
+// Now reads the clock.
+func (c *edgeClock) Now() time.Time {
+	if f := c.now.Load(); f != nil {
+		return (*f)()
+	}
+	return time.Now()
 }

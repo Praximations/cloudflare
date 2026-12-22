@@ -75,6 +75,9 @@ func devPlatform() compile.Platform {
 			{Host: "ns2.platform.test", Addrs: []netip.Addr{lo}},
 		},
 		Zone: "platform.test",
+		// The control plane and the edge are one build here: zones'
+		// hsts settings are always published (-zone-hsts).
+		ZoneHSTS: true,
 	}
 }
 

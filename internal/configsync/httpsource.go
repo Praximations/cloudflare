@@ -56,6 +56,16 @@ type HTTPSourceOptions struct {
 	Wait time.Duration
 	// AllowInsecure permits http:// to non-loopback hosts.
 	AllowInsecure bool
+	// Now is the edge's clock (edge.Options.Now): the send time stamped
+	// on every poll and report-only request (pollRequest.Sent), from
+	// which the control plane measures the edge's clock offset and files
+	// its telemetry summaries on its own clock; LastContact, which the
+	// edge compares with that clock (the stale alarm); and the pause of
+	// report-only requests after a 404 (noReportRetry). Pass the clock the
+	// edge's summaries are written on, so that a skewed edge's send
+	// times show its skew. nil means time.Now. Long-poll spacing uses
+	// elapsed (monotonic) time and is unaffected.
+	Now func() time.Time
 }
 
 // HTTPSource is a Source (and FeedSource, Flusher, ContactReporter and
@@ -69,7 +79,8 @@ type HTTPSourceOptions struct {
 // see Report and Flush. Against a server that answers a report-only request
 // 404 (no report endpoint) the source relies on polls alone for
 // noReportRetry (5 minutes), then tries again. Every poll and report-only
-// request carries the edge's clock as it is sent (pollRequest.Sent).
+// request carries the edge's clock (HTTPSourceOptions.Now) as it is sent
+// (pollRequest.Sent).
 type HTTPSource struct {
 	pollURL   string
 	reportURL string
@@ -88,7 +99,7 @@ type HTTPSource struct {
 	// not suspended) after the server answered one 404: until then polls
 	// carry every status.
 	noReportUntil atomic.Int64
-	now           func() time.Time // clock of noReportUntil and of sendTime (tests replace it)
+	now           func() time.Time // HTTPSourceOptions.Now: clock of noReportUntil, contact and sendTime (tests replace it)
 
 	mu     sync.Mutex
 	token  string  // bearer token; replaced by SetToken after a rotation
@@ -127,6 +138,10 @@ func NewHTTPSource(o HTTPSourceOptions) (*HTTPSource, error) {
 		client.Transport = own
 	}
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	now := o.Now
+	if now == nil {
+		now = time.Now
+	}
 	return &HTTPSource{
 		pollURL:   base.JoinPath(PollPath).String(),
 		reportURL: base.JoinPath(ReportPath).String(),
@@ -137,7 +152,7 @@ func NewHTTPSource(o HTTPSourceOptions) (*HTTPSource, error) {
 		own:       own,
 		wait:      o.Wait,
 		minGap:    min(o.Wait, time.Second),
-		now:       time.Now,
+		now:       now,
 	}, nil
 }
 
@@ -368,7 +383,8 @@ func (s *HTTPSource) postReport(ctx context.Context, st *Status) error {
 }
 
 // LastContact returns when a poll last succeeded (a config or an empty
-// 204), or the zero time if none has. Implements ContactReporter.
+// 204), on the source's clock (HTTPSourceOptions.Now), or the zero time
+// if none has. Implements ContactReporter.
 func (s *HTTPSource) LastContact() time.Time {
 	n := s.contact.Load()
 	if n == 0 {
@@ -426,7 +442,7 @@ func (s *HTTPSource) poll(ctx context.Context, have Version) (*edgeconfig.Config
 
 	switch resp.StatusCode {
 	case http.StatusNoContent:
-		s.contact.Store(time.Now().UnixNano())
+		s.contact.Store(s.now().UnixNano())
 		return nil, nil
 	case http.StatusOK:
 		cfg, err := decodeResponse(resp)
@@ -440,7 +456,7 @@ func (s *HTTPSource) poll(ctx context.Context, have Version) (*edgeconfig.Config
 			return nil, fmt.Errorf("configsync: poll: server returned config %s/%d, the version the edge already has",
 				cfg.Epoch, cfg.Rev)
 		}
-		s.contact.Store(time.Now().UnixNano())
+		s.contact.Store(s.now().UnixNano())
 		return cfg, nil
 	default:
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody))

@@ -65,7 +65,7 @@ func (zc *zoneCompiler) compile() (edgeconfig.Zone, map[string]edgeconfig.Pool, 
 	out := edgeconfig.Zone{
 		ID:       z.ID,
 		Name:     z.Name,
-		Settings: compileSettings(z.Settings),
+		Settings: compileSettings(z.Settings, zc.platform.ZoneHSTS),
 		Records:  lines,
 		Hosts:    buildHosts(explicit, implicit),
 	}
@@ -78,14 +78,26 @@ func (zc *zoneCompiler) compile() (edgeconfig.Zone, map[string]edgeconfig.Pool, 
 	return out, pools, nil
 }
 
-// compileSettings copies the edge-relevant zone settings.
-func compileSettings(s model.ZoneSettings) edgeconfig.ZoneSettings {
-	return edgeconfig.ZoneSettings{
+// compileSettings copies the edge-relevant zone settings. hsts publishes
+// an enabled HSTS policy (Platform.ZoneHSTS); without it the snapshot
+// carries none, byte-identical to one from a compiler that predates it.
+// The settings are validated by compileFeatures (a zone whose stored
+// settings are invalid does not compile).
+func compileSettings(s model.ZoneSettings, hsts bool) edgeconfig.ZoneSettings {
+	out := edgeconfig.ZoneSettings{
 		SSLMode:        string(s.SSLMode),
 		AlwaysUseHTTPS: s.AlwaysUseHTTPS,
 		MinTLSVersion:  s.MinTLSVersion,
 		WebSockets:     s.WebSockets,
 	}
+	if hsts && s.HSTS.Enabled {
+		out.HSTS = &edgeconfig.HSTS{
+			MaxAge:            s.HSTS.MaxAge,
+			IncludeSubdomains: s.HSTS.IncludeSubdomains,
+			Preload:           s.HSTS.Preload,
+		}
+	}
+	return out
 }
 
 // lines builds the zone's record lines (synthesised SOA and NS, unproxied
@@ -312,7 +324,7 @@ func compilePlatformZone(p Platform) (edgeconfig.Zone, error) {
 	return edgeconfig.Zone{
 		ID:       platformZoneID,
 		Name:     p.Zone,
-		Settings: compileSettings(settings),
+		Settings: compileSettings(settings, false), // never served over HTTP
 		Records:  set.sorted(),
 	}, nil
 }

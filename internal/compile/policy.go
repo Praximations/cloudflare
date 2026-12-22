@@ -756,12 +756,37 @@ func (zc *zoneCompiler) compilePolicy(s model.ZoneSettings) (*edgeconfig.Policy,
 	if len(phases) == 0 {
 		return nil, nil
 	}
-	return &edgeconfig.Policy{
+	p := &edgeconfig.Policy{
 		Phases:       phases,
 		FailMode:     s.Security.FailMode,
 		ChallengeKey: ChallengeKey(zc.platform.Secret, zc.zone.ID),
 		Bot:          &edgeconfig.BotConfig{Version: BotConfigVersion, BadUserAgents: slices.Clone(defaultBadUserAgents)},
-	}, nil
+	}
+	if err := challengeAccept(p, zc.platform, zc.zone.ID); err != nil {
+		return nil, zc.errorf("%w", err)
+	}
+	return p, nil
+}
+
+// challengeAccept adds the zone's accept-only challenge keys (a platform
+// secret rotation in progress: Platform.AcceptSecrets) to p. They ride in
+// p.Bot.Version (edgeconfig.BotConfig.SetChallengeAccept), so p must have
+// a Bot: SetChallengeAccept refuses a nil one rather than dropping the
+// keys. Without AcceptSecrets p is unchanged.
+func challengeAccept(p *edgeconfig.Policy, pl Platform, zoneID string) error {
+	if len(pl.AcceptSecrets) == 0 || len(pl.Secret) == 0 || p.ChallengeKey == "" {
+		return nil
+	}
+	keys := make([]string, 0, len(pl.AcceptSecrets))
+	for _, sec := range pl.AcceptSecrets {
+		if k := ChallengeKey(sec, zoneID); k != "" {
+			keys = append(keys, k)
+		}
+	}
+	if err := p.Bot.SetChallengeAccept(keys); err != nil {
+		return fmt.Errorf("accept-only challenge keys: %w", err)
+	}
+	return nil
 }
 
 // implicitRule returns the rule normalised settings s add to phase, or

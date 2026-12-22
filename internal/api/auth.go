@@ -57,6 +57,9 @@ var (
 	globalWrite = routeRule{perm: PermGlobalWrite}
 	fleetPerm   = routeRule{perm: PermFleet}
 	rolloutPerm = routeRule{perm: PermRollout}
+	// adminOnly: the admin role only (permUnmapped), for the
+	// platform secret and the ACME account key (secrets.go).
+	adminOnly = routeRule{perm: permUnmapped}
 )
 
 // routePermissions is the permission table: every route registered by
@@ -132,6 +135,7 @@ var routePermissions = map[string]routeRule{
 	"GET /api/v1/analytics":                          globalRead,
 	"GET /api/v1/config/status":                      globalRead,
 	"GET /api/v1/tls":                                globalRead,
+	"GET /api/v1/crypto":                             globalRead, // crypto.go: fleet items need PermFleet
 	"GET /api/v1/config/rollout":                     globalRead,
 	"POST /api/v1/config/preview":                    globalRead, // compiles without publishing; changes nothing
 	"POST /api/v1/config/rollout/approve":            rolloutPerm,
@@ -149,6 +153,14 @@ var routePermissions = map[string]routeRule{
 	"POST /api/v1/nodes/{node_id}/rotate_token":      fleetPerm,
 	"GET /api/v1/fleet/feed":                         fleetPerm,
 	"GET /api/v1/fleet/plan":                         fleetPerm,
+
+	// Platform secret rotation and the ACME account key (secrets.go): the
+	// states are reads; the changes need an admin token.
+	"GET /api/v1/platform_secret/rotation":        globalRead,
+	"POST /api/v1/platform_secret/rotation":       adminOnly,
+	"POST /api/v1/platform_secret/rotation/abort": adminOnly,
+	"GET /api/v1/acme_account":                    globalRead,
+	"POST /api/v1/acme_account/rollover":          adminOnly,
 }
 
 // zoneScoped reports whether p is limited to its zones: a viewer with

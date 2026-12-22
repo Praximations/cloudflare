@@ -21,6 +21,11 @@ import (
 //
 // Approve and abort answer 409 rollout_conflict when the rollout is not in
 // the state they need (nothing held, another revision, nothing in flight).
+//
+// The state (GET, and the answers of approve and abort) lists the key ids
+// every published config is signed with in signing_keys and, in the same
+// order, each key's signature algorithm ("ed25519", "mldsa65") in
+// signing_key_algs; both are [] while configs are published unsigned.
 
 // rolloutRoutes registers the rollout endpoints.
 func (s *server) rolloutRoutes(mux *http.ServeMux) {

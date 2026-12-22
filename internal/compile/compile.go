@@ -58,6 +58,18 @@ type Platform struct {
 	// secret itself is never published. Without it zones get no
 	// ChallengeKey and edges fall back to edge-local keys.
 	Secret []byte
+	// AcceptSecrets are platform secrets whose per-zone challenge keys
+	// edges accept but do not sign with: a platform secret rotation in
+	// progress (control/secret_rotation.go: the next secret in phase
+	// accept, the previous one in phase sign). At most
+	// edgeconfig.MaxChallengeAcceptKeys; only the keys derived with
+	// ChallengeKey are published, in each zone's Policy.Bot.Version
+	// (edgeconfig.BotConfig.SetChallengeAccept). Ignored without Secret.
+	AcceptSecrets [][]byte
+	// ZoneHSTS publishes the zones' hsts settings (platform control
+	// -zone-hsts). Off, no config carries edgeconfig.ZoneSettings.HSTS,
+	// which edges built before the field reject (digest mismatch).
+	ZoneHSTS bool
 }
 
 // WithDefaults returns a copy of p with defaults applied and host names

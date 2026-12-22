@@ -43,6 +43,9 @@ type fakeACME struct {
 	// rejectNonces is how many of the next JWS requests are answered
 	// badNonce, whatever their nonce.
 	rejectNonces int
+	// rollover: account key change, onlyReturnExisting lookups and
+	// signature checks (acme_rollover_fake_test.go).
+	rollover fakeRollover
 
 	// Observations.
 	accountRequests int
@@ -101,6 +104,7 @@ func newFakeACME(t *testing.T) *fakeACME {
 	mux.HandleFunc("POST /chal/{id}", f.handleChallenge)
 	mux.HandleFunc("POST /finalize/{id}", f.handleFinalize)
 	mux.HandleFunc("POST /cert/{id}", f.handleCert)
+	mux.HandleFunc("POST /key-change", f.handleKeyChange) // acme_rollover_fake_test.go
 	f.srv = httptest.NewServer(f.withNonce(f.checkJWS(mux)))
 	t.Cleanup(f.srv.Close)
 	return f
@@ -164,12 +168,15 @@ func (f *fakeACME) checkJWS(next http.Handler) http.Handler {
 		if unknown {
 			f.unknownKIDs++
 		}
+		badSig := !reject && !unknown && f.badSignature(body, hdr.KID) // acme_rollover_fake_test.go
 		f.mu.Unlock()
 		switch {
 		case reject:
 			problem(w, http.StatusBadRequest, "badNonce", "JWS has an invalid anti-replay nonce", "")
 		case unknown:
 			problem(w, http.StatusBadRequest, "accountDoesNotExist", "Account "+hdr.KID+" not found.", "")
+		case badSig:
+			problem(w, http.StatusUnauthorized, "unauthorized", "JWS signature does not verify with the account key", "")
 		default:
 			next.ServeHTTP(w, r)
 		}
@@ -198,11 +205,16 @@ func (f *fakeACME) handleNewAccount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		TermsAgreed bool     `json:"termsOfServiceAgreed"`
-		Contact     []string `json:"contact"`
+		TermsAgreed        bool     `json:"termsOfServiceAgreed"`
+		Contact            []string `json:"contact"`
+		OnlyReturnExisting bool     `json:"onlyReturnExisting"`
 	}
 	if err := json.Unmarshal(payload, &req); err != nil {
 		problem(w, http.StatusBadRequest, "malformed", err.Error(), "")
+		return
+	}
+	if req.OnlyReturnExisting {
+		f.lookupAccount(w, string(hdr["jwk"])) // acme_rollover_fake_test.go
 		return
 	}
 	f.mu.Lock()

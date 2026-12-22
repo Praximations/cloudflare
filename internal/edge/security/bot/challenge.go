@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/Praximations/cloudflare/internal/edgeconfig"
 )
 
 // Challenge protocol constants.
@@ -25,10 +27,14 @@ const (
 	DefaultDifficulty = 16
 	// MaxDifficulty bounds the configurable difficulty.
 	MaxDifficulty = 28
-	// ClearanceTTL is the lifetime of a clearance cookie.
-	ClearanceTTL = 30 * time.Minute
+	// ClearanceTTL is the lifetime of a clearance cookie. The control plane
+	// retires a rotated platform secret's keys only after it (and
+	// ChallengeTTL) passed, so both are defined in edgeconfig.
+	ClearanceTTL = edgeconfig.ChallengeClearanceTTL
 	// ChallengeTTL is how long an issued challenge can be solved.
-	ChallengeTTL = 5 * time.Minute
+	ChallengeTTL = edgeconfig.ChallengeSolveTTL
+	// MaxAcceptKeys bounds a Challenger's accept-only keys.
+	MaxAcceptKeys = edgeconfig.MaxChallengeAcceptKeys
 	// MinKeyLen is the shortest accepted challenge key (bytes).
 	MinKeyLen = 16
 	// Form fields posted to VerifyPath.
@@ -61,20 +67,46 @@ var (
 // the visitor's address prefix, an expiry and a random salt, and a clearance
 // cookie carries its own expiry, prefix and HMAC, so any edge sharing the
 // zone's key accepts them. Safe for concurrent use.
+//
+// During a platform secret rotation a zone also has accept-only keys
+// (edgeconfig.BotConfig.ChallengeAccept): challenges and cookies are always
+// issued with the sign key, and verified with the sign key and then with
+// each accept key, so a visitor cleared by an edge that signs with the other
+// key of the rotation stays cleared.
 type Challenger struct {
 	zone       string
-	key        []byte
+	key        []byte   // signs and verifies
+	accept     [][]byte // verify only
 	difficulty int
 }
 
 // NewChallenger returns a Challenger for zoneID signing with key. Difficulty
 // outside 1..MaxDifficulty selects DefaultDifficulty.
 func NewChallenger(zoneID string, key []byte, difficulty int) *Challenger {
+	return NewChallengerKeys(zoneID, key, nil, difficulty)
+}
+
+// NewChallengerKeys returns a Challenger for zoneID that signs with sign and
+// also accepts challenge answers and clearance cookies made with the accept
+// keys. At most MaxAcceptKeys accept keys are used (the rest are dropped);
+// empty ones are skipped. The keys are copied. Difficulty outside
+// 1..MaxDifficulty selects DefaultDifficulty.
+func NewChallengerKeys(zoneID string, sign []byte, accept [][]byte, difficulty int) *Challenger {
 	if difficulty < 1 || difficulty > MaxDifficulty {
 		difficulty = DefaultDifficulty
 	}
-	return &Challenger{zone: zoneID, key: append([]byte(nil), key...), difficulty: difficulty}
+	c := &Challenger{zone: zoneID, key: append([]byte(nil), sign...), difficulty: difficulty}
+	for _, k := range accept {
+		if len(k) == 0 || len(c.accept) >= MaxAcceptKeys {
+			continue
+		}
+		c.accept = append(c.accept, append([]byte(nil), k...))
+	}
+	return c
 }
+
+// AcceptKeys returns the number of accept-only keys.
+func (c *Challenger) AcceptKeys() int { return len(c.accept) }
 
 // Difficulty returns the number of leading zero bits a solution needs.
 func (c *Challenger) Difficulty() int { return c.difficulty }
@@ -115,7 +147,11 @@ func (c *Challenger) Issue(ip netip.Addr, now time.Time, salt [saltLen]byte) Cha
 }
 
 func (c *Challenger) value(p netip.Prefix, exp int64, salt string) string {
-	m := hmac.New(sha256.New, c.key)
+	return c.valueKey(c.key, p, exp, salt)
+}
+
+func (c *Challenger) valueKey(key []byte, p netip.Prefix, exp int64, salt string) string {
+	m := hmac.New(sha256.New, key)
 	m.Write([]byte("edge-challenge-v1\x00"))
 	m.Write([]byte(c.zone))
 	m.Write([]byte{0})
@@ -129,7 +165,11 @@ func (c *Challenger) value(p netip.Prefix, exp int64, salt string) string {
 
 // Verify checks a solved challenge posted by a visitor at ip: the expiry
 // (not passed, not too far ahead), the salt syntax, the HMAC binding to this
-// zone and the visitor's prefix, and the proof of work.
+// zone and the visitor's prefix, and the proof of work. The work is checked
+// against the challenge value under the sign key and then under each accept
+// key: a visitor sees only the value under the key that issued the
+// challenge, so the work it must do is unchanged, while a guess posted
+// without work passes with (1 + accept keys) times 2^-difficulty.
 func (c *Challenger) Verify(ip netip.Addr, now time.Time, expires, salt, nonce string) error {
 	p := ClientPrefix(ip)
 	if !p.IsValid() {
@@ -152,10 +192,15 @@ func (c *Challenger) Verify(ip netip.Addr, now time.Time, expires, salt, nonce s
 	if nonce == "" || len(nonce) > maxNonceLen || !isDigits(nonce) {
 		return ErrInvalid
 	}
-	if LeadingZeroBits(PowHash(c.value(p, exp, salt), nonce)) < c.difficulty {
-		return ErrInsufficientWork
+	if LeadingZeroBits(PowHash(c.value(p, exp, salt), nonce)) >= c.difficulty {
+		return nil
 	}
-	return nil
+	for _, k := range c.accept {
+		if LeadingZeroBits(PowHash(c.valueKey(k, p, exp, salt), nonce)) >= c.difficulty {
+			return nil
+		}
+	}
+	return ErrInsufficientWork
 }
 
 // PowHash is the proof-of-work hash: SHA-256 over the challenge value
@@ -225,8 +270,10 @@ func (c *Challenger) ClearanceCookie(ip netip.Addr, now time.Time, secure bool) 
 	}
 }
 
-func (c *Challenger) cookieMAC(body []byte) []byte {
-	m := hmac.New(sha256.New, c.key)
+func (c *Challenger) cookieMAC(body []byte) []byte { return c.cookieMACKey(c.key, body) }
+
+func (c *Challenger) cookieMACKey(key, body []byte) []byte {
+	m := hmac.New(sha256.New, key)
 	m.Write([]byte("edge-clearance-v1\x00"))
 	m.Write([]byte(c.zone))
 	m.Write([]byte{0})
@@ -235,7 +282,9 @@ func (c *Challenger) cookieMAC(body []byte) []byte {
 }
 
 // Cleared reports whether value is a clearance cookie this zone issued to
-// the address prefix of ip that has not expired.
+// the address prefix of ip that has not expired, signed with the sign key
+// or an accept key. The checks that need no key (version, length, expiry,
+// prefix) run first, so a cookie failing them costs no MAC.
 func (c *Challenger) Cleared(value string, ip netip.Addr, now time.Time) bool {
 	p := ClientPrefix(ip)
 	if !p.IsValid() || len(value) == 0 || len(value) > maxCookieLen {
@@ -245,16 +294,25 @@ func (c *Challenger) Cleared(value string, ip netip.Addr, now time.Time) bool {
 	if err != nil || len(b) != cookieLen || b[0] != cookieVersion {
 		return false
 	}
-	if !hmac.Equal(b[cookieBodyLen:], c.cookieMAC(b[:cookieBodyLen])) {
-		return false
-	}
 	exp := int64(binary.BigEndian.Uint64(b[1:9]))
 	nowS := now.Unix()
 	if exp <= nowS || exp > now.Add(ClearanceTTL+clockSkew).Unix() {
 		return false
 	}
 	a := p.Addr().As16()
-	return int(b[9]) == p.Bits() && string(b[10:26]) == string(a[:])
+	if int(b[9]) != p.Bits() || string(b[10:26]) != string(a[:]) {
+		return false
+	}
+	body, mac := b[:cookieBodyLen], b[cookieBodyLen:]
+	if hmac.Equal(mac, c.cookieMACKey(c.key, body)) {
+		return true
+	}
+	for _, k := range c.accept {
+		if hmac.Equal(mac, c.cookieMACKey(k, body)) {
+			return true
+		}
+	}
+	return false
 }
 
 // ClearedRequest reports whether r carries a valid clearance cookie for a

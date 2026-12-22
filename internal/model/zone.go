@@ -76,6 +76,10 @@ type ZoneSettings struct {
 	AutoCertificates bool    `json:"auto_certificates"` // ensure a managed [apex, *.apex] certificate
 	CertIssuer       string  `json:"cert_issuer"`       // "" = platform default | "devca" | "acme"
 	WebSockets       bool    `json:"websockets"`
+	// HSTS configures the Strict-Transport-Security header the edge sends
+	// on the zone's HTTPS responses. The zero value (a zone stored before
+	// the setting existed) normalises to disabled with DefaultHSTSMaxAge.
+	HSTS HSTSSettings `json:"hsts"`
 
 	// Security configures the zone's security phases (fail mode, bot
 	// scoring, managed WAF). Rules themselves are Rulesets.
@@ -93,6 +97,7 @@ func DefaultZoneSettings() ZoneSettings {
 		MinTLSVersion:    "1.2",
 		AutoCertificates: true,
 		WebSockets:       true,
+		HSTS:             HSTSSettings{MaxAge: DefaultHSTSMaxAge},
 		Security: SecuritySettings{
 			FailMode: FailOpen,
 			Bot:      BotSettings{Mode: BotOff, Threshold: DefaultBotThreshold},
@@ -142,6 +147,7 @@ func (s *ZoneSettings) Normalize() {
 	if s.Cache.QueryString == "" {
 		s.Cache.QueryString = CacheQueryInclude
 	}
+	s.HSTS.normalize()
 }
 
 // Validate checks normalised settings: zero values of the security and
@@ -166,6 +172,10 @@ func (s ZoneSettings) Validate() error {
 	if s.AlwaysUseHTTPS && s.SSLMode == SSLOff {
 		ve.Add("always_use_https", "cannot be enabled when ssl_mode is off")
 	}
+	if s.HSTS.Enabled && s.SSLMode == SSLOff {
+		ve.Add("hsts.enabled", "cannot be enabled when ssl_mode is off")
+	}
+	ve.Merge("hsts", s.HSTS.Validate())
 	ve.Merge("security", s.Security.Validate())
 	ve.Merge("cache", s.Cache.Validate())
 	return ve.Err()
@@ -377,6 +387,68 @@ func (c CacheSettings) Validate() error {
 	}
 	if c.StaleIfError < 0 || c.StaleIfError > MaxStaleIfError {
 		ve.Add("stale_if_error", "must be between 0s and %s", MaxStaleIfError.D())
+	}
+	return ve.Err()
+}
+
+// ---- HSTS settings -----------------------------------------------------------
+
+// HSTS limits and defaults (RFC 6797; the browser preload list's rules).
+const (
+	// MaxHSTSMaxAge bounds hsts.max_age: two years, in seconds, the value
+	// the preload list recommends. A longer policy only lengthens the
+	// lock-in of a mistake: browsers keep it that long after the last
+	// response that carried it. edgeconfig.MaxHSTSMaxAge is the same bound.
+	MaxHSTSMaxAge = 63072000
+	// MinHSTSPreloadMaxAge is the smallest max_age the preload list
+	// accepts: one year.
+	MinHSTSPreloadMaxAge = 31536000
+	// DefaultHSTSMaxAge is the max_age of a zone that never set one: one
+	// year.
+	DefaultHSTSMaxAge = 31536000
+)
+
+// HSTSSettings configures the Strict-Transport-Security header the edge
+// sends on HTTPS responses for the zone's hosts (RFC 6797). It reaches the
+// edges only from a control plane started with -zone-hsts.
+type HSTSSettings struct {
+	Enabled bool `json:"enabled"` // default false
+	// MaxAge is the policy's lifetime in seconds, 0..MaxHSTSMaxAge
+	// (default DefaultHSTSMaxAge). 0 tells browsers to forget the policy.
+	MaxAge int64 `json:"max_age"`
+	// IncludeSubdomains adds includeSubDomains: the policy also covers
+	// every name below each host that sends it.
+	IncludeSubdomains bool `json:"include_subdomains"`
+	// Preload adds preload: consent to the browsers' preload list. It
+	// needs include_subdomains and a max_age of at least one year.
+	Preload bool `json:"preload"`
+}
+
+// normalize gives the zero value (never set, or set to all zero values,
+// which is the same disabled policy) the default max_age, so that enabling
+// it later without a max_age does not publish max-age=0, which tells
+// browsers to forget the policy. An explicit {"enabled":true,"max_age":0}
+// is not the zero value and is kept: that is how a policy is withdrawn. A
+// disabled policy with max_age 0 cannot be stored: it reads as never set.
+func (h *HSTSSettings) normalize() {
+	if *h == (HSTSSettings{}) {
+		h.MaxAge = DefaultHSTSMaxAge
+	}
+}
+
+// Validate checks the HSTS settings on their own, whether or not they are
+// enabled, so stored settings stay consistent. The ssl_mode rule is
+// ZoneSettings.Validate's.
+func (h HSTSSettings) Validate() error {
+	ve := &ValidationError{}
+	if h.MaxAge < 0 || h.MaxAge > MaxHSTSMaxAge {
+		ve.Add("max_age", "must be between 0 and %d seconds (two years)", MaxHSTSMaxAge)
+	}
+	if h.Preload && !h.IncludeSubdomains {
+		ve.Add("preload", "needs include_subdomains: the browser preload list covers every subdomain")
+	}
+	if h.Preload && h.MaxAge < MinHSTSPreloadMaxAge {
+		ve.Add("preload", "needs max_age of at least %d seconds (one year)", MinHSTSPreloadMaxAge)
 	}
 	return ve.Err()
 }
