@@ -915,6 +915,59 @@ func TestCertIssuanceFailureSignals(t *testing.T) {
 	}
 }
 
+// TestCertStaleDueList: a round reads which certificates are due and then
+// claims them. An attempt that finishes in between, failed or not, must not
+// be followed by another one at once.
+func TestCertStaleDueList(t *testing.T) {
+	for name, issueErr := range map[string]error{"failed": errors.New("port 80 refused"), "issued": nil} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			clock := newFakeClock()
+			e := newEnv(t, func(o *Options) { o.Now = clock.Now })
+			fi := &fakeIssuer{name: "devca", err: issueErr, ca: testCA(t)}
+			e.svc.RegisterIssuer(fi)
+			z := e.zone(t, "example.com")
+			c, _, err := e.svc.CreateManagedCert(ctx, z.ID, []string{"www.example.com"}, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			due, err := e.svc.dueCerts(ctx, clock.Now())
+			if err != nil || len(due) != 1 {
+				t.Fatalf("%d certificates due (%v), want 1", len(due), err)
+			}
+			start := func() {
+				var wg sync.WaitGroup
+				e.svc.startIssuances(ctx, &wg, make(chan struct{}, 1), due)
+				wg.Wait()
+			}
+			start()
+			first, err := e.svc.GetCert(ctx, z.ID, c.ID)
+			if calls, _ := fi.stats(); err != nil || calls != 1 {
+				t.Fatalf("the issuer was asked %d times (%v), want once", calls, err)
+			}
+			if issued := first.Status == model.CertActive; issued != (issueErr == nil) {
+				t.Fatalf("test bug: the first attempt left the certificate %s", first.Status)
+			}
+			for len(e.svc.certNudge) > 0 {
+				<-e.svc.certNudge
+			}
+			start() // a round that read the list before the attempt finished
+			if calls, _ := fi.stats(); calls != 1 {
+				t.Errorf("the issuer was asked again right after an attempt (%d times)", calls)
+			}
+			if got, err := e.svc.GetCert(ctx, z.ID, c.ID); err != nil || got.Version != first.Version {
+				t.Errorf("the certificate changed after the first attempt (%v)", err)
+			}
+			if e.svc.isInFlight(c.ID) {
+				t.Error("the certificate is still claimed")
+			}
+			if len(e.svc.certNudge) == 0 {
+				t.Error("no new round looks at the certificate as it is now")
+			}
+		})
+	}
+}
+
 func TestCertWarningsBounded(t *testing.T) {
 	ctx := context.Background()
 	e := newEnv(t)

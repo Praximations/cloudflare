@@ -65,53 +65,63 @@ func countContaining(msgs []string, sub string) int {
 // unhealthy without being contacted, and the refusal is logged once per
 // origin, not per probe.
 func TestProbeOriginGuard(t *testing.T) {
-	httpSrv := newStatusServer(t, false)
-	httpsSrv := newStatusServer(t, true)
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = ln.Close() })
-	var tcpHits atomic.Int64
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			tcpHits.Add(1)
-			_ = c.Close()
-		}
-	}()
-	targets := []struct {
-		typ  string
+	// Each subtest has a target of its own, contacted by nobody else: a
+	// server counts a probe a little after the prober is done with it, so a
+	// shared count could still rise from the subtest before.
+	type target struct {
 		url  string
 		hits func() int64
-	}{
-		{"http", httpSrv.URL, httpSrv.hits.Load},
-		{"https", httpsSrv.URL, httpsSrv.hits.Load},
-		{"tcp", "tcp://" + ln.Addr().String(), tcpHits.Load},
 	}
-	for _, tg := range targets {
+	httpTarget := func(t *testing.T, tls bool) target {
+		srv := newStatusServer(t, tls)
+		return target{srv.URL, srv.hits.Load}
+	}
+	targets := []struct {
+		typ string
+		new func(t *testing.T) target
+	}{
+		{"http", func(t *testing.T) target { return httpTarget(t, false) }},
+		{"https", func(t *testing.T) target { return httpTarget(t, true) }},
+		{"tcp", func(t *testing.T) target {
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = ln.Close() })
+			var hits atomic.Int64
+			go func() {
+				for {
+					c, err := ln.Accept()
+					if err != nil {
+						return
+					}
+					hits.Add(1)
+					_ = c.Close()
+				}
+			}()
+			return target{"tcp://" + ln.Addr().String(), hits.Load}
+		}},
+	}
+	for _, tt := range targets {
 		for _, name := range []string{"literal", "hostname"} {
-			t.Run(tg.typ+"/"+name, func(t *testing.T) {
+			t.Run(tt.typ+"/"+name, func(t *testing.T) {
+				tg := tt.new(t)
 				addr, port := hostPort(t, tg.url)
 				if name == "hostname" {
 					addr = "localhost"
 				}
-				hc := fastCheck(tg.typ)
+				hc := fastCheck(tt.typ)
 				hc.SkipVerify = true
 				hc.Fall = 1
 
 				// The default policy refuses loopback.
 				log, msgs := newRecordLogger()
-				before := tg.hits()
 				c := newTestChecker(t, Options{Logger: log, OriginGuard: guardOf(t, egress.Policy{}), DialTimeout: time.Second})
 				c.Reconcile([]edgeconfig.Pool{poolWith("p", hc, edgeconfig.Origin{Name: "a", Address: addr, Port: port})})
 				waitState(t, c, "p/a", stateUnhealthy)
 				time.Sleep(60 * time.Millisecond) // a dozen more probes at 5ms
 				c.Close()
-				if tg.hits() != before {
+				if tg.hits() != 0 {
 					t.Fatal("a refused target was contacted")
 				}
 				if n := countContaining(msgs(), "refused by the origin dial policy"); n != 1 {

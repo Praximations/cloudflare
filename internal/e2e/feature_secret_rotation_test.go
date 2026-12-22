@@ -128,11 +128,14 @@ func TestFeatureSecretRotation(t *testing.T) {
 			if !ok {
 				t.Fatalf("edge %d refused the pre-rotation clearance in phase %s: %s", i, st.Rotation.Phase, resp.describe())
 			}
-			phase := st.Rotation.Phase
+			// Phase sign settles as soon as both edges report it, often
+			// between two polls: count it whether it is settled or not
+			// (control's TestSecretRotationPhases checks the unsettled
+			// state with a fake clock).
+			seen[st.Rotation.Phase] = true
 			if st.Rotation.SettledAt != nil {
-				phase = "settled"
+				seen["settled"] = true
 			}
-			seen[phase] = true
 			if st.Rotation.Phase == "sign" && !solvedInSign {
 				env.WaitApplied(st.Rotation.PhaseRev)
 				after = solve(1, inAccept)

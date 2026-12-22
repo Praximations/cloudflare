@@ -134,8 +134,23 @@ func (s *Service) certRound(ctx context.Context, wg *sync.WaitGroup, sem chan st
 		}
 		return
 	}
+	s.startIssuances(ctx, wg, sem, due)
+}
+
+// startIssuances starts an issuance for each of due that is not being
+// issued, while slots are free. An attempt may have finished since due was
+// read: its outcome is stored before it gives up its claim, so a
+// certificate that is not as listed once it is claimed is left to the next
+// round. Otherwise the issuer would be asked twice in a row, or for a
+// certificate that was just issued.
+func (s *Service) startIssuances(ctx context.Context, wg *sync.WaitGroup, sem chan struct{}, due []*model.Certificate) {
 	for _, c := range due {
 		if !s.claim(c.ID) {
+			continue
+		}
+		if cur, err := s.GetCert(ctx, c.ZoneID, c.ID); err != nil || cur.Version != c.Version {
+			s.release(c.ID)
+			s.nudgeCerts()
 			continue
 		}
 		select {

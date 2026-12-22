@@ -29,6 +29,11 @@ func TestRRLReplayMeasuredBurst(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.Close()
+	// Room for every reply: the default holds a few hundred, and a reader
+	// that a busy machine stops for some milliseconds would lose the rest.
+	if err := c.(*net.UDPConn).SetReadBuffer(4 << 20); err != nil {
+		t.Fatal(err)
+	}
 	q := queryEDNS("big.example.com.", dns.TypeTXT, 4096, false)
 	q.Id = 7
 	wire, err := q.Pack()
