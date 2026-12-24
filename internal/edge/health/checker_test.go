@@ -1,7 +1,9 @@
 package health
 
 import (
+	"context"
 	"crypto/x509"
+	"errors"
 	"io"
 	"log"
 	"log/slog"
@@ -12,9 +14,11 @@ import (
 	"runtime"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Praximations/cloudflare/internal/edgeconfig"
@@ -315,12 +319,93 @@ func TestTCPProbe(t *testing.T) {
 	}
 }
 
-func TestUnsupportedProbeTypeFails(t *testing.T) {
-	hc := fastCheck("icmp")
-	hc.Fall = 1
+// A check of a type this build does not know runs as a tcp check, so that a
+// pool still fails over when its origins are down, and every such pool has a
+// warning.
+func TestUnknownCheckTypeRunsAsTCP(t *testing.T) {
+	up := newStatusServer(t, false)
+	up.status.Store(500) // only the connection counts
+	addr, port := hostPort(t, up.URL)
+	origins := func() []edgeconfig.Origin {
+		return []edgeconfig.Origin{{Name: "up", Address: addr, Port: port}, {Name: "down", Address: "127.0.0.1", Port: 1}}
+	}
+	pools := []edgeconfig.Pool{poolWith("p", fastCheck("x-test-check"), origins()...), poolWith("known", fastCheck("tcp"), origins()...), poolWith("nocheck", nil, origins()...)}
 	c := newTestChecker(t, Options{})
-	c.Reconcile([]edgeconfig.Pool{poolWith("p", hc, edgeconfig.Origin{Name: "a", Address: "127.0.0.1", Port: 1})})
-	waitState(t, c, "p/a", stateUnhealthy)
+	c.Reconcile(pools)
+	waitState(t, c, "p/up", stateHealthy)
+	waitState(t, c, "p/down", stateUnhealthy)
+	waitState(t, c, "known/down", stateUnhealthy)
+	want := []string{`pool p: unknown health check type "x-test-check": it runs as a tcp check, which only sees whether an origin accepts connections; upgrade this edge`}
+	if got := Warnings(pools); !slices.Equal(got, want) {
+		t.Fatalf("warnings %q, want %q", got, want)
+	}
+	if got := Warnings(slices.Repeat(pools, 1000)); len(got) != 1000 {
+		t.Fatalf("%d warnings for 1000 pools", len(got))
+	}
+}
+
+// A tcp check of an origin without a port passes when port 80 or port 443
+// accepts a connection: the proxy uses either, by the zone's ssl_mode. Each has
+// the whole timeout, and the check takes no longer than that. A check of an
+// origin with a port dials that one.
+func TestTCPProbePorts(t *testing.T) {
+	const timeout = 3 * time.Second
+	accept := func(ctx context.Context) error { return ctx.Err() }
+	refuse := func(context.Context) error { return errors.New("refused") }
+	drop := func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() } // a firewall
+	slow := func(ctx context.Context) error { time.Sleep(timeout - 1); return ctx.Err() }
+	for _, tc := range []struct {
+		name          string
+		port          uint16
+		on80, on443   func(context.Context) error
+		dialed, fails string
+		took          time.Duration
+	}{
+		{"http", 0, accept, refuse, "o.test:443 o.test:80", "", 0},
+		{"http, a firewall drops port 443", 0, accept, drop, "o.test:443 o.test:80", "", 0},
+		{"https only", 0, refuse, accept, "o.test:443 o.test:80", "", 0},
+		{"https only, a firewall drops port 80", 0, drop, accept, "o.test:443 o.test:80", "", 0},
+		{"https only and slow, a firewall drops port 80", 0, drop, slow, "o.test:443 o.test:80", "", timeout - 1},
+		{"dead", 0, refuse, refuse, "o.test:443 o.test:80", "refused; refused", 0},
+		{"dead behind a firewall", 0, drop, drop, "o.test:443 o.test:80", "context deadline exceeded; context deadline exceeded", timeout},
+		{"port 80 given", 80, refuse, accept, "o.test:80", "refused", 0},
+		{"port 443 given", 443, accept, refuse, "o.test:443", "refused", 0},
+	} {
+		for _, typ := range []string{"tcp", "x-test-check"} {
+			t.Run(tc.name+"/"+typ, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					hc := fastCheck(typ)
+					hc.Timeout = edgeconfig.Duration(timeout)
+					p := newProber("p/a", spec{address: "o.test", port: tc.port, check: *hc}, Options{})
+					var mu sync.Mutex
+					var dialed []string
+					p.dial = func(ctx context.Context, _, addr string) (net.Conn, error) {
+						mu.Lock()
+						dialed = append(dialed, addr)
+						mu.Unlock()
+						answer := tc.on80
+						if strings.HasSuffix(addr, ":443") {
+							answer = tc.on443
+						}
+						if err := answer(ctx); err != nil {
+							return nil, err
+						}
+						c, _ := net.Pipe()
+						return c, nil
+					}
+					start, got := time.Now(), ""
+					if err := p.probe(t.Context()); err != nil {
+						got = err.Error()
+					}
+					took := time.Since(start)
+					slices.Sort(dialed)
+					if got != tc.fails || strings.Join(dialed, " ") != tc.dialed || took != tc.took {
+						t.Fatalf("probe error %q after dialing %q and %s; want %q, %q, %s", got, dialed, took, tc.fails, tc.dialed, tc.took)
+					}
+				})
+			})
+		}
+	}
 }
 
 func TestUnmonitoredOriginsAreHealthy(t *testing.T) {

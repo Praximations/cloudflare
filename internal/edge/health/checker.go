@@ -3,6 +3,7 @@ package health
 import (
 	"context"
 	"crypto/x509"
+	"fmt"
 	"log/slog"
 	"math/rand/v2"
 	"slices"
@@ -121,7 +122,8 @@ func NewChecker(o Options) *Checker {
 // origins start, probes for removed origins stop, and probes whose origin
 // address/port or check changed restart with their state reset to unknown.
 // Pools without a HealthCheck and tunnel origins are not probed (and so
-// count as healthy). Reconcile after Close is a no-op.
+// count as healthy). A check of a type this build does not know runs as a tcp
+// check (Warnings). Reconcile after Close is a no-op.
 func (c *Checker) Reconcile(pools []edgeconfig.Pool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -190,6 +192,31 @@ func (c *Checker) Reconcile(pools []edgeconfig.Pool) {
 	if len(stopped) > 0 || started > 0 {
 		c.log.Debug("health checks reconciled", "targets", len(next), "started", started, "stopped", len(stopped))
 	}
+}
+
+// knownType reports whether this build can run health checks of type t
+// ("" means http).
+func knownType(t string) bool {
+	switch t {
+	case "", "http", "https", "tcp":
+		return true
+	}
+	return false
+}
+
+// Warnings returns one text for each pool whose health check has a type this
+// build does not know. Such a check runs as a tcp check: an origin that
+// accepts no connection cannot serve, so the pool still fails over when its
+// origins are down, and origins that work keep their traffic. An origin that
+// accepts connections and then fails is not seen.
+func Warnings(pools []edgeconfig.Pool) []string {
+	var out []string
+	for i := range pools {
+		if hc := pools[i].HealthCheck; hc != nil && !knownType(hc.Type) {
+			out = append(out, fmt.Sprintf("pool %s: unknown health check type %q: it runs as a tcp check, which only sees whether an origin accepts connections; upgrade this edge", pools[i].ID, hc.Type))
+		}
+	}
+	return out
 }
 
 // Healthy reports whether key is usable. Unknown (not yet decided) and

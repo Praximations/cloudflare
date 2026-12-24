@@ -22,6 +22,7 @@ type prober struct {
 	key     string
 	kind    string // http | https | tcp
 	addr    string // host:port to connect to
+	alt     string // tcp only: dialed as well; one that accepts is enough ("" = none)
 	url     string // http(s) only
 	host    string // Host header / TLS server name, http(s) only
 	lo, hi  int    // accepted status range, http(s) only
@@ -57,12 +58,15 @@ func newProber(key string, s spec, o Options) *prober {
 	}
 	p.addr = net.JoinHostPort(s.address, strconv.Itoa(int(port)))
 
-	switch p.kind {
-	case "tcp":
-		return p
-	case "http", "https":
-	default:
-		p.initErr = fmt.Errorf("unsupported health check type %q", p.kind)
+	if !knownType(p.kind) {
+		p.kind = "tcp" // see Warnings
+	}
+	if p.kind == "tcp" {
+		if s.port == 0 {
+			// The proxy uses 443 or 80 by the ssl_mode of the request's
+			// zone, which a pool does not know.
+			p.alt = net.JoinHostPort(s.address, "443")
+		}
 		return p
 	}
 
@@ -139,16 +143,11 @@ func (p *prober) probe(parent context.Context) error {
 	if p.initErr != nil {
 		return p.initErr
 	}
+	if p.kind == "tcp" {
+		return p.probeTCP(parent)
+	}
 	ctx, cancel := context.WithTimeout(parent, p.timeout)
 	defer cancel()
-
-	if p.kind == "tcp" {
-		conn, err := p.dial(ctx, "tcp", p.addr)
-		if err != nil {
-			return err
-		}
-		return conn.Close()
-	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.url, nil)
 	if err != nil {
@@ -167,6 +166,41 @@ func (p *prober) probe(parent context.Context) error {
 		return &statusError{got: resp.StatusCode, lo: p.lo, hi: p.hi}
 	}
 	return nil
+}
+
+// probeTCP passes when addr or alt accepts a connection. Both are dialed at
+// once: each has the check's whole timeout (a firewall can drop one port), and
+// the probe still ends within it, before the next one is due.
+func (p *prober) probeTCP(parent context.Context) error {
+	if p.alt == "" {
+		return p.connect(parent, p.addr)
+	}
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+	res := make(chan error, 2)
+	for _, addr := range [...]string{p.addr, p.alt} {
+		go func() { res <- p.connect(ctx, addr) }()
+	}
+	err := <-res
+	if err == nil {
+		cancel() // ends the other dial
+	}
+	if other := <-res; err != nil && other != nil {
+		return fmt.Errorf("%w; %w", err, other)
+	}
+	return nil
+}
+
+// connect opens a connection to addr and closes it, within the check's
+// timeout.
+func (p *prober) connect(parent context.Context, addr string) error {
+	ctx, cancel := context.WithTimeout(parent, p.timeout)
+	defer cancel()
+	conn, err := p.dial(ctx, "tcp", addr)
+	if err != nil {
+		return err
+	}
+	return conn.Close()
 }
 
 type statusError struct{ got, lo, hi int }
