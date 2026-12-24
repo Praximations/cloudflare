@@ -43,9 +43,11 @@ tested:
   every required algorithm must sign, and trusting a key of an algorithm
   that is not required never rejects a config; see
   [Config signatures and trust](#config-signatures-and-trust)), fail
-  static and last-known-good restarts, and traffic analytics with
-  numbered edge summaries, so lost summaries are counted, and edge send
-  times, so a skewed edge clock is corrected;
+  static and last-known-good restarts, configs that an older edge can
+  still read when they hold a setting it does not know (see [Edges and
+  settings they do not know](#edges-and-settings-they-do-not-know)), and
+  traffic analytics with numbered edge summaries, so lost summaries are
+  counted, and edge send times, so a skewed edge clock is corrected;
 - post-quantum hybrid key exchange (ML-KEM) offered first on every TLS
   link, measured on 8 paths (not on the edge admin listener or the
   connector's local origin) and enforceable on the platform's own links
@@ -67,13 +69,14 @@ tested:
   [Rotating the platform secret](#rotating-the-platform-secret) and
   [The crypto report](#the-crypto-report));
 - an incident replay suite (`make replay`) that replays the fault classes
-  behind past large outages against an in-process fleet: 18 scenarios.
+  behind past large outages against an in-process fleet: 19 scenarios.
   The results document records the whole suite at `bbf3c74` (16 of 16
   passed under the race detector). R8c, added since, passed 20 of 20
   race-detector runs together with R1, R1b, R2, R2b, R2c, R8a and R8b.
   R8d (adding ML-DSA-65) passed 3 of 3 race-detector runs and 1 normal
-  run when it was added. On this revision, which adds no scenario, all 18
-  passed one normal-build run
+  run when it was added. This revision adds R8e (edges of two versions,
+  and settings that only the newer one knows). On it, all 19 passed one
+  normal-build run
   ([docs/research/replay-results.md](docs/research/replay-results.md)).
 
 The control plane is a single process with an in-memory store saved to a
@@ -93,11 +96,16 @@ JSON file; high availability and other storage engines are on the roadmap
 - A large WAF: the managed ruleset has 51 rules.
 - Edge compute, storage or queues: these are research notes only.
 - Security-audited: no third party has reviewed the code.
-- Free of flag days for new config fields: an edge rejects a whole config
-  that holds a field its build does not know, so a feature that needs one
-  (so far private origin CAs and HSTS) needs every edge upgraded first.
-  HSTS waits behind a flag; `origin_ca_pem` does not, so do not set it
-  before the upgrade.
+- Able to mix very old and new versions: an edge of this version or a
+  later one ignores a setting it does not know, but an edge older than
+  this version refuses the whole config that holds one, for all zones.
+  Upgrade those edges first (see [the upgrade notes](#for-this-version)).
+- Safe against a host that answers in place of the control plane. With
+  signatures such a host, a mirror for example, cannot change a config. But
+  an edge decodes an answer before it checks the signatures, so an answer
+  of 12 KB that nobody signed can make it use 3 GB of memory or more before
+  it refuses it. Let edges fetch configs over HTTPS, from hosts you trust.
+  Planned: check the signature first.
 - Proven against Let's Encrypt: the ACME client has been run against Pebble
   only (see [Certificates from Let's Encrypt](#certificates-from-lets-encrypt)).
 
@@ -914,11 +922,11 @@ the pool list do not carry it. Zone responses (`GET` and `PATCH
 a non-tunnel origin.
 
 **Upgrade every edge before giving any pool an `origin_ca_pem`.** An edge
-built before this field rejects every config that carries a bundle
+built before this field refuses every config that carries a bundle
 (`edgeconfig: digest mismatch`): it keeps serving its last good config,
-for every tenant, and reports the rejection, which halts a staged
-rollout. A bundle enters the published config as soon as an enabled route
-targets its pool.
+for every tenant, and reports the refusal, which halts a staged rollout.
+A bundle enters the published config as soon as an enabled route targets
+its pool. The status line `edge_refuses_config` names such an edge.
 
 ## HSTS
 
@@ -958,11 +966,11 @@ The answers of `GET` and `PATCH` (and of a zone created with HSTS) carry
 
 | `kind` | Meaning |
 |--------|---------|
-| `hsts_not_published` | the platform does not send the setting yet (the operator's flag, below) |
+| `hsts_not_published` | the setting is stored but not sent: the operator runs the control plane with `-zone-hsts=false` (below). It takes effect when the operator turns HSTS on. If the policy was sent before, that ends with the platform's next configuration, and browsers that received it keep it for its `max_age` |
 | `hsts_without_always_use_https` | visitors on plain HTTP are not redirected, so they never see the header |
 | `hsts_subdomains_not_https` | with `include_subdomains` and a `max_age` above 0: names of the zone that cannot serve HTTPS through the edge, with the reason (not proxied, delegated, no certificate, certificate expired); at most 5 are listed. Without `include_subdomains` nothing is checked, so set it with a small `max_age` first and read this warning |
 | `hsts_preload` | the preload directive is set |
-| `hsts_withdrawn` | only on the `PATCH` that disabled a published policy or dropped its `include_subdomains`: browsers keep the old one for up to its `max_age` |
+| `hsts_withdrawn` | only on the `PATCH` that disabled a published policy or dropped its `include_subdomains`: browsers keep the old one for up to its `max_age`. You do not get this warning while the operator runs with `-zone-hsts=false`, although it is true then too if the policy was sent before |
 
 **To withdraw a policy**, set `max_age` to 0 in one request and keep it
 enabled until the old `max_age` has passed; then disable it:
@@ -980,34 +988,72 @@ origin's on every HTTPS response (cached, blocked and error responses
 included) and removes it from plain-HTTP ones. Without a policy the
 origin's header passes through unchanged, as before.
 
-**For the operator: `platform control -zone-hsts`** (off by default;
-`platform dev` always publishes HSTS). Zones can store the setting at any
-time, but it reaches the edges only with this flag, because an edge built
-before it rejects **every** config that carries one (`edgeconfig: digest
-mismatch`), for all tenants, and halts the rollout. To turn it on:
+**For the operator: `platform control -zone-hsts`** is on by default: the
+control plane sends the zones' HSTS settings to the edges. With
+`-zone-hsts=false` zones can still store the setting, but no edge gets
+it. `platform dev` always sends it.
 
-1. Upgrade every edge. Edges do not report their build, so check
-   yourself.
-2. Restart the control plane with `-zone-hsts`. It logs how many zones
-   enable HSTS, include subdomains, ask for preload, or have names that do
-   not serve HTTPS. All of them are published in one revision, so review
-   them first.
-3. Make one write (for example `PATCH /api/v1/zones/{id}/settings` with
-   `{}`): the flag takes effect with the next write, not with the restart.
-4. Watch `GET /api/v1/config/status`: its `zone hsts: ...` warnings name
-   each edge that rejected the config, and say when the published config
-   does not match the flag.
+**Decide before you first start a control plane that sends HSTS** on a
+store that already holds HSTS settings (an upgrade, or a control plane
+that ran with `-zone-hsts=false`). All stored settings go out together
+with the next write to the store. The control plane makes writes itself,
+for example when it renews or retries a certificate, so this can happen
+within seconds of the start. Browsers then keep each policy for its
+`max_age`, and no later change of yours takes it back from a visitor who
+does not return.
 
-To back out: restart without the flag, make one write, approve the
-revision if the rollout holds it, and wait until the warning about the
-stable revision carrying HSTS is gone and every edge has applied the new
-one. Then wait at least another minute: an edge replaces its
-last-known-good file only after the new config has run for a minute
-without faults. Look for its log line `config passed the watchdog window;
-now last-known-good` with the new revision. Only then downgrade an edge:
-one whose last-known-good file carries HSTS cannot read it after a
-downgrade and serves nothing until a config without HSTS arrives. Browsers
-still keep the policies they have.
+1. List the zones that have it, while the old control plane still runs:
+
+   ```sh
+   curl -s -H "Authorization: Bearer $TOKEN" $API/zones \
+     | jq -r '.items[] | select(.settings.hsts.enabled)
+              | [.name, .settings.hsts.max_age, .settings.hsts.include_subdomains] | @tsv'
+   ```
+
+2. If a zone is not ready for it, start the new control plane with
+   `-zone-hsts=false` from its first start on. Disable the setting in that
+   zone, or fix the zone, and restart without the flag later.
+3. Upgrade every edge that was built before HSTS support. Such an edge
+   refuses **every** config that carries HSTS (`edgeconfig: digest
+   mismatch`), for all tenants, and the rollout halts when it reaches it.
+
+`GET /api/v1/config/status` shows the state in lines that start with
+`zone hsts:`
+
+| Line | What it means and what to do |
+|------|------------------------------|
+| `N zones enable HSTS but the published config (rev R) carries none: ...` | the settings are stored, but not sent yet. The next write sends them. If you do not want that, restart with `-zone-hsts=false` now |
+| `the held revision N carries HSTS for Z zones, the stable revision S for none: ...` | the first revision with HSTS waits for your approval. The approval sends it to the edges. If you do not want that, do not approve it: restart with `-zone-hsts=false` |
+| `the published config (rev R) carries HSTS for N zones although this control plane runs with -zone-hsts=false: ...` | you turned HSTS off, but no write has happened since. Make one, for example `PATCH /api/v1/zones/{zone_id}/settings` with `{}`, and approve its revision if the rollout holds it |
+| `the stable revision N carries HSTS for Z zones: ...` | you turned HSTS off, but edges still get a revision that has it, until the rollout of a later revision without HSTS reaches them. Approve that revision if the rollout holds it. Wait until every edge has it before you downgrade an edge |
+| `N connected edge(s) are too old for HSTS: ...` | these edges refuse, or will refuse, every config with HSTS. Upgrade them, or restart the control plane with `-zone-hsts=false` and make a write |
+
+The control plane also logs one WARN at its start when zones enable HSTS
+and the edges may not have it yet. It is one of these three:
+
+- the first line of the table;
+- `zone hsts: N zones enable HSTS and the edges may not have it yet: the
+  rollout of rev R, which this start published, sends it to the edges,
+  ...`. A start publishes by itself when, for example, the control plane
+  was stopped in the middle of a rollout. The line comes at every start
+  until the stable config has HSTS;
+- `zone hsts: N zones enable HSTS. Without a usable rollout state file it
+  is not known whether the edges have it already. ...`. If they have it,
+  there is nothing to do. If not, the rollout that follows this start sends
+  it.
+
+If you do not want it sent, restart with `-zone-hsts=false` at once. The
+WARN carries four counts: `zones_enabled`, `include_subdomains`, `preload`
+and `zones_with_names_not_https`.
+
+**To turn HSTS off for all zones**, restart the control plane with
+`-zone-hsts=false`, make one write (the flag takes effect with the next
+write, not with the restart), and approve the revision if the rollout
+holds it. Browsers keep the policies they already have: to withdraw a
+policy, use `max_age` 0 as above instead. While the flag is off, a zone
+owner who disables HSTS is not told that browsers keep the policy; tell
+them yourself. Before you then downgrade an edge to a build without HSTS
+support, follow [Downgrading an edge](#downgrading-an-edge).
 
 ## Tunnels and connector keys
 
@@ -1099,7 +1145,7 @@ started before the old process was stopped; of one request a second
 through every edge, none failed. Step 7 is one more rollout (about 6
 minutes).
 
-1. Upgrade the control plane, then every edge, then the connectors.
+1. Upgrade every edge, then the control plane, then the connectors.
 2. Make a key on each connector's host (`platform keygen -purpose
    connector`) and register each `.pub` file.
 3. `PATCH` the tunnel to `secret_or_key`.
@@ -1120,7 +1166,7 @@ minutes).
    connectors attach to.
 7. `PATCH` the tunnel to `key`, then remove the secret files.
 
-**Old edges.** An edge of an earlier build accepts these configs, but
+**Old edges.** An edge built before tunnel keys accepts these configs, but
 knows only the current secret: it refuses keys, refuses every connector of
 a tunnel on `key`, and refuses the old secret as soon as a rotation
 reaches it, whatever the grace. A connector that has only a key logs WARN
@@ -1493,9 +1539,15 @@ Alarms (on the edge's `/status` and in `GET /api/v1/config/status`
   not a config, it holds a schema newer than this build, or it cannot be
   read (permissions). It is not served, so until the source delivers a
   config the edge serves nothing. The remedy is the disk or whoever wrote
-  the file, not the trust settings. Logged at ERROR `ignoring an
-  unreadable last-known-good config; it is not served, and until the
-  source delivers a config the edge serves nothing (alarm lkg_corrupt)`
+  the file, not the trust settings. If you copy the file, copy it
+  unchanged: a program that writes it again loses what it does not know,
+  and the digest no longer matches. An edge older than this version also
+  raises it, with `digest mismatch`, when it was downgraded and the file
+  holds a setting it does not know: the file is good, the edge is too old
+  for it (see [Downgrading an edge](#downgrading-an-edge)). Logged at
+  ERROR `ignoring an unreadable last-known-good config; it is not served,
+  and until the source delivers a config the edge serves nothing (alarm
+  lkg_corrupt)`
   with `path`, `err` and `cause`; cleared when a new last-known-good file
   is written.
 - `sig_alg_unsigned:<alg>` (for example `sig_alg_unsigned:mldsa65`): `<alg>` is trusted but not required, and
@@ -1537,9 +1589,10 @@ dual-sign, trust, require; no edge rejects a good config at any step if
 it is followed. Rehearsed by replay R8d, the e2e test
 `TestDualSignedConfigsEndToEnd` and `TestControlAndEdgeDualSign`:
 
-0. Upgrade the control plane and every edge to this revision, and make
-   the key: `platform keygen -alg mldsa65 -out ml.key` on the control
-   plane's host; copy `ml.key.pub` to the edges.
+0. Upgrade every edge and then the control plane to a version that
+   supports ML-DSA-65, and make the key: `platform keygen -alg mldsa65
+   -out ml.key` on the control plane's host; copy `ml.key.pub` to the
+   edges.
 1. **Dual-sign.** Restart the control plane with both keys, keeping the
    ed25519 one: `-signing-key-file ed.key -signing-key-file ml.key`. Do it
    while `GET /api/v1/config/rollout` shows the rollout complete: the
@@ -1551,7 +1604,8 @@ it is followed. Rehearsed by replay R8d, the e2e test
    state file the restart takes a new revision, which carries both
    signatures, and rolls it out in stages. It waits for your approval
    first if the edges run other content than this start compiles; time
-   alone can cause that (see [the upgrade notes](#for-this-revision)).
+   alone can cause that (see [the upgrade
+   notes](#for-tunnel-keys-secret-rotation-and-hsts)).
    Every later config carries both signatures as well (`keys_since` in
    `GET /api/v1/config/rollout` is the first revision signed with every
    key). Wait for that rollout to complete
@@ -1573,7 +1627,7 @@ it is followed. Rehearsed by replay R8d, the e2e test
    last-known-good configs carry a valid ML-DSA-65 signature, and
    `sig_alg_unsigned:mldsa65` before that (trusting before dual-signing
    only shows `sig_alg_unsigned:mldsa65`; it never rejects). Do not trust
-   `ml.key.pub` on edges of earlier builds: they refuse to start
+   `ml.key.pub` on edges built before ML-DSA-65: they refuse to start
    (`-trusted-key-file ml.key.pub: unsupported trusted key algorithm
    ML-DSA-65`, exit 1).
 3. **Check.** Wait until every edge reports `sig_alg_requirable:mldsa65`
@@ -1779,7 +1833,7 @@ What to know before you start:
 - There is no emergency variant that cuts the old key off at once. Until
   every edge runs the retirement (about 57 minutes in the default lane),
   whoever has the old secret can still forge clearances.
-- An edge of an earlier build knows one key only. Until it runs phase
+- An edge built before this rotation knows one key only. Until it runs phase
   `sign` it challenges again the visitors an upgraded edge cleared with
   the new key; from then on it challenges again every visitor cleared with
   the previous key, its own included, for up to about 37 minutes. Upgraded
@@ -1994,24 +2048,277 @@ another edge's figures. A late summary that fills a counted gap does not
 un-count it. The counters are on `GET /api/v1/analytics` only; there
 is no control-plane metric for them.
 
+## Edges and settings they do not know
+
+The control plane sends every edge the whole config. A newer control
+plane can put a setting in it that an older edge does not know. This
+section says what the edge does then, how you see it, and in which order
+to upgrade and downgrade.
+
+**Order: every edge first, the control plane last, connectors after
+that.** An edge can always read the configs of an older control plane. In
+the other order a new setting has no effect on the edges that do not know
+it, and such an edge can refuse to serve a zone.
+
+**What an edge does with a setting it does not know:**
+
+| Case | What the edge does |
+|------|--------------------|
+| The setting is safe to leave out | It serves without the setting, uses everything else in the config, and reports the setting's name in `ignored_settings` |
+| The setting is not safe to leave out, and a zone uses it (a restriction, for example) | It refuses the traffic of that zone that the setting is about: HTTP and HTTPS requests get 503 `edge_too_old`, DNS queries get REFUSED. It serves all other zones, and reports what is missing in `unmet_requirements` |
+| The config as a whole needs a newer edge (a new config schema) | It refuses the config and keeps its last good one. The rollout halts |
+| The edge is **older than this version** | It refuses the whole config, for all zones, whatever the setting is, and keeps its last good one (`edgeconfig: digest mismatch`). The rollout halts |
+
+The person who adds a setting to the platform decides which of the first
+three cases it is; the control plane then marks the config by itself. No
+setting of this version needs the second or the third case.
+
+What a zone needs has a name. A name that starts with `dns:` is about the
+zone's DNS answers; every other name is about its HTTP and HTTPS requests.
+A setting that is about both has two names, one of each kind.
+
+**503 `edge_too_old`** (any name without `dns:`). The response has
+`X-Edge-Error: edge_too_old` and `Cache-Control: no-store`. It is the
+answer to every valid request for the zone's hosts, over HTTP and HTTPS,
+WebSocket upgrades included. The zone's DNS answers and TLS handshakes stay
+as they are, so some of its visitors still arrive at this edge and get the
+503 until you upgrade it. Certificate checks by a CA (ACME http-01) are
+still answered. The answers count in
+`edge_errors_total{code="edge_too_old"}` and in `EdgeTooOld` in the `proxy`
+part of `/status`.
+
+**DNS answer REFUSED** (a name that starts with `dns:`). The edge answers
+every DNS query for the zone's name and all names below it with REFUSED and
+no records, over UDP and TCP. A resolver then tries the zone's other
+nameservers. HTTP and HTTPS requests that arrive are served as usual. The
+answers count in `edge_dns_queries_total{rcode="REFUSED"}`. Know two
+effects:
+
+- A certificate check through DNS (ACME dns-01) that asks this edge fails.
+  If every edge refuses the zone, that kind of check cannot succeed.
+- REFUSED answers to one client network share one budget of the DNS rate
+  limit (20 per second by default, see [Edge limits and DNS
+  defenses](#edge-limits-and-dns-defenses)). A large resolver that asks for
+  more gets some queries dropped or answered truncated, and after a minute
+  the alarm `dns_rrl_active` is raised, although there is no attack. It
+  ends when you upgrade the edge.
+
+In both cases the edge raises the alarm `load_warnings`, and its `warnings`
+on `/status` name the zones, at most 8 of each kind, and count the rest:
+
+```text
+proxy: zone example.com needs "x-example", which this edge does not have: its requests are answered 503 edge_too_old; upgrade this edge
+dns: zone example.com needs "dns:x-example", which this edge does not have: its DNS queries are answered REFUSED; upgrade this edge
+```
+
+Neither counts as a fault of a new revision: they halt no rollout, and the
+edge does not go back to its previous config because of them.
+
+**What an edge reports**, on its own `/status` and in `edges[]` of `GET
+/api/v1/config/status`:
+
+| Field | Meaning |
+|-------|---------|
+| `max_schema` | the newest config schema this edge can read (now 1). An edge without the field is older than this version |
+| `ignored_settings` | settings of its config that it does not know and leaves out, as paths such as `zones[].settings.x_example`. A path never holds a value |
+| `unmet_requirements` | what some zones need and the edge does not have. For a name that starts with `dns:`, the DNS queries of those zones get REFUSED; for every other name, their requests get 503 |
+
+The two lists hold at most 8 entries and are absent when there is nothing
+to say. The edge also logs INFO `the config holds settings this edge does
+not know and ignores: a newer control plane wrote it`, once per config,
+with `epoch`, `rev`, `digest` and `ignored_settings`. Ignored settings
+raise no alarm.
+
+**Lines about edges in `warnings` of `GET /api/v1/config/status`.** They
+name connected edges only. When all edges are up to date and run the
+current config, the first four are absent.
+
+| Line starts with | Meaning | What to do |
+|------------------|---------|------------|
+| `edge_refuses_config: edge E refused ...` | this edge refused a config, or went back from it because of faults. The line says what the edge runs instead: an older config, which it serves for all zones, or nothing. It gets no change until it accepts one. A rollout stops when this edge refuses its revision, certificate renewals included. The line repeats the edge's own reason | Do what the line says: upgrade the edge, fix what the reason names, or stop the edge if nobody needs it. After you stop an edge, wait until the line is gone, about 90 seconds (the control plane's `-live-window`). Then, if the rollout stopped, make any write (for example `PATCH /api/v1/zones/{zone_id}/settings` with `{}`) and approve its revision if the rollout holds it (`POST /api/v1/config/rollout/approve`). An edge that went back because of faults takes only a later revision: it always needs that write |
+| `earlier_edges: N connected edge(s) run an earlier build: ...` | these edges are older than this version and refuse a whole config that holds a setting they do not know | Upgrade them before you upgrade the control plane again |
+| `ignored_settings: N connected edge(s) ignore settings ...` | these edges serve without the named settings | Upgrade them to use the settings |
+| `unmet_requirements: N connected edge(s) do not have what some zones need: ...` | for a name that starts with `dns:`, these edges answer the DNS queries of the zones that need it with REFUSED; for every other name, their requests with 503 `edge_too_old`. They serve all other zones | Upgrade them soon: visitors get errors |
+| `zone hsts: ...` | see [HSTS](#hsts) | |
+
+`edge_refuses_config` has one line per edge, at most 20, and then one that
+counts the rest. The control plane also logs each refusal once (WARN), and
+new ones at most once a minute for all edges together. The other lines name
+at most 5 edges and count the rest.
+
+### Checking a config file against an edge version
+
+`platform check-config` reads a config file the way an edge of the same
+version does. Run it with the program of the version you want to know
+about. An edge's saved config is `<state-dir>/lkg.json` (mode 0600, so run
+it as the edge's user):
+
+```sh
+$PLATFORM check-config -config-file <state-dir>/lkg.json
+```
+
+Its report has these fields when there is something to say:
+
+| Field | Meaning |
+|-------|---------|
+| `ignored_settings` | an edge of this version would run the file without these settings. A newer control plane wrote them |
+| `dropped_settings` | these names are in the file, but its digest does not cover them: a typing mistake in a file written by hand, or something added to the file later. They have no effect |
+| `unmet_requirements` | what zones in the file need and this version does not have. The zones are named under `warnings.proxy` (503) and `warnings.dns` (REFUSED, names that start with `dns:`). The field is there only if the file passed the checks of its schema, digest and signatures |
+
+The first two have at most 32 entries each and are also under
+`warnings.config`, in words. None of the three makes the check fail: `ok`
+stays true and the exit code 0, because an edge would load the file. A
+program older than this version says `"ok": false` with `digest mismatch`
+(exit 1) when a control plane wrote a setting into the file that the
+program does not know.
+
+### Upgrading an edge
+
+An edge starts from its saved config. If that config already holds
+settings that the new version knows and the old one left out, **the
+upgraded edge uses them as soon as it starts**: there is no new revision,
+no rollout stage and no trial minute for them. So upgrade one edge first
+and look at it, then the others. `ignored_settings` of the edge, or
+`check-config` with the old program, tells you before the upgrade which
+settings that will be.
+
+An edge that reads its config from a file you wrote yourself, without a
+`digest`, is different: its saved copy does not hold the settings it did
+not know. After the upgrade, raise `rev` in your file. Until then the edge
+runs its saved copy, without those settings, also for a zone that needs
+them.
+
+### Downgrading an edge
+
+An older version may not be able to read the saved config. For a program
+older than this version that is so whenever the file holds a setting it
+does not know. The edge then has nothing to serve: `/readyz` is 503, DNS
+answers REFUSED, and the alarm `lkg_corrupt` is raised, until the control
+plane sends a config without that setting. While the control plane is
+away, that does not happen at all. So check first:
+
+1. On the edge's host, run the **old** program on the saved config:
+   `<old program> check-config -config-file <state-dir>/lkg.json`.
+2. `"ok": true`: the old version can start from this file. Check that it is
+   the config the control plane sends now: its `rev` is the edge's `target`
+   in `GET /api/v1/config/status`. If the report lists
+   `unmet_requirements`, the old version refuses the requests (503) or the
+   DNS queries (REFUSED) of the zones it names. Then downgrade.
+3. `digest mismatch`: the old version does not know a setting in the file.
+   The message does not name it. Take the setting out for every zone or
+   pool that uses it: `-zone-hsts=false` and one write for HSTS (see
+   [HSTS](#hsts)), an update without `origin_ca_pem` for a pool. Let the
+   rollout complete.
+4. Wait until the edge has saved the new config. It does that after the
+   config has run for a minute without faults, and logs `config passed the
+   watchdog window; now last-known-good` with the revision. Then start
+   again at step 1.
+
+If an edge was downgraded without the check, start the newer version again:
+the file on disk is unchanged and still good.
+
+### Downgrading the control plane
+
+- The older control plane sends only the settings it knows. What the
+  store holds for the others is not sent, and is lost when it changes that
+  object.
+- **HSTS:** a build that had `-zone-hsts` off by default stops sending
+  HSTS with its first write unless you give it `-zone-hsts`. A build
+  without HSTS support does not know the flag and does not start with it.
+- **The rollout state file** can hold settings that the older control
+  plane does not know. It then does not use the file: ERROR `rollout: saved
+  state unusable; learning the stable revision from the edges`. The `err`
+  says `was written by a newer build of the control plane`, or `digest
+  mismatch` if the older control plane is older than this version. It keeps
+  the file as `<file>.unusable`. What the file recorded about a halted
+  rollout and the change budget is lost. The next revision waits for your
+  approval if most edges run settings that this control plane cannot send.
+  Let all edges connect before you approve it. If `GET
+  /api/v1/config/rollout` shows a `seed_hold`, the connected edges run no
+  config of this store, and an approval sends the revision to every edge at
+  once. (A build from before tunnel keys neither keeps the file nor waits:
+  its next revision rolls out like any change.)
+
 ## Upgrade notes
 
-### For this revision
+### For this version
+
+- **New order: every edge first, the control plane last.** That is the
+  order for this upgrade and for every later one. New edges work with the
+  control plane you run now. Why: see [Edges and settings they do not
+  know](#edges-and-settings-they-do-not-know).
+- **Edges older than this version must all be upgraded before you upgrade
+  the control plane the next time after this one.** An edge of this
+  version or later can read a config with a setting it does not know. An
+  older edge cannot: it refuses the whole config, for all zones, keeps its
+  old one, and halts every rollout. This version adds no such setting by
+  itself, but the next one may. The status line `earlier_edges` says how
+  many connected edges you still have to upgrade and names up to 5 of them.
+  It does not see edges that are switched off or cut off: check those
+  yourself.
+- **`-zone-hsts` is now on by default.** Decide before you start the new
+  control plane for the first time: HSTS settings that zones have stored
+  can go out within seconds of that start, because the control plane makes
+  writes itself, and browsers keep them for their `max_age`. List them
+  first, and start with `-zone-hsts=false` if you do not want them sent.
+  Nothing changes if you already run with `-zone-hsts`. The steps and the
+  status lines are under [HSTS](#hsts). An edge without HSTS support
+  refuses every config that carries HSTS: upgrade it before the control
+  plane.
+- **An edge can use new settings right at its start.** From this version
+  on, an edge's saved config keeps the settings that the edge does not
+  know. After an upgrade the edge uses them at once (see [Upgrading an
+  edge](#upgrading-an-edge)).
+- **Before you downgrade an edge**, run `check-config` of the *old* program
+  on the edge's saved config (see [Downgrading an
+  edge](#downgrading-an-edge)). An old edge that cannot read that file
+  serves nothing until the control plane sends it a config it can read.
+- **New in answers and reports:** `max_schema`, `ignored_settings` and
+  `unmet_requirements` in `edges[]` of `GET /api/v1/config/status` and on
+  the edge's `/status`; `ignored_settings`, `dropped_settings` and
+  `unmet_requirements` in the `check-config` report; the edge error
+  `edge_too_old` (503), and REFUSED as the DNS answer for a zone that needs
+  something for its DNS that the edge does not have; and the status lines
+  `edge_refuses_config`, `earlier_edges`, `ignored_settings` and
+  `unmet_requirements`. The line `edge_refuses_config` replaces the `zone
+  hsts: edge ...` lines about edges that refused a config, and is there for
+  every refusal, whatever the reason. Change alerts that look for the old
+  text.
+- **Memory for large configs.** An edge needs more memory for a moment
+  while it reads a config. Measured with a config of 50 MB: 380 to 410 MB
+  more at the peak (295 to 320 MB before), in 1.0 to 1.2 s (0.8 to 1.0 s
+  before). With a config of 5 MB: 40 MB more (30 to 34 MB before), in about
+  0.1 s. A config that holds settings the edge does not know needs about
+  twice the time and, at 50 MB, 460 MB. The edge then also keeps the
+  received config, about 50 MB more for as long as it runs that config.
+  Check the memory limit of edges with large configs before the upgrade.
+- **Health checks of type `tcp` try two ports** when the origin has no
+  port: 80 and 443, at the same time. The check passes if one of them
+  accepts a connection. Before, the edge tried port 80 only. For an exact
+  check, give the origin a port.
+- **An edge ID may no longer hold control characters or invalid UTF-8.** It
+  has 1 to 128 bytes. An edge with another ID does not start (for example
+  `edge ID holds a control character`), and the control plane answers it
+  with 400.
+- **An edge that has no config at all takes a revision it once went back
+  from.** That happens when it restarts without a usable saved config. It
+  logs WARN `running a revision the watchdog reverted earlier: the edge ran
+  no config`. An edge that has a config still never takes such a revision
+  again.
+
+### For tunnel keys, secret rotation and HSTS
 
 - **`POST /api/v1/tunnels/{id}/rotate_secret` no longer cuts the old
   secret off at once.** It stays valid for 24 hours unless the body says
   otherwise. A script that rotates because a secret leaked must send
   `{"grace":"0s"}`. The answer has gained `warnings`, and its `tunnel`
   shows `previous_secret_expires_at` while the grace runs.
-- **Order: control plane first, then every edge, then the connectors.**
-  Upgrading by itself changes no config. An edge of the previous build
-  **rejects a whole config that holds a field it does not know** and keeps
-  its last good one. Everything new except HSTS travels inside fields it
-  knows, so it accepts these configs; HSTS needs `-zone-hsts` and an
-  upgraded fleet (see [HSTS](#hsts)). What an old edge does with the rest:
-  tunnel keys and graces are unknown to it
-  ([Tunnels](#moving-a-tunnel-from-its-secret-to-keys)); during a platform
-  secret rotation it challenges some visitors again
+- **Order: every edge, then the control plane, then the connectors**, as
+  [above](#for-this-version). An edge older than these features refuses
+  every config that carries HSTS (see [HSTS](#hsts)). It accepts configs
+  with the rest: tunnel keys and graces are unknown to it
+  ([Tunnels](#moving-a-tunnel-from-its-secret-to-keys)), and during a
+  platform secret rotation it challenges some visitors again
   ([Rotating the platform secret](#rotating-the-platform-secret)).
 - **New flags:** `platform control -zone-hsts`, `-crypto-report` and
   `-crypto-report-format`; `platform connector -key-file` (one of
@@ -2066,31 +2373,35 @@ is no control-plane metric for them.
   already ran a newer revision than the file's stable one, because nothing
   tells what they run. Compare the restored data with what should be live
   before you approve: everything that changed since the backup is undone.
-  Before this revision edges could keep the undone change. For that they now
-  report `applied_digest`; earlier control planes ignore it. While edges of
-  earlier builds are in the fleet, neither restart the control plane again
+  Edges report `applied_digest` for that; earlier control planes ignore it.
+  Edges that do not report it can keep the undone change. While such
+  edges are in the fleet, neither restart the control plane again
   nor write anything between a restore and the approval: they cannot say
   that they run other content, so the restored data may then roll out in
   stages without an approval.
-- **Rolling the control plane back to the previous build.** Its first
-  write publishes every tunnel without keys, modes or graces, and upgraded
-  edges then refuse every connector that was started with `-key-file`, on
+- **Rolling the control plane back to a build without these features.** Its
+  first write publishes every tunnel without keys, modes or graces, and
+  upgraded edges then refuse every connector that was started with
+  `-key-file`, on
   `secret_or_key` tunnels too (their requests get 502
   `tunnel_unavailable`). So before the rollback, while this build still
   runs: move `key` tunnels back to `secret_or_key` or `secret` (that
   answers a new secret), restart every connector without `-key-file` on
   the current secret, and let every grace end; restart the control plane
-  without `-zone-hsts` and wait as described in [HSTS](#hsts); and let a
-  platform secret rotation finish or abort it (if one is running, the old
-  build goes on publishing valid configs, but does not continue it).
-  Tunnels the old build changes lose their mode and keys for good.
+  with `-zone-hsts=false`, make one write and let that rollout complete
+  (see [HSTS](#hsts)); and let a platform secret rotation finish or abort
+  it (if one is running, the old build goes on publishing valid configs,
+  but does not continue it). Tunnels the old build changes lose their mode
+  and keys for good.
 - **Rolling forward again.** The new build notices that another build may
   have compiled the running config and publishes those tunnels again in one
   revision (WARN `tunnels: another build may have compiled what the edges
   run, ...: published them again`). It passes the normal rollout, and an
   `If-Match` from before gets one 412 for those tunnels.
-- **An edge downgraded while its last good config holds HSTS** cannot read
-  that file and serves nothing until a config without HSTS reaches it.
+- **An edge downgraded to a build without HSTS support while its last good
+  config holds HSTS** cannot read that file and serves nothing until a
+  config without HSTS reaches it (see [Downgrading an
+  edge](#downgrading-an-edge)).
 
 ### For the wave 2 start
 
@@ -2140,8 +2451,8 @@ is no control-plane metric for them.
   by the edge's clock), and `ingestion` gains `send_times_ignored`. With
   a negative `-analytics-interval` both analytics endpoints answer 404
   `not_configured` instead of a window of zeros: dashboards that read
-  that window must handle the 404. Upgrade the control plane before or
-  with the edges; an older control plane ignores `sent`.
+  that window must handle the 404. An older control plane ignores
+  `sent`, so upgrading the edges first does no harm.
 - **Tunnels:** no setting changes (the tunnel now runs on net/http's
   HTTP/2). Requests beyond a connector's 250 concurrent streams per
   connection now wait instead of failing with 502; a connector refuses to
@@ -2295,7 +2606,7 @@ is no control-plane metric for them.
 | `platform edge` | an edge: authoritative DNS, HTTP and HTTPS proxy, tunnels; from a control plane (`-control`) or a static file (`-config-file`) |
 | `platform connector` | a tunnel connector next to a private service; dials out to edges (`-edge`, repeatable) and authenticates with a key (`-key-file`) or the tunnel's secret (`-secret-file`) |
 | `platform keygen` | writes a config signing key (`-out FILE`, never overwritten) and its public key `FILE.pub`: Ed25519 by default, ML-DSA-65 with `-alg mldsa65`; `-purpose connector` makes a tunnel connector's key pair instead |
-| `platform check-config` | loads a config file as an edge would and prints a JSON report; exit 1 if an edge would reject it |
+| `platform check-config` | loads a config file as an edge of the same version would and prints a JSON report; exit 1 if an edge would reject it |
 | `platform token new` | prints a new admin API token and its token file line (`-name`, `-role`, `-zones`, `-expires`) |
 | `platform audit verify` | checks the hash chain of an audit log (`-file`, `-prev`); exit 1 at the first broken line |
 | `platform version` | version, commit and Go version |
@@ -2371,7 +2682,7 @@ docs/                  architecture, decisions, research
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): how it works: the planes,
   packages and their import rules, the data model, flows, the API, limits.
-- [docs/DECISIONS.md](docs/DECISIONS.md): the decision log (D1-D59).
+- [docs/DECISIONS.md](docs/DECISIONS.md): the decision log (D1-D60).
 - [docs/research/](docs/research/): the capability map with its contracts
   (and what was built against each), opportunities and research notes
   behind the roadmap.

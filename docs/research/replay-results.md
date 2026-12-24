@@ -12,6 +12,8 @@ Run it with `make replay`. The report goes to `bin/replay-report.md`. Alternativ
 
 **Status 2026-12-22, wave 2 round 2 (the commits that follow `0fffb60`).** No scenario was added: connector keys, the rotation of the platform secret and HSTS are covered by end-to-end tests in `internal/e2e`, not by a replay, and `internal/replay` is unchanged since `80e418e`. On this tree one normal-build run, `go test -count=1 -v -run TestReplay ./internal/replay/`, passed all 18 scenarios (0 GAP, about 70 s). No `-race` run was made, so the flake counts below still stand for the trees they name.
 
+**Status 2026-12-24, configs that older edges can read (uncommitted tree on top of `74670a9`).** A 19th scenario, [R8e](#r8e-a-later-builds-settings-in-a-mixed-fleet), runs a fleet of two versions whose control plane sends settings that only the newer version knows. On this tree one normal-build run, `REPLAY_REPORT=<file> go test ./internal/replay -run TestReplay -count=1 -v` with Go 1.27.5, passed all 19 scenarios (0 GAP, `TestReplay` 85.4 s, slowest R8e with 14.1 s). No `-race` run was made. Builds of other programs ran on the same machine during the first scenarios.
+
 ## Summary
 
 | ID | Fault class (incident) | Protection under test | Result (4 of 4 runs) | At `8e7dc82` |
@@ -33,6 +35,7 @@ Run it with `make replay`. The report goes to `bin/replay-report.md`. Alternativ
 | R8b | make-before-break key rotation | every rotation step applies cleanly | **PASS** | PASS |
 | R8c | adding a signature algorithm (test algorithm), trust before require | the safe order applies; requiring early is contained to the edge that did it | **PASS** (added 2026-12-20, not in the 4 runs) | not run |
 | R8d | adding ML-DSA-65: dual-sign, trust, require | as R8c, with the real ML-DSA-65 signer; a control plane that loses its ML-DSA key is halted at the canary | **PASS** (added 2026-12-20, wave 2 start; 3 of 3 `-race` runs and 1 normal run, not in the 4 runs) | not run |
+| R8e | the control plane sends settings that part of the fleet does not have (no incident: an upgrade that is not finished) | an edge ignores a setting it does not know, answers 503 `edge_too_old` for a zone that needs one, and reports both; the rollout gate counts those answers as requests and not as errors | **PASS** (added 2026-12-24; 1 normal run, not in the 4 runs) | not run |
 | R9 | CPU-explosive rule (2019-07-02) | API cost bound, RE2, evaluation budget, per-zone CPU share | **PASS** (soft under `-race`: the CPU-time check) | FAIL (F4) |
 
 **16 of 16 scenarios pass.** Every outcome was the same in the four measured runs on 2026-12-13 (three `go test -race -count=1 -p 2 -v ./internal/replay/...` runs and one normal-build run) and in 15 further `-race` runs of the same tree made only to count flakes (their numbers are not used in the ranges below). That is **0 flakes in 304 scenario runs** of this version (19 runs of 16 scenarios). By the rule of three, the 95% upper bound on the flake rate is 3/304, about **0.99%**: O0's "at most 1%" is now shown, with no margin. A bound of 0.5% would need about 600 flake-free scenario runs.
@@ -371,6 +374,34 @@ Added 2026-12-20, wave 2 start (`internal/replay/r8d_test.go`, registered after 
 - R8d takes about 9.3 s (normal run) and 9.3 to 10.8 s under `-race`.
 
 **Verdict.** Supported for adding ML-DSA-65 with the product's own signer: the safe order applies with no failed request, the early `-require-sig-alg` is caught by the preflight and contained to the edge that took it, and once required a control plane without its ML-DSA key cannot move past the canary. Not shown: retiring Ed25519, edges of earlier builds (checked once by hand with real binaries, outside this harness), and timings at production stage lengths.
+
+### R8e: a later build's settings in a mixed fleet
+
+Added 2026-12-24 (`internal/replay/r8e_test.go`, registered before R9 from an `init()`); no hypothesis. Not part of the `bbf3c74` runs above.
+
+**Setup.** 5 HTTP-polling edges that trust an ed25519 key. Edges 0 (the canary) to 2 are of this build. Edges 3 and 4 play a later build: they know the new settings. The control plane plays that later build, too. This happens in process: `testenv.LaterBuild` rewrites the configs on their way to edges 0 to 2, adds the unknown settings, and digests and signs them as the later build would. Normal lane with bakes of 600 ms, gate `MinRequests` 20. Three zones get steady traffic: one request every 20 ms.
+1. One zone gets a setting that an edge may ignore (`x_test_setting`).
+2. Another zone gets a requirement that this build does not meet (`x-test-need`).
+3. Both are taken back, so the config is an ordinary one again.
+
+**Checks** (all must pass) and what the run on 2026-12-24 measured:
+
+| Check | Threshold | Measured |
+|-------|-----------|----------|
+| both rollouts complete, no halt, no hold, no rejection, no watchdog revert | none | none |
+| every edge reports exactly what it ignores and lacks, and the config status sums it up | 3 of 5 edges, then none | none misreported |
+| the ordinary config reaches every edge, with no halt, hold, rejection or watchdog revert | none | none |
+| requests of the other zones that failed, on any edge | 0 | 0 |
+| requests of the zone that failed on the edges of the later build | 0 | 0 |
+| edges of this build that answered 503 `edge_too_old` for the zone, and nothing else that failed | 3, 0 others | 3, 0 others |
+| the canary answered 503 alone for a bake before the next edge | >= 600 ms | 1300 ms |
+| the canary's gate counters hold its requests and no error | >= 20 requests, 0 errors | 378 requests, 0 errors (215 of the fleet's answers were not 2xx) |
+| failed requests after the ordinary config, on every edge and zone | 0 | 0 of 60 |
+
+- Change to complete: 2005 ms for the setting an edge may ignore, 2023 ms for the one it may not.
+- 7320 requests in all; 380 were answered 503 `edge_too_old`.
+
+**Verdict.** Both kinds of setting reach the whole fleet in stages while three of five edges do not know them. Only the zone with the requirement gets errors, and only on those three edges. The gate sees the canary's requests, so it can still judge the revision. Not shown here: a requirement for DNS (names that start with `dns:`, answered REFUSED), which `TestConfigOfLaterBuild` in `internal/e2e` covers, and edges built before this version, which refuse the whole config.
 
 ### R9: CPU-explosive rule (Jul 2 2019 class)
 

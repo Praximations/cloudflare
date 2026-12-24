@@ -149,7 +149,8 @@ Negative controls show the tests can fail. A PQ-only client capped at TLS
   - hybrid Ed25519 + ML-DSA config signatures;
   - per-zone and per-pool PQ policy;
   - secret rotation;
-  - capability gating for mixed-version fleets.
+  - capability gating for mixed-version fleets (built 2026-12-23 in
+    another form, §4.7).
 - **Wave 3** (research): ECH, DNSSEC, snapshot confidentiality and PQ
   certificates for visitors.
 
@@ -674,8 +675,9 @@ metric or alarm for `audit_unavailable`.
 Status 2026-12-14: implemented (commit e3bba48). Open: an old edge does
 not ignore `origin_ca_pem`, as the design below assumed; it rejects every
 config that carries it (the digest is recomputed from the decoded
-struct), as it would any new optional snapshot field, until cap-gating
-lands, so every edge must be upgraded first.
+struct), so every edge must be upgraded first. Since 2026-12-23 edges
+ignore settings they do not know (DECISIONS D60); that does not help edges
+built before it.
 
 - **Attack stopped.**
   - Client-IP spoofing at origins that trust `X-Real-IP` or
@@ -796,6 +798,23 @@ only at start.
   - the API answers 409 on save when a live edge lacks a feature;
   - incapable edges are taken out of rollout stages with an alarm. Halting
     the fleet is not acceptable.
+  - Status 2026-12-23: implemented in another form (DECISIONS D60). The
+    design above rested on a wrong fact: edges did not ignore unknown
+    fields, they rejected the whole config. Now an edge accepts a config
+    whose digest matches the received bytes, ignores the settings it does
+    not know and reports them (`ignored_settings`). A setting that is not
+    safe to ignore is named per zone (`Zone.Requires`), and an edge that
+    lacks it refuses one service of that zone only (`unmet_requirements`):
+    the zone's DNS queries with REFUSED if the name starts with `dns:`, its
+    HTTP requests with 503 `edge_too_old` for any other name. A higher schema is only for settings that
+    belong to no zone. Tests ask for one of these decisions for every new
+    field and every new value.
+  - Not built, on purpose: a config-wide `Requires`, `Status.Features`, the
+    409 on save, and taking edges out of rollout stages. An edge that
+    refuses a config still halts the rollout, and the config status names
+    it. D60 has the reasons.
+  - Open: edges older than this have to be upgraded once, before the first
+    control plane that sends a new field.
 - **mldsa-sign (step B of sig-trust).**
   - Ed25519 + ML-DSA-65 signatures through the standard library
     `crypto/mldsa`.
@@ -818,7 +837,8 @@ only at start.
   - A policy signal `tls.kex.pq`, documented as protecting only the
     response: request credentials have already crossed by the time a rule
     runs.
-  - Behind cap-gating.
+  - Behind cap-gating: `require` needs a decision for edges that do not
+    know it (`requires`, DECISIONS D60).
 - **secret-rotation.**
   - **Tunnel secrets.** A grace period of at most 7 days, during which both
     digests are compared in constant time.
@@ -867,9 +887,10 @@ only at start.
   link can require PQ without affecting admin tools.
 - **hsts.** A per-zone `Strict-Transport-Security` option. An old edge that
   ignores it only omits the header.
-  - Status 2026-12-22: implemented (0fffb60), published only under
-    `platform control -zone-hsts`: an old edge does not ignore the field, it
-    rejects every config that carries a policy (DECISIONS D50).
+  - Status 2026-12-22: implemented (0fffb60). An old edge does not ignore
+    the field, it rejects every config that carries a policy (DECISIONS
+    D50). Since 2026-12-23 `platform control -zone-hsts` is on by default;
+    `-zone-hsts=false` keeps the setting from the edges (D60).
 - **crypto-report.**
   - `platform control -crypto-report` prints the algorithm inventory.
   - Dev-CA rotation must be make-before-break. Shortening the CA lifetime
@@ -941,7 +962,7 @@ only at start.
 | 3 | Make config signatures mandatory? | refuse unsigned in N+1 with an explicit override flag; alarm only | Refuse in N+1. |
 | 4 | `ssl_mode strict` for new zones? | yes, once per-pool CA bundles ship; keep `full` | Yes, after origin-hygiene. |
 | 5 | Capability gating mechanism? | schema 2 + `Requires`; API 409 only; schema bump per feature | Schema 2 + `Requires`, plus the 409. |
-|   | Status 2026-12-22, decision 5: still open | measured: every new non-empty config field makes an older edge reject the whole config (it recomputes the digest from the fields it knows), not only policy fields | This round gated nothing by capability: tunnel authentication and challenge keys travel as extension lines inside string fields older edges already decode (DECISIONS D49), and HSTS, which no such field can carry, waits behind `-zone-hsts` (D50). |
+|   | Status 2026-12-23, decision 5: decided and built (DECISIONS D60) | none of the three options as written. Measured before: every new non-empty config field made an edge reject the whole config, not only policy fields | Edges ignore a setting they do not know and report it. What is not safe to ignore is required per zone, and an edge without it refuses that zone's HTTP requests (503 `edge_too_old`) or DNS queries (REFUSED) only. A higher schema only for what belongs to no zone. No 409. Each new field or value needs a recorded decision, which tests enforce. Edges built before this still reject the whole config. |
 | 6 | Two-person approval? | opt-in; off; on by default | Opt-in. |
 | 7 | Edge admin plaintext on non-loopback? | refuse in N+1; warn forever | Refuse in N+1. |
 | 8 | Snapshot secret confidentiality? | research per-edge HPKE or keyless; accept the risk | Research (wave 3). |

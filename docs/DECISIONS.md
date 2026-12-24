@@ -776,8 +776,9 @@ strict, a certificate from any other CA, public ones included, no longer
 verifies for them, and their verifying health checks fail in every
 mode. Edges
 built before the field reject every config that carries a bundle
-(`edgeconfig: digest mismatch`), so every edge must be upgraded first;
-capability gating is not built (ARCHITECTURE §11).
+(`edgeconfig: digest mismatch`), so every edge must be upgraded first.
+Edges built since D60 no longer refuse a config because of a setting they do
+not know.
 
 ---
 
@@ -1658,8 +1659,9 @@ An enabled collector before its first pass still answers 200 with
 ## D49. New config data travels in extension lines of string fields older edges already decode
 
 **Status:** adopted (tunnel-keys, secret-rotation); generalises the
-old-edge note of D28. It does not replace capability gating, which is not
-built.
+old-edge note of D28. For new data D60 replaces it: edges ignore a setting
+they do not know, so new data gets a field of its own. The two extensions
+below stay, because edges from before D60 accept them.
 
 **Context.** `edgeconfig.Decode` recomputes the digest from the fields its
 build knows, so an older edge does not ignore an unknown field: it rejects
@@ -1704,7 +1706,9 @@ zone data none did (D50).
 ## D50. HSTS is a real config field behind an opt-in flag, and the edge owns the header
 
 **Status:** adopted (hsts); an exception to D49; for the origin's header it
-decides what earlier decisions left to pass-through
+decides what earlier decisions left to pass-through. Since D60 the flag is
+**on by default**, and `-zone-hsts=false` turns it off; the rest stands.
+Edges built before HSTS support still refuse every config that carries it.
 
 **Context.** Zones needed a `Strict-Transport-Security` setting. No string
 field of a zone can carry it without changing its own meaning, so an older
@@ -2123,3 +2127,135 @@ Not covered:
   approval, as every change after a halt does.
 - If an edge with other content under the candidate's number is the canary,
   that stage proves nothing about the candidate; the later stages do.
+
+---
+
+## D60. An edge ignores settings it does not know, and refuses only the zones that cannot do without one
+
+**Status:** adopted; replaces "upgrade every edge first" (D28), extension
+lines for new data (D49) and the opt-in flag (D50) for edges from this
+version on
+
+**Context.** An edge used to compute the digest of a config from the
+settings it knows. One setting it did not know therefore made it refuse the
+whole config, for every tenant, keep its last good one, and halt every
+rollout. Nothing told the operator which edges were too old. So every new
+setting needed one of three workarounds: a warning in the README (private
+origin CAs, D28), data hidden in a string field (tunnel keys, D49), or a
+flag that stays off until somebody is sure (HSTS, D50). Most planned
+features add settings.
+
+**Decision.**
+1. **The digest covers what was received.** An edge accepts a config if its
+   digest matches either the settings the edge knows or the bytes it
+   received. In the second case it runs what it knows and keeps the
+   received content whole, so the saved config, its digest and its
+   signatures stay valid. A setting that no digest covers is dropped and
+   never used. Nothing else about trust changes: whatever is in a signed
+   config was signed.
+2. **Every new setting has a recorded decision** for the edges that do not
+   know it: *ignore* (with the reason why that is safe), *requires*, or
+   *schema*. A test fails until the decision is written down, for a new
+   member of the config and for a new value of an old one (ARCHITECTURE §4).
+3. ***requires* works per zone and per service.** The control plane writes
+   into a zone what an edge must have to serve it (`Zone.Requires`). A name
+   that starts with `dns:` concerns the zone's DNS answers: an edge that
+   lacks it answers REFUSED to every DNS query for the zone, and HTTP goes
+   on. Any other name concerns HTTP and HTTPS: the edge answers 503
+   `edge_too_old` for the zone's hosts, and DNS goes on. A setting that
+   concerns both needs a name of each kind. The edge serves all other zones
+   and applies the config, so certificates, purges and other tenants'
+   changes go on. Neither answer is a fault: the rollout gate counts the 503
+   answers as requests and not as errors, and the watchdog ignores both.
+4. ***schema* is for what belongs to no zone.** A config is written with the
+   lowest schema it needs, so a higher one reaches only fleets that use the
+   setting. One connected edge that is too old halts the rollout, and the
+   other edges go back, so until it is upgraded the setting is in force
+   nowhere and no tenant's change goes out. A setting for the whole platform
+   that older edges must not serve without is a *requires* on every zone.
+5. **Edges say what they leave out:** `max_schema`, `ignored_settings` and
+   `unmet_requirements` in their reports, and one line for each in `GET
+   /config/status`. Any connected edge that refused a config is named with
+   its reason and what to do.
+6. **The upgrade order is edges first, control plane last.**
+7. `-zone-hsts` is on by default. The flag stays for operators whose fleet
+   has edges without HSTS support, or who do not want HSTS sent.
+
+**Alternatives considered.**
+- *Leave edges that are too old out of the rollout.* Rejected. The rollout
+  would look complete while such an edge serves every tenant from an old
+  config: withdrawn access still works there and certificates run out. A
+  stage whose edges are all too old would wait for ever, and a write that
+  waits for every edge, as certificate issuance does, would fail. A halt
+  that names the edge is harder to miss.
+- *One list of requirements for the whole config.* Rejected. An edge that
+  lacks one item would refuse the config: it would go on serving the zone
+  **without** the new restriction, from its old config, and freeze every
+  other tenant as well. The 503 per zone closes only what needs closing.
+- *Refuse to save a setting while an old edge is connected* (409).
+  Rejected. The editor of a zone cannot upgrade edges, and the answer would
+  show them which edges the platform runs. It depends on which edges are
+  connected at that moment, so it lets everything pass right after a start
+  of the control plane, and an old edge that comes back later is not
+  covered.
+- *A new schema for every setting.* Rejected. Every edge without it would
+  refuse the whole config, for all zones: the old behaviour, made official.
+- *Strip unknown settings for each old edge* and send it a second, signed
+  config. Rejected. One revision number would name two contents (D59), a
+  mirror could hand the stripped one to an edge that needs the full one,
+  and every config would be encoded, digested and signed once for each
+  kind of edge.
+- *Requirements for HTTP only.* Rejected. An edge that lacks a setting for
+  DNS answers would go on answering the zone's DNS queries without it. With
+  REFUSED, a resolver asks the zone's other nameservers. HTTP is not
+  refused for such a setting, because the edge can serve it correctly.
+- *Edges report a list of features.* Not built. Nothing would use it: the
+  control plane does not decide by it, and what an edge leaves out is known
+  exactly once it runs the config.
+
+**Consequences.** A new setting needs no flag and no hiding place, and the
+first edge that lacks it is named. Extension lines stay for the two
+features that have them. An edge needs more memory while it reads a config
+(for 50 MB, 380 to 410 MB at the peak; before, 295 to 320 MB; with settings
+it does not know, 460 MB), and keeps a config with such settings twice, as
+received and as read. A control
+plane that is rolled back does not use a saved rollout state whose config
+holds settings it does not know: it could not edit that config.
+
+Limits:
+- Edges older than this version still refuse a whole config with a setting
+  they do not know. They have to be upgraded once, before the control plane
+  that first sends one. `earlier_edges` names them; nothing enforces it.
+- An edge that is downgraded to such a version cannot read a saved config
+  with a setting it does not know, and serves nothing until the control
+  plane sends one without it.
+- An upgraded edge uses the settings its saved config already holds as soon
+  as it starts, without a rollout stage or the watchdog.
+- A new value in an old string is not ignored: each part of the edge treats
+  it in its own way. The test asks for a decision, but somebody has to read
+  the code to make it.
+- The tests see that a decision is written, not that the compiler carries
+  it out.
+- DNS goes on sending visitors of the zone to the edge that answers 503.
+- REFUSED answers share the DNS rate limit's error budget per client
+  prefix. A large resolver network can lose queries for the zone at that
+  edge, and raise `dns_rrl_active` without an attack.
+- If every edge answers REFUSED for a zone, ACME dns-01 cannot succeed for
+  it.
+- After a release, a line of `contract.txt` or `vocabulary.txt` must never
+  be removed or changed. For a line with a decision no test sees it.
+- An edge decodes an answer before it checks the signatures. A mirror cannot
+  alter a config, but a hostile one can make the edge use much memory: an
+  answer of 12 KB that nobody signed can cost 3 GB or more before it is
+  refused. Earlier builds have the same limit. Planned: check the signature
+  before decoding.
+- A zone owner who disables HSTS while the operator runs with
+  `-zone-hsts=false` gets no warning that browsers keep a policy that was
+  sent before.
+- Turning HSTS on by default sends stored settings with the first write
+  after the upgrade, which can be the control plane's own. The warning at
+  the start may come only seconds before.
+
+Revisit if a feature needs the control plane to know before a write which
+edges support it, or if DNS should steer a zone's visitors away from edges
+that lack what it needs.
