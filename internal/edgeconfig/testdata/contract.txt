@@ -16,6 +16,11 @@
 # the edges of that release know the member. The test cannot see it if the
 # field and its line change together.
 #
+# The form around the members is part of the contract, too: compact JSON that
+# starts with schema, epoch, rev, digest and generated and ends with signatures.
+# Edges in use refuse any other form. The comment on Encode (config.go) says
+# what it is; TestEncodingForm pins it.
+#
 # "a.b:ext/1.c" is member c of the JSON body of extension line ext/1 in the
 # string a.b (ext.go). An edge does not report such a member, or an extension
 # line, that it ignores.

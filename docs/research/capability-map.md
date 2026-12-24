@@ -110,7 +110,7 @@ platform does (`docs/ARCHITECTURE.md` describes it); these notes say how.
 
 | ID | Built | Differs from the plan |
 |---|---|---|
-| C1 | One signed JSON config per revision: schema version, epoch, revision, digest, signatures (at most 8; ed25519 and, optionally next to it, post-quantum ML-DSA-65 (`mldsa65`, DECISIONS D42); a valid one needed for every required algorithm, `-require-sig-alg`, `ed25519` by default, while trusted but not required algorithms are checked and reported only, DECISIONS D35, which supersedes D31's rule), `max_stale`, every section the edge consumes. Data that older edges must not trip over travels as extension lines inside string fields they already decode (`challenge-keys/1`, `tunnel-auth/1`; DECISIONS D49) | An edge ignores a field its build does not know and reports it; a zone can name what an edge must have (`requires`), and an edge without it refuses one service of that zone only: its HTTP requests with 503 `edge_too_old`, or its DNS queries with REFUSED (DECISIONS D60). Edges built before that reject the whole config (digest mismatch), so they need one upgrade before the first new field. There is no capability negotiation: edges report what they leave out, not what they support. No content-addressed chunks yet; cohort targeting is done by the control plane's Hub (`Target`), not carried in the snapshot; no TUF roles or expiry; unsigned configs still accepted (alarm `unsigned_config`); signing keys come only from files (no KMS or HSM); config authenticity is post-quantum only on edges that require `mldsa65` |
+| C1 | One signed JSON config per revision, in a fixed form that edges with trusted keys check before they decode it (DECISIONS D61): schema version, epoch, revision, digest, signatures (at most 8; ed25519 and, optionally next to it, post-quantum ML-DSA-65 (`mldsa65`, DECISIONS D42); a valid one needed for every required algorithm, `-require-sig-alg`, `ed25519` by default, while trusted but not required algorithms are checked and reported only, DECISIONS D35, which supersedes D31's rule), `max_stale`, every section the edge consumes. Data that older edges must not trip over travels as extension lines inside string fields they already decode (`challenge-keys/1`, `tunnel-auth/1`; DECISIONS D49) | An edge ignores a field its build does not know and reports it; a zone can name what an edge must have (`requires`), and an edge without it refuses one service of that zone only: its HTTP requests with 503 `edge_too_old`, or its DNS queries with REFUSED (DECISIONS D60). Edges built before that reject the whole config (digest mismatch), so they need one upgrade before the first new field. There is no capability negotiation: edges report what they leave out, not what they support. No content-addressed chunks yet; cohort targeting is done by the control plane's Hub (`Target`), not carried in the snapshot; no TUF roles or expiry; unsigned configs still accepted (alarm `unsigned_config`); signing keys come only from files (no KMS or HSM); config authenticity is post-quantum only on edges that require `mldsa65` |
 | C2 | `configsync.Status`: applied and rejected versions with the error, gate counters since the applied revision (requests, 5xx, edge errors, panics), alarms, watchdog reverts, unhealthy origins, connected tunnels and, per tunnel, its connections by credential (`tunnel_auth`), the newest schema the edge reads (`max_schema`), what it leaves out of the config (`ignored_settings`) and what zones need and it lacks (`unmet_requirements`), the telemetry summary, `summary_dropped` | One applied revision for the whole config, not one per artifact; no CPU, p99 or saturation fields (CPU is in the edge's metrics) |
 | C3 | Join token (single use by default; `max_uses` up to 1000, with a TTL); the node gets a bearer token (32 random bytes, 720h), rotated at half-life with a grace window bound to a request ID (DECISIONS D16); expiry blocks fetch and report only | Bearer tokens over TLS instead of a CSR and short-lived certificates from a CP CA |
 | C4 | One feed type (node health: the nodes the control plane does not see as live), with epoch, sequence, `max_stale` (5m) and a heartbeat; edges enforce floors | Floors are per answer (at most 50% removed, at least 2 kept, all-down ignored); the per-interval cap is on the control plane, which adds at most 34% of the steered nodes (at least one) to the down list per minute |
@@ -252,6 +252,22 @@ Of the list above, one point has changed: edges now report the newest
 config schema they read and what they leave out of their config, so an edge
 that is too old for a setting is named once it runs, or refuses, a config
 with it. They still do not report their build, or what they support.
+
+### Defense status (2026-12-24, signatures checked before decoding)
+
+This round (`modern-defenses.md` §4.6, DECISIONS D61) changed these
+capabilities; §4, §6c, §6g, §6j and §11 of `docs/ARCHITECTURE.md` describe
+the result.
+
+| # | Capability | Change |
+|---|---|---|
+| 2 | Load balancing | A direct origin may send at most 128 KiB of response headers (before: 10 MiB); more is 502 `origin_unreachable` |
+| 11 | Traffic monitoring | `edge_rejects_total` counts every refusal, also when the same config is refused again. Lines that Go's HTTP library writes itself are debug lines |
+| 13 | Config sync | An edge with trusted keys checks what its control URL answers before it decodes it, takes at most 256 MiB for one answer, and asks again after a growing pause when it refused one. The form of the encoding is part of the contract with edges in use |
+
+Not changed: an edge without trusted keys decodes whatever it is sent;
+config files are decoded before they are checked; the health feed is not
+signed; an unsigned answer can still halt a rollout.
 
 **Dependency-tier rule.** Enforce it in `internal/archtest` and with runtime egress allowlists.
 

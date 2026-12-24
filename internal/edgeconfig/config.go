@@ -15,6 +15,8 @@
 //     each zone that uses it, or, if it belongs to no zone, a new schema
 //     (RequiredSchema). Never change what a field or value means.
 //   - TestContract fails until a new field has such a decision.
+//   - The form of the encoding is part of the contract, not only its members:
+//     see Encode.
 //   - Everything is already resolved: names are canonical, defaults are
 //     applied, lists are sorted deterministically. The edge does no lookups
 //     against desired state.
@@ -43,7 +45,8 @@ const (
 	MinSchema = 1
 )
 
-// Config is one complete, immutable edge configuration.
+// Config is one complete, immutable edge configuration. Its members before
+// Platform and its last one never change, nor does their order (Encode).
 type Config struct {
 	Schema    int       `json:"schema"`
 	Epoch     string    `json:"epoch"`     // store identity; changes if the store is reset
@@ -70,10 +73,11 @@ type Config struct {
 	// 0 means the edge default (24h). It never stops serving because of it.
 	MaxStale Duration `json:"max_stale,omitempty"`
 	// Signatures over Digest. Edges configured with trusted keys reject
-	// unsigned or wrongly signed configs, so a mirror cannot alter one. But
-	// an edge decodes an answer before it checks the signatures: a hostile
-	// mirror can make it use much memory for an answer it then refuses.
-	// Excluded from the digest.
+	// unsigned or wrongly signed configs, so a mirror cannot alter one. They
+	// check what a control URL answers before they decode it
+	// (TrustPolicy.VerifyReceived), so a hostile mirror cannot make them use
+	// much memory either. Excluded from the digest. Always the last member,
+	// absent when empty.
 	Signatures []Signature `json:"signatures,omitempty"`
 
 	// kept is set by Decode when the received config holds settings this
@@ -83,7 +87,8 @@ type Config struct {
 
 // Signature is a detached signature over SigningMessage(c): the epoch,
 // revision and content digest, so a mirror can neither alter content nor
-// relabel an old config as a newer revision. See Sign and Verify.
+// relabel an old config as a newer revision. See Sign and Verify. A later
+// build may add members, but none named "signatures" at any depth (Encode).
 type Signature struct {
 	KeyID string `json:"key_id"`
 	Alg   string `json:"alg"` // "ed25519"
@@ -488,6 +493,25 @@ const ContentType = "application/vnd.platform.edgeconfig+json"
 
 // Encode writes c as JSON, with the settings this build does not know. It
 // fails with ErrEditedConfig if such a config was changed after Decode.
+//
+// The form of what it writes is part of the contract. An edge with trusted
+// keys checks the digest and the signatures of what a control URL answers on
+// the received bytes, before it decodes them (TrustPolicy.VerifyReceived). It
+// refuses every config of another form:
+//
+//   - As encoding/json writes it: no white space, HTML characters escaped.
+//     At most one newline follows the object, and nothing else.
+//   - First schema, epoch, rev, digest and generated, in this order, in less
+//     than 4 KiB. The digest is 64 lowercase hex digits.
+//   - Last signatures, absent when there are none: at most MaxSignatures, in
+//     less than 1 MiB. No signature has a member named "signatures", at any
+//     depth.
+//   - The digest is the SHA-256 of these same bytes, without the newline, with
+//     rev 0, digest "", generated the zero time and signatures absent.
+//
+// TestEncodingForm pins it. If the form must change, raise the schema: an
+// edge then says that it does not support the config, but still reads its
+// epoch and rev, which must stay where they are.
 func Encode(w io.Writer, c *Config) error {
 	if c.kept != nil {
 		b, err := c.kept.encode(c)

@@ -142,6 +142,12 @@ func verifyWith(c *Config, keys Keys, required []string, rule string) ([]AlgChec
 	if d := ComputeDigest(c); d == "" || d != c.Digest {
 		return nil, fmt.Errorf("%w (have %q)", ErrDigestMismatch, clipReported(c.Digest))
 	}
+	return verifySignatures(c, keys, required, rule)
+}
+
+// verifySignatures is verifyWith for a config whose digest is known to match
+// its content. It uses c's Epoch, Rev, Digest and Signatures only.
+func verifySignatures(c *Config, keys Keys, required []string, rule string) ([]AlgCheck, error) {
 	if len(c.Signatures) > MaxSignatures {
 		return nil, fmt.Errorf("edgeconfig: %d signatures exceeds limit %d", len(c.Signatures), MaxSignatures)
 	}

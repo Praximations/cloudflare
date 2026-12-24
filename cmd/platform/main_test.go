@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"log/slog"
 	"net/http"
 	"net/netip"
@@ -234,6 +235,21 @@ func TestCommandLine(t *testing.T) {
 				t.Errorf("stderr lacks %q:\n%s", tc.inErr, errOut)
 			}
 		})
+	}
+}
+
+// Lines of package log, which net/http writes as often as a peer wants, are
+// debug lines.
+func TestStandardLogIsDebug(t *testing.T) {
+	for level, want := range map[string]bool{"info": false, "debug": true} {
+		var out, errb syncBuffer
+		if code := run(t.Context(), []string{"version", "-log-level", level}, &out, &errb); code != exitOK {
+			t.Fatalf("exit code %d: %s", code, &errb)
+		}
+		log.Print("from a peer")
+		if got := strings.Contains(errb.String(), "from a peer"); got != want {
+			t.Errorf("-log-level %s: logged %v, want %v: %q", level, got, want, &errb)
+		}
 	}
 }
 

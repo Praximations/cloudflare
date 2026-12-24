@@ -328,6 +328,9 @@ func (rt *Runtime) newTransport(k transportKey, caRoots *x509.CertPool) *http.Tr
 		ExpectContinueTimeout: time.Second,
 		ForceAttemptHTTP2:     false, // HTTP/1.1 to origins keeps upgrades simple
 		DisableCompression:    true,  // pass Accept-Encoding/Content-Encoding through untouched
+		// Instead of net/http's 10 MiB: a tenant chooses what its origin
+		// answers, and each of its requests would hold that much memory.
+		MaxResponseHeaderBytes: 128 << 10,
 	}
 	if k.scheme == "https" {
 		t.TLSClientConfig = &tls.Config{

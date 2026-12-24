@@ -33,6 +33,13 @@ const (
 	// (a control-plane replica not upgraded yet, a misrouting proxy) does
 	// not turn prompt reports off for the life of the process.
 	noReportRetry = 5 * time.Minute
+	// maxAnswerSize bounds the bytes of an answer that are kept until its
+	// signatures are checked. What a control plane publishes by default is
+	// at most this before compression. With a higher -max-config-bytes it
+	// can publish more than an edge with trusted keys takes, because a
+	// config full of certificates keeps up to 70 % of its size. A higher
+	// limit would let every hostile answer take twice the memory.
+	maxAnswerSize = edgeconfig.MaxEncodedSize / 2
 )
 
 // HTTPSourceOptions configures an HTTPSource.
@@ -101,9 +108,12 @@ type HTTPSource struct {
 	noReportUntil atomic.Int64
 	now           func() time.Time // HTTPSourceOptions.Now: clock of noReportUntil, contact and sendTime (tests replace it)
 
+	maxAnswer int // maxAnswerSize (tests lower it)
+
 	mu     sync.Mutex
-	token  string  // bearer token; replaced by SetToken after a rotation
-	status *Status // latest reported status, sent with every poll
+	token  string                 // bearer token; replaced by SetToken after a rotation
+	trust  edgeconfig.TrustPolicy // checked before a config is decoded; see SetTrust
+	status *Status                // latest reported status, sent with every poll
 
 	// Report-only requests; guarded by mu.
 	pending   *Status       // newest status still to be sent by a report request
@@ -153,7 +163,19 @@ func NewHTTPSource(o HTTPSourceOptions) (*HTTPSource, error) {
 		wait:      o.Wait,
 		minGap:    min(o.Wait, time.Second),
 		now:       now,
+		maxAnswer: maxAnswerSize,
 	}, nil
+}
+
+var _ TrustSetter = (*HTTPSource)(nil)
+
+// SetTrust sets the policy that every following answer is checked against
+// before it is decoded. Without keys (the default) configs are decoded
+// unchecked. Implements TrustSetter.
+func (s *HTTPSource) SetTrust(p edgeconfig.TrustPolicy) {
+	s.mu.Lock()
+	s.trust = p
+	s.mu.Unlock()
 }
 
 // newTransport returns the private transport of a default client: the
@@ -162,14 +184,15 @@ func NewHTTPSource(o HTTPSourceOptions) (*HTTPSource, error) {
 // closing its idle connections (Close) touches no one else's and other
 // users of http.DefaultTransport do not share the source's connections.
 // An edge holds at most a poll, a feed poll and a report-only request to
-// its control plane at once.
+// its control plane at once. LimitTransport limits what it accepts.
 func newTransport() *http.Transport {
 	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
 		t := dt.Clone()
 		t.MaxIdleConnsPerHost = 4
+		LimitTransport(t)
 		return t
 	}
-	return &http.Transport{
+	t := &http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          100,
@@ -178,6 +201,8 @@ func newTransport() *http.Transport {
 		TLSHandshakeTimeout:   10 * time.Second,
 		ExpectContinueTimeout: time.Second,
 	}
+	LimitTransport(t)
+	return t
 }
 
 // Close closes the idle connections of the source's own transport (that of
@@ -271,8 +296,9 @@ func (s *HTTPSource) Report(ctx context.Context, st Status) error {
 // Flush sends the latest reported status now in a report-only request,
 // unless a report request has already delivered it, and returns once it
 // is delivered, the request failed or ctx ended. A report request in
-// flight is waited for first. Edges call it at shutdown so that their final
-// report, which no poll follows, reaches the control plane; it tries even
+// flight is waited for first. Edges call it at shutdown, so that their final
+// report, which no poll follows, reaches the control plane, and after they
+// refused a config, because they wait before the next poll. It tries even
 // while a 404 suspends Report's report requests (and a success ends the
 // suspension). Implements Flusher.
 func (s *HTTPSource) Flush(ctx context.Context) error {
@@ -366,7 +392,7 @@ func (s *HTTPSource) postReport(ctx context.Context, st *Status) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		return fmt.Errorf("configsync: report: %w", err)
+		return fmt.Errorf("configsync: report: %w", clipError(err))
 	}
 	defer drainClose(resp.Body)
 	switch resp.StatusCode {
@@ -378,13 +404,14 @@ func (s *HTTPSource) postReport(ctx context.Context, st *Status) error {
 		return errNoReportEndpoint
 	default:
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody))
-		return fmt.Errorf("configsync: report: unexpected status %s: %s", resp.Status, strings.TrimSpace(string(msg)))
+		return fmt.Errorf("configsync: report: unexpected status %s: %s", clipText(resp.Status, maxErrorBody), strings.TrimSpace(string(msg)))
 	}
 }
 
-// LastContact returns when a poll last succeeded (a config or an empty
-// 204), on the source's clock (HTTPSourceOptions.Now), or the zero time
-// if none has. Implements ContactReporter.
+// LastContact returns when a poll last succeeded (a config that decodes
+// and is trusted, or an empty 204), on the source's clock
+// (HTTPSourceOptions.Now), or the zero time if none has. Implements
+// ContactReporter.
 func (s *HTTPSource) LastContact() time.Time {
 	n := s.contact.Load()
 	if n == 0 {
@@ -436,7 +463,7 @@ func (s *HTTPSource) poll(ctx context.Context, have Version) (*edgeconfig.Config
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		return nil, fmt.Errorf("configsync: poll: %w", err)
+		return nil, fmt.Errorf("configsync: poll: %w", clipError(err))
 	}
 	defer drainClose(resp.Body)
 
@@ -445,22 +472,18 @@ func (s *HTTPSource) poll(ctx context.Context, have Version) (*edgeconfig.Config
 		s.contact.Store(s.now().UnixNano())
 		return nil, nil
 	case http.StatusOK:
-		cfg, err := decodeResponse(resp)
+		cfg, err := s.decodeResponse(resp, have)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
 			return nil, err
 		}
-		if Of(cfg) == have {
-			return nil, fmt.Errorf("configsync: poll: server returned config %s/%d, the version the edge already has",
-				cfg.Epoch, cfg.Rev)
-		}
 		s.contact.Store(s.now().UnixNano())
 		return cfg, nil
 	default:
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody))
-		return nil, fmt.Errorf("configsync: poll: unexpected status %s: %s", resp.Status, strings.TrimSpace(string(msg)))
+		return nil, fmt.Errorf("configsync: poll: unexpected status %s: %s", clipText(resp.Status, maxErrorBody), strings.TrimSpace(string(msg)))
 	}
 }
 
@@ -507,46 +530,117 @@ func (s *HTTPSource) newRequest(ctx context.Context, have Version) (*http.Reques
 // status waited (a poll after a failed report-only request).
 func (s *HTTPSource) sendTime() time.Time { return s.now().UTC().Round(0) }
 
-// decodeResponse decodes a 200 poll response body. A response that is not
-// a config (another content type) or whose body could not be received in
-// full (a transport error while reading it) fails with a plain error, to
-// be retried. A config received in full that cannot be decoded (an
+// decodeResponse returns the config of a 200 poll response. With trusted
+// keys (SetTrust) it checks the body while it arrives and decodes it only
+// if it is trusted, so an answer of anyone else costs little more memory
+// than the bytes it has.
+//
+// A response that is not a config (another content type) fails with a plain
+// error, one whose body could not be received in full (a transport error while
+// reading it) or that holds the version the edge has with an *AnswerError:
+// both are to be retried. A config received in full that cannot be decoded (an
 // unsupported encoding or schema, corrupt or truncated content, a digest
-// mismatch) fails with a *RejectError naming it (see rejectError), so the
-// edge reports the rejection.
-func decodeResponse(resp *http.Response) (*edgeconfig.Config, error) {
+// mismatch) or is not trusted fails with a *RejectError naming it, so the edge
+// reports the rejection.
+func (s *HTTPSource) decodeResponse(resp *http.Response, have Version) (*edgeconfig.Config, error) {
 	mt, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 	if err != nil || mt != edgeconfig.ContentType {
 		return nil, fmt.Errorf("configsync: poll: unexpected content type %q", clipText(resp.Header.Get("Content-Type"), maxErrorBody))
 	}
-	reject := func(err error, env Version, ok bool) error {
+	src := &errReader{r: resp.Body}
+	fail := func(err error, env Version, ok bool) error {
+		if src.err != nil { // cut short: not the config's fault
+			return &AnswerError{fmt.Errorf("configsync: poll: %w", clipError(src.err))}
+		}
 		return rejectError(fmt.Errorf("configsync: poll: %w", err), env, ok, resp.Header)
 	}
-	src := &errReader{r: resp.Body}
+	enc := strings.ToLower(resp.Header.Get("Content-Encoding"))
 	var body io.Reader = src
-	switch enc := strings.ToLower(resp.Header.Get("Content-Encoding")); enc {
-	case "gzip":
-		zr, err := gzip.NewReader(src)
-		if err != nil {
-			if src.err != nil {
-				return nil, fmt.Errorf("configsync: poll: %w", src.err)
+
+	s.mu.Lock()
+	trust := s.trust
+	s.mu.Unlock()
+	if len(trust.Keys) > 0 {
+		got := &blockBuffer{limit: s.maxAnswer}
+		head := &prefixWriter{n: envelopePrefix}
+		var digest string
+		r, err := decompress(enc, io.TeeReader(src, got))
+		if err == nil {
+			content := &errReader{r: r}
+			digest, err = trust.VerifyReceived(io.TeeReader(content, head))
+			if content.err != nil {
+				err = fmt.Errorf("edgeconfig: decode: %w", content.err) // as Decode reports it
 			}
-			return nil, reject(fmt.Errorf("gunzip: %w", err), Version{}, false)
 		}
-		defer zr.Close()
-		body = zr
-	case "", "identity":
-	default:
-		return nil, reject(fmt.Errorf("unsupported content encoding %q", clipText(enc, maxErrorBody)), Version{}, false)
+		env, ok := sniffVersion(head.buf)
+		switch {
+		case digest == "":
+			return nil, fail(err, env, ok)
+		case env == have:
+			return nil, errAlreadyHas(have)
+		case err != nil:
+			return nil, &RejectError{Version: env, Digest: digest, Err: err}
+		}
+		body = &got.Buffers
 	}
-	cfg, env, ok, err := decodeEnvelope(body)
+
+	r, err := decompress(enc, body)
 	if err != nil {
-		if src.err != nil { // cut short: not the config's fault
-			return nil, fmt.Errorf("configsync: poll: %w", src.err)
-		}
-		return nil, reject(err, env, ok)
+		return nil, fail(err, Version{}, false)
+	}
+	cfg, env, ok, err := decodeEnvelope(r)
+	if err != nil {
+		return nil, fail(err, env, ok)
+	}
+	if Of(cfg) == have {
+		return nil, errAlreadyHas(have)
 	}
 	return cfg, nil
+}
+
+func errAlreadyHas(v Version) error {
+	return &AnswerError{fmt.Errorf("configsync: poll: server returned config %s/%d, the version the edge already has", v.Epoch, v.Rev)}
+}
+
+// decompress returns a reader of what r holds in the content encoding enc.
+func decompress(enc string, r io.Reader) (io.Reader, error) {
+	switch enc {
+	case "gzip":
+		zr, err := gzip.NewReader(r)
+		if err != nil {
+			return nil, fmt.Errorf("gunzip: %w", err)
+		}
+		return zr, nil
+	case "", "identity":
+		return r, nil
+	default:
+		return nil, fmt.Errorf("unsupported content encoding %q", clipText(enc, maxErrorBody))
+	}
+}
+
+// blockBuffer keeps what is written to it, at most limit bytes, in blocks of
+// a fixed size: however small the writes are, it takes no more memory than
+// one block over what it holds. Reading its Buffers releases what was read.
+type blockBuffer struct {
+	net.Buffers
+	n, limit int
+}
+
+func (b *blockBuffer) Write(p []byte) (int, error) {
+	if b.n += len(p); b.n > b.limit {
+		return 0, fmt.Errorf("the answer is larger than the limit of %d bytes", b.limit)
+	}
+	for rest := p; len(rest) > 0; {
+		i := len(b.Buffers) - 1
+		if i < 0 || len(b.Buffers[i]) == cap(b.Buffers[i]) {
+			b.Buffers = append(b.Buffers, make([]byte, 0, 64<<10))
+			i++
+		}
+		last := b.Buffers[i]
+		n := copy(last[len(last):cap(last)], rest)
+		b.Buffers[i], rest = last[:len(last)+n], rest[n:]
+	}
+	return len(p), nil
 }
 
 // errReader records the first error other than io.EOF its reader returns:

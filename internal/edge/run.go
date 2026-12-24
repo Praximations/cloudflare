@@ -65,9 +65,7 @@ func (e *Edge) Run(ctx context.Context) error {
 	}
 	e.loadRevertedState()
 	have, _ := e.loadLKG()
-	e.mu.Lock()
-	e.fetched = have
-	e.mu.Unlock()
+	e.setFetched(have)
 
 	lns, err := e.openListeners()
 	if err != nil {
@@ -588,25 +586,34 @@ func packetAddrOf(c net.PacketConn) string {
 // ---- loops ------------------------------------------------------------------------
 
 // syncLoop fetches configs from the source and loads them, starting from
-// have (the LKG version, or zero). have is the last FETCHED version, so a
-// rejected config is not fetched again in a hot loop. Errors back off with
-// full jitter (configsync.Backoff: retry n after [d/10, d], d = 1s*2^(n-1)
-// capped at 30s), so edges cut off together do not come back together;
-// the count of failures restarts once the source was in contact again
-// (configsync.ContactReporter), so every outage starts from the first
-// bound. A config the source received but could not decode
-// (*configsync.RejectError) is recorded as rejected and reported at once,
-// then backed off like any error: have does not change, so the source
-// offers it again later. The loop only ends with ctx.
+// have (the LKG version, or zero). have is the version last handed to Load,
+// so a trusted config that does not load is not fetched again in a hot loop.
+// Errors back off with full jitter (configsync.Backoff: retry n after
+// [d/10, d], d = 1s*2^(n-1) capped at 30s), so edges cut off together do not
+// come back together; the count of failures restarts once the source was in
+// contact again (configsync.ContactReporter), so every outage starts from
+// the first bound. The loop only ends with ctx.
+//
+// A config the source refused (*configsync.RejectError: it does not decode,
+// or is not trusted) is recorded as rejected and reported at once. have stays
+// (unless the edge needs nothing from that version, see refuse), so the same
+// revision is taken once the control plane signs it with a trusted key, and
+// no answer that nobody signed can make the edge miss a revision. The loop
+// waits after every refusal, by a count of its own that only a config handed
+// to Load restarts: contact proves nothing about who sends the configs, and
+// checking one costs CPU time. For the same reason answers that were checked
+// for nothing (*configsync.AnswerError) have such a count, but not this one:
+// the wait after the first refusal is short, however many downloads were cut
+// off before it.
 //
 // The loop reports the status itself before its first poll and after every
-// load (applied or rejected), and the watchdog cuts a poll in flight short
-// after a revert (kickPoll), so that a source that piggybacks reports on
-// polls (configsync.HTTPSource) carries a change with the very next poll
-// instead of a long poll later.
+// load (applied or rejected), and the watchdog cuts a poll in flight, or the
+// wait after an error, short after a revert (kickPoll), so that a source that
+// piggybacks reports on polls (configsync.HTTPSource) carries a change with
+// the very next poll instead of a long poll later.
 func (e *Edge) syncLoop(ctx context.Context, have configsync.Version) {
 	e.reportState(ctx)
-	var fails failures
+	var fails, refused, wasted failures
 	for {
 		if e.takeKick() {
 			e.reportState(ctx)
@@ -622,6 +629,19 @@ func (e *Edge) syncLoop(ctx context.Context, have configsync.Version) {
 		if ctx.Err() != nil {
 			return
 		}
+		var rej *configsync.RejectError
+		if errors.As(err, &rej) {
+			if ver := boundVersion(rej.Version); e.refuse(ver, rej) {
+				have = ver
+				e.setFetched(ver)
+			}
+			e.reportState(ctx)
+			e.flushReport(ctx)
+			if !e.pause(ctx, e.backoff(refused.next(nil))) {
+				return
+			}
+			continue
+		}
 		if err != nil && kicked {
 			continue // cut short by a kick: report, then poll again at once
 		}
@@ -629,15 +649,13 @@ func (e *Edge) syncLoop(ctx context.Context, have configsync.Version) {
 			err = errors.New("source returned no config")
 		}
 		if err != nil {
-			d := e.backoff(fails.next(e.contact))
-			var rej *configsync.RejectError
-			if errors.As(err, &rej) {
-				e.reject(boundVersion(rej.Version), rej) // logged and recorded; have stays
-				e.reportState(ctx)
-			} else {
-				e.log.Warn("config source unavailable; serving the current config", "err", err, "retry_in", d)
+			n := fails.next(e.contact)
+			if _, ok := errors.AsType[*configsync.AnswerError](err); ok {
+				n = wasted.next(nil)
 			}
-			if !sleepCtx(ctx, d) {
+			d := e.backoff(n)
+			e.log.Warn("config source unavailable; serving the current config", "err", err, "retry_in", d)
+			if !e.pause(ctx, d) {
 				return
 			}
 			continue
@@ -653,12 +671,34 @@ func (e *Edge) syncLoop(ctx context.Context, have configsync.Version) {
 			continue
 		}
 		fails.reset()
+		refused.reset()
+		wasted.reset()
 		have = ver
-		e.mu.Lock()
-		e.fetched = have
-		e.mu.Unlock()
+		e.setFetched(ver)
 		_ = e.Load(cfg) // outcome logged and recorded by Load
 		e.reportState(ctx)
+	}
+}
+
+// setFetched records what the sync loop has, for the admin server.
+func (e *Edge) setFetched(v configsync.Version) {
+	e.mu.Lock()
+	e.fetched = v
+	e.mu.Unlock()
+}
+
+// flushReport has the source deliver the status just reported now rather than
+// with its next poll, which the sync loop is about to delay. If that fails,
+// the poll carries it.
+func (e *Edge) flushReport(ctx context.Context) {
+	f, ok := e.o.Source.(configsync.Flusher)
+	if !ok {
+		return // Report delivered it
+	}
+	ctx, cancel := context.WithTimeout(ctx, reportTimeout)
+	defer cancel()
+	if err := f.Flush(ctx); err != nil {
+		e.log.Debug("status report failed; the next poll carries it", "err", err)
 	}
 }
 
@@ -671,8 +711,20 @@ func (e *Edge) takeKick() bool {
 	return k
 }
 
-// armPoll registers cancel as the cancel of the poll about to start, unless
-// a kick is pending (then the caller reports first).
+// pause waits for d, or until a kick or the end of ctx; it reports whether ctx
+// goes on.
+func (e *Edge) pause(ctx context.Context, d time.Duration) bool {
+	wctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if e.armPoll(cancel) {
+		sleepCtx(wctx, d)
+		e.disarmPoll()
+	}
+	return ctx.Err() == nil
+}
+
+// armPoll registers cancel as the cancel of the poll, or pause, about to
+// start, unless a kick is pending (then the caller reports first).
 func (e *Edge) armPoll(cancel context.CancelFunc) bool {
 	e.pollMu.Lock()
 	defer e.pollMu.Unlock()
@@ -699,11 +751,14 @@ func (e *Edge) disarmPoll() bool {
 // config source's contact does not count: config polls that succeed say
 // nothing about a feed endpoint that keeps failing (missing on an older
 // control plane, not routed by a proxy, undecodable), whose retries must
-// still reach the backoff cap.
+// still reach the backoff cap. Requests start at least backoffMin apart: feeds
+// are not signed, so anyone who answers for the control plane can have a new
+// one ready each time. A control plane makes one every few seconds at most.
 func (e *Edge) feedLoop(ctx context.Context) {
 	var have configsync.FeedVersion
 	var fails failures
 	for {
+		start := time.Now()
 		f, err := e.o.Feed.NextFeed(ctx, have)
 		if ctx.Err() != nil {
 			return
@@ -729,6 +784,9 @@ func (e *Edge) feedLoop(ctx context.Context) {
 		have = configsync.FeedOf(f)
 		e.dns.SetFeed(f)
 		e.log.Debug("feed applied", "epoch", f.Epoch, "seq", f.Seq, "down", len(f.Down))
+		if !sleepCtx(ctx, e.backoffMin-time.Since(start)) {
+			return
+		}
 	}
 }
 

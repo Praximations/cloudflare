@@ -366,16 +366,18 @@ type Edge struct {
 	inconclusive bool // the live generation's window ended without a verdict (too few requests)
 	fetched      configsync.Version
 	rejected     *configsync.Version
+	claimed      bool // rejected is what a config that its source refused claimed to be
 	errMsg       string
 	reverted     *configsync.Revert
 	lkgFailed    bool
 	revertFailed bool      // persisting the reverted revisions failed
 	started      time.Time // when Run started (stale-alarm base before any contact)
 
-	// The sync loop's poll in flight, cut short when a status change must
-	// reach a source that piggybacks reports on polls (see kickPoll).
+	// The sync loop's poll in flight, or its pause between two, cut short when
+	// a status change must reach a source that piggybacks reports on polls
+	// (see kickPoll).
 	pollMu     sync.Mutex
-	pollCancel context.CancelFunc // nil between polls
+	pollCancel context.CancelFunc // nil outside of both
 	pollKicked bool               // report before the next poll
 
 	reportMu    sync.Mutex      // serialises reports: the source gets them in snapshot order
@@ -546,6 +548,9 @@ func New(o Options) (*Edge, error) {
 	})
 	e.registerMetrics()
 	e.initTrust(trustPolicy) // trust_alarms.go
+	if ts, ok := o.Source.(configsync.TrustSetter); ok {
+		ts.SetTrust(trustPolicy) // it checks configs before it decodes them
+	}
 	return e, nil
 }
 
@@ -671,30 +676,9 @@ func (e *Edge) load(cfg *edgeconfig.Config, fromLKG bool) error {
 	e.loadMu.Lock()
 	defer e.loadMu.Unlock()
 	ver := configsync.Of(cfg)
-
-	e.mu.Lock()
-	if e.cur != nil && e.cur.gen.ver == ver {
-		e.mu.Unlock()
-		return nil
+	if known, err := e.loadKnown(ver, cfg.Digest); known {
+		return err
 	}
-	retaken := e.wd.Reverted(ver)
-	if retaken && e.cur != nil {
-		e.mu.Unlock()
-		e.log.Warn("not applying a revision the watchdog reverted", "epoch", ver.Epoch, "rev", ver.Rev)
-		return errReverted
-	}
-	// The last good generation coming back (e.g. an aborted rollout): a
-	// pointer swap, no rebuild and no new window.
-	if g := e.good; g != nil && g.ver == ver && cfg.Digest != "" && cfg.Digest == g.cfg.Digest {
-		if e.cur != nil {
-			e.prev = e.cur.gen
-		}
-		e.installLocked(g, false)
-		e.mu.Unlock()
-		e.afterSwap(g, "reinstated the last good config")
-		return nil
-	}
-	e.mu.Unlock()
 
 	g, err := e.verifyAndBuild(cfg)
 	if err != nil {
@@ -707,10 +691,12 @@ func (e *Edge) load(cfg *edgeconfig.Config, fromLKG bool) error {
 	}
 
 	e.mu.Lock()
+	retaken := e.wd.Reverted(ver) // only while the edge runs nothing (loadKnown)
 	if e.cur != nil {
 		e.prev = e.cur.gen
 	}
 	e.installLocked(g, !fromLKG)
+	e.takenLocked(ver)
 	if fromLKG {
 		e.good = g
 	}
@@ -740,6 +726,53 @@ func (e *Edge) load(cfg *edgeconfig.Config, fromLKG bool) error {
 			"epoch", ver.Epoch, "rev", ver.Rev, "digest", cfg.Digest, "ignored_settings", ignored)
 	}
 	return nil
+}
+
+// loadKnown handles a version that the edge needs no config for: the live
+// one, one the watchdog reverted (the error is errReverted) and the last
+// good one, which it reinstates. known is false for every other version.
+// digest is that of the config offered under this version, whose signatures
+// do not matter: nothing of it is used. e.loadMu is held.
+func (e *Edge) loadKnown(ver configsync.Version, digest string) (known bool, err error) {
+	e.mu.Lock()
+	if e.cur != nil && e.cur.gen.ver == ver {
+		e.mu.Unlock()
+		return true, nil
+	}
+	if e.cur != nil && e.wd.Reverted(ver) {
+		e.mu.Unlock()
+		e.log.Warn("not applying a revision the watchdog reverted", "epoch", ver.Epoch, "rev", ver.Rev)
+		return true, errReverted
+	}
+	// The last good generation coming back (e.g. an aborted rollout): a
+	// pointer swap, no rebuild and no new window.
+	if g := e.good; g != nil && g.ver == ver && digest != "" && digest == g.cfg.Digest {
+		if e.cur != nil {
+			e.prev = e.cur.gen
+		}
+		e.installLocked(g, false)
+		e.takenLocked(ver)
+		e.mu.Unlock()
+		e.afterSwap(g, "reinstated the last good config")
+		return true, nil
+	}
+	e.mu.Unlock()
+	return false, nil
+}
+
+// refuse handles a config that its source refused, which claims to be ver:
+// it is rejected, unless the edge needs nothing from it (known, see
+// loadKnown). The control plane would read the rejection of a version that
+// runs as a refusal of its own config, and halt its rollout.
+func (e *Edge) refuse(ver configsync.Version, rej *configsync.RejectError) (known bool) {
+	e.loadMu.Lock()
+	defer e.loadMu.Unlock()
+	if known, _ := e.loadKnown(ver, rej.Digest); known {
+		e.log.Warn("config refused; the edge needs none for this revision", "epoch", ver.Epoch, "rev", ver.Rev, "err", rej)
+		return true
+	}
+	e.reject(ver, rej)
+	return false
 }
 
 // verifyAndBuild runs the load pipeline up to (not including) the swap.
@@ -773,6 +806,17 @@ func (e *Edge) installLocked(g *generation, watch bool) {
 	}
 }
 
+// takenLocked is called when the edge has taken ver from its source. The
+// refusal of a config that claimed to be ver, or a later revision, is no
+// longer reported: the control plane would read it as a refusal of its own
+// config of that number, now or once it publishes one, and halt its rollout.
+// e.mu is held.
+func (e *Edge) takenLocked(ver configsync.Version) {
+	if r := e.rejected; r != nil && (*r == ver || e.claimed && r.Epoch == ver.Epoch && r.Rev > ver.Rev) {
+		e.rejected, e.errMsg = nil, ""
+	}
+}
+
 // afterSwap reconciles the long-lived runtimes with the live generation and
 // triggers a report. e.loadMu is held, so reconciles follow swap order.
 func (e *Edge) afterSwap(g *generation, msg string) {
@@ -790,6 +834,7 @@ func (e *Edge) reject(ver configsync.Version, err error) {
 	e.mu.Lock()
 	v := ver
 	e.rejected, e.errMsg = &v, clip(err.Error(), maxStatusError)
+	_, e.claimed = errors.AsType[*configsync.RejectError](err)
 	e.mu.Unlock()
 	e.rejects.Inc()
 	e.log.Error("config rejected; keeping the current config", "epoch", ver.Epoch, "rev", ver.Rev, "err", err)
@@ -830,7 +875,7 @@ func (e *Edge) checkWatchdog() {
 	case VerdictRevert:
 		from := cur.gen.ver
 		f := from
-		e.rejected, e.errMsg = &f, clip(reason, maxStatusError)
+		e.rejected, e.errMsg, e.claimed = &f, clip(reason, maxStatusError), false
 		to, proven := e.revertTargetLocked(cur.gen)
 		if to == nil {
 			// Nothing to revert to: the revision keeps serving and is not
@@ -864,10 +909,11 @@ func (e *Edge) checkWatchdog() {
 }
 
 // kickPoll makes the status reach the source without waiting for the poll
-// in flight to end: the sync loop cuts that poll short, reports, and polls
-// again at once. A source that piggybacks reports on polls (HTTPSource)
-// would otherwise send a revert only when the long poll in flight ends (up
-// to its wait, 30s by default), while rollout gates wait for it.
+// in flight, or the pause before the next one, to end: the sync loop cuts it
+// short, reports, and polls again at once. A source that piggybacks reports
+// on polls (HTTPSource) would otherwise send a revert only when the long poll
+// in flight ends (up to its wait, 30s by default), while rollout gates wait
+// for it.
 func (e *Edge) kickPoll() {
 	e.pollMu.Lock()
 	e.pollKicked = true

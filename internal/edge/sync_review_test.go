@@ -176,3 +176,48 @@ func TestReportLoopTicksFirstAfterItsPhase(t *testing.T) {
 		t.Fatal("the first report carries no telemetry summary: not the periodic tick")
 	}
 }
+
+// feedFunc is a feed source.
+type feedFunc func(context.Context, configsync.FeedVersion) (*configsync.Feed, error)
+
+func (f feedFunc) NextFeed(ctx context.Context, have configsync.FeedVersion) (*configsync.Feed, error) {
+	return f(ctx, have)
+}
+
+// Feeds are not signed. A host that has a new one ready for every request
+// does not make the edge ask in a hot loop, but a feed that took a while to
+// come is followed by the next request at once.
+func TestFeedLoopIsPaced(t *testing.T) {
+	const gap = 50 * time.Millisecond
+	var starts []time.Time
+	done := make(chan struct{})
+	e := newTestEdge(t, Options{Feed: feedFunc(func(ctx context.Context, have configsync.FeedVersion) (*configsync.Feed, error) {
+		starts = append(starts, time.Now())
+		switch len(starts) {
+		case 5: // a long poll
+			time.Sleep(4 * gap)
+		case 7:
+			close(done)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		return &configsync.Feed{Epoch: testEpoch, Seq: have.Seq + 1}, nil
+	})})
+	e.backoffMin = gap
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	go e.feedLoop(ctx)
+	select {
+	case <-done:
+	case <-time.After(20 * time.Second):
+		t.Fatal("no 7 requests")
+	}
+	for i, s := range starts[1:] {
+		if d := s.Sub(starts[i]); d < gap {
+			t.Errorf("request %d followed after %v, want at least %v", i+2, d, gap)
+		}
+	}
+	if d := starts[5].Sub(starts[4]); d >= 5*gap {
+		t.Errorf("the request after a long poll of %v followed after %v", 4*gap, d)
+	}
+}

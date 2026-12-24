@@ -57,7 +57,8 @@ func TestReportedSummariesAreNumberedAndTheLastIsFinal(t *testing.T) {
 	src := &fakeSource{}
 	e := newTestEdge(t, Options{Source: src, ReportInterval: time.Hour})
 	stop := runEdge(t, e)
-	waitFor(t, 5*time.Second, "serving", e.serving.Load)
+	// Not once it serves: the sync loop reports once when it starts.
+	waitFor(t, 5*time.Second, "the first report", func() bool { return src.nReports() > 0 })
 	e.reportOnce(context.Background(), time.Second) // a periodic report: ends interval 1
 	e.reportState(context.Background())             // carries interval 1 again
 	e.reportOnce(context.Background(), time.Second) // interval 2

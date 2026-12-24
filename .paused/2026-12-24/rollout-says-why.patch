@@ -1,0 +1,614 @@
+diff --git a/internal/control/rollout.go b/internal/control/rollout.go
+index 0066af81b63de4f6b4b1c2ec14454247ffbe37a9..951fa26e9b00c3388c86c9da8f51591135d4df58 100644
+--- a/internal/control/rollout.go
++++ b/internal/control/rollout.go
+@@ -105,14 +105,15 @@ import (
+ //     approval, unless this process can compile the data the edges run
+ //     (recompiledBasesLocked), and edges keep what they run until a stage
+ //     of the candidate targets them, also after a halt.
+-//   - If every live edge runs a revision of another store epoch, the store
+-//     was reset: the latest revision completes at once.
+ //   - If no live edge runs a revision of this epoch (new edges, edges whose
+ //     last-known-good config did not load), nothing tells what the fleet
+ //     runs: every edge stays held (RolloutState.SeedHold) until
+ //     edges that do tell report, or an operator approves the latest
+ //     revision, which then reaches every edge at once as a first revision
+-//     does. A first deployment without a state file needs that approval.
++//     does. A first deployment without a state file needs that approval, and
++//     so does a store that is not the one the edges were served from (every
++//     live edge runs a revision of another epoch): it may be an empty one
++//     that would take every zone off the edges.
+ //
+ // So no stage starts after a restart before that report round (the bounded
+ // wait for the edges to reconnect and report) is over, and every stage
+@@ -505,6 +506,11 @@ func (s *Service) seedDueNow(timer bool, edges []configsync.EdgeState) bool {
+ 	return true
+ }
+ 
++// otherStore is the seed hold when every live edge runs a revision of another
++// store epoch.
++const otherStore = "the store is not the one these edges were served from: it was lost, replaced or restored. " +
++	"Approve only if the zones listed by GET /api/v1/zones are complete."
++
+ // seedEvidence is what the live edges report about the store epoch.
+ type seedEvidence struct {
+ 	live    int
+@@ -575,11 +581,7 @@ func (s *Service) decideSeedLocked(ev seedEvidence) {
+ 	}
+ 	if total == 0 {
+ 		if ev.none == 0 && ev.beyond == 0 {
+-			s.endSeedLocked("")
+-			r.fileHalt = nil
+-			s.log.Warn("rollout: every live edge runs a revision of another store epoch (store reset); the latest revision completes at once", "live", ev.live)
+-			s.proposeLatestLocked(0)
+-			s.syncRolloutLocked(nil)
++			s.seedHoldLocked(otherStore)
+ 			return
+ 		}
+ 		s.seedHoldLocked(fmt.Sprintf("no live edge runs a revision of this store epoch (%d run none, %d another epoch, %d name one that this store did not offer them and has not skipped: it is too far beyond its latest, or was named shortly after another edge's)", ev.none, ev.other, ev.beyond))
+@@ -839,6 +841,11 @@ func (s *Service) proposeLocked(next *edgeconfig.Config) {
+ 	}
+ 	r.ctrl.Propose(next.Epoch, next.Rev, a.Lane, a.Violations)
+ 	s.noteBudgetHoldLocked(next, a.Violations)
++	if s.devMode && len(a.Violations) == 0 { // `platform dev` turns the guard off
++		if vs := rollout.Check(r.stable, next, rollout.Limits{}); len(vs) > 0 {
++			s.log.Warn("rollout: outside platform dev this change would wait for an approval", "rev", next.Rev, "why", inWords(vs))
++		}
++	}
+ }
+ 
+ // waitLocked says why next must wait for the candidate in flight instead of
+@@ -1591,7 +1598,7 @@ type RolloutState struct {
+ 	SeedHold string `json:"seed_hold,omitempty"`
+ 	// Restored says how the stable revision was decided at start:
+ 	// "file" (RolloutStateFile), "edges", "approved" (SeedHold approved),
+-	// or "" (a first revision, or a store reset).
++	// or "" (a first revision).
+ 	Restored string `json:"restored,omitempty"`
+ 	// PersistError is the last failure to read or write the state file.
+ 	PersistError string `json:"persist_error,omitempty"`
+@@ -1657,6 +1664,9 @@ func (s *Service) rolloutStateLocked() RolloutState {
+ 	if out.Stable == 0 {
+ 		out.StableKnown = false
+ 	}
++	if out.Phase == rollout.PhaseComplete {
++		out.Held = nil // approved, or left from before
++	}
+ 	if l := r.latest; l != nil {
+ 		out.Latest = l.Rev
+ 	}
+diff --git a/internal/control/service.go b/internal/control/service.go
+index 536bcc84c12728a71265d6ba26581a77f809d9ef..f34439fb81a63af3d8cadae6c0124d4e303c958b 100644
+--- a/internal/control/service.go
++++ b/internal/control/service.go
+@@ -136,8 +136,8 @@ type Options struct {
+ 	// revision, e.g. a first deployment) the latest revision is held as a
+ 	// seed hold until an operator approves it (RolloutState.SeedHold,
+ 	// ApproveRollout with the latest revision); it then completes at once.
+-	// After a store reset (every reporting edge runs another epoch) the
+-	// first revision completes at once. If the file or an edge names a
++	// The same goes for a store that is not the one the edges were served
++	// from (every reporting edge runs another epoch). If the file or an edge names a
+ 	// revision beyond the store's latest (the store was restored from a
+ 	// backup), it skips those numbers, and what it holds rolls out as a
+ 	// change (rollout_renumber.go).
+diff --git a/internal/control/status_warnings.go b/internal/control/status_warnings.go
+index 746b35aa82250dbc16dbb82339b9586f2985516c..b71ed7fd6813f65b307cec0c1e70912b03b94902 100644
+--- a/internal/control/status_warnings.go
++++ b/internal/control/status_warnings.go
+@@ -1,14 +1,29 @@
+ package control
+ 
+ import (
++	"cmp"
++	"context"
++	"errors"
+ 	"fmt"
+ 	"slices"
++	"strings"
++	"time"
++
++	"github.com/Praximations/cloudflare/internal/configsync"
++	"github.com/Praximations/cloudflare/internal/model"
++	"github.com/Praximations/cloudflare/internal/rollout"
++	"github.com/Praximations/cloudflare/internal/store"
+ )
+ 
+-// statusSource is one source of ConfigStatus.Warnings outside this package.
++// ConfigStatus lines about changes that do not go out, edges that are gone,
++// tunnels without a connector, uploaded certificates that end and flags that
++// are missing. A line shows at most maxWaitingEdges names and counts the rest
++// (edgeNames).
++
++// statusSource is one source of ConfigStatus.Warnings.
+ type statusSource struct {
+ 	name string
+-	f    func() []string
++	f    func() ([]string, error)
+ }
+ 
+ // AddStatusWarnings adds the lines that f returns to every ConfigStatus,
+@@ -18,14 +33,17 @@ type statusSource struct {
+ func (s *Service) AddStatusWarnings(name string, f func() []string) {
+ 	s.mu.Lock()
+ 	defer s.mu.Unlock()
+-	s.statusSources = append(s.statusSources, statusSource{name, f})
++	s.statusSources = append(s.statusSources, statusSource{name, func() ([]string, error) { return f(), nil }})
+ }
+ 
+ func (s *Service) addedWarnings() []string {
+ 	s.mu.Lock()
+ 	sources := slices.Clone(s.statusSources)
+ 	s.mu.Unlock()
+-	var out []string
++	return warningsOf(sources)
++}
++
++func warningsOf(sources []statusSource) (out []string) {
+ 	for _, src := range sources {
+ 		out = append(out, src.warnings()...)
+ 	}
+@@ -33,10 +51,341 @@ func (s *Service) addedWarnings() []string {
+ }
+ 
+ func (s statusSource) warnings() (out []string) {
++	unavailable := func(why any) []string {
++		return []string{truncate(fmt.Sprintf("status of %s unavailable: %v", s.name, why), maxLastErrorLen)}
++	}
+ 	defer func() {
+ 		if r := recover(); r != nil {
+-			out = []string{truncate(fmt.Sprintf("status of %s unavailable: %v", s.name, r), maxLastErrorLen)}
++			out = unavailable(r)
+ 		}
+ 	}()
+-	return s.f()
++	out, err := s.f()
++	if err != nil {
++		return unavailable(err)
++	}
++	return out
++}
++
++// deliveryWarnings returns the lines of this file; edges is the ConfigStatus's
++// edge list.
++func (s *Service) deliveryWarnings(ctx context.Context, edges []configsync.EdgeState) []string {
++	stored := func(name string, f func(store.Tx) ([]string, error)) statusSource {
++		return statusSource{name, func() (out []string, err error) {
++			err = s.store.View(ctx, func(tx store.Tx) error {
++				var err error
++				out, err = f(tx)
++				return err
++			})
++			return out, err
++		}}
++	}
++	sources := []statusSource{
++		{"the rollout", func() ([]string, error) {
++			if b := s.RolloutBlocked(); b != nil {
++				return []string{b.Source + ": " + b.Text}, nil
++			}
++			return nil, nil
++		}},
++		stored("edges", func(tx store.Tx) ([]string, error) { return s.edgesGone(tx, edges) }),
++		stored("tunnels", func(tx store.Tx) ([]string, error) { return s.tunnelsDown(tx, edges) }),
++		stored("uploaded certificates", s.certificatesEnding),
++	}
++	if !s.devMode {
++		sources = append(sources, stored("the set-up", s.missingSetup))
++	}
++	return warningsOf(sources)
++}
++
++// ---- changes that do not go out -------------------------------------------------
++
++// RolloutBlocked says why no change reaches the edges until somebody acts.
++type RolloutBlocked struct {
++	Source string // what the ConfigStatus line starts with: rollout_held, rollout_halted or rollout_seed_hold
++	Text   string // what happened, what it means and the call that ends it
++}
++
++func (b *RolloutBlocked) Error() string { return b.Text }
++
++// Halted reports that a rollout was stopped; otherwise a revision waits for
++// an approval.
++func (b *RolloutBlocked) Halted() bool { return b.Source == "rollout_halted" }
++
++// RolloutBlocked returns why no change reaches the edges until somebody acts,
++// or nil while changes go out.
++func (s *Service) RolloutBlocked() *RolloutBlocked { return s.rolloutState().blocked() }
++
++func (st RolloutState) blocked() *RolloutBlocked {
++	switch {
++	case !st.Enforced: // every edge is sent the latest revision
++	case st.Seeding && st.SeedHold == "": // the control plane just started
++	case st.Seeding:
++		text := "no change reaches the edges since the control plane started: they keep what they run, and an edge that runs nothing gets nothing. " +
++			"Why: " + st.SeedHold
++		if st.SeedHold != otherStore {
++			text += ". This is normal for the first edges of a new control plane."
++		}
++		if st.Latest == 0 {
++			text += " There is no revision to approve yet: see last_error in GET /api/v1/config/status."
++		} else {
++			text += fmt.Sprintf(" To send revision %d to every edge at once: %s.", st.Latest, approveCall(st.Latest))
++		}
++		return &RolloutBlocked{"rollout_seed_hold", text}
++	case st.Phase == rollout.PhaseHeld:
++		return &RolloutBlocked{"rollout_held", fmt.Sprintf("revision %d waits for an approval, and until then no later change reaches the edges, "+
++			"of any zone, cache purges included. Why: %s. If this is intended: %s. If not, revert the change.",
++			st.Candidate, inWords(st.Held), approveCall(st.Candidate))}
++	case st.Phase == rollout.PhaseHalted:
++		return halted(fmt.Sprintf("revision %d was halted: %s", st.Candidate, st.Halt))
++	case st.Phase == rollout.PhaseComplete && st.StickyHalt != "": // the edges ran it already when the control plane started
++		return halted(st.StickyHalt)
++	}
++	return nil
++}
++
++func halted(what string) *RolloutBlocked {
++	return &RolloutBlocked{"rollout_halted", what + ". No later change reaches the edges without an approval, of any zone, cache purges included. " +
++		"Write a change that corrects or reverts what went wrong. To try the same again: " + writeAndApprove + "."}
++}
++
++// approveCall is the call that approves revision rev.
++func approveCall(rev uint64) string {
++	return fmt.Sprintf(`POST /api/v1/config/rollout/approve with {"rev": %d}`, rev)
++}
++
++// inWords says what holds a revision.
++func inWords(vs []rollout.Violation) string {
++	var out []string
++	for _, v := range vs[:min(len(vs), maxWaitingEdges)] {
++		out = append(out, v.Plain())
++	}
++	s := strings.Join(out, "; ")
++	if more := len(vs) - len(out); more > 0 {
++		s += fmt.Sprintf(" and %d more", more)
++	}
++	return s
++}
++
++// blockedFor is RolloutBlocked for somebody who waits for revision rev: nil
++// too before rev is published (it may be the one that ends the hold), and when
++// every edge may have rev already.
++func (s *Service) blockedFor(rev uint64) *RolloutBlocked {
++	if cur := s.hub.Current(); cur == nil || cur.Rev < rev {
++		return nil
++	}
++	// This waits until the publisher has proposed what it gave the Hub: it
++	// holds the rollout's lock for both.
++	st := s.rolloutState()
++	if !st.Seeding && rev <= st.Stable {
++		return nil
++	}
++	return st.blocked()
++}
++
++// WaitDelivered is WaitApplied for a caller who wants to know at once that the
++// wait is in vain: it returns a *RolloutBlocked as soon as rev, or one before
++// it whose changes it carries, waits for somebody to act.
++func (s *Service) WaitDelivered(ctx context.Context, rev uint64) error {
++	for {
++		if b := s.blockedFor(rev); b != nil {
++			return b
++		}
++		step, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
++		err := s.WaitApplied(step, rev)
++		cancel()
++		if ctx.Err() != nil || !errors.Is(err, context.DeadlineExceeded) {
++			return err
++		}
++	}
++}
++
++// NotDelivered says where the delivery of revision rev is, and which connected
++// edges do not run it yet.
++func (s *Service) NotDelivered(rev uint64) string {
++	var out string
++	cur, st := s.hub.Current(), s.rolloutState()
++	switch b := st.blocked(); {
++	case cur == nil || cur.Rev < rev:
++		out = fmt.Sprintf("revision %d is not published yet", rev)
++		s.mu.Lock()
++		if s.publishErr != "" {
++			out += ": " + s.publishErr
++		}
++		s.mu.Unlock()
++	case b != nil:
++		out = b.Text
++	case st.Seeding:
++		out = "the control plane just started and waits for the edges to say what they run"
++	case st.Phase == rollout.PhaseRolling && st.Candidate < rev:
++		out = fmt.Sprintf("revision %d waits for revision %d, which rolls out first and is at stage %s", rev, st.Candidate, st.StageName)
++	case st.Phase == rollout.PhaseRolling:
++		out = fmt.Sprintf("revision %d rolls out and is at stage %s", st.Candidate, st.StageName)
++	default:
++		out = fmt.Sprintf("every edge is sent revision %d", st.Stable)
++	}
++	if behind, _ := s.edgesBefore(rev); behind.n > 0 {
++		out += fmt.Sprintf(". Connected edges that do not run revision %d or a later one: %s", rev, behind.String())
++	}
++	return out
++}
++
++// ---- edges, tunnels, certificates, set-up -----------------------------------------
++
++// edgesGone names the edges that should run and were not heard from for longer
++// than the live window: the active nodes, and the edges with a shared token.
++// Of those the Hub knows only the ones seen since the control plane started.
++func (s *Service) edgesGone(tx store.Tx, edges []configsync.EdgeState) ([]string, error) {
++	list, err := store.List[*model.Node](tx, model.KindNode, "")
++	if err != nil {
++		return nil, err
++	}
++	nodes := make(map[string]*model.Node, len(list))
++	for _, n := range list {
++		nodes[n.ID] = n
++	}
++	var gone edgeNames
++	for _, e := range edges {
++		n := nodes[e.EdgeID]
++		delete(nodes, e.EdgeID)
++		deleted := n == nil && strings.HasPrefix(e.EdgeID, model.PrefixNode+"_")
++		if e.Live || deleted || n != nil && n.State != model.NodeActive {
++			continue
++		}
++		seen := "last seen " + stamp(e.LastSeen)
++		if n != nil {
++			seen = n.Name + ", " + seen
++		}
++		gone.add(e.EdgeID, seen)
++	}
++	started, until := s.reportWindow()
++	now, window := s.now(), s.hub.LiveWindow()
++	if !started.IsZero() && !now.Before(until) {
++		for _, n := range list { // in the order of their IDs
++			if nodes[n.ID] != nil && n.State == model.NodeActive && !now.Before(n.EnrolledAt.Add(window)) {
++				gone.add(n.ID, n.Name+", not seen since the control plane started at "+stamp(started))
++			}
++		}
++	}
++	if gone.n == 0 {
++		return nil, nil
++	}
++	return []string{fmt.Sprintf("edges_gone: %s not heard from for more than %s: %s. If such an edge still runs, it serves what it last received and "+
++		"gets no change. Start it again or repair its connection to the control plane. If it is not coming back, delete the node "+
++		"(DELETE /api/v1/nodes/{node_id}) or drain it (POST /api/v1/nodes/{node_id}/drain); an edge with a shared token leaves this line "+
++		"when the control plane is restarted.", plural(gone.n, "edge"), window, gone.String())}, nil
++}
++
++// tunnelsDown names the tunnels that an enabled route leads to and that no
++// connected edge has a connector of.
++func (s *Service) tunnelsDown(tx store.Tx, edges []configsync.EdgeState) ([]string, error) {
++	if _, until := s.reportWindow(); s.now().Before(until) {
++		return nil, nil // edges that have a connector may not have reported yet
++	}
++	routes, err := store.List[*model.Route](tx, model.KindRoute, "")
++	if err != nil {
++		return nil, err
++	}
++	pools, err := store.List[*model.Pool](tx, model.KindPool, "")
++	if err != nil {
++		return nil, err
++	}
++	tunnels, err := store.List[*model.Tunnel](tx, model.KindTunnel, "")
++	if err != nil {
++		return nil, err
++	}
++	hosts := make(map[string]string) // pool ID -> the host of a route to it
++	for _, r := range routes {
++		for _, id := range r.Pools {
++			if !r.Disabled {
++				hosts[id] = r.Host
++			}
++		}
++	}
++	used := make(map[string]string) // tunnel ID -> such a host
++	for _, p := range pools {
++		for _, o := range p.Origins {
++			if id, ok := strings.CutPrefix(o.Address, model.TunnelPrefix); ok && !o.Disabled && hosts[p.ID] != "" {
++				used[id] = hosts[p.ID]
++			}
++		}
++	}
++	for _, e := range edges {
++		for _, id := range e.Tunnels {
++			if e.Live {
++				delete(used, id)
++			}
++		}
++	}
++	var down edgeNames
++	for _, t := range tunnels {
++		if host := used[t.ID]; host != "" {
++			down.add(t.Name, t.ID+", for "+host)
++		}
++	}
++	if down.n == 0 {
++		return nil, nil
++	}
++	return []string{fmt.Sprintf("tunnel_down: %s without a connector on any connected edge: %s. Requests for it fail (tunnel_unavailable) "+
++		"unless another origin takes them. Start platform connector for it, or look at its log.", plural(down.n, "tunnel"), down.String())}, nil
++}
++
++// certificatesEnding names the uploaded certificates that end soon or have
++// ended, the first to end first: nothing renews them.
++func (s *Service) certificatesEnding(tx store.Tx) ([]string, error) {
++	list, err := store.List[*model.Certificate](tx, model.KindCertificate, "")
++	if err != nil {
++		return nil, err
++	}
++	now := s.now()
++	list = slices.DeleteFunc(list, func(c *model.Certificate) bool {
++		return c.Source != model.CertUploaded || c.NotAfter.IsZero() || c.NotAfter.Sub(now) >= certEndingBefore
++	})
++	if len(list) == 0 {
++		return nil, nil
++	}
++	slices.SortFunc(list, func(a, b *model.Certificate) int {
++		return cmp.Or(a.NotAfter.Compare(b.NotAfter), cmp.Compare(a.ID, b.ID))
++	})
++	var names edgeNames
++	for _, c := range list {
++		ends := "ends "
++		if !now.Before(c.NotAfter) {
++			ends = "ended "
++		}
++		host := "no name"
++		if len(c.Hostnames) > 0 {
++			host = c.Hostnames[0]
++		}
++		if more := len(c.Hostnames) - 1; more > 0 {
++			host += fmt.Sprintf(" and %s", plural(more, "other name"))
++		}
++		names.add(host, c.ID+", "+ends+stamp(c.NotAfter))
++	}
++	return []string{fmt.Sprintf("certificate_ending: %s with less than 14 days left, which nothing renews: %s. Visitors get an error once it has ended. "+
++		"Upload a new one for the same names (POST /api/v1/zones/{zone_id}/certificates), then delete the old one.",
++		plural(names.n, "uploaded certificate"), names.String())}, nil
++}
++
++// certEndingBefore is how long before its end an uploaded certificate is named.
++const certEndingBefore = 14 * 24 * time.Hour
++
++// missingSetup says what does not work without a flag that is not set.
++func (s *Service) missingSetup(tx store.Tx) ([]string, error) {
++	nodes, err := store.List[*model.Node](tx, model.KindNode, "")
++	if err != nil {
++		return nil, err
++	}
++	var out []string
++	if len(s.platform.Nameservers) == 0 {
++		out = append(out, "setup: -nameserver is not set: zones have no nameservers to enter at a registrar, so no domain can be moved to this platform. "+
++			"Restart the control plane with -nameserver, once for each nameserver.")
++	}
++	if addrs, _ := steeringAddrs(s.platform.EdgeAddrs, nodes); len(addrs) == 0 {
++		out = append(out, "setup: no edge address is known: DNS has no address for proxied names, so visitors cannot reach them. "+
++			"Restart the control plane with -edge-addr, or start enrolled edges with -addr.")
++	}
++	if s.checkDelegation == nil {
++		out = append(out, "setup: -delegation-resolver is not set: nobody checks where a domain is delegated, so zones stay pending "+
++			"and get no certificate from an ACME CA. Restart the control plane with -delegation-resolver.")
++	}
++	return out, nil
+ }
+diff --git a/internal/rollout/budget.go b/internal/rollout/budget.go
+index 950a082039908156fb78eea3feed3623baf03bbc..e92318fb32126358af09ce2a39543f33a1675d18 100644
+--- a/internal/rollout/budget.go
++++ b/internal/rollout/budget.go
+@@ -374,9 +374,12 @@ func (b *Budget) check(prev, next *edgeconfig.Config, ps, ns map[string]SectionS
+ 		window += " before the hold at " + end.UTC().Format(time.RFC3339)
+ 	}
+ 	pct := int64(l.MaxShrinkPercent)
++	// The history counts the managed rulesets together, so their peak is only
++	// compared while next executes one (executedRulesets).
++	managed := len(executedRulesets(next)) > 0
+ 	var vs []Violation
+ 	for _, s := range sectionNames {
+-		if s == "total" || slices.Contains(l.Exempt, s) || heldForShrink(held, s) {
++		if s == "total" || s == managedRules && !managed || slices.Contains(l.Exempt, s) || heldForShrink(held, s) {
+ 			continue
+ 		}
+ 		peak := 0
+diff --git a/internal/rollout/guard.go b/internal/rollout/guard.go
+index adac2bbfea97d5addede5f287ed970267d43aa74..fb23f07b744e176525dd0780cfaa3ed4c9848fa4 100644
+--- a/internal/rollout/guard.go
++++ b/internal/rollout/guard.go
+@@ -286,7 +286,7 @@ type artifactKey struct {
+ 
+ // label is how violation messages name the artifact.
+ func (k artifactKey) label() string {
+-	if k.section == "managed_rules" {
++	if k.section == managedRules {
+ 		return "managed ruleset " + k.name
+ 	}
+ 	return "list " + k.name
+@@ -319,7 +319,7 @@ func artifactStats(c *edgeconfig.Config) map[artifactKey]SectionStats {
+ 	}
+ 	for i := range c.ManagedRulesets {
+ 		rs := &c.ManagedRulesets[i]
+-		k := artifactKey{"managed_rules", rs.ID}
++		k := artifactKey{managedRules, rs.ID}
+ 		s := out[k]
+ 		for j := range rs.Rules {
+ 			s.add(encodedSize(&rs.Rules[j]))
+@@ -329,6 +329,35 @@ func artifactStats(c *edgeconfig.Config) map[artifactKey]SectionStats {
+ 	return out
+ }
+ 
++// managedRules is the section of the managed rulesets.
++const managedRules = "managed_rules"
++
++// executedRulesets returns the IDs of the managed rulesets that a rule of
++// some zone of c executes. The compiler publishes only those, so the last zone
++// that turns its WAF off takes the ruleset out of the config. That is no loss:
++// the emptied and shrink rules, and the change budget, judge only rulesets
++// that the next config still executes. The zones' rules that execute them are
++// counted in the rules section, which is judged as any other.
++func executedRulesets(c *edgeconfig.Config) map[string]bool {
++	out := make(map[string]bool)
++	if c == nil {
++		return out
++	}
++	for i := range c.Zones {
++		if c.Zones[i].Policy == nil {
++			continue
++		}
++		for _, ph := range c.Zones[i].Policy.Phases {
++			for _, r := range ph.Rules {
++				if r.Params != nil && r.Params.Execute != nil {
++					out[r.Params.Execute.Ruleset] = true
++				}
++			}
++		}
++	}
++	return out
++}
++
+ // checkArtifacts judges every generated artifact present in prev and next
+ // (see above), in section order and then by name, listing at most
+ // maxArtifactViolations violations.
+@@ -349,8 +378,12 @@ func checkArtifacts(prev, next *edgeconfig.Config, l Limits) []Violation {
+ 		omitted *artifactKey // the first artifact not listed
+ 		rule    string       // its first rule
+ 	)
++	executed := executedRulesets(next)
+ 	for _, k := range keys {
+ 		v := judge(pa[k], na[k], l, unitArtifact)
++		if k.section == managedRules && !executed[k.name] {
++			v.emptied, v.shrink = false, false // no zone runs it: its rules are no loss
++		}
+ 		n := v.count()
+ 		if n == 0 {
+ 			continue
+@@ -535,6 +568,15 @@ type Violation struct {
+ 	Message  string `json:"message"` // e.g. "zones: 120 -> 3 (-97%)"
+ }
+ 
++// Plain returns v in words: "zones went from 120 to 3 (-97%)".
++func (v Violation) Plain() string {
++	what, change, ok := strings.Cut(v.Message, ": ")
++	if !ok || v.Rule == RuleInternal || !strings.Contains(change, " -> ") {
++		return v.Message
++	}
++	return what + " went from " + strings.ReplaceAll(change, " -> ", " to ")
++}
++
+ // Check compares next with prev and returns the reasons to hold next for
+ // approval: the sections' violations ordered by section (see Sections),
+ // then the generated artifacts'. A nil prev (nothing to compare with) yields
+@@ -565,6 +607,14 @@ func CheckWithBudget(prev, next *edgeconfig.Config, b *Budget, now time.Time, l
+ 	}()
+ 	l = l.withDefaults()
+ 	ps, ns := Stats(prev), Stats(next)
++	// Only the rules of rulesets that next still executes can be lost.
++	managed, executed := ps[managedRules], executedRulesets(next)
++	for i := range prev.ManagedRulesets {
++		if rs := &prev.ManagedRulesets[i]; !executed[rs.ID] {
++			managed.Items -= len(rs.Rules)
++		}
++	}
++	ps[managedRules] = managed
+ 	for _, s := range sectionNames {
+ 		if slices.Contains(l.Exempt, s) {
+ 			continue

@@ -238,7 +238,7 @@ func (s *HTTPSource) pollFeed(ctx context.Context, have FeedVersion) (*Feed, err
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		return nil, fmt.Errorf("configsync: feed poll: %w", err)
+		return nil, fmt.Errorf("configsync: feed poll: %w", clipError(err))
 	}
 	defer drainClose(resp.Body)
 
@@ -261,7 +261,7 @@ func (s *HTTPSource) pollFeed(ctx context.Context, have FeedVersion) (*Feed, err
 		return f, nil
 	default:
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody))
-		return nil, fmt.Errorf("configsync: feed poll: unexpected status %s: %s", resp.Status, strings.TrimSpace(string(msg)))
+		return nil, fmt.Errorf("configsync: feed poll: unexpected status %s: %s", clipText(resp.Status, maxErrorBody), strings.TrimSpace(string(msg)))
 	}
 }
 
@@ -270,18 +270,18 @@ func (s *HTTPSource) pollFeed(ctx context.Context, have FeedVersion) (*Feed, err
 func decodeFeed(resp *http.Response) (*Feed, error) {
 	mt, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 	if err != nil || mt != FeedContentType {
-		return nil, fmt.Errorf("configsync: feed poll: unexpected content type %q", resp.Header.Get("Content-Type"))
+		return nil, fmt.Errorf("configsync: feed poll: unexpected content type %q", clipText(resp.Header.Get("Content-Type"), maxErrorBody))
 	}
 	b, err := io.ReadAll(io.LimitReader(resp.Body, MaxFeedResponse+1))
 	if err != nil {
-		return nil, fmt.Errorf("configsync: feed poll: read: %w", err)
+		return nil, fmt.Errorf("configsync: feed poll: read: %w", clipError(err))
 	}
 	if len(b) > MaxFeedResponse {
 		return nil, fmt.Errorf("configsync: feed poll: response exceeds %d bytes", MaxFeedResponse)
 	}
 	var f Feed
 	if err := json.Unmarshal(b, &f); err != nil {
-		return nil, fmt.Errorf("configsync: feed poll: decode: %w", err)
+		return nil, fmt.Errorf("configsync: feed poll: decode: %w", clipError(err))
 	}
 	if err := checkFeed(&f); err != nil {
 		return nil, err

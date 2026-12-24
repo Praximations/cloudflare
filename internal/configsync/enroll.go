@@ -246,7 +246,7 @@ func postIdentity(ctx context.Context, client *http.Client, baseURL, path, op, b
 	c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	resp, err := c.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("configsync: %s: %w", op, err)
+		return nil, fmt.Errorf("configsync: %s: %w", op, clipError(err))
 	}
 	defer drainClose(resp.Body)
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
@@ -254,18 +254,18 @@ func postIdentity(ctx context.Context, client *http.Client, baseURL, path, op, b
 		return nil, &StatusError{Op: op, StatusCode: resp.StatusCode, Message: strings.TrimSpace(string(msg))}
 	}
 	if mt, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type")); err != nil || mt != "application/json" {
-		return nil, fmt.Errorf("configsync: %s: unexpected content type %q", op, resp.Header.Get("Content-Type"))
+		return nil, fmt.Errorf("configsync: %s: unexpected content type %q", op, clipText(resp.Header.Get("Content-Type"), maxErrorBody))
 	}
 	b, err := io.ReadAll(io.LimitReader(resp.Body, maxIdentityBody+1))
 	if err != nil {
-		return nil, fmt.Errorf("configsync: %s: read response: %w", op, err)
+		return nil, fmt.Errorf("configsync: %s: read response: %w", op, clipError(err))
 	}
 	if len(b) > maxIdentityBody {
 		return nil, fmt.Errorf("configsync: %s: response exceeds %d bytes", op, maxIdentityBody)
 	}
 	var id Identity
 	if err := json.Unmarshal(b, &id); err != nil {
-		return nil, fmt.Errorf("configsync: %s: decode response: %w", op, err)
+		return nil, fmt.Errorf("configsync: %s: decode response: %w", op, clipError(err))
 	}
 	if err := id.check(); err != nil {
 		return nil, err

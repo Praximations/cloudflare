@@ -1,7 +1,10 @@
 package proxy
 
 import (
+	"bufio"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -245,5 +248,56 @@ func TestIngressSetsMethodAndPath(t *testing.T) {
 		if info.Path != tt.want || info.Method != tt.method {
 			t.Errorf("%s %s (%q): Path %q Method %q, want %q", tt.method, tt.target, tt.uri, info.Path, info.Method, tt.want)
 		}
+	}
+}
+
+// An origin cannot make the edge hold, or write to its log, more than a
+// little of what it answers in place of response headers.
+func TestResponseHeaderBounds(t *testing.T) {
+	const kib = 1 << 10
+	for _, tc := range []struct {
+		name   string
+		answer string // after the status line
+		status int
+	}{
+		{"100 KiB", "X-Pad: " + strings.Repeat("a", 100*kib) + "\r\nContent-Length: 0\r\n\r\n", 200},
+		{"200 KiB", "X-Pad: " + strings.Repeat("a", 200*kib) + "\r\nContent-Length: 0\r\n\r\n", 502},
+		{"a line without a colon", strings.Repeat("\x01", 100*kib) + "\r\n\r\n", 502},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = ln.Close() })
+			go func() {
+				for {
+					c, err := ln.Accept()
+					if err != nil {
+						return
+					}
+					go func() {
+						defer c.Close()
+						if _, err := http.ReadRequest(bufio.NewReader(c)); err == nil {
+							_, _ = io.WriteString(c, "HTTP/1.1 200 OK\r\n"+tc.answer)
+							_, _ = io.Copy(io.Discard, c)
+						}
+					}()
+				}
+			}()
+			logs := &logBuffer{}
+			rt := newRT(Options{Logger: newJSONLogger(logs)})
+			cfg := simpleConfig("flexible", routeCfg("r1", "/", "p1"), poolCfg("p1", "", originAt(t, "a", "http://"+ln.Addr().String())))
+			r := get(t, newEdge(t, mustBuild(t, rt, cfg)).URL, "www.example.com", "/")
+			if r.status != tc.status {
+				t.Fatalf("status %d, want %d", r.status, tc.status)
+			}
+			if tc.status == 502 && !strings.Contains(logs.String(), "origin request failed") {
+				t.Fatalf("no log line in %.500s", logs)
+			}
+			if n := len(logs.String()); n > 4*kib {
+				t.Fatalf("%d bytes of log: %.500s", n, logs)
+			}
+		})
 	}
 }

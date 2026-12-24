@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 
 	"github.com/Praximations/cloudflare/internal/certs"
+	"github.com/Praximations/cloudflare/internal/configsync"
 	"github.com/Praximations/cloudflare/internal/edge"
 	"github.com/Praximations/cloudflare/internal/tlskex"
 )
@@ -65,16 +66,17 @@ func kexSetup(cfg *EdgeConfig) (*tlskex.Monitor, func(context.Context) error, er
 // returns the link's options for the edge's alarms:
 //   - no HTTPClient: a private transport (a clone of
 //     http.DefaultTransport, MaxIdleConnsPerHost 4);
-//   - an HTTPClient with an *http.Transport: that transport. For an
-//     https:// ControlURL it is wrapped (tlskex.ObservedTransport) and
-//     modified in place only under ControlKexRequire, or when it has a
-//     Proxy (typeProxyRefusal); for http:// it is modified in place
-//     (tlskex.PlaintextTransport). Either way it must not be shared with
-//     another edge;
+//   - an HTTPClient with an *http.Transport: that transport, modified in
+//     place. It gets the limits of configsync.LimitTransport where it has
+//     none of its own. For an https:// ControlURL it is wrapped
+//     (tlskex.ObservedTransport) and modified further only under
+//     ControlKexRequire, or when it has a Proxy (typeProxyRefusal); for
+//     http:// it gets another dialer (tlskex.PlaintextTransport). It must
+//     not be shared with another edge;
 //   - an HTTPClient with a nil Transport: a clone of http.DefaultTransport
 //     (the shared default is never modified);
-//   - any other Transport: nothing is recorded, one log line says so, and
-//     ControlKexRequire is an error.
+//   - any other Transport: it keeps its own limits, nothing is recorded,
+//     one log line says so, and ControlKexRequire is an error.
 //
 // The caller's http.Client itself is copied, never modified.
 func (e *Edge) observeControl(cfg *EdgeConfig, mon *tlskex.Monitor, selfTest func(context.Context) error) (edge.ControlKexOptions, error) {
@@ -107,6 +109,7 @@ func (e *Edge) observeControl(cfg *EdgeConfig, mon *tlskex.Monitor, selfTest fun
 		e.log.Warn("control-link key exchange cannot be observed: the control-plane client's transport is not an *http.Transport", "transport", fmt.Sprintf("%T", t))
 	}
 	if tr != nil {
+		configsync.LimitTransport(tr)
 		if secure {
 			typeProxyRefusal(tr) // before RequireTransport, which chains it
 			c.Transport = tlskex.ObservedTransport(tr, tlskex.PathControlClient, mon)

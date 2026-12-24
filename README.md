@@ -76,7 +76,7 @@ tested:
   R8d (adding ML-DSA-65) passed 3 of 3 race-detector runs and 1 normal
   run when it was added. This revision adds R8e (edges of two versions,
   and settings that only the newer one knows). On it, all 19 passed one
-  normal-build run
+  race-detector run
   ([docs/research/replay-results.md](docs/research/replay-results.md)).
 
 The control plane is a single process with an in-memory store saved to a
@@ -100,12 +100,15 @@ JSON file; high availability and other storage engines are on the roadmap
   later one ignores a setting it does not know, but an edge older than
   this version refuses the whole config that holds one, for all zones.
   Upgrade those edges first (see [the upgrade notes](#for-this-version)).
-- Safe against a host that answers in place of the control plane. With
-  signatures such a host, a mirror for example, cannot change a config. But
-  an edge decodes an answer before it checks the signatures, so an answer
-  of 12 KB that nobody signed can make it use 3 GB of memory or more before
-  it refuses it. Let edges fetch configs over HTTPS, from hosts you trust.
-  Planned: check the signature first.
+- Fully safe against a host that answers in place of the control plane. An
+  edge with `-trusted-key-file` checks the signatures of an answer before it
+  decodes it, so such a host, a mirror for example, cannot change a config,
+  and a small answer cannot fill the edge's memory. The host can still keep
+  new configs from the edge, halt a rollout and keep a CPU of the edge busy
+  (see [Answers that an edge does not
+  trust](#answers-that-an-edge-does-not-trust)). An edge without trusted
+  keys accepts whatever it is sent. Let edges fetch configs over HTTPS, from
+  hosts you trust.
 - Proven against Let's Encrypt: the ACME client has been run against Pebble
   only (see [Certificates from Let's Encrypt](#certificates-from-lets-encrypt)).
 
@@ -897,6 +900,11 @@ visitor seems to come from a few addresses: exempt those addresses with
   origin closing the connection during the handshake. A handshake timeout
   stays 504 `origin_timeout`, a refused or unreachable address 502
   `origin_unreachable`. TLS failures are not retried on another origin.
+- **Size of response headers.** An origin's response may have at most 128
+  KiB of headers. More is 502 `origin_unreachable`, logged as `origin
+  request failed` with `server response headers exceeded 131072 bytes;
+  aborted`, and counts as a fault of the origin. For origins behind a tunnel
+  the limit is 1 MiB. Error texts in that log line are cut to 512 bytes.
 - **Private origin CAs.** A pool can carry `origin_ca_pem`: a PEM bundle
   of 1 to 20 CA certificates, at most 64 KiB, `CERTIFICATE` blocks only
   and no PEM headers. In zones on `ssl_mode` strict, the pool's origins
@@ -1374,7 +1382,9 @@ self-test checks this process, not its peers. See
 
 The control plane signs every config with each `-signing-key-file` key
 (repeatable, at most 8); an edge given `-trusted-key-file` keys checks
-the signatures before it loads a config. Two algorithms are supported:
+the signatures before it loads a config, and before it decodes one that
+comes from its control URL (see [Answers that an edge does not
+trust](#answers-that-an-edge-does-not-trust)). Two algorithms are supported:
 `ed25519` (Ed25519, the default) and `mldsa65` (ML-DSA-65, FIPS 204, a
 post-quantum signature from Go's standard library). `platform keygen
 -out FILE` writes an Ed25519 key, `platform keygen -alg mldsa65 -out
@@ -1520,7 +1530,8 @@ Alarms (on the edge's `/status` and in `GET /api/v1/config/status`
 `edges[].alarms`):
 - `unsigned_config`: `platform edge -control` runs without
   `-trusted-key-file`, so the edge loads configs without checking any
-  signature. Unsigned configs are still accepted in this revision. The
+  signature, and a small answer can make it use gigabytes of memory.
+  Unsigned configs are still accepted in this revision. The
   control plane's status warning `configs are published unsigned: edges
   cannot verify them (unsigned_config)` now shows whenever it has no
   signing keys, before any edge is known too.
@@ -1763,6 +1774,89 @@ ML-DSA-65 or stealing its private key. It does not protect:
   (`unsigned_config` only warns).
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §6j and D31, D35, D42.
+
+### Answers that an edge does not trust
+
+An edge with `-trusted-key-file` checks what its control URL answers while
+it arrives, and decodes it only if the digest matches and the signatures
+satisfy the rule above. Until then an answer costs about the memory of the
+bytes that were sent. 12 KB that nobody signed can take 3 GB when they are
+decoded; the edge refuses them and stays at about 30 MB.
+
+**When an edge refuses a config**, it goes on with the one it has and:
+
+- reports the refusal to the control plane at once (`rejected` and `error`
+  of that edge, and the line `edge_refuses_config`, in `GET
+  /api/v1/config/status`), logs ERROR `config rejected; keeping the current
+  config` and counts it in `edge_rejects_total`. If the config is the
+  revision that is being rolled out, the rollout halts;
+- waits, and asks for the config again. The first pause is at most 1
+  second, each further one can be twice as long as the one before, at most
+  30 seconds. At that length an edge asks about every 16 seconds on average,
+  downloads the whole config each time, and logs and counts each refusal. So
+  alert on `edge_rejects_total` going up, not on its value.
+
+You need not restart the edge once the cause is gone: if the control plane
+signs the same revision with a key that the edge trusts, the edge takes it
+after its current pause.
+
+The reason is in `error` and in the log line (`err`). Before most of them
+stands `configsync: poll: `:
+
+| Reason | Meaning |
+|--------|---------|
+| `edgeconfig: no signature from a trusted key ...`, `edgeconfig: invalid signature by trusted key <id>` | the config is whole, but not signed as the edge requires: another signing key, a missing algorithm, or somebody else's config |
+| `edgeconfig: digest mismatch (have ..., computed ...)` | the content is not what was signed: something changed or rewrote it on the way |
+| `edgeconfig: unsupported schema N ...` | the config needs a newer edge |
+| `edgeconfig: decode: not in the form a control plane writes: ...` | it is not a config, or a program between the control plane and the edge rewrote it (white space or another order of the members is enough, even if the content is the same) |
+| `edgeconfig: decode: cut short, or followed by something else` | the end is missing, or something was added |
+| `edgeconfig: decode: the answer is larger than the limit of 268435456 bytes` | more than 256 MiB as sent, see below |
+
+If the config claims to be the revision that the edge runs, one it went back
+from because of faults, or its last good one, the edge needs nothing from
+it. It then logs WARN `config refused; the edge needs none for this
+revision` and reports no refusal.
+
+An answer that the connection cut off, or that has the revision the edge
+already has, is no refusal: the edge logs WARN `config source unavailable;
+serving the current config`. It waits after such an answer in the same way.
+
+**Size.** An edge with trusted keys takes at most 256 MiB for one answer, as
+sent. A control plane sends configs compressed, and `-max-config-bytes`
+counts them before compression, so with its default (256 MiB) every config
+fits. If you raise it, look at the certificates: they compress badly. A
+config with 55,000 zones and an ML-DSA-65 certificate for each has 424 MiB
+and is 292 MiB compressed, and every such edge refuses it. The control plane
+does not warn. A proxy that removes the compression has the same effect on a
+config above 256 MiB.
+
+**What a host that answers in place of the control plane can still do**, to
+an edge with trusted keys:
+
+- keep new configs from it, or hand it an older one that the control plane
+  signed. The alarm `stale` shows the first only while the host sends no
+  empty answers: those say that there is nothing new;
+- halt a rollout. An answer that nobody signed but that claims to be the
+  revision being rolled out makes the edge report that it refused this
+  revision. The next one then waits for your approval. The same can happen
+  if the claim names the number that the control plane uses next. If it
+  names a later one, the control plane shows `edge_refuses_config`, and a
+  certificate check through DNS (ACME dns-01) can fail and is tried again,
+  until the edge takes its next genuine config;
+- use its CPU: the check of one answer can keep one CPU busy for up to 45
+  seconds, and with the pauses about 70 % of one CPU over time (an
+  estimate). On an edge with a single CPU the median DNS answer then took
+  about 20 ms instead of less than 1 ms, and no query failed;
+- use memory for a moment: up to about 650 MiB if it sends 256 MiB;
+- send false health data about other edges, which is not signed. The edge
+  leaves out at most half of a name's addresses because of it.
+
+**Not protected**: an edge without `-trusted-key-file`; and config files
+(`platform edge -config-file`, `platform check-config`), which are decoded
+first. A small compressed file can take gigabytes there, so use only files
+from places you trust.
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §6g and D61.
 
 ## Rotating the platform secret
 
@@ -2151,7 +2245,9 @@ at most 5 edges and count the rest.
 `platform check-config` reads a config file the way an edge of the same
 version does. Run it with the program of the version you want to know
 about. An edge's saved config is `<state-dir>/lkg.json` (mode 0600, so run
-it as the edge's user):
+it as the edge's user). Check only files from places you trust: the program
+decodes the file before it checks the signatures, and a small compressed
+file can take gigabytes of memory.
 
 ```sh
 $PLATFORM check-config -config-file <state-dir>/lkg.json
@@ -2292,6 +2388,30 @@ the file on disk is unchanged and still good.
   twice the time and, at 50 MB, 460 MB. The edge then also keeps the
   received config, about 50 MB more for as long as it runs that config.
   Check the memory limit of edges with large configs before the upgrade.
+- **Edges check the signatures before they decode a config** that comes from
+  their control URL, if they have `-trusted-key-file` (see [Answers that an
+  edge does not trust](#answers-that-an-edge-does-not-trust)). Nothing to
+  do, and no other upgrade order: such edges work with control planes of
+  earlier versions and of this one. Know this:
+  - an edge that refuses a config because of its signatures asks for it
+    again, at first within a second, later about every 16 seconds, and
+    downloads it each time. Before, it asked once. `edge_rejects_total` goes
+    up each time;
+  - a config that something between the control plane and the edge rewrites,
+    a JSON tool for example, is refused even if its content is the same;
+  - an edge takes at most 256 MiB per answer, as sent. That matters only
+    with a `-max-config-bytes` above the default;
+  - the control URL, and a proxy in front of it, may send at most 64 KiB of
+    response headers;
+  - some reasons in `error` have new words: `edgeconfig: decode: not in the
+    form a control plane writes: ...` and `edgeconfig: decode: cut short, or
+    followed by something else`. Change alerts that look for the old ones.
+- **Origins may send at most 128 KiB of response headers** (before: 10 MiB).
+  An origin that sends more gets its visitors a 502 (see
+  [Origins](#origins-client-ip-tls-errors-and-private-cas)). Origins behind
+  a tunnel keep their limit of 1 MiB.
+- **Lines that Go's HTTP library writes by itself are debug lines now**, in
+  every command. A peer could fill the disk with them.
 - **Health checks of type `tcp` try two ports** when the origin has no
   port: 80 and 443, at the same time. The check passes if one of them
   accepts a connection. Before, the edge tried port 80 only. For an exact
@@ -2596,7 +2716,9 @@ the file on disk is unchanged and still good.
 ## Commands
 
 `platform help <command>` lists a command's flags. Every command takes
-`-log-level`; logs are text on stderr. Exit codes: 0 success, 1 failure,
+`-log-level`; logs are text on stderr. Use `-log-level debug` only for a
+short time: it includes lines of Go's HTTP library about what a peer sent,
+and a peer can cause any number of them. Exit codes: 0 success, 1 failure,
 2 usage error. Secrets (tokens, keys) are only read from `*-file` flags.
 
 | Command | What it does |

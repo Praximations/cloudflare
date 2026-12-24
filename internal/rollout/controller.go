@@ -240,8 +240,8 @@ type Controller struct {
 
 	// rejections holds the rejection each edge of the last Observe reported
 	// (edges reporting none are absent). Status.Rejected is historical: an
-	// edge reports its last rejection until it restarts, whatever it loaded
-	// since.
+	// edge can report its last rejection until it restarts, whatever it
+	// loaded since.
 	rejections map[string]rejection
 	// rejectedBefore (rolling only) holds, for each targeted edge, the
 	// rejection it reported when the candidate was first offered to it
@@ -352,7 +352,7 @@ func (c *Controller) Abort() {
 //     candidate 5xx ratio more than MaxErrorRateDelta above the control
 //     group's (once both groups have MinRequests), or a targeted edge not on
 //     Candidate ApplyTimeout after it was first targeted, halts the rollout.
-//   - Status.Rejected is historical (an edge reports its last rejection
+//   - Status.Rejected is historical (an edge can report its last rejection
 //     until it restarts), so a rejection never halts a later candidate by
 //     itself. A rejection that names no revision (Rev 0 or no epoch: the
 //     edge could not read the config it fetched, not even its envelope) is

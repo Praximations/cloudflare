@@ -2244,11 +2244,10 @@ Limits:
   it.
 - After a release, a line of `contract.txt` or `vocabulary.txt` must never
   be removed or changed. For a line with a decision no test sees it.
-- An edge decodes an answer before it checks the signatures. A mirror cannot
-  alter a config, but a hostile one can make the edge use much memory: an
-  answer of 12 KB that nobody signed can cost 3 GB or more before it is
-  refused. Earlier builds have the same limit. Planned: check the signature
-  before decoding.
+- `Decode` cannot tell an answer that nobody signed from a good one before it
+  has built it, which can take gigabytes. D61 checks the signatures first on
+  edges with trusted keys. There only the bytes received count: a setting
+  that no digest covers is a digest mismatch, not dropped.
 - A zone owner who disables HSTS while the operator runs with
   `-zone-hsts=false` gets no warning that browsers keep a policy that was
   sent before.
@@ -2259,3 +2258,122 @@ Limits:
 Revisit if a feature needs the control plane to know before a write which
 edges support it, or if DNS should steer a zone's visitors away from edges
 that lack what it needs.
+
+---
+
+## D61. An edge with trusted keys checks an answer's signatures before it decodes it
+
+**Status:** adopted; closes a limit of D60
+
+**Context.** An edge decoded what its control URL answered and checked the
+signatures after that. Decoded JSON takes far more memory than its text, and
+gzip hides the text: 12 KB that nobody signed cost an edge 3 GB or more. So
+whoever answers in place of the control plane, a mirror for example, could
+not change a config, but could stop edges with one small answer, and the
+signatures did not help. The worst of 28 forms of such answers took an edge
+to 4.1 GB. Three more things came to light:
+- an edge counted a config as fetched although it had refused it for its
+  signatures. One unsigned answer that named the next revision made the edge
+  miss the genuine config of that number;
+- net/http accepts 10 MiB of response headers and quotes parts of them in
+  errors. With 40 requests at once, a direct origin with such headers took an
+  edge to 5 GB;
+- Go's HTTP client logs some of what a peer sends by itself, one line for
+  each HTTP/2 frame it does not know: hundreds of MB of log in seconds.
+
+**Decision.**
+1. **Check first, in constant memory.** An edge with trusted keys hashes the
+   answer while it arrives and compares the digest, then checks the
+   signatures. It keeps only the bytes as they were sent. It decodes them
+   only if the policy of D31 and D35 is satisfied (`VerifyReceived`,
+   ARCHITECTURE §6j).
+2. **The form of the encoding is part of the contract with edges in use.**
+   The check reads bytes, not JSON: compact JSON, first `schema`, `epoch`,
+   `rev`, `digest` and `generated`, last `signatures`. The control plane has
+   always written this form. A test fails when it changes. A new form needs
+   a new schema.
+3. **At most 256 MiB for one answer, as sent.** The control plane publishes
+   at most 256 MiB before compression by default, so every such config fits.
+4. **An answer that fails the check decides nothing about what the edge asks
+   for next.** The edge reports the refusal at once and asks for the same
+   config again after a pause, which grows from 1s to 30s and starts again
+   only after a config that the edge takes for loading. If such an answer
+   names a revision that the edge runs, has reverted or keeps as its last
+   good one, it is not reported as a refusal. If it only claimed to be a
+   later revision, the report is dropped when the edge takes its next genuine
+   config.
+5. **Limits for what a peer can send around it:** 64 KiB of response headers
+   and HTTP/2 frames of 16 KiB on the control link, 128 KiB of response
+   headers from direct origins, short error texts in log lines, and lines of
+   Go's HTTP library at debug level only.
+
+Nothing changes on the wire or in the control plane, so there is no new
+upgrade order: an upgraded edge is protected with every control plane in use.
+
+**Alternatives considered.**
+- *Limit the size after decompression, the compression ratio, or the number
+  of JSON elements.* Rejected. The memory that decoding takes depends on
+  what the text says, not on its size. A genuine config with the same rules
+  in every zone compresses 98 to 1, so a limit on the ratio would have to be
+  about 200 to 1, and 515 KB could still take 113 MB. Any such number can
+  refuse a genuine config later, and none bounds the CPU time: 16 MiB of
+  empty compressed blocks cost 12.4s.
+- *Check a signature of the envelope* (epoch, revision, digest) before
+  decoding. Rejected. A mirror has genuine envelopes and can put any content
+  behind one. The digest of the received bytes has to match first.
+- *A signature in a response header or in front of the config.* Not done. It
+  needs a new control plane first, and an edge would stay unprotected for as
+  long as it accepts the old form.
+- *Accept any white space and order of the members, as `Decode` does.*
+  Rejected. The digest covers the exact bytes, so another form could only be
+  checked after decoding.
+- *Try every place that could be the start of the signatures.* Rejected. An
+  answer of 2.7 KB cost about a minute of CPU time. Only the last place is
+  tried.
+- *Go on counting a refused config as fetched*, which saves the repeated
+  download. Rejected, see the context.
+- *Restart the pause after an empty answer.* Rejected. A host that sends a
+  hostile and an empty answer in turn would keep the pause below 1s, and
+  each check costs CPU time.
+- *A limit of 128 or 512 MiB.* Rejected. The first refuses configs that a
+  control plane may publish by default. The second lets every hostile answer
+  take twice the memory, for configs that only a raised limit allows.
+- *An option of the HTTP source instead of the policy that `edge.New` hands
+  to it.* Rejected. A caller who forgets it has no protection and no sign of
+  that.
+
+**Consequences.** The six worst answers cost 24 to 31 MB instead of 3.1 to
+4.1 GB, about what an idle edge uses. Large answers cost what they weigh, and
+some more than before: 250 MB of compressed blocks that hold nothing took 23
+MB and now take 441 MB, because the edge keeps the bytes until it has checked
+them. A good config takes 10 to 50 ms longer for 5 MB, and at most 0.4s
+longer for 50 MB; the peak memory is the same. An edge whose keys do not fit
+the control plane's downloads the config again after each pause, and
+`edge_rejects_total` grows; in return it takes the config by itself once that
+is signed with a key it trusts. A mirror or proxy must pass the config on
+byte for byte (compressed or not).
+
+Limits:
+- An edge without trusted keys decodes whatever its control URL answers.
+- Config files are decoded first (`-config-file`, `check-config`, the
+  last-known-good file). A small file from an untrusted place can take
+  gigabytes.
+- An answer still costs its own size in memory, up to about 650 MiB for a
+  moment (estimate), and CPU time: up to 45s of one CPU for one answer, about
+  70 % of one CPU over time (estimate).
+- With a raised `-max-config-bytes`, a config with very many certificates can
+  be larger than 256 MiB as sent. Edges with trusted keys refuse it, and the
+  control plane does not warn.
+- An unsigned answer can still halt a rollout, if it claims to be the
+  revision being rolled out or exactly the next one that is published. One
+  that claims to be a later revision makes waits for this edge fail until it
+  takes its next genuine config, ACME dns-01 challenges included.
+- A host in the control plane's place can withhold configs, and replay
+  genuine ones. The health feed is not signed.
+- An origin that needs more than 128 KiB of response headers gets a 502.
+- At debug level nothing bounds the lines of Go's HTTP library.
+
+Revisit if configs come near 256 MiB as sent, if unsigned claims halt
+rollouts in practice (the control plane could ignore a refusal that is older
+than the revision it names), or when unsigned configs are no longer
+accepted by default.

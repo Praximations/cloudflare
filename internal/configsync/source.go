@@ -44,7 +44,7 @@ type Status struct {
 	// was restored from a backup counts through the same numbers again).
 	// Older edges omit it.
 	AppliedDigest string    `json:"applied_digest,omitempty"`
-	Rejected      *Version  `json:"rejected,omitempty"`  // last config that failed to load or was reverted by the watchdog
+	Rejected      *Version  `json:"rejected,omitempty"`  // last config that was refused, failed to load or was reverted by the watchdog
 	Error         string    `json:"error,omitempty"`     // why Rejected failed
 	Unhealthy     []string  `json:"unhealthy,omitempty"` // origin keys currently considered down
 	Reported      time.Time `json:"reported"`
@@ -129,11 +129,15 @@ type Source interface {
 	// fast global path, D3).
 	//
 	// A source that received a config it cannot decode (an unsupported
-	// schema, a corrupt or truncated encoding, a digest mismatch) returns
-	// a *RejectError naming it, so that the edge reports the rejection
-	// (Status.Rejected and Status.Error) instead of only going stale. It
-	// is reporting only: the edge keeps serving what it runs and keeps
-	// have unchanged, so the source may offer the config again later.
+	// schema, a corrupt or truncated encoding, a digest mismatch) or, with
+	// a TrustSetter's policy, one that is not trusted returns a
+	// *RejectError naming it, so that the edge reports the rejection
+	// (Status.Rejected and Status.Error) instead of only going stale. The
+	// edge keeps serving what it runs, waits, and asks again with have
+	// unchanged: what cannot be verified does not decide what it asks for.
+	// have moves only to a version the edge needs no config for: the one it
+	// runs, one its watchdog reverted, or its last good config, which it
+	// goes back to.
 	Next(ctx context.Context, have Version) (*edgeconfig.Config, error)
 	// Report sends edge status. The Hub records it at once; HTTPSource
 	// carries it on every following poll and sends a status with a new
@@ -146,11 +150,12 @@ type Source interface {
 const MaxRejectError = 1 << 10
 
 // RejectError is returned by Source.Next for a config the source received
-// in full but cannot decode: an unsupported schema (version skew with a
-// newer control plane), a corrupt or truncated encoding, a digest
-// mismatch, a content type that is not a config. A failure to receive
-// (transport errors, a body cut short, HTTP errors) is not a RejectError:
-// the edge retries those without reporting a rejection.
+// in full but cannot decode (an unsupported schema: version skew with a
+// newer control plane; a corrupt or truncated encoding, a digest mismatch,
+// one larger than the source takes) or did not decode because it is not
+// trusted (TrustSetter). A failure to receive (transport errors, a body cut
+// short, HTTP errors, a content type that is not a config) is not a
+// RejectError: the edge retries those without reporting a rejection.
 //
 // Version is what the config claims to be (its envelope: "epoch" and "rev"
 // at the start of the encoding) or, failing that, what the server said it
@@ -158,10 +163,16 @@ const MaxRejectError = 1 << 10
 // zero Version when neither could be read. Its epoch is always valid
 // UTF-8 within edgeconfig.MaxEpochLen (a longer or invalid one is replaced
 // by a bounded stand-in), so reporting it never breaks the hub's limits.
-// Nothing about it is verified: an edge uses it for reporting only, never
-// to decide what to run.
+// Nothing about it is verified: an edge uses it for reporting, never to
+// decide what to ask for or to run something new.
+//
+// Digest is set when the config arrived whole and only its signatures were
+// refused: the digest of the content that was received. Err is then the
+// error of edgeconfig.TrustPolicy.Verify. The edge can tell by it that the
+// config is one it verified earlier.
 type RejectError struct {
 	Version Version
+	Digest  string
 	Err     error
 }
 
@@ -174,11 +185,32 @@ func (e *RejectError) Error() string {
 
 func (e *RejectError) Unwrap() error { return e.Err }
 
+// TrustSetter is implemented by sources that can refuse a config which the
+// edge would not trust before they decode it, which takes far more memory
+// than receiving it (HTTPSource). edge.New hands them the edge's policy.
+//
+// A source that wraps another and changes its configs must not pass
+// SetTrust on: the policy would judge a config that the wrapper has not
+// finished. Edge.Load checks the configs of every source, after decoding.
+type TrustSetter interface {
+	SetTrust(edgeconfig.TrustPolicy)
+}
+
+// AnswerError is returned by Source.Next for a config that is of no use to the
+// edge without being a RejectError: one that did not arrive whole, or in time,
+// and one of the version the edge has. Checking it can have cost much CPU time.
+type AnswerError struct{ Err error }
+
+func (e *AnswerError) Error() string { return e.Err.Error() }
+
+func (e *AnswerError) Unwrap() error { return e.Err }
+
 // Flusher is implemented by sources whose Report may leave a status to be
 // delivered later (HTTPSource keeps it for its next poll unless it carries
 // a new telemetry summary). Flush delivers the latest reported status now,
-// bounded by ctx; edges call it at shutdown so that their final report,
-// which no poll follows, reaches the control plane. Sources that deliver
+// bounded by ctx. Edges call it at shutdown, so that their final report,
+// which no poll follows, reaches the control plane, and after they refused a
+// config, because they wait before the next poll. Sources that deliver
 // Report synchronously (Hub, SourceFor) do not implement it; RoundTrip
 // forwards it to the source it wraps.
 type Flusher interface {
@@ -186,8 +218,9 @@ type Flusher interface {
 }
 
 // ContactReporter is implemented by sources that can tell when they last
-// confirmed the edge's config with the control plane. Edges use it for the
-// "stale" alarm (MaxStale). Sources without it count as always in contact.
+// confirmed the edge's config with the control plane; a config refused with
+// a RejectError does not count. Edges use it for the "stale" alarm
+// (MaxStale). Sources without it count as always in contact.
 type ContactReporter interface {
 	LastContact() time.Time
 }

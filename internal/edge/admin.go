@@ -145,7 +145,7 @@ type AdminStatus struct {
 	configsync.Status
 	Ready       bool               `json:"ready"`
 	ReadyReason string             `json:"ready_reason,omitempty"`
-	Fetched     configsync.Version `json:"fetched"` // last version fetched from the source
+	Fetched     configsync.Version `json:"fetched"` // version the edge asks its source from
 	// Warnings are the live config's per-module degradations (bounded).
 	Warnings []string                `json:"warnings,omitempty"`
 	Watchdog WatchdogStatus          `json:"watchdog"`

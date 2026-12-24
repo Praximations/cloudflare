@@ -128,7 +128,7 @@ func (f *controlFlags) define(fs *flag.FlagSet) {
 	fs.DurationVar(&f.feedInterval, "feed-interval", 0, "health feed interval (default 5s)")
 	fs.DurationVar(&f.certLoopInterval, "cert-loop-interval", 0, "certificate manager interval (default 30s)")
 	fs.DurationVar(&f.maxClockSkew, "max-clock-skew", 0, "how far edge clocks may run ahead, for cache purges (default 2s, at most "+maxClockSkew.String()+")")
-	fs.Int64Var(&f.maxConfigBytes, "max-config-bytes", 0, fmt.Sprintf("largest encoded config published, in `bytes` (default %d MiB, at most %d MiB)", edgeconfig.MaxEncodedSize/2>>20, edgeconfig.MaxEncodedSize>>20))
+	fs.Int64Var(&f.maxConfigBytes, "max-config-bytes", 0, fmt.Sprintf("largest encoded config published, in `bytes` (default %d MiB, at most %d MiB); an edge with -trusted-key-file takes at most 256 MiB as sent, which is compressed", edgeconfig.MaxEncodedSize/2>>20, edgeconfig.MaxEncodedSize>>20))
 	fs.DurationVar(&f.analyticsInterval, "analytics-interval", 0, "analytics collection interval (default 5s, at most "+maxAnalyticsInterval.String()+"; negative disables: nothing is collected and the analytics endpoints answer 404 not_configured)")
 	fs.DurationVar(&f.analyticsWindow, "analytics-window", 0, "analytics window kept, whole minutes (default 60m, at most "+maxAnalyticsWindow.String()+")")
 	fs.DurationVar(&f.liveWindow, "live-window", 0, "how long after its last poll or report an edge counts as live (default 90s)")

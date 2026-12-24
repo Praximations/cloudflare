@@ -81,7 +81,8 @@ func TestBackoff(t *testing.T) {
 // A config received in full that does not decode is a *RejectError naming
 // the version (envelope first, then the X-Config headers), with a bounded
 // error; a body cut short, another content type or an HTTP error is a
-// plain error (F5).
+// plain error (F5). All of it holds with trusted keys as well, when the
+// answer is refused before it is decoded.
 func TestHTTPSourceRejections(t *testing.T) {
 	future := testConfig("e1", 8, "a")
 	future.Schema = edgeconfig.SchemaVersion + 1
@@ -139,6 +140,8 @@ func TestHTTPSourceRejections(t *testing.T) {
 		{"digest mismatch", served{ctype: ct, body: tamperedJSON.Bytes()}, true, Version{"e1", 9}, "digest"},
 		{"garbage, version from headers", served{ctype: ct, epoch: "e1", rev: "12", body: []byte("{not json")}, true, Version{"e1", 12}, "decode"},
 		{"garbage, no version", served{ctype: ct, body: []byte("]")}, true, Version{}, "decode"},
+		{"truncated", served{ctype: ct, body: goodJSON.Bytes()[:goodJSON.Len()-10]}, true, Version{"e1", 9}, "decode"},
+		{"truncated gzip", served{ctype: ct, cenc: "gzip", epoch: "e1", rev: "8", body: futureGz[:20]}, true, Version{"e1", 8}, "decode"},
 		{"corrupt gzip", served{ctype: ct, cenc: "gzip", epoch: "e1", rev: "13", body: []byte("not gzip")}, true, Version{"e1", 13}, "gunzip"},
 		{"unsupported encoding", served{ctype: ct, cenc: "br", epoch: "e1", rev: "14", body: goodJSON.Bytes()}, true, Version{"e1", 14}, "content encoding"},
 		{"over-long epoch in the headers is bounded", served{ctype: ct, epoch: longEpoch, rev: "15", body: []byte("x")}, true,
@@ -146,28 +149,34 @@ func TestHTTPSourceRejections(t *testing.T) {
 		{"cut short: not a rejection", served{ctype: ct, epoch: "e1", rev: "9", body: goodJSON.Bytes()[:50], contentLength: goodJSON.Len()}, false, Version{}, "poll"},
 		{"another content type: not a rejection", served{ctype: "text/html", epoch: "e1", rev: "9", body: []byte("<html>")}, false, Version{}, "content type"},
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			srv := fakeCP(t, respond(tt.s))
-			src := newTestSource(t, srv, "", time.Second)
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			got, err := src.Next(ctx, Version{Epoch: "e1", Rev: 7})
-			if got != nil || err == nil || !strings.Contains(err.Error(), tt.errHas) {
-				t.Fatalf("Next = %v, %v; want an error containing %q", got, err, tt.errHas)
-			}
-			var rej *RejectError
-			if errors.As(err, &rej) != tt.reject {
-				t.Fatalf("Next = %v (%T): RejectError %t, want %t", err, err, !tt.reject, tt.reject)
-			}
-			if tt.reject && rej.Version != tt.version {
-				t.Fatalf("rejected version %+v, want %+v", rej.Version, tt.version)
-			}
-			if !src.LastContact().IsZero() {
-				t.Fatal("a rejected config counted as contact: 'stale' would never fire")
-			}
-		})
+	policy, _ := trustKey(t)
+	check := func(t *testing.T, trust edgeconfig.TrustPolicy) {
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				srv := fakeCP(t, respond(tt.s))
+				src := newTestSource(t, srv, "", time.Second)
+				src.SetTrust(trust)
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				got, err := src.Next(ctx, Version{Epoch: "e1", Rev: 7})
+				if got != nil || err == nil || !strings.Contains(err.Error(), tt.errHas) {
+					t.Fatalf("Next = %v, %v; want an error containing %q", got, err, tt.errHas)
+				}
+				var rej *RejectError
+				if errors.As(err, &rej) != tt.reject {
+					t.Fatalf("Next = %v (%T): RejectError %t, want %t", err, err, !tt.reject, tt.reject)
+				}
+				if tt.reject && (rej.Version != tt.version || rej.Digest != "") {
+					t.Fatalf("rejected version %+v (digest %q), want %+v", rej.Version, rej.Digest, tt.version)
+				}
+				if !src.LastContact().IsZero() {
+					t.Fatal("a rejected config counted as contact: 'stale' would never fire")
+				}
+			})
+		}
 	}
+	t.Run("no trusted keys", func(t *testing.T) { check(t, edgeconfig.TrustPolicy{}) })
+	t.Run("trusted keys", func(t *testing.T) { check(t, policy) })
 }
 
 func TestRejectErrorIsBounded(t *testing.T) {

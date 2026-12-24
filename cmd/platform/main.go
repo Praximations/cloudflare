@@ -127,6 +127,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return exitUsage
 	}
 	slog.SetDefault(log) // packages that log through the default logger
+	// What packages write with package log becomes debug lines: net/http
+	// writes one for every HTTP/2 frame it does not know, and others that
+	// quote what a peer sent, so a peer could fill the disk with them.
+	slog.SetLogLoggerLevel(slog.LevelDebug)
 	e.log = log
 	return runCmd(ctx)
 }

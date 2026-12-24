@@ -431,11 +431,14 @@ func (f *forwarder) record(st *attempt, ok bool) {
 	}
 }
 
+// errString is the text of err for a log line. net/http quotes what an origin
+// sent, escaped, so it is cut.
 func errString(err error) string {
 	if err == nil {
 		return ""
 	}
-	return err.Error()
+	s := err.Error()
+	return strings.ToValidUTF8(s[:min(len(s), 512)], "")
 }
 
 // ErrOriginForbidden is the edge error code (X-Edge-Error) of a request

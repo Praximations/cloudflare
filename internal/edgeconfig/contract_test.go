@@ -279,14 +279,19 @@ func TestContract(t *testing.T) {
 		}
 	}
 
-	// kept.go relies on the first and last members of Config.
+	// Edges check received bytes that have this form only (Encode).
 	top := jsonFields(reflect.TypeFor[Config]())
 	first := []string{"schema", "epoch", "rev", "digest", "generated"}
 	if len(top) <= len(first) || !slices.EqualFunc(top[:len(first)], first, func(f jsonField, name string) bool { return f.name == name }) {
-		t.Errorf("Config must start with %s: a new member goes after generated and before signatures", strings.Join(first, ", "))
+		t.Errorf("Config must start with %s: edges in use refuse every other form. A new member goes after generated and before signatures", strings.Join(first, ", "))
 	}
 	if top[len(top)-1].name != "signatures" {
-		t.Error("Config must end with signatures: a new member goes after generated and before signatures")
+		t.Error("Config must end with signatures: edges in use refuse every other form. A new member goes after generated and before signatures")
+	}
+	for _, m := range members {
+		if strings.HasPrefix(m.path, "signatures[].") && strings.HasSuffix(m.path, ".signatures") {
+			t.Errorf("%s: edges in use look for the last \"signatures\" in the encoding (VerifyReceived) and refuse every config that has one in a signature. Give the member another name.", m.path)
+		}
 	}
 
 	checked := map[reflect.Type]bool{}

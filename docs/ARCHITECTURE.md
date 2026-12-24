@@ -175,6 +175,7 @@ never fetches a number again that it runs (§6e, "Restart safety";
 | CP unreachable at start, no LKG | Start with an empty snapshot; `/readyz` returns 503; DNS answers REFUSED; HTTP returns 503 |
 | CP unreachable while running | Keep serving the current snapshot; health checks continue locally |
 | Config fails `Load` | Reject it, keep the old snapshot, report the error, wait for a newer revision |
+| The control URL answers a config that does not decode, or that no trusted key signed | Refuse it, with trusted keys before it is decoded (§6j). Keep the old snapshot, report the error at once, ask for the config again after a pause that grows to 30s (§6g) |
 | Config holds a setting this edge does not know | Use everything else, leave the setting out, report it in `ignored_settings` (§4) |
 | A zone needs something this edge does not have (`Zone.Requires`) | For a name that starts with `dns:`, answer REFUSED to the zone's DNS queries (§6b); for any other name, answer 503 `edge_too_old` for the zone's hosts (§6c). Serve everything else, report the names in `unmet_requirements` (§4) |
 | Config schema newer than the edge supports | Reject it as an unsupported schema |
@@ -327,13 +328,40 @@ signature covers the digest, so it covers the ignored settings too. For the
 second case the first members of a config are `schema`, `epoch`, `rev`,
 `digest` and `generated`, in this order, and the last one is `signatures`.
 
-Two things are settled before that. A config of a later schema is refused
-as such (`edgeconfig: unsupported schema N (this build supports 1..1)`),
-also when a member in it has a type this build cannot read. And an edge
-reads one JSON value and nothing after it: extra bytes after the config, or
-after the gzip stream it came in, or a damaged end of that stream, do not
-matter if the config in it is whole. A config that is cut off is refused
-(`unexpected EOF`).
+A config of a later schema is refused as such (`edgeconfig: unsupported
+schema N (this build supports 1..1)`), also when a member in it has a type
+this build cannot read.
+
+**An edge with trusted keys is stricter with what its control URL answers**,
+because it checks the bytes before it decodes them (§6j, D61). It knows only
+the second case, so a setting that no digest covers is a digest mismatch
+there, not dropped. It accepts one form of the encoding (below), and nothing
+after it but one newline. `Decode` alone, which reads config files, the
+last-known-good file, the in-process Hub's configs and the answers to an edge
+without trusted keys, accepts white space and any order of the members in the
+first case. It reads one JSON value and nothing after it: extra bytes after
+the config, or after the gzip stream it came in, or a damaged end of that
+stream, do not matter to it if the config is whole. A config that is cut off
+is refused either way.
+
+**The form of the encoding is part of the contract**, not only its members
+(`edgeconfig.Encode`). Edges in use refuse a config of another form that
+their control URL answers:
+
+- JSON as `encoding/json` writes it: no white space, HTML characters
+  escaped. At most one newline follows.
+- First `schema`, `epoch`, `rev`, `digest` and `generated`, in this order,
+  in less than 4 KiB. The digest is 64 lowercase hex digits.
+- Last `signatures`, absent when there are none: at most 8, in less than 1
+  MiB. No signature has a member named `signatures`, at any depth.
+- The digest is the SHA-256 of these same bytes, without the newline, with
+  `rev` 0, `digest` empty, `generated` the zero time and `signatures`
+  absent.
+
+So a config that a JSON tool or a proxy wrote again is refused, even if it
+says the same. If the form must change, raise the schema: edges then say that
+they do not support the config, and still read its `epoch` and `rev`, which
+have to stay where they are. `TestEncodingForm` fails when the form changes.
 
 Edges older than this version know only the first case: they refuse a whole
 config, for all zones, when it holds any setting they do not know, keep
@@ -388,7 +416,8 @@ Checklist for a change of the contract:
    Never change the type or the meaning of a member, never remove or
    rename one, and never add a name that differs from another only in
    upper and lower case. A new member at the top level goes between
-   `generated` and `signatures`. The contract has no maps: use a list of
+   `generated` and `signatures`. A signature may get a new member, but none
+   named `signatures`. The contract has no maps: use a list of
    objects with a name, sorted by it. No member may be left out of the
    digest, except `rev`, `digest`, `generated` and `signatures`: edges in
    use would refuse a config that has such a member and a setting they do
@@ -732,7 +761,10 @@ and a write-idle timeout around the whole handler chain.
    - **Transports** are cached by (scheme, SNI, verify, CA), outside
      snapshots; CA is the full SHA-256 of the pool's bundle when verifying
      with one, so pools with different bundles never share a transport or
-     a pooled connection.
+     a pooled connection. A transport takes at most 128 KiB of response
+     headers from a direct origin, instead of net/http's 10 MiB: a tenant
+     chooses what its origin answers, and each request would hold that much.
+     Origins behind a tunnel have a limit of 1 MiB (§6h).
    - **Origin dial policy** (`internal/edge/egress`): every connection to
      an origin, and every active health probe, is judged at connect time,
      after DNS resolution, so hostnames and DNS rebinding cannot get around
@@ -773,7 +805,11 @@ and a write-idle timeout around the whole handler chain.
      `origin_timeout`), the traced handshake error, a
      `tls.RecordHeaderError` or a `*net.OpError` with Op `remote error`
      (`origin_tls_invalid`), and otherwise `origin_unreachable`. TLS
-     failures are not dial errors, so they are never retried.
+     failures are not dial errors, so they are never retried. Response
+     headers over the limit are `origin_unreachable`, and a failure for the
+     passive health checks (`server response headers exceeded 131072 bytes;
+     aborted`). The WARN line `origin request failed` holds at most 512 bytes
+     of the error, because net/http quotes what an origin sent.
    - **Slow reads:** a write to the client that stalls for
      `ResponseWriteIdleTimeout` (60s) fails the response (§6h); the time
      between writes is not counted.
@@ -1463,7 +1499,9 @@ wire protocol lives in `configsync`, so edges never import `control` or
    dead node stays masked when it is drained, disabled or deleted, on edges
    whose config still has it.
    - Edges fetch it through `POST /edge/v1/feed`, using `Hub.NextFeed` or
-     `HTTPSource.NextFeed`, outside the staged rollout.
+     `HTTPSource.NextFeed`, outside the staged rollout. Feeds are not
+     signed. An edge starts its requests at least 1s apart, so a host that
+     has a new feed ready each time cannot keep it busy.
    - Grace periods: nothing at all is published during the first
      `LiveWindow` (90s) after the control plane starts, so edges keep their
      last feed (and its down list) rather than take a newer one from a
@@ -1517,20 +1555,71 @@ edges can watch a file).
 - Failures are retried with full-jitter backoff (`configsync.Backoff`):
   retry n waits a random delay in [d/10, d], d = 1s·2^(n-1) capped at 30s.
   Edges that lost a control plane together therefore do not come back in
-  the same instant (replay R7). Enrollment retries the same way. A
-  response from the control plane restarts the failure count; for the
-  health feed, any contact does (`FeedContactReporter`).
+  the same instant (replay R7). Enrollment retries the same way. An
+  empty answer, or a config that decodes and is trusted, restarts the
+  failure count (`ContactReporter`); for the health feed, any contact does
+  (`FeedContactReporter`).
 - A config that holds settings this edge does not know is a good config:
   the edge runs it without them (§4). It is fetched once, like any other,
   and logged once per content at INFO: `the config holds settings this edge
   does not know and ignores: a newer control plane wrote it`, with `epoch`,
   `rev`, `digest` and `ignored_settings`.
-- A config received in full that cannot be decoded (an unsupported schema,
-  a corrupt or truncated encoding, a digest mismatch (§4), a content type that
-  is not a config) is a `configsync.RejectError`: the edge keeps serving
-  what it runs and reports `Status.Rejected` (the version the envelope or
-  the response headers claim) and `Status.Error`. Transport errors, HTTP
-  errors and bodies cut short are not rejections; they are retried.
+- With trusted keys, `HTTPSource` checks an answer while it arrives and
+  decodes it only if a trusted key signed it (§6j, "Checked before
+  decoding").
+- **Refused configs.** A config received in full is refused if it cannot be
+  decoded (an unsupported schema, a corrupt or truncated encoding, a digest
+  mismatch (§4), more bytes than the edge takes) or, with trusted keys, if
+  its signatures do not satisfy the policy. It is a `configsync.RejectError`
+  with the version that the envelope, or else the response headers, claim.
+  The edge keeps serving what it runs, and then (`syncLoop`):
+  - it reports `Status.Rejected` and `Status.Error` at once, in a report
+    request (`Flusher`, at most 5s), logs ERROR `config rejected; keeping
+    the current config` and counts the refusal in `edge_rejects_total`;
+  - it waits before the next poll, by a failure count of its own. Only a
+    config that is handed to `Load` restarts this count. An empty answer
+    does not: it proves nothing about who sends the configs, and checking
+    one costs CPU time;
+  - it asks for the same config again. No answer that failed the check
+    decides what the edge asks for (`have` in the poll): otherwise one
+    unsigned answer that names the next revision would make the edge miss the
+    genuine config of that number. So an edge takes a revision that is signed
+    again, now with a key it trusts. The price: while it refuses, it
+    downloads and checks the config after every pause, every 16s on average
+    at the longest, and logs, reports and counts each refusal.
+- **Refused, but known** (`loadKnown`). The edge needs nothing from a config
+  that names the revision it runs, one its watchdog reverted, or its last
+  good one (with the same digest, which brings the last good config back, as
+  in an aborted rollout). Such an answer is no rejection, also if it does not
+  decode, because the control plane would take one for a refusal of its own
+  config and halt its rollout. The edge logs WARN `config refused; the edge
+  needs none for this revision` with `epoch`, `rev` and `err`, waits as
+  above, and asks from that version on.
+- **Refused claims.** The version of a refused config is only what it claims
+  to be. When the edge takes a config, it no longer reports a refusal of the
+  same revision, or of a later one that was only such a claim
+  (`takenLocked`). A signed config that does not load stays reported.
+- Transport errors, HTTP errors, a content type that is not a config and
+  bodies cut short are not rejections; they are retried (WARN `config source
+  unavailable; serving the current config`). A body that was cut short, or
+  that did not arrive before the poll's deadline (45s), and an answer with
+  the version the edge has (`configsync.AnswerError`) cost CPU time to check
+  as well. They have a failure count of their own, with the same rule.
+- A revert by the watchdog ends the poll in flight, or the pause between two,
+  so its report does not wait.
+- **Limits of the control link** (`configsync.LimitTransport`), for polls,
+  reports, the feed, enrollment, rotation and a proxy's answer to CONNECT:
+  64 KiB of response headers, and HTTP/2 frames of 16 KiB, because net/http
+  quotes a whole GOAWAY frame in its error. Quoted status texts and content
+  types are cut to 512 bytes and error texts to 2 KiB, so a log line stays
+  short. None has a flag. A control plane sends less than 1 KiB of headers;
+  the rest is room for proxies.
+- Lines that Go's net/http client writes itself, through package `log`, are
+  logged at debug level only (`slog.SetLogLoggerLevel` in `cmd/platform`,
+  for all commands). There is one for every HTTP/2 frame it does not know,
+  and others quote what a peer sent, so whoever answers for the control
+  plane, or a tenant's connector, could fill the disk with them. At debug
+  level nothing bounds them.
 - `HTTPSource` reads the edge's own clock (`HTTPSourceOptions.Now`, which
   `assemble` sets to `edge.Options.Now`; the system clock otherwise). The
   send time `sent` (below), the last contact behind `stale` and the pause
@@ -2522,18 +2611,20 @@ the peer.
 **Composition.** `assemble` gives the control plane and each edge a
 monitor of its own (a restarted edge gets a new one). The edge's
 control client: a caller-supplied `*http.Transport` is still used
-underneath. It is modified in place for an `http://` control plane
+underneath. It is modified in place and must not be shared between edges. It
+always gets the limits of `configsync.LimitTransport` (§6g) where it has none
+of its own. It is changed further for an `http://` control plane
 (`PlaintextTransport` replaces its `DialContext`, which records
 `plaintext`), under `-control-kex require` (`RequireTransport`
 restricts its TLS config and, for an `https://` proxy, its `Proxy` and
 `DialContext`), and for an `https://` control plane whose transport has
 a `Proxy`, in prefer mode too (`typeProxyRefusal` chains
 `OnProxyConnectResponse`: the caller's hook runs first and its error
-wins); otherwise it is only wrapped by `ObservedTransport`. When it is
-modified it must not be shared between edges; a `Proxy` or hook set on
-it after `NewEdge` is not covered. Without one the edge gets a
+wins); otherwise it is only wrapped by `ObservedTransport`. A `Proxy` or
+hook set on it after `NewEdge` is not covered. Without one the edge gets a
 private clone of the default transport (`MaxIdleConnsPerHost` 4 when no
-HTTP client is given); any other `RoundTripper` cannot be observed (warn
+HTTP client is given); any other `RoundTripper` keeps its own limits and
+cannot be observed (warn
 `control-link key exchange cannot be observed: ...`, a start error with
 `require`). The control plane's ACME client and transport are cloned,
 never modified. The `control plane serving` and `connector starting` log
@@ -2544,8 +2635,61 @@ lines carry `kex`.
 The control plane signs every config it publishes with each
 `-signing-key-file` key, Ed25519 or ML-DSA-65 (D42); an edge with
 `-trusted-key-file` keys verifies a config before it loads it
-(`edgeconfig.TrustPolicy.Verify`). Without trusted keys verification is
-off.
+(`edgeconfig.TrustPolicy.Verify`), and before it decodes one that its control
+URL answers (`TrustPolicy.VerifyReceived`). Without trusted keys verification
+is off.
+
+**Checked before decoding** (D61; `edgeconfig/received.go`,
+`HTTPSource.decodeResponse`). JSON such as `"zones":[{},{},...]` takes about
+70 times its size once it is decoded, and gzip makes it 1,000 times smaller:
+12 KB that nobody signed can take 3 GB. So `HTTPSource` handles an answer in
+two passes:
+
+1. While the body arrives, it keeps the bytes as they were sent, in blocks of
+   64 KiB, and gives them, decompressed, to `VerifyReceived`. That reads the
+   head, hashes the content as a stream, takes the signatures from the end,
+   compares the digest and then decides on the signatures with the code of
+   `Verify`, with the same errors. It needs a few MiB, whatever the answer
+   would take when decoded.
+2. Only if it returns no error is the config decoded, from the kept bytes,
+   which are released as they are read.
+
+A pass means that `Decode` returns nothing but the epoch, revision and
+content that a trusted key signed. Only `generated`, which only informs, and
+signatures by keys that the edge does not trust can differ. One place for the
+signatures is tried, the last one: trying others would let a small answer
+cost a minute of CPU time.
+
+The bytes kept are at most 256 MiB, compressed if they were sent so
+(`maxAnswerSize`; `edgeconfig: decode: the answer is larger than the limit
+of 268435456 bytes`). The control plane publishes at most 256 MiB before
+compression by default. With a higher `-max-config-bytes` a config can be too
+large for these edges, because certificates compress badly: the share left
+for zones with one leaf certificate and little else is 0.28 with P-256, 0.58
+with RSA-2048 and 0.69 with ML-DSA-65 keys. 55,000 zones with an ML-DSA-65
+certificate each are 424 MiB, 292 MiB compressed. The control plane does not
+warn. A higher limit would let every hostile answer take twice the memory.
+
+`edge.New` gives its policy to the source (`configsync.TrustSetter`). A
+source that wraps another one and changes its configs must not pass
+`SetTrust` on: the policy would judge a config that is not finished.
+`Edge.Load` verifies every config again after decoding, so a source without
+`TrustSetter` lets nothing untrusted run; it only costs memory. Not checked
+before decoding are config files (`-config-file`, `check-config`, the
+last-known-good file, the rollout state file) and the in-process Hub: who
+writes them is local, and a file that a JSON tool wrote again is accepted
+there. An edge without trusted keys has nothing to check with.
+
+Measured with real programs. Of 28 forms of hostile answers, sent for 12s
+each, the worst six took the edge to 3.1 to 4.1 GB when it decoded first, and
+now take it to at most 31 MB (idle: 20 to 25 MB). Large answers cost what
+they weigh: 163 to 185 MiB for 45 MiB, 617 MiB for 250 MiB, so up to about
+650 MiB at the limit (estimate). That is more than before for an answer that
+decompresses to little or nothing, because the edge keeps its bytes until it
+has checked them. The second pass makes a good config slower by 10 to 50 ms
+for 5 MB, and by at most 0.4s for 50 MB (1.8 to 2.2s until it is applied,
+with certificates; without them no clear difference). Peak memory for good
+configs is the same.
 
 **Trusting and requiring** (D35, which supersedes D31's AND rule). An
 edge's trust policy (`edgeconfig.NewTrustPolicy(keys, required)`) has two
@@ -2938,8 +3082,10 @@ authenticity on it is classical. ML-DSA-65 protects config authenticity only: no
 links that carry the configs (§6i), not the secrets inside a config
 (certificate private keys, challenge-cookie keys), which anyone who can
 read the transport or the LKG file reads, and not a stolen signing key.
-An edge without trusted keys accepts unsigned configs (`unsigned_config`
-only warns). Trust settings change only with a restart.
+An edge without trusted keys accepts unsigned configs, and decodes whatever
+its control URL answers (`unsigned_config` only warns). Trust settings change
+only with a restart. What a host that answers in place of the control plane
+can still do to an edge with trusted keys is in §11, known limitations.
 
 **FIPS 140-3 module v1.0.0.** Under `GOFIPS140=v1.0.0` `crypto/mldsa` is
 unavailable (`mldsa.NewPublicKey` returns an error): an ML-DSA trusted
@@ -4119,7 +4265,9 @@ it); entries stored up to `MaxClockSkew` after the request may be
 invalidated too. The publisher refuses to publish a config larger than
 `MaxConfigBytes` (control option, default half the edge's 512 MiB
 decoding limit): the edges keep the previous config and
-`GET /config/status` reports the error in `last_error`.
+`GET /config/status` reports the error in `last_error`. It does not say when
+a config is larger than an edge with trusted keys takes (256 MiB as sent,
+§6j), which only a higher `MaxConfigBytes` allows.
 
 **Secrets**: the platform secret (32 random bytes, a system item created on
 first start) derives each zone's challenge key
@@ -4190,6 +4338,13 @@ create/rotate responses — never in GET or list responses, and never in logs.
   `TestConfigOfLaterBuild` in `internal/e2e` runs such configs on real
   edges, restarts them from their saved config, and gives a zone something
   the edges do not have.
+- **Answers of a control URL (§6g, §6j):** `TestEncodingForm` pins the form
+  of the encoding. The fuzz target `FuzzVerifyReceived` checks that whatever
+  passes the check decodes to what was signed. `TestRefusedConfigMemory` and
+  the tests next to it (`internal/edge/refused_config_test.go`) run an edge
+  against a host that answers in place of its control plane: memory, pauses,
+  reports, claims of other revisions. `internal/assemble/controlkex_limits_test.go`
+  does so for response headers and HTTP/2 frames.
 - **Key exchange (§6i):** `testenv.Options.ControlTLS` serves the
   control plane over TLS with a dev-CA certificate for `localhost` (it
   needs `HTTPSync`), `ControlTLSConfig` adjusts its TLS config (for
@@ -4264,7 +4419,11 @@ create/rotate responses — never in GET or list responses, and never in logs.
 | Origins per pool | 64 |
 | Pools per route | 5 |
 | SANs per cert | 50 |
-| Encoded config | 512 MiB |
+| Encoded config | 512 MiB; published at most 256 MiB (`-max-config-bytes`) |
+| Answer to a config poll, edge with trusted keys (§6j) | 256 MiB as sent; head 4 KiB; signatures 8 and 1 MiB; form as in §4 |
+| Pause after a refused config, one cut short, or one the edge has (§6g) | up to 1s, doubling to at most 30s (at least a tenth of it); starts again only after a config that the edge takes for loading |
+| Control link (edge, §6g) | 64 KiB of response headers, HTTP/2 frames of 16 KiB, quoted texts 512 bytes, error texts 2 KiB; feed requests at least 1s apart |
+| Response headers of an origin (§6c) | 128 KiB; behind a tunnel 1 MiB; 512 bytes of the error in the log |
 | TXT chunk | 255 bytes |
 | Record content | 4 KiB |
 | DNS UDP payload | 1232 bytes |
@@ -4307,6 +4466,7 @@ create/rotate responses — never in GET or list responses, and never in logs.
 | Key exchange (§6i) | `edge_tls_handshakes_total` 8 paths × 11 groups (88 series); 8 subscribers per monitor; 16 tunnels tracked for `tunnel_kex_classical`; self-test at most 5s (P-256: 3.2-3.4 ms first, 1.15-1.24 ms later; ML-DSA-65: 5.4-11.4 ms first, 1.8-2.0 ms later), 1 MiB in-memory pipe, its error kept up to 512 bytes; alarm IDs 128 bytes; at most 16 `https://` proxies per `RequireTransport` |
 | Enrollment (edge, §6h) | attempts every 1s to 30s (backoff), 30s each; one WARN line per failure class every 30s; `last_error` 512 bytes; status server drained for 1s at hand-over; 64 KiB of headers, 10s to read them |
 | Tunnel HTTP/2 (§6h) | connector: 250 concurrent streams per connection (more queue at the edge), PING after 45s silent, answered within 15s, 30s write-byte timeout, 10s for the client preface; edge: PING every 15s answered within 15s, 1 MiB response header list, 30s write-byte timeout, 5s drain, 100s response-header timeout |
+| Reading an answer at the edge with trusted keys (measured: from the answer to `config applied`, first config / next revision, median of 5) | 5 MB: 361 / 321 ms; 5 MB with certificates 213 / 231 ms; 50 MB: 3.4 / 3.5 s; 50 MB with certificates 2.2 / 2.0 s |
 | Config signatures (§6j) | 8 signatures per config and 8 signing keys; reported strings 64 bytes; 8 config verdicts kept per edge for the `sig_alg_*` alarms; an ML-DSA-65 signature 3309 bytes (4412 base64 characters), public key 1952 bytes, +4467 bytes per dual-signed config |
 
 ---
@@ -4330,7 +4490,7 @@ contract). Status at this revision:
 | Key rotation and inventory | Built: the platform secret behind the zones' challenge keys rotates in phases (§6l, D51), and a report lists the keys and algorithms the control plane knows of, with their expiry; of the edges it shows only what their alarms say, not their own listener certificates or toolchains (§6m, D58) |
 | Traffic analytics | Built: mergeable per-edge summaries in `Status`, numbered per edge boot, folded into a rolling window on the CP; losses are prevented where possible and counted otherwise, also an edge's first summaries and a boot that stops without its final summary (§6g, §7). Edges stamp their send time, so a skewed edge clock is corrected (D47). Older edges are judged by time only. A disabled collector answers 404 `not_configured` (D48) |
 | Post-quantum key exchange | Built: hybrid ML-KEM offered first on every TLS link (Go's defaults), measured per path; `require` per platform-owned link, the control-plane hop only through an `https://` proxy (§6i, D46); the self-test works under every GODEBUG `tlsauth` setting (D44); an enrolling edge shows on its admin address why it cannot enroll (D45). TLS authentication stays classical |
-| Config signatures | Built: Ed25519 and, optionally next to it, post-quantum ML-DSA-65 (D42); trusting a key is separate from requiring its algorithm (AND across required algorithms, `-require-sig-alg`), with alarms that say when an algorithm can be required, and a `check-config` preflight (§6j). Config authenticity is post-quantum only on edges that require `mldsa65`; unsigned configs are still accepted with `unsigned_config` |
+| Config signatures | Built: Ed25519 and, optionally next to it, post-quantum ML-DSA-65 (D42); trusting a key is separate from requiring its algorithm (AND across required algorithms, `-require-sig-alg`), with alarms that say when an algorithm can be required, and a `check-config` preflight (§6j). An edge checks what its control URL answers before it decodes it (D61). Config authenticity is post-quantum only on edges that require `mldsa65`; unsigned configs are still accepted with `unsigned_config` |
 | Distributed fleet | Built: node registry, enrollment and identity with safe rotation, staged config rollout with guard and change budget, health feed with steering floors, drain (§6e, §6f). Scaling plans are a dry run only |
 | Control plane | One process with a JSON file store. No high availability yet: a store lease and a database backend (`store.Store`) are the extension points |
 | DDoS absorption | Not built beyond per-rule rate limiting, per-zone CPU shares, per-client connection caps (§6h) and DNS response rate limiting (§6b). These bound what one client or prefix holds or reflects; nothing absorbs a flood that fills the link |
@@ -4413,12 +4573,9 @@ oversight.
     by hand.
   - Reading a config takes more memory than its size suggests (§10): about
     8 times the size at the peak, 9 with settings the edge does not know.
-  - An edge decodes an answer before it checks the signatures. Whoever
-    answers in place of the control plane, such as a mirror, cannot alter a
-    config, but can make the edge use much memory before it refuses the
-    answer: a compressed answer of 12 KB can cost 3 GB or more, on earlier
-    builds too. Planned: check the signature before decoding. Until then,
-    let edges fetch configs only from hosts you trust.
+  - An edge of an earlier build decodes an answer before it checks the
+    signatures: 12 KB that nobody signed can cost it 3 GB or more. Later ones
+    check first, if they have trusted keys (§6j).
   - A config file written by hand without a digest: an edge drops the
     settings it does not know and saves its copy without them. After an
     upgrade it runs that copy until the file has a higher `rev`, also for a
@@ -4555,9 +4712,8 @@ oversight.
     wrapped, an HTTP/2 configuration that dials outside the transport's
     `DialContext` is not covered, and more than 16 distinct `https://`
     proxies per transport fail. A caller-supplied edge `*http.Transport`
-    is modified in place for an `http://` control plane, under
-    `-control-kex require`, and for an `https://` control plane with a
-    `Proxy` (prefer included); it must then not be shared between edges.
+    is always modified in place (its limits, §6g), so it must not be shared
+    between edges.
   - The self-test checks local crypto only, not the peer. A failure on
     its certificate (`ErrSelfTestCertificate`, not reachable with real
     GODEBUG values on Go 1.27.5) raises `pq_unavailable` like any other
@@ -4568,6 +4724,38 @@ oversight.
     only until the hand-over (§6h); the edge's own `/metrics` does not
     keep them. No `cmd/platform` test covers the admin address during
     enrollment (the `assemble` and e2e tests do).
+- **A host that answers in place of the control plane (§6g, §6j, D61).**
+  To an edge with trusted keys it can still do this:
+  - Keep new configs from the edge, or hand it an older one that the control
+    plane signed: edges take an older revision, because an aborted rollout
+    needs that. Empty answers count as contact, so with them the alarm
+    `stale` is not raised. Two genuine revisions in turn keep the edge
+    loading.
+  - Halt a rollout: an unsigned answer that claims to be the candidate makes
+    the edge report that it refused it. The same happens if the claim names
+    exactly the next number that the control plane publishes. The control
+    plane skips a number that an edge names beyond its latest (§6e), but only
+    once for each edge until it starts again. The next revision then waits
+    for an approval.
+  - With a claim of a later revision, make every wait for this edge fail
+    (`GET /config/status?wait_rev=`, and the wait of an ACME dns-01
+    challenge, which is tried again) until the edge takes its next genuine
+    config. Until then `edge_refuses_config` names the edge.
+  - Use CPU time. Checking one answer can keep a CPU busy until the poll's
+    deadline (45s): 16 MiB of empty dynamic deflate blocks cost 12.4s. The
+    size of an answer says little about it, so only the pause bounds it: about
+    90 % of one CPU in the first two minutes and about 70 % over time
+    (estimate). With one CPU for the whole edge the median DNS answer went
+    from 0.3 to 20 ms, as on earlier builds, with 4 CPUs it stayed at 0.2 to
+    0.3 ms; no query failed. A flood of HTTP/2 frames costs about one CPU as
+    well.
+  - Use about 650 MiB of memory for a moment, with an answer of 256 MiB.
+  - Send any health feed. Feeds are not signed; the floors of §6b bound what
+    a wrong one withholds.
+- **What is decoded unchecked (§6j).** An edge without trusted keys decodes
+  whatever its control URL answers. `-config-file` and `check-config` decode
+  a file before they check it, so a small file from an untrusted place can
+  take gigabytes.
 - **Config signatures (§6j).**
   - Unsigned configs are still accepted by default; `unsigned_config` only
     warns (on the control plane whenever it has no signing keys).
