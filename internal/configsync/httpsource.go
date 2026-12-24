@@ -116,7 +116,7 @@ type HTTPSource struct {
 
 // NewHTTPSource validates o and returns an HTTPSource.
 func NewHTTPSource(o HTTPSourceOptions) (*HTTPSource, error) {
-	if err := checkEdgeID(o.EdgeID); err != nil {
+	if err := CheckEdgeID(o.EdgeID); err != nil {
 		return nil, err
 	}
 	base, err := url.Parse(o.BaseURL)

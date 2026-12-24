@@ -235,7 +235,7 @@ type edgeSource struct {
 }
 
 func (s *edgeSource) Next(ctx context.Context, have Version) (*edgeconfig.Config, error) {
-	if err := checkEdgeID(s.id); err != nil {
+	if err := CheckEdgeID(s.id); err != nil {
 		return nil, err
 	}
 	for {

@@ -12,6 +12,7 @@ import (
 	"github.com/Praximations/cloudflare/internal/configsync"
 	"github.com/Praximations/cloudflare/internal/edge/security"
 	"github.com/Praximations/cloudflare/internal/edge/telemetry"
+	"github.com/Praximations/cloudflare/internal/edgeconfig"
 )
 
 const (
@@ -127,9 +128,12 @@ func (e *Edge) baseStatusLocked(now time.Time) configsync.Status {
 		Reported: now,
 		Cohort:   e.o.Cohort,
 		Labels:   maps.Clone(e.o.Labels),
+
+		MaxSchema: edgeconfig.SchemaVersion,
 	}
 	if e.cur != nil {
 		st.Applied, st.AppliedDigest = e.cur.gen.ver, e.cur.gen.cfg.Digest
+		st.IgnoredSettings, st.UnmetRequirements = e.cur.gen.ignored, e.cur.gen.unmet
 		st.Gate = e.gateLocked()
 	}
 	if e.rejected != nil {

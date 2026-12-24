@@ -53,6 +53,23 @@ type Status struct {
 	Cohort string `json:"cohort,omitempty"`
 	// Labels describe placement: region, provider, cell, … (free-form).
 	Labels map[string]string `json:"labels,omitempty"`
+
+	// MaxSchema is the newest config schema this edge understands. An edge
+	// that reports it also runs configs with settings it does not know; one
+	// that omits it is of an earlier build and refuses such a config as a
+	// whole (edgeconfig.Config.IgnoredSettings).
+	MaxSchema int `json:"max_schema,omitempty"`
+	// IgnoredSettings are settings of the Applied config that this edge
+	// does not know and ignores, as paths ("zones[].settings.early_hints"):
+	// the first MaxListedSettings of them.
+	IgnoredSettings []string `json:"ignored_settings,omitempty"`
+	// UnmetRequirements are the edgeconfig.Zone.Requires names of the
+	// Applied config that this edge does not implement. For the zones that
+	// need them it answers DNS queries REFUSED (names that start with
+	// edgeconfig.RequiresDNS) or requests 503 edge_too_old (every other
+	// name). The first MaxListedSettings of them.
+	UnmetRequirements []string `json:"unmet_requirements,omitempty"`
+
 	// Gate holds counters since Applied was installed; rollout gates
 	// compare edges on a new revision with edges still on the old one.
 	Gate GateMetrics `json:"gate"`
@@ -83,6 +100,8 @@ type Status struct {
 }
 
 // GateMetrics are request-path health counters since a config was applied.
+// Requests answered 503 edge_too_old (edgeconfig.Zone.Requires) count as
+// requests and not as errors.
 type GateMetrics struct {
 	Since      time.Time `json:"since"`
 	Requests   uint64    `json:"requests"`

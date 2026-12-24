@@ -38,6 +38,32 @@
 // no-op; an older revision of the same epoch (an aborted rollout) is
 // applied: that is the fast global revert path (D3).
 //
+// # Configs of a later build
+//
+// An edge runs a config with settings it does not know, without them
+// (edgeconfig.Config.IgnoredSettings): it logs their names once per content,
+// reports them in Status.IgnoredSettings, and writes them to the
+// last-known-good file unchanged, so an upgraded edge finds them there. That
+// holds for the settings the config's digest covers. Others are dropped: a
+// config file without a digest needs a higher rev after the upgrade, or the
+// edge goes on with its saved copy, which lacks them.
+//
+// What must not be ignored is in edgeconfig.Zone.Requires. A zone that needs
+// something this build does not implement is refused; other zones are not
+// affected:
+//
+//   - A name that starts with "dns:" (edgeconfig.RequiresDNS) concerns DNS.
+//     Every query at or below the zone's apex is answered REFUSED, over UDP
+//     and TCP, dns-01 challenge records included; a parent zone in the same
+//     config does not answer for it either. HTTP(S) goes on.
+//   - Any other name concerns HTTP(S). Ingress answers every request of the
+//     zone 503 edge_too_old, before the HTTPS redirect, security, cache and
+//     router; only ACME http-01 answers, 421 and 508 come first. DNS and TLS
+//     handshakes go on.
+//
+// Status.UnmetRequirements names what is missing, and load warnings name the
+// zones.
+//
 // # Watchdog and last-known-good
 //
 // After a swap the Watchdog watches the new generation's own counters for
@@ -45,15 +71,17 @@
 // limit, revert the edge (a pointer swap: views are immutable) to the last
 // good generation or, when no generation has proven good yet, to the
 // generation that was live before (which then gets a window of its own).
-// The reverted revision is never re-applied automatically; with nothing to
-// revert to the edge keeps the faulty generation and raises
+// The reverted revision is not re-applied automatically, unless the edge
+// runs nothing at all (it was restarted without a usable LKG). With nothing
+// to revert to the edge keeps the faulty generation and raises
 // "watchdog_no_fallback". A clean window marks the generation good; only
 // then is it written to StateDir as last-known-good (LKG). On start the LKG
 // is loaded before the first poll, so the edge serves even when the control
 // plane is down (fail static).
 //
 // The counters (Status.Gate) are taken since the generation was installed:
-// requests and 5xx from the generation's own proxy view; edge errors are its
+// requests and 5xx from the generation's own proxy view (an answer 503
+// edge_too_old counts as a request and not as a 5xx); edge errors are its
 // requests answered internal_error or policy_unavailable, plus security
 // phase failures that did not fail closed (fail open, cache bypass) and
 // cache internal errors; panics are those recovered by the proxy, by the

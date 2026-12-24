@@ -5,9 +5,16 @@
 // Rules:
 //   - stdlib only, no internal imports. Both planes import this package; the
 //     data plane imports nothing else from the control plane.
-//   - Adding an optional field does not bump SchemaVersion. Removing a field,
-//     changing semantics, or adding a field that an older edge would be UNSAFE
-//     to ignore (e.g. a security rule section) bumps SchemaVersion.
+//   - An edge ignores settings it does not know (kept.go), so an optional
+//     field that is safe to ignore can be added at any time. It must be
+//     absent when empty and, in Config, stand between Generated and
+//     Signatures. Edges of builds without kept.go refuse every config in which
+//     such a field has a value.
+//   - A setting an older edge must NOT ignore, a new value of an old field
+//     (a rule action, an ssl_mode) included, needs a name in Zone.Requires of
+//     each zone that uses it, or, if it belongs to no zone, a new schema
+//     (RequiredSchema). Never change what a field or value means.
+//   - TestContract fails until a new field has such a decision.
 //   - Everything is already resolved: names are canonical, defaults are
 //     applied, lists are sorted deterministically. The edge does no lookups
 //     against desired state.
@@ -22,12 +29,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
+	"strings"
 	"time"
 	"unicode/utf8"
 )
 
 const (
-	// SchemaVersion is the schema this build produces and understands.
+	// SchemaVersion is the newest schema this build understands. A config is
+	// written with the lowest one it needs (RequiredSchema).
 	SchemaVersion = 1
 	// MinSchema is the oldest schema this build still accepts.
 	MinSchema = 1
@@ -60,9 +70,15 @@ type Config struct {
 	// 0 means the edge default (24h). It never stops serving because of it.
 	MaxStale Duration `json:"max_stale,omitempty"`
 	// Signatures over Digest. Edges configured with trusted keys reject
-	// unsigned or wrongly signed configs, so any mirror may serve them.
+	// unsigned or wrongly signed configs, so a mirror cannot alter one. But
+	// an edge decodes an answer before it checks the signatures: a hostile
+	// mirror can make it use much memory for an answer it then refuses.
 	// Excluded from the digest.
 	Signatures []Signature `json:"signatures,omitempty"`
+
+	// kept is set by Decode when the received config holds settings this
+	// build does not know (kept.go).
+	kept *keptContent
 }
 
 // Signature is a detached signature over SigningMessage(c): the epoch,
@@ -121,6 +137,16 @@ type Zone struct {
 	// Access holds credential verifiers that produce the auth.* and
 	// tls.client.* policy signals. nil means none.
 	Access *Access `json:"access,omitempty"`
+
+	// Requires names what an edge has to implement to serve this zone. A name
+	// that starts with RequiresDNS concerns the zone's DNS answers, every
+	// other name its HTTP(S) service. An edge that lacks one (Unmet) refuses
+	// that service for the whole zone: REFUSED for its DNS queries, 503 for
+	// its hosts. The other service and the rest of the config go on: refusing
+	// the config would leave the previous one running, without the setting,
+	// and stop every other zone's changes. nil means nothing beyond the
+	// schema.
+	Requires []string `json:"requires,omitempty"`
 }
 
 // ---- policy ----------------------------------------------------------------
@@ -291,10 +317,9 @@ type ServiceToken struct {
 // Tunnel is a secure tunnel that outbound-only connectors attach to.
 // Origins address it as "tunnel:<ID>".
 //
-// Do not add fields: edges built before the field reject every config in
-// which it carries a value (ext.go). The authentication mode, the previous
-// secret and the public keys travel as an extension line in Name
-// (tunnelauth.go: Auth, SetAuth); show DisplayName, never Name.
+// The authentication mode, the previous secret and the public keys travel as
+// an extension line in Name (tunnelauth.go: Auth, SetAuth); show
+// DisplayName, never Name.
 type Tunnel struct {
 	ID   string `json:"id"`
 	Name string `json:"name"` // plus extension lines
@@ -315,10 +340,9 @@ type ZoneSettings struct {
 	// and removes the header from responses to plain HTTP. nil: the edge
 	// leaves the header alone (an origin's passes through). Omitted when
 	// nil, so a config without one is byte-identical to one from a control
-	// plane that predates the field. An edge that predates it does not
-	// ignore it: Decode recomputes the digest from the fields it knows, so
-	// such an edge rejects every config that carries one (digest
-	// mismatch). The control plane publishes it only with -zone-hsts.
+	// plane that predates the field. An edge that predates it is older than
+	// kept.go: it refuses every config that carries one (digest mismatch).
+	// platform control -zone-hsts=false publishes none.
 	HSTS *HSTS `json:"hsts,omitempty"`
 }
 
@@ -369,11 +393,8 @@ type Pool struct {
 	// OriginCAID is the hex of the first 8 bytes of SHA-256(OriginCAPEM),
 	// a consistency check (edges key the bundle on its full digest). Both
 	// are empty, and absent from the JSON, without a bundle. An edge that
-	// predates these fields does not ignore them: Decode recomputes the
-	// digest from the fields it knows, so such an edge rejects every config
-	// that carries a bundle (digest mismatch) and keeps its last good
-	// config for every tenant. Every edge must run a build that knows these
-	// fields before any pool gets a bundle (no schema bump).
+	// predates these fields is older than kept.go: it refuses every config
+	// that carries a bundle (digest mismatch).
 	OriginCAPEM string `json:"origin_ca_pem,omitempty"`
 	OriginCAID  string `json:"origin_ca_id,omitempty"`
 }
@@ -465,8 +486,17 @@ const (
 // ContentType is the media type of the encoded form.
 const ContentType = "application/vnd.platform.edgeconfig+json"
 
-// Encode writes c as JSON.
+// Encode writes c as JSON, with the settings this build does not know. It
+// fails with ErrEditedConfig if such a config was changed after Decode.
 func Encode(w io.Writer, c *Config) error {
+	if c.kept != nil {
+		b, err := c.kept.encode(c)
+		if err != nil {
+			return err
+		}
+		_, err = w.Write(b)
+		return err
+	}
 	enc := json.NewEncoder(w)
 	return enc.Encode(c)
 }
@@ -495,11 +525,21 @@ const MaxEncodedSize = 512 << 20
 const MaxEpochLen = 128
 
 // Decode reads a JSON config and checks its schema version, the length of
-// its epoch (MaxEpochLen) and its digest.
+// its epoch (MaxEpochLen) and its digest. The digest must cover the fields
+// this build knows, or exactly what was received; in the second case the
+// config keeps the settings this build does not know (NewerContent,
+// IgnoredSettings). Unknown members that no digest covers are dropped. A
+// Config returned by Decode must not be changed.
 func Decode(r io.Reader) (*Config, error) {
-	dec := json.NewDecoder(io.LimitReader(r, MaxEncodedSize))
+	var raw json.RawMessage // one JSON value: what follows it is not read
+	if err := json.NewDecoder(io.LimitReader(r, MaxEncodedSize)).Decode(&raw); err != nil {
+		return nil, fmt.Errorf("edgeconfig: decode: %w", err)
+	}
 	var c Config
-	if err := dec.Decode(&c); err != nil {
+	if err := json.Unmarshal(raw, &c); err != nil {
+		if c.Schema > SchemaVersion { // the first member, so c has it
+			return nil, &SchemaError{Got: c.Schema}
+		}
 		return nil, fmt.Errorf("edgeconfig: decode: %w", err)
 	}
 	if c.Schema < MinSchema || c.Schema > SchemaVersion {
@@ -509,7 +549,7 @@ func Decode(r io.Reader) (*Config, error) {
 		return nil, err
 	}
 	if c.Digest != "" {
-		if d := ComputeDigest(&c); d != c.Digest {
+		if d := knownDigest(&c); d != c.Digest && !c.keep(raw, d) {
 			return nil, fmt.Errorf("%w (have %s, computed %s)", ErrDigestMismatch, c.Digest, d)
 		}
 	}
@@ -542,7 +582,22 @@ func (e *SchemaError) Error() string {
 // Generated and Signatures, so two compilations of identical content share a digest.
 // It returns "" if c cannot be marshalled (for example a time outside year
 // 0-9999); such a config also fails Encode, and "" never matches a digest.
+//
+// The digest of a decoded config covers the settings this build does not
+// know too. If its other settings were changed since, it is the digest of
+// the known ones alone, which c.Digest no longer matches.
 func ComputeDigest(c *Config) string {
+	d := knownDigest(c)
+	if c.kept != nil && d == c.kept.known {
+		return c.kept.digest
+	}
+	return d
+}
+
+// knownDigest is the digest of the fields this build knows. Never leave
+// another member out: no signature would cover it, and edges in use refuse a
+// config that has it and a setting they do not know (digest mismatch).
+func knownDigest(c *Config) string {
 	cp := *c
 	cp.Rev = 0
 	cp.Digest = ""
@@ -556,9 +611,47 @@ func ComputeDigest(c *Config) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// RequiredSchema returns the lowest schema an edge must understand to run c.
+// It is 1 for every config so far. A setting that is not safe to ignore and
+// belongs to no zone raises SchemaVersion and makes this return the new
+// schema for the configs that use it, and only those. An edge refuses a
+// whole config whose schema it does not understand. While one connected edge
+// does, the rollout halts and the other edges go back to the config before
+// it: the setting is in force nowhere, and no tenant's change goes out. If
+// older edges must not serve without the setting, name it in Zone.Requires
+// of every zone instead.
+func RequiredSchema(_ *Config) int { return 1 }
+
+// RequiresDNS starts the names in Zone.Requires that concern DNS.
+const RequiresDNS = "dns:"
+
+// implements names what this build can be required to implement
+// (Zone.Requires). Nothing yet.
+var implements []string
+
+// Unmet returns what z requires and this build does not implement: what its
+// HTTP(S) service needs and what its DNS answers need (names that start with
+// RequiresDNS). Each name is whole, there once, and in the order of
+// z.Requires.
+func Unmet(z *Zone) (http, dns []string) {
+	seen := map[string]bool{}
+	for _, r := range z.Requires {
+		switch {
+		case seen[r] || slices.Contains(implements, r):
+		case strings.HasPrefix(r, RequiresDNS):
+			dns = append(dns, r)
+		default:
+			http = append(http, r)
+		}
+		seen[r] = true
+	}
+	return http, dns
+}
+
 // Empty returns a valid config with no content (used before the first sync).
 func Empty() *Config {
-	c := &Config{Schema: SchemaVersion, Platform: Platform{ProxiedTTL: 300, CDNLoopToken: "platform"}}
+	c := &Config{Platform: Platform{ProxiedTTL: 300, CDNLoopToken: "platform"}}
+	c.Schema = RequiredSchema(c)
 	c.Digest = ComputeDigest(c)
 	return c
 }

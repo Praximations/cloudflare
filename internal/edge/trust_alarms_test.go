@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -747,7 +748,7 @@ func TestLKGCorruptAlarm(t *testing.T) {
 	if bytes.Equal(tampered, enc.Bytes()) {
 		t.Fatal("nothing tampered")
 	}
-	newer := bytes.Replace(enc.Bytes(), []byte(`"schema":1`), []byte(`"schema":99`), 1)
+	newer := bytes.Replace(enc.Bytes(), fmt.Appendf(nil, `"schema":%d`, edgeconfig.SchemaVersion), []byte(`"schema":99`), 1)
 	if bytes.Equal(newer, enc.Bytes()) {
 		t.Fatal("schema not replaced")
 	}
@@ -757,7 +758,7 @@ func TestLKGCorruptAlarm(t *testing.T) {
 		want  bool
 		cause string
 	}{
-		{"digest mismatch (tampered)", tampered, true, "does not match its digest"},
+		{"digest mismatch (tampered)", tampered, true, "its content does not match its digest: tampered with, corrupted on disk, or written again by another program (a config with settings this edge does not know must be copied unchanged)"},
 		{"truncated", enc.Bytes()[:enc.Len()/2], true, "not a valid config encoding"},
 		{"garbage", []byte("\x00\x01garbage"), true, "not a valid config encoding"},
 		{"newer schema", newer, true, "schema this build does not support"},

@@ -94,7 +94,7 @@ func (h *Hub) serveReport(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), code)
 		return
 	}
-	if err := checkEdgeID(req.EdgeID); err != nil {
+	if err := CheckEdgeID(req.EdgeID); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -212,7 +212,7 @@ func decodePoll(w http.ResponseWriter, r *http.Request) (pollRequest, int, error
 	if code, err := decodeBody(w, r, &req, "poll"); err != nil {
 		return req, code, err
 	}
-	if err := checkEdgeID(req.EdgeID); err != nil {
+	if err := CheckEdgeID(req.EdgeID); err != nil {
 		return req, http.StatusBadRequest, err
 	}
 	if err := edgeconfig.CheckEpoch(req.Have.Epoch); err != nil {

@@ -258,6 +258,7 @@ func TestHTTPBadRequests(t *testing.T) {
 		{"wrong type", `{"edge_id":5}`, http.StatusBadRequest},
 		{"missing edge id", `{"have":{"epoch":"e","rev":1}}`, http.StatusBadRequest},
 		{"edge id too long", `{"edge_id":"` + strings.Repeat("x", MaxEdgeIDLen+1) + `"}`, http.StatusBadRequest},
+		{"edge id with a line break", `{"edge_id":"a\nb","status":{}}`, http.StatusBadRequest},
 		{"status for another edge", `{"edge_id":"a","status":{"edge_id":"b"}}`, http.StatusBadRequest},
 		{"body too large", `{"edge_id":"a","pad":"` + strings.Repeat("x", MaxRequestBody) + `"}`, http.StatusRequestEntityTooLarge},
 	}

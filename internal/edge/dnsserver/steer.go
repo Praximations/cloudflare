@@ -103,7 +103,8 @@ func (s *Steer) isDown(nodeID string) bool {
 // Report describes one answer of ResolveSteered.
 type Report struct {
 	// Zone is the name (without the trailing dot) of the zone that
-	// answered, "" when none did (REFUSED, FORMERR, …).
+	// answered (also REFUSED, for a zone that needs what this build does not
+	// have), "" when none did (REFUSED for a name in no zone, FORMERR, …).
 	Zone string
 	// Steered is set when the answer holds the edge addresses of a
 	// proxied name (steering applied).

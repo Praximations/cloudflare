@@ -1,0 +1,188 @@
+# Every member of an edge config, in struct order:
+#
+#   <path> [optional ]<kind>
+#
+# optional: absent when empty. TestContract compares this file with the code.
+#
+# The lines without a decision are the members that every edge knows. They
+# never change. The line of a newer member goes to its place in the order, is
+# optional and ends with one decision for the edges that do not know it:
+#
+#   ... = ignore: <why an edge may serve without it>
+#   ... = requires: <name>       (Zone.Requires)
+#   ... = schema: <number>       (RequiredSchema)
+#
+# After a release, never remove or change any line, also one with a decision:
+# the edges of that release know the member. The test cannot see it if the
+# field and its line change together.
+#
+# "a.b:ext/1.c" is member c of the JSON body of extension line ext/1 in the
+# string a.b (ext.go). An edge does not report such a member, or an extension
+# line, that it ignores.
+
+schema number int64
+epoch string
+rev number uint64
+digest string
+generated time
+platform object
+platform.edge_addrs array of object
+platform.edge_addrs[].ip string
+platform.edge_addrs[].node_id optional string
+platform.edge_addrs[].region optional string
+platform.edge_addrs[].weight optional number int64
+platform.proxied_ttl number uint32
+platform.cdn_loop_token string
+zones array of object
+zones[].id string
+zones[].name string
+zones[].settings object
+zones[].settings.ssl_mode string
+zones[].settings.always_use_https bool
+zones[].settings.min_tls_version string
+zones[].settings.websockets bool
+zones[].settings.hsts optional object
+zones[].settings.hsts.max_age number int64
+zones[].settings.hsts.include_subdomains optional bool
+zones[].settings.hsts.preload optional bool
+zones[].records array of string
+zones[].proxied optional array of object
+zones[].proxied[].name string
+zones[].hosts optional array of object
+zones[].hosts[].name string
+zones[].hosts[].routes array of object
+zones[].hosts[].routes[].id string
+zones[].hosts[].routes[].path_prefix string
+zones[].hosts[].routes[].pools array of string
+zones[].hosts[].routes[].host_header optional string
+zones[].policy optional object
+zones[].policy.phases array of object
+zones[].policy.phases[].name string
+zones[].policy.phases[].rules array of object
+zones[].policy.phases[].rules[].id string
+zones[].policy.phases[].rules[].expression string
+zones[].policy.phases[].rules[].action string
+zones[].policy.phases[].rules[].params optional object
+zones[].policy.phases[].rules[].params.status optional number int64
+zones[].policy.phases[].rules[].params.phases optional array of string
+zones[].policy.phases[].rules[].params.rate_limit optional object
+zones[].policy.phases[].rules[].params.rate_limit.characteristics array of string
+zones[].policy.phases[].rules[].params.rate_limit.period duration
+zones[].policy.phases[].rules[].params.rate_limit.requests number int64
+zones[].policy.phases[].rules[].params.rate_limit.mitigation string
+zones[].policy.phases[].rules[].params.rate_limit.timeout optional duration
+zones[].policy.phases[].rules[].params.cache optional object
+zones[].policy.phases[].rules[].params.cache.bypass optional bool
+zones[].policy.phases[].rules[].params.cache.edge_ttl optional duration
+zones[].policy.phases[].rules[].params.cache.browser_ttl optional duration
+zones[].policy.phases[].rules[].params.cache.ignore_query optional bool
+zones[].policy.phases[].rules[].params.execute optional object
+zones[].policy.phases[].rules[].params.execute.ruleset string
+zones[].policy.phases[].rules[].params.execute.mode string
+zones[].policy.phases[].rules[].params.execute.paranoia optional number int64
+zones[].policy.phases[].rules[].params.execute.disabled optional array of string
+zones[].policy.phases[].rules[].simulate optional bool
+zones[].policy.fail_mode optional string
+zones[].policy.challenge_key optional string
+zones[].policy.bot optional object
+zones[].policy.bot.version string
+zones[].policy.bot.bad_user_agents optional array of string
+zones[].cache optional object
+zones[].cache.max_object_size number int64
+zones[].cache.query_string string
+zones[].cache.stale_while_revalidate optional duration
+zones[].cache.stale_if_error optional duration
+zones[].cache.purged_before time
+zones[].cache.purges optional array of object
+zones[].cache.purges[].kind string
+zones[].cache.purges[].values array of string
+zones[].cache.purges[].at time
+zones[].access optional object
+zones[].access.jwt optional array of object
+zones[].access.jwt[].name string
+zones[].access.jwt[].issuer string
+zones[].access.jwt[].audiences optional array of string
+zones[].access.jwt[].jwks string
+zones[].access.jwt[].header optional string
+zones[].access.jwt[].cookie optional string
+zones[].access.service_tokens optional array of object
+zones[].access.service_tokens[].id string
+zones[].access.service_tokens[].name string
+zones[].access.service_tokens[].secret_sha256 string
+zones[].access.service_tokens[].expires_at time
+zones[].access.client_cas optional string
+zones[].requires optional array of string
+pools array of object
+pools[].id string
+pools[].name string
+pools[].strategy string
+pools[].min_healthy number int64
+pools[].origins array of object
+pools[].origins[].key string
+pools[].origins[].name string
+pools[].origins[].address string
+pools[].origins[].port optional number uint16
+pools[].origins[].weight number int64
+pools[].health_check optional object
+pools[].health_check.type string
+pools[].health_check.path optional string
+pools[].health_check.host optional string
+pools[].health_check.expect_lo optional number int64
+pools[].health_check.expect_hi optional number int64
+pools[].health_check.interval duration
+pools[].health_check.timeout duration
+pools[].health_check.rise number int64
+pools[].health_check.fall number int64
+pools[].health_check.skip_verify optional bool
+pools[].outlier object
+pools[].outlier.consecutive_failures number int64
+pools[].outlier.base_ejection duration
+pools[].outlier.max_ejected_percent number int64
+pools[].origin_ca_pem optional string
+pools[].origin_ca_id optional string
+certs array of object
+certs[].id string
+certs[].zone_id string
+certs[].hostnames array of string
+certs[].chain_pem string
+certs[].key_pem string
+certs[].not_before time
+certs[].not_after time
+certs[].priority number int64
+http_challenges optional array of object
+http_challenges[].host string
+http_challenges[].token string
+http_challenges[].key_auth string
+lists optional array of object
+lists[].name string
+lists[].kind string
+lists[].items array of string
+managed_rulesets optional array of object
+managed_rulesets[].id string
+managed_rulesets[].version string
+managed_rulesets[].rules array of object
+managed_rulesets[].rules[].id string
+managed_rulesets[].rules[].description string
+managed_rulesets[].rules[].expression string
+managed_rulesets[].rules[].action string
+managed_rulesets[].rules[].paranoia number int64
+managed_rulesets[].rules[].tags optional array of string
+tunnels optional array of object
+tunnels[].id string
+tunnels[].name string
+tunnels[].secret_sha256 string
+max_stale optional duration
+signatures optional array of object
+signatures[].key_id string
+signatures[].alg string
+signatures[].sig string
+tunnels[].name:tunnel-auth/1 object
+tunnels[].name:tunnel-auth/1.mode optional string
+tunnels[].name:tunnel-auth/1.previous_secret_sha256 optional string
+tunnels[].name:tunnel-auth/1.previous_secret_expires_at optional time
+tunnels[].name:tunnel-auth/1.keys optional array of object
+tunnels[].name:tunnel-auth/1.keys[].id string
+tunnels[].name:tunnel-auth/1.keys[].alg string
+tunnels[].name:tunnel-auth/1.keys[].spki string
+zones[].policy.bot.version:challenge-keys/1 object
+zones[].policy.bot.version:challenge-keys/1.accept array of string

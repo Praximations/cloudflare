@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"maps"
+	"math"
 	"net/http"
 	"slices"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	"github.com/Praximations/cloudflare/internal/configsync"
 	"github.com/Praximations/cloudflare/internal/edge/cache"
 	"github.com/Praximations/cloudflare/internal/edge/dnsserver"
+	"github.com/Praximations/cloudflare/internal/edge/health"
 	"github.com/Praximations/cloudflare/internal/edge/proxy"
 	"github.com/Praximations/cloudflare/internal/edge/security"
 	"github.com/Praximations/cloudflare/internal/edgeconfig"
@@ -25,11 +27,13 @@ const (
 	modSecurity = "security"
 	modCache    = "cache"
 	modDNS      = "dns"
+	modHealth   = "health"
 )
 
 const (
 	// maxGenWarnings bounds the flattened warnings a generation keeps for
-	// /status and /debug/config (each module bounds its own list too).
+	// /status and /debug/config (each module but health bounds its own list
+	// too).
 	maxGenWarnings = 200
 	// maxCertGroups bounds the distinct per-name certificate groups kept for
 	// the expiry alarms (names sharing the same candidates share a group).
@@ -59,6 +63,10 @@ type generation struct {
 	modWarnings map[string][]string
 	warnings    []string
 	nWarnings   int
+
+	// unmet and ignored are Status.UnmetRequirements and
+	// Status.IgnoredSettings while the generation is live.
+	unmet, ignored []string
 
 	// certs are the proxy's certificate candidates per server name
 	// (deduplicated): what the expiry alarms judge.
@@ -117,6 +125,7 @@ func buildGeneration(rts runtimes, cfg *edgeconfig.Config, chaos func(*edgeconfi
 		{modSecurity, g.sec.Warnings()},
 		{modCache, g.cache.Warnings()},
 		{modDNS, g.dns.Warnings()},
+		{modHealth, health.Warnings(cfg.Pools)},
 	} {
 		if len(m.ws) == 0 {
 			continue
@@ -133,7 +142,22 @@ func buildGeneration(rts runtimes, cfg *edgeconfig.Config, chaos func(*edgeconfi
 		g.warnings = append(g.warnings, fmt.Sprintf("%d further warnings not listed", g.nWarnings-len(g.warnings)))
 	}
 	g.certs = certGroups(g.proxy.CertCandidates())
+	g.unmet, _ = boundList(unmetRequirements(cfg), configsync.MaxListedSettings, math.MaxInt)
+	g.ignored, _ = boundList(cfg.IgnoredSettings(), configsync.MaxListedSettings, math.MaxInt)
 	return g, nil
+}
+
+// unmetRequirements returns what the zones of cfg need and this build does
+// not implement (edgeconfig.Unmet): sorted, each name once.
+func unmetRequirements(cfg *edgeconfig.Config) []string {
+	names := map[string]bool{}
+	for i := range cfg.Zones {
+		http, dns := edgeconfig.Unmet(&cfg.Zones[i])
+		for _, n := range slices.Concat(http, dns) {
+			names[n] = true
+		}
+	}
+	return slices.Sorted(maps.Keys(names))
 }
 
 // certGroups returns the distinct candidate lists of cands (names whose
@@ -268,6 +292,16 @@ type Report struct {
 	// Warnings are the per-module degradations (module -> warnings); they do
 	// not reject a config but raise the "load_warnings" alarm on an edge.
 	Warnings map[string][]string `json:"warnings,omitempty"`
+	// IgnoredSettings are the settings the config's digest covers and this
+	// build does not know (edgeconfig.Config.IgnoredSettings): an edge
+	// ignores them, without an alarm.
+	IgnoredSettings []string `json:"ignored_settings,omitempty"`
+	// UnmetRequirements is what zones of the config need and this build does
+	// not implement, once the config is verified. An edge answers those
+	// zones' DNS queries REFUSED for a name that starts with "dns:"
+	// (edgeconfig.RequiresDNS), and their requests 503 edge_too_old for any
+	// other.
+	UnmetRequirements []string `json:"unmet_requirements,omitempty"`
 }
 
 // CheckConfig dry-loads cfg as an edge would, with fresh module runtimes and
@@ -284,6 +318,7 @@ func CheckConfig(cfg *edgeconfig.Config, keys edgeconfig.Keys) (Report, error) {
 		Epoch: boundVersion(configsync.Of(cfg)).Epoch, Rev: cfg.Rev, Digest: cfg.Digest, Schema: cfg.Schema,
 		SignatureKeyIDs: signatureKeyIDs(cfg),
 		Sections:        sectionCounts(cfg),
+		IgnoredSettings: cfg.IgnoredSettings(),
 	}
 	if err := checkSchema(cfg); err != nil {
 		return rep, err
@@ -295,6 +330,7 @@ func CheckConfig(cfg *edgeconfig.Config, keys edgeconfig.Keys) (Report, error) {
 		return rep, err
 	}
 	rep.Verified = len(keys) > 0
+	rep.UnmetRequirements = unmetRequirements(cfg)
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	rts := runtimes{
 		proxy: proxy.NewRuntime(proxy.Options{Logger: log}),

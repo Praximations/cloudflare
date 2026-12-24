@@ -51,7 +51,8 @@ func clientIP(remoteAddr string) netip.Addr {
 // rejects ambiguous paths (400 ambiguous_path, see ambiguousPath),
 // strips inbound X-Edge-* headers, answers ACME http-01 challenges, resolves
 // the host and zone, and enforces the 421 (unknown host, SNI/zone mismatch),
-// 508 (CDN loop), HTTPS redirect and websocket rules. It also recovers panics
+// 508 (CDN loop), 503 edge_too_old (a zone this build cannot serve as it has
+// to be served), HTTPS redirect and websocket rules. It also recovers panics
 // from later stages, counts the request in Stats, writes the access log and
 // calls Options.OnComplete.
 func (v *View) Ingress(next http.Handler) http.Handler {
@@ -127,6 +128,10 @@ func (v *View) Ingress(next http.Handler) http.Handler {
 		}
 		if v.loopToken != "" && cdnLoopContains(r.Header["Cdn-Loop"], v.loopToken) {
 			writeEdgeError(rec, r, info, http.StatusLoopDetected, reqctx.ErrLoopDetected)
+			return
+		}
+		if z.tooOld {
+			writeEdgeError(rec, r, info, http.StatusServiceUnavailable, reqctx.ErrEdgeTooOld)
 			return
 		}
 		if !info.TLS && z.settings.AlwaysUseHTTPS {

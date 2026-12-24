@@ -28,6 +28,7 @@ func TestNewValidatesOptions(t *testing.T) {
 		{"no source", Options{EdgeID: "e"}, "Source is required"},
 		{"no edge ID", Options{Source: src}, "EdgeID is required"},
 		{"edge ID too long", Options{Source: src, EdgeID: strings.Repeat("x", configsync.MaxEdgeIDLen+1)}, "longer than"},
+		{"edge ID with a line break", Options{Source: src, EdgeID: "e\nf"}, "Options.EdgeID: configsync: edge ID holds a control character"},
 		{"tunnel listener without TLS", Options{Source: src, EdgeID: "e", TunnelAddr: "127.0.0.1:0"}, "TunnelTLS is required"},
 		{"blank admin token", Options{Source: src, EdgeID: "e", AdminToken: " \n"}, "AdminToken is blank"},
 		{"expiry fraction above 1", Options{Source: src, EdgeID: "e", CertExpiryWarningFraction: 1.5}, "CertExpiryWarningFraction"},

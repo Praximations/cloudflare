@@ -149,6 +149,12 @@ func TestHubReportValidation(t *testing.T) {
 		{"max length", strings.Repeat("a", MaxEdgeIDLen), true},
 		{"too long", strings.Repeat("a", MaxEdgeIDLen+1), false},
 		{"invalid utf8", "edge\xff", false},
+		{"any other text", "e d\u2028ge <é>", true},
+		{"line break", "edge-1\nedge-2", false},
+		{"NUL", "edge\x00", false},
+		{"escape", "\x1b[2Jedge", false},
+		{"DEL", "edge\x7f", false},
+		{"C1 control", "edge\u0085", false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -159,6 +165,9 @@ func TestHubReportValidation(t *testing.T) {
 			}
 			if want := map[bool]int{true: 1, false: 0}[tt.ok]; len(h.Edges()) != want {
 				t.Fatalf("Edges() has %d entries, want %d", len(h.Edges()), want)
+			}
+			if _, err := NewHTTPSource(HTTPSourceOptions{BaseURL: "https://cp.example", EdgeID: tt.id}); (err == nil) != tt.ok {
+				t.Fatalf("NewHTTPSource(%q) error = %v, want ok=%v", tt.id, err, tt.ok)
 			}
 		})
 	}

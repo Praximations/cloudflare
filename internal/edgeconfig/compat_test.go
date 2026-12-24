@@ -1,11 +1,14 @@
 package edgeconfig
 
 import (
+	"bytes"
 	"crypto/ed25519"
+	"crypto/mldsa"
 	"encoding/base64"
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -18,6 +21,11 @@ import (
 //   - signed-ed25519-test-alg.json: the same content as rev 43, dual-signed
 //     by the fixture ed25519 key and the test-alg key fixtureTestKey (as a
 //     control plane signing with a second algorithm will publish).
+//   - encodings-*.jsonl: one config per line, written by the compilers of
+//     two earlier builds and signed by the fixture ed25519 key: one that
+//     knew neither HSTS nor any tunnel authentication but the secret, and one
+//     that knew HSTS, tunnel keys and secret graces, whose first config is
+//     also signed by the ML-DSA-65 key of the same seed.
 //
 // They prove there is no flag day: signatures made before stay valid, and
 // an edge of the previous release (legacyVerify) accepts a dual-signed
@@ -131,6 +139,60 @@ func TestCompatDualSignedOnFormerEdge(t *testing.T) {
 	}
 	if err := Verify(without(c, idB), both); !errors.Is(err, ErrUnsigned) {
 		t.Fatalf("stripped fixture: %v", err)
+	}
+}
+
+// Every config of an earlier build decodes from its known fields alone,
+// verifies, and encodes to the same bytes.
+func TestFrozenEncodings(t *testing.T) {
+	keys := NewKeys(fixturePub())
+	seed := fixturePriv().Seed()
+	ml, err := mldsa.NewPrivateKey(mldsa.MLDSA65(), seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := keys.Add(AlgMLDSA65, ml.PublicKey()); err != nil {
+		t.Fatal(err)
+	}
+	policy, err := NewTrustPolicy(keys, nil) // requires ed25519
+	if err != nil {
+		t.Fatal(err)
+	}
+	mldsaSigned := 0
+	for file, configs := range map[string]int{"encodings-secret-tunnels.jsonl": 13, "encodings-hsts-tunnel-keys.jsonl": 6} {
+		b, err := os.ReadFile("testdata/" + file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := 0
+		for line := range bytes.Lines(b) {
+			n++
+			c, err := Decode(bytes.NewReader(line))
+			if err != nil {
+				t.Errorf("%s:%d: %v", file, n, err)
+				continue
+			}
+			if c.NewerContent() || len(UnknownSettings(line)) > 0 {
+				t.Errorf("%s:%d: holds content this build does not know: %q", file, n, UnknownSettings(line))
+			}
+			checks, err := policy.Verify(c)
+			if err != nil {
+				t.Errorf("%s:%d: %v", file, n, err)
+			}
+			if slices.ContainsFunc(checks, func(ch AlgCheck) bool { return ch.Alg == AlgMLDSA65 && ch.Verified }) {
+				mldsaSigned++
+			}
+			var out bytes.Buffer
+			if err := Encode(&out, c); err != nil || !bytes.Equal(out.Bytes(), line) {
+				t.Errorf("%s:%d: encodes to other bytes (%v):\n%s\nwant\n%s", file, n, err, out.Bytes(), line)
+			}
+		}
+		if n != configs {
+			t.Errorf("%s has %d configs, want %d", file, n, configs)
+		}
+	}
+	if mldsaSigned != 1 {
+		t.Errorf("%d configs carry a valid ML-DSA-65 signature, want 1", mldsaSigned)
 	}
 }
 

@@ -122,7 +122,7 @@ func TestDigestIgnoresRevAndTime(t *testing.T) {
 	if a.Digest != b.Digest {
 		t.Fatalf("digest changed: %s vs %s", a.Digest, b.Digest)
 	}
-	if b.Rev != 99 || !b.Generated.Equal(in.Now) || b.Schema != edgeconfig.SchemaVersion || b.Epoch != "ep-test" {
+	if b.Rev != 99 || !b.Generated.Equal(in.Now) || b.Schema != edgeconfig.RequiredSchema(b) || b.Epoch != "ep-test" {
 		t.Fatalf("header not copied: rev=%d generated=%s schema=%d epoch=%q", b.Rev, b.Generated, b.Schema, b.Epoch)
 	}
 }

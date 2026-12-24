@@ -38,9 +38,9 @@ import (
 // Options configures an Edge.
 type Options struct {
 	// EdgeID, Cohort and Labels identify the edge in Status. EdgeID is
-	// required (at most configsync.MaxEdgeIDLen bytes); Cohort is at most
-	// 64 bytes; Labels at most 64 entries of keys up to 64 bytes and values
-	// up to 256 bytes (they travel in every status report).
+	// required (see configsync.CheckEdgeID); Cohort is at most 64 bytes;
+	// Labels at most 64 entries of keys up to 64 bytes and values up to 256
+	// bytes (they travel in every status report).
 	EdgeID string
 	Cohort string
 	Labels map[string]string
@@ -55,8 +55,8 @@ type Options struct {
 
 	// StateDir holds the last-known-good config (lkg.json) and the
 	// revisions the watchdog reverted (reverted.json, so a restart does not
-	// re-apply them), both mode 0600 and written atomically. "" disables
-	// persistence.
+	// re-apply them while there is a last-known-good config), both mode 0600
+	// and written atomically. "" disables persistence.
 	StateDir string
 	// TrustedKeys verify config signatures. Empty disables signature checks
 	// (development); otherwise unsigned or wrongly signed configs are
@@ -354,7 +354,8 @@ type Edge struct {
 
 	live atomic.Pointer[generation] // nil until the first successful load
 
-	loadMu sync.Mutex // serialises loads, reverts and LKG writes
+	loadMu        sync.Mutex // serialises loads, reverts and LKG writes
+	loggedIgnored string     // digest of the config whose ignored settings were logged last (loadMu)
 
 	mu           sync.Mutex // guards the fields below
 	cur          *install
@@ -407,11 +408,11 @@ func New(o Options) (*Edge, error) {
 	if o.Source == nil {
 		return nil, errors.New("edge: Options.Source is required")
 	}
-	switch {
-	case o.EdgeID == "":
+	if o.EdgeID == "" {
 		return nil, errors.New("edge: Options.EdgeID is required")
-	case len(o.EdgeID) > configsync.MaxEdgeIDLen:
-		return nil, fmt.Errorf("edge: EdgeID longer than %d bytes", configsync.MaxEdgeIDLen)
+	}
+	if err := configsync.CheckEdgeID(o.EdgeID); err != nil {
+		return nil, fmt.Errorf("edge: Options.EdgeID: %w", err)
 	}
 	if err := checkIdentity(o); err != nil {
 		return nil, err
@@ -643,10 +644,11 @@ func (e *Edge) getConfigForClient(hello *tls.ClientHelloInfo) (*tls.Config, erro
 // Status.Error are set and the error is returned. A config with the live
 // (Epoch, Rev) is a no-op. Any other revision is applied, an older one of
 // the same epoch included (aborted rollout, D3), except one the watchdog
-// reverted, which is refused. A config whose epoch exceeds 128 bytes is
-// rejected (and recorded under a bounded stand-in version). The new
-// generation is then watched by the watchdog (unless it is the last good
-// generation coming back, which is reinstated without a rebuild).
+// reverted, which is refused while the edge runs anything. A config whose
+// epoch exceeds 128 bytes is rejected (and recorded under a bounded
+// stand-in version). The new generation is then watched by the watchdog
+// (unless it is the last good generation coming back, which is reinstated
+// without a rebuild).
 func (e *Edge) Load(cfg *edgeconfig.Config) error {
 	return e.load(cfg, false)
 }
@@ -675,7 +677,8 @@ func (e *Edge) load(cfg *edgeconfig.Config, fromLKG bool) error {
 		e.mu.Unlock()
 		return nil
 	}
-	if e.wd.Reverted(ver) {
+	retaken := e.wd.Reverted(ver)
+	if retaken && e.cur != nil {
 		e.mu.Unlock()
 		e.log.Warn("not applying a revision the watchdog reverted", "epoch", ver.Epoch, "rev", ver.Rev)
 		return errReverted
@@ -711,13 +714,31 @@ func (e *Edge) load(cfg *edgeconfig.Config, fromLKG bool) error {
 	if fromLKG {
 		e.good = g
 	}
+	if retaken {
+		// The edge ran nothing, and a config with a fault is better. It is
+		// no longer reverted: it can be reverted to, and an aborted rollout
+		// can bring it back.
+		e.wd.Forget(ver)
+		if e.reverted != nil && e.reverted.From == ver {
+			e.reverted = nil
+		}
+	}
 	e.mu.Unlock()
+	if retaken {
+		e.log.Warn("running a revision the watchdog reverted earlier: the edge ran no config", "epoch", ver.Epoch, "rev", ver.Rev)
+		e.writeRevertedState()
+	}
 	e.noteVerifiedInstall() // trust_alarms.go: clears lkg_untrusted
 	msg := "config applied"
 	if fromLKG {
 		msg = "last-known-good config loaded"
 	}
 	e.afterSwap(g, msg)
+	if ignored := cfg.IgnoredSettings(); len(ignored) > 0 && e.loggedIgnored != cfg.Digest {
+		e.loggedIgnored = cfg.Digest
+		e.log.Info("the config holds settings this edge does not know and ignores: a newer control plane wrote it",
+			"epoch", ver.Epoch, "rev", ver.Rev, "digest", cfg.Digest, "ignored_settings", ignored)
+	}
 	return nil
 }
 
@@ -889,12 +910,15 @@ func (e *Edge) gateLocked() configsync.GateMetrics {
 	// or query still in flight on a replaced generation is not charged to
 	// this one. Requests refused by the origin dial policy
 	// (origin_forbidden) are tenant misconfiguration, not edge faults, and
-	// are not counted.
+	// are not counted. Answers 503 edge_too_old are no errors either: the
+	// config asks for them, and one zone must not halt a rollout for all.
+	// They stay in Requests: without them the errors of the other zones
+	// would weigh more here than on an edge that serves the zone.
 	secFaults := sub(s.PhaseFailures, sb.PhaseFailures) - min(sub(s.FailClosed, sb.FailClosed), sub(s.PhaseFailures, sb.PhaseFailures))
 	return configsync.GateMetrics{
 		Since:      in.at,
 		Requests:   sub(p.Requests, pb.Requests),
-		Errors5xx:  sub(p.Errors5xx, pb.Errors5xx),
+		Errors5xx:  sub(sub(p.Errors5xx, pb.Errors5xx), sub(p.EdgeTooOld, pb.EdgeTooOld)),
 		EdgeErrors: sub(p.EdgeErrors, pb.EdgeErrors) + secFaults + sub(c.Errors, cb.Errors),
 		Panics:     sub(p.Panics, pb.Panics) + sub(s.Panics, sb.Panics) + sub(d.Panics, db.Panics),
 	}

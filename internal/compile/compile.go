@@ -67,8 +67,9 @@ type Platform struct {
 	// (edgeconfig.BotConfig.SetChallengeAccept). Ignored without Secret.
 	AcceptSecrets [][]byte
 	// ZoneHSTS publishes the zones' hsts settings (platform control
-	// -zone-hsts). Off, no config carries edgeconfig.ZoneSettings.HSTS,
-	// which edges built before the field reject (digest mismatch).
+	// publishes them unless started with -zone-hsts=false). Off, no config
+	// carries edgeconfig.ZoneSettings.HSTS, which edges built before the
+	// field reject (digest mismatch).
 	ZoneHSTS bool
 }
 
@@ -165,7 +166,6 @@ func Compile(in *Input) (*edgeconfig.Config, error) {
 		return nil, err
 	}
 	cfg := &edgeconfig.Config{
-		Schema:    edgeconfig.SchemaVersion,
 		Epoch:     in.Epoch,
 		Rev:       uint64(in.Rev),
 		Generated: in.Now,
@@ -182,6 +182,7 @@ func Compile(in *Input) (*edgeconfig.Config, error) {
 	if err := feats.finish(cfg, in.Now); err != nil {
 		return nil, err
 	}
+	cfg.Schema = edgeconfig.RequiredSchema(cfg)
 	cfg.Digest = edgeconfig.ComputeDigest(cfg)
 	return cfg, nil
 }

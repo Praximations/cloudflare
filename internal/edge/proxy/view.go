@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Praximations/cloudflare/internal/edge/reqctx"
 	"github.com/Praximations/cloudflare/internal/edgeconfig"
 )
 
@@ -108,6 +109,10 @@ type zoneView struct {
 	// hsts is the zone's Strict-Transport-Security value (hsts.go); ""
 	// means no policy: the header of its responses is left alone.
 	hsts string
+	// tooOld: the zone's HTTP(S) service needs something this build does not
+	// implement (edgeconfig.Unmet), so Ingress answers its requests 503
+	// edge_too_old.
+	tooOld bool
 
 	// mTLS: set when the zone has usable Access.ClientCAs. tls then
 	// requests (and verifies, if given) client certificates and carries
@@ -227,7 +232,13 @@ func (v *View) warnf(format string, args ...any) {
 	}
 }
 
+// maxTooOldWarnings bounds the zones named because they need something this
+// build does not have. There can be thousands, and other problems need room;
+// the rest are counted.
+const maxTooOldWarnings = 8
+
 func (v *View) buildZones(zones []edgeconfig.Zone) error {
+	tooOld := 0
 	for i := range zones {
 		z := &zones[i]
 		name := canonName(z.Name)
@@ -250,6 +261,16 @@ func (v *View) buildZones(zones []edgeconfig.Zone) error {
 			v.warnf("zone %s: unknown min_tls_version %q, using 1.2", name, z.Settings.MinTLSVersion)
 		}
 		zv := &zoneView{id: z.ID, name: name, mode: mode, settings: z.Settings}
+		if needs, _ := edgeconfig.Unmet(z); len(needs) > 0 {
+			zv.tooOld = true
+			if tooOld++; tooOld <= maxTooOldWarnings {
+				for i, n := range needs {
+					needs[i] = strconv.Quote(n)
+				}
+				v.warnf("zone %s needs %s, which this edge does not have: its requests are answered 503 %s; upgrade this edge",
+					name, strings.Join(needs, ", "), reqctx.ErrEdgeTooOld)
+			}
+		}
 		zv.hsts = v.hstsValue(name, z.Settings.HSTS) // hsts.go
 		zv.tls = &tls.Config{
 			MinVersion:     minVer,
@@ -260,6 +281,10 @@ func (v *View) buildZones(zones []edgeconfig.Zone) error {
 			v.enableMTLS(zv, z.Access.ClientCAs)
 		}
 		v.zones[name] = zv
+	}
+	if n := tooOld - maxTooOldWarnings; n > 0 {
+		v.warnf("%d more zone(s) need something this edge does not have: their requests are answered 503 %s; upgrade this edge",
+			n, reqctx.ErrEdgeTooOld)
 	}
 	return nil
 }

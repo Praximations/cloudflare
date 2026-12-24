@@ -25,6 +25,7 @@ import (
 	"net"
 	"net/netip"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 
@@ -41,6 +42,10 @@ const (
 	ednsUDPSize = 1232
 	// maxWarnings bounds View.Warnings; the rest are counted.
 	maxWarnings = 256
+	// maxRefusedWarnings bounds the refused zones that View.Warnings names.
+	// There can be thousands, and other problems need room; the rest are
+	// counted.
+	maxRefusedWarnings = 8
 	// maxRecordLen bounds one record line (record content is limited to 4 KiB
 	// by the control plane; this is the defence-in-depth gate).
 	maxRecordLen = 16 << 10
@@ -74,6 +79,11 @@ type zone struct {
 	apex   string
 	name   string // apex without the trailing dot, as reported to OnQuery
 	negSOA dns.RR // apex SOA with TTL min(SOA TTL, MINIMUM), for negative answers
+
+	// refused: the zone needs something this build does not implement
+	// (edgeconfig.Unmet), so every query at or below its apex is answered
+	// REFUSED. Only apex and name are set then.
+	refused bool
 
 	nodes map[string]*node     // owner -> RRsets (never empty)
 	names map[string]struct{}  // every existing name, including empty non-terminals
@@ -130,7 +140,9 @@ func (v *View) Warnings() []string {
 
 // Build indexes cfg for DNS resolution. Per-item content problems are skipped
 // and reported in Warnings; structural problems (invalid or duplicate zone
-// names, a zone without exactly one apex SOA) are errors.
+// names, a zone without exactly one apex SOA) are errors. The records of a
+// refused zone are not read: a later build may write them in a way this one
+// does not know.
 func Build(cfg *edgeconfig.Config) (*View, error) {
 	if cfg == nil {
 		return nil, errors.New("dnsserver: nil config")
@@ -139,6 +151,7 @@ func Build(cfg *edgeconfig.Config) (*View, error) {
 	v4, v6 := b.edgeAddrs(cfg.Platform.EdgeAddrs)
 	v := &View{zones: make(map[string]*zone, len(cfg.Zones)), edge4: v4, edge6: v6}
 	anyProxied := false
+	refused := 0
 	for i := range cfg.Zones {
 		zc := &cfg.Zones[i]
 		apex, err := zoneApex(zc.Name)
@@ -148,12 +161,26 @@ func Build(cfg *edgeconfig.Config) (*View, error) {
 		if _, dup := v.zones[apex]; dup {
 			return nil, fmt.Errorf("dnsserver: duplicate zone %q", zc.Name)
 		}
+		if _, needs := edgeconfig.Unmet(zc); len(needs) > 0 {
+			v.zones[apex] = &zone{apex: apex, name: strings.TrimSuffix(apex, "."), refused: true}
+			if refused++; refused <= maxRefusedWarnings {
+				for i, n := range needs {
+					needs[i] = strconv.Quote(n)
+				}
+				b.warnf("zone %s needs %s, which this edge does not have: its DNS queries are answered REFUSED; upgrade this edge",
+					zc.Name, strings.Join(needs, ", "))
+			}
+			continue
+		}
 		z, err := b.buildZone(apex, zc, v4, v6, cfg.Platform.ProxiedTTL)
 		if err != nil {
 			return nil, err
 		}
 		v.zones[apex] = z
 		anyProxied = anyProxied || len(zc.Proxied) > 0
+	}
+	if n := refused - maxRefusedWarnings; n > 0 {
+		b.warnf("%d more zone(s) need something this edge does not have: their DNS queries are answered REFUSED; upgrade this edge", n)
 	}
 	if anyProxied && len(v4) == 0 && len(v6) == 0 {
 		b.warnf("platform: no usable edge addresses; proxied names answer NODATA for A/AAAA")

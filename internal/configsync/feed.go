@@ -58,7 +58,7 @@ func checkFeed(f *Feed) error {
 		return fmt.Errorf("configsync: feed lists %d down edges (limit %d)", len(f.Down), MaxEdges)
 	}
 	for _, id := range f.Down {
-		if err := checkEdgeID(id); err != nil {
+		if err := CheckEdgeID(id); err != nil {
 			return fmt.Errorf("configsync: feed: %w", err)
 		}
 	}
@@ -160,7 +160,7 @@ func (h *Hub) serveFeed(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "malformed feed request: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	if err := checkEdgeID(req.EdgeID); err != nil {
+	if err := CheckEdgeID(req.EdgeID); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}

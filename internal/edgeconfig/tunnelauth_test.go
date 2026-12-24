@@ -105,9 +105,7 @@ type oldTunnel80e struct {
 }
 
 // An edge built at 80e418e re-encodes what it decoded to check the digest,
-// so every tunnel entry must survive that byte for byte. A new JSON field
-// on Tunnel fails this test: it would make such an edge reject the whole
-// config.
+// so every tunnel entry must survive that byte for byte.
 func TestTunnelEntriesSurviveOldEdges(t *testing.T) {
 	ed, ml := tunnelTestKeys(t)
 	keys := []TunnelKey{mustTunnelKey(t, mustTunnelSigner(t, ed).Public()), mustTunnelKey(t, mustTunnelSigner(t, ml).Public())}

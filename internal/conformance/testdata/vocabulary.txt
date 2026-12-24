@@ -1,0 +1,149 @@
+# Every value that the control plane can put into a string member of an edge
+# config and that an edge interprets:
+#
+#   <member> <value>
+#
+# <member> is a path of internal/edgeconfig/testdata/contract.txt. After a ':'
+# it names the part of the string. TestVocabulary compares this file with the
+# code.
+#
+# The lines without a decision are the values that every edge knows. They
+# never change. The line of a newer value ends with one decision for the edges
+# that do not know it:
+#
+#   ... = ignore: <what such an edge does, and why that is safe>
+#   ... = requires: <name>       (Zone.Requires)
+#   ... = schema: <number>       (RequiredSchema)
+#
+# After a release, never remove or change any line, also one with a decision:
+# the edges of that release know the value. The test cannot see it if the
+# value and its line change together.
+
+zones[].records:type A
+zones[].records:type AAAA
+zones[].records:type CAA
+zones[].records:type CNAME
+zones[].records:type MX
+zones[].records:type NS
+zones[].records:type SOA
+zones[].records:type SRV
+zones[].records:type TXT
+zones[].settings.ssl_mode flexible
+zones[].settings.ssl_mode full
+zones[].settings.ssl_mode off
+zones[].settings.ssl_mode strict
+zones[].settings.min_tls_version 1.2
+zones[].settings.min_tls_version 1.3
+zones[].policy.phases[].name access
+zones[].policy.phases[].name cache
+zones[].policy.phases[].name firewall
+zones[].policy.phases[].name firewall_managed
+zones[].policy.phases[].name ratelimit
+zones[].policy.phases[].rules[].action access/allow
+zones[].policy.phases[].rules[].action access/block
+zones[].policy.phases[].rules[].action access/challenge
+zones[].policy.phases[].rules[].action access/log
+zones[].policy.phases[].rules[].action access/skip
+zones[].policy.phases[].rules[].action cache/cache
+zones[].policy.phases[].rules[].action cache/log
+zones[].policy.phases[].rules[].action firewall/allow
+zones[].policy.phases[].rules[].action firewall/block
+zones[].policy.phases[].rules[].action firewall/challenge
+zones[].policy.phases[].rules[].action firewall/log
+zones[].policy.phases[].rules[].action firewall/skip
+zones[].policy.phases[].rules[].action firewall_managed/execute
+zones[].policy.phases[].rules[].action firewall_managed/log
+zones[].policy.phases[].rules[].action firewall_managed/skip
+zones[].policy.phases[].rules[].action ratelimit/log
+zones[].policy.phases[].rules[].action ratelimit/rate_limit
+zones[].policy.phases[].rules[].expression:field auth.claims map of String
+zones[].policy.phases[].rules[].expression:field auth.method String
+zones[].policy.phases[].rules[].expression:field auth.subject String
+zones[].policy.phases[].rules[].expression:field auth.valid Bool
+zones[].policy.phases[].rules[].expression:field bot.cleared Bool
+zones[].policy.phases[].rules[].expression:field bot.score Int
+zones[].policy.phases[].rules[].expression:field bot.verified Bool
+zones[].policy.phases[].rules[].expression:field http.cookie String
+zones[].policy.phases[].rules[].expression:field http.host String
+zones[].policy.phases[].rules[].expression:field http.method String
+zones[].policy.phases[].rules[].expression:field http.path String
+zones[].policy.phases[].rules[].expression:field http.path.raw String
+zones[].policy.phases[].rules[].expression:field http.query String
+zones[].policy.phases[].rules[].expression:field http.referer String
+zones[].policy.phases[].rules[].expression:field http.request.args map of String
+zones[].policy.phases[].rules[].expression:field http.request.body String
+zones[].policy.phases[].rules[].expression:field http.request.content_length Int
+zones[].policy.phases[].rules[].expression:field http.request.content_type String
+zones[].policy.phases[].rules[].expression:field http.request.cookies map of String
+zones[].policy.phases[].rules[].expression:field http.request.headers map of String
+zones[].policy.phases[].rules[].expression:field http.scheme String
+zones[].policy.phases[].rules[].expression:field http.uri String
+zones[].policy.phases[].rules[].expression:field http.user_agent String
+zones[].policy.phases[].rules[].expression:field http.version String
+zones[].policy.phases[].rules[].expression:field ip.src IP
+zones[].policy.phases[].rules[].expression:field ip.src.country String
+zones[].policy.phases[].rules[].expression:field ssl Bool
+zones[].policy.phases[].rules[].expression:field tls.client.fingerprint String
+zones[].policy.phases[].rules[].expression:field tls.client.subject String
+zones[].policy.phases[].rules[].expression:field tls.client.verified Bool
+zones[].policy.phases[].rules[].expression:field tls.version String
+zones[].policy.phases[].rules[].expression:field zone.name String
+zones[].policy.phases[].rules[].expression:function known
+zones[].policy.phases[].rules[].expression:function len
+zones[].policy.phases[].rules[].expression:function lower
+zones[].policy.phases[].rules[].expression:function upper
+zones[].policy.phases[].rules[].expression:function url_decode
+zones[].policy.phases[].rules[].expression:keyword and
+zones[].policy.phases[].rules[].expression:keyword contains
+zones[].policy.phases[].rules[].expression:keyword ends_with
+zones[].policy.phases[].rules[].expression:keyword false
+zones[].policy.phases[].rules[].expression:keyword in
+zones[].policy.phases[].rules[].expression:keyword matches
+zones[].policy.phases[].rules[].expression:keyword not
+zones[].policy.phases[].rules[].expression:keyword or
+zones[].policy.phases[].rules[].expression:keyword starts_with
+zones[].policy.phases[].rules[].expression:keyword true
+zones[].policy.phases[].rules[].expression:operator !
+zones[].policy.phases[].rules[].expression:operator !=
+zones[].policy.phases[].rules[].expression:operator &&
+zones[].policy.phases[].rules[].expression:operator <
+zones[].policy.phases[].rules[].expression:operator <=
+zones[].policy.phases[].rules[].expression:operator ==
+zones[].policy.phases[].rules[].expression:operator >
+zones[].policy.phases[].rules[].expression:operator >=
+zones[].policy.phases[].rules[].expression:operator ||
+zones[].policy.phases[].rules[].params.rate_limit.mitigation block
+zones[].policy.phases[].rules[].params.rate_limit.mitigation challenge
+zones[].policy.phases[].rules[].params.execute.mode block
+zones[].policy.phases[].rules[].params.execute.mode log
+zones[].policy.fail_mode closed
+zones[].policy.fail_mode open
+zones[].policy.bot.version 1
+zones[].cache.query_string ignore
+zones[].cache.query_string include
+zones[].cache.query_string sort
+zones[].cache.purges[].kind host
+zones[].cache.purges[].kind prefix
+zones[].cache.purges[].kind tag
+zones[].cache.purges[].kind url
+zones[].access.jwt[].jwks:key EC P-256
+zones[].access.jwt[].jwks:key OKP Ed25519
+zones[].access.jwt[].jwks:key RSA
+pools[].strategy ip_hash
+pools[].strategy least_requests
+pools[].strategy random
+pools[].strategy round_robin
+pools[].health_check.type http
+pools[].health_check.type https
+pools[].health_check.type tcp
+pools[].origins[].address:scheme address
+pools[].origins[].address:scheme tunnel:
+lists[].kind ip
+lists[].kind string
+managed_rulesets[].rules[].action block
+managed_rulesets[].rules[].action log
+tunnels[].name:tunnel-auth/1.mode key
+tunnels[].name:tunnel-auth/1.mode secret
+tunnels[].name:tunnel-auth/1.mode secret_or_key
+tunnels[].name:tunnel-auth/1.keys[].alg ed25519
+tunnels[].name:tunnel-auth/1.keys[].alg mldsa65

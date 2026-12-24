@@ -7,11 +7,12 @@ import (
 
 // Extension lines.
 //
-// A config field that edges built before a feature already decode can carry
-// that feature's data without a new JSON field (an edge decodes only the
-// fields it knows and recomputes the digest from them, so a new non-empty
-// field makes it reject the whole config). The carrier is a string field
-// whose value is a name followed by extension lines:
+// Edges of builds without kept.go refuse a whole config that holds a field
+// they do not know. A string field that they already decode can carry a
+// feature's data past them. A feature that need not run beside such edges
+// gets a field of its own: an edge reports a field that it ignores, but not
+// an extension line or a member of its body. The carrier's value is a name
+// followed by extension lines:
 //
 //	<name>
 //	<name> "\n" <ext-name> "/" <major> " " <body> ["\n" ...]

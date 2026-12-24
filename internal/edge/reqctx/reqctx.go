@@ -191,4 +191,7 @@ const (
 	// ("." or "..", also percent-encoded), an encoded slash or backslash
 	// (%2F, %5C), a raw backslash, or a ';' (path parameters).
 	ErrAmbiguousPath = "ambiguous_path"
+	// ErrEdgeTooOld (503, ingress): the request's zone needs something this
+	// build does not implement (edgeconfig.Zone.Requires).
+	ErrEdgeTooOld = "edge_too_old"
 )

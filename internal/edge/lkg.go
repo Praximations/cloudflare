@@ -74,8 +74,8 @@ func (e *Edge) writeLKG(gen *generation) {
 const (
 	// revertedFile, inside StateDir, holds the revisions the watchdog
 	// reverted, so a restart does not re-apply one the source still
-	// targets (brief: a reverted revision is never re-applied
-	// automatically), and the last revert for Status.Reverted.
+	// targets (unless the edge has nothing else to run, see Edge.Load), and
+	// the last revert for Status.Reverted.
 	revertedFile = "reverted.json"
 	// maxRevertedFileBytes bounds what is read of revertedFile.
 	maxRevertedFileBytes = 64 << 10
@@ -130,7 +130,7 @@ func (e *Edge) loadRevertedState() {
 		e.reverted = &last
 	}
 	if len(vs) > 0 {
-		e.log.Info("restored the revisions the watchdog reverted; they are not re-applied automatically", "path", path, "count", len(vs))
+		e.log.Info("restored the revisions the watchdog reverted; the edge applies one again only when it has no other config", "path", path, "count", len(vs))
 	}
 }
 

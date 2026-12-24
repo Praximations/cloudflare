@@ -206,6 +206,69 @@ func TestRevertedRevisionIsNotReappliedAfterRestart(t *testing.T) {
 	}
 }
 
+// An edge that was restarted before it had an LKG runs nothing. It takes the
+// revision it is sent even if it reverted it, and from then on that revision
+// is like any other: watched, never left for nothing, sent back later, and
+// reverted when there is something to revert to.
+func TestAnEdgeThatRunsNothingTakesARevertedRevision(t *testing.T) {
+	origin := newOrigin(t, "a")
+	clock := newClock()
+	dir := t.TempDir()
+	v2 := configsync.Of(testConfig(t, 2, origin.URL))
+	start := func() *Edge {
+		e := newTestEdge(t, Options{Now: clock.Now, StateDir: dir, Chaos: panicOnPath(2, "/boom")})
+		e.loadRevertedState()
+		if _, ok := e.loadLKG(); ok {
+			t.Fatal("setup: there is an LKG")
+		}
+		return e
+	}
+	fault := func(e *Edge) configsync.Status {
+		do(e.Handler(), "GET", "http://"+testHost+"/boom")
+		e.checkWatchdog()
+		return e.Status()
+	}
+	e := start()
+	mustLoad(t, e, testConfig(t, 1, origin.URL))
+	mustLoad(t, e, testConfig(t, 2, origin.URL))
+	if st := fault(e); st.Applied.Rev != 1 || st.Reverted == nil || st.Reverted.From != v2 {
+		t.Fatalf("setup: applied %+v, reverted %+v", st.Applied, st.Reverted)
+	}
+	_ = e.Close()
+
+	e = start()
+	mustLoad(t, e, testConfig(t, 2, origin.URL))
+	if st := e.Status(); st.Applied != v2 || st.Reverted != nil {
+		t.Fatalf("applied %+v, reverted %+v", st.Applied, st.Reverted)
+	}
+	if rec := do(e.Handler(), "GET", "http://"+testHost+"/"); rec.Code != http.StatusOK {
+		t.Fatalf("serving %d", rec.Code)
+	}
+	for range 3 { // the same fault again: no revert to nothing, and no loop
+		st := fault(e)
+		if st.Applied != v2 || st.Reverted != nil || e.wd.Reverted(v2) || !slices.Contains(st.Alarms, AlarmWatchdogNoFallback) {
+			t.Fatalf("applied %+v, reverted %+v, alarms %q", st.Applied, st.Reverted, st.Alarms)
+		}
+		clock.Advance(time.Hour)
+	}
+	_ = e.Close()
+
+	e = start()
+	if vs := e.wd.RevertedVersions(); len(vs) != 0 || e.Status().Reverted != nil {
+		t.Fatalf("after another restart: reverted %v, %+v", vs, e.Status().Reverted)
+	}
+	mustLoad(t, e, testConfig(t, 2, origin.URL))
+	mustLoad(t, e, testConfig(t, 3, origin.URL))
+	markGood(t, e, clock)
+	mustLoad(t, e, testConfig(t, 2, origin.URL)) // the rollout of 3 was aborted
+	if st := fault(e); st.Applied.Rev != 3 || st.Reverted == nil || st.Reverted.From != v2 {
+		t.Fatalf("applied %+v, reverted %+v", st.Applied, st.Reverted)
+	}
+	if err := e.Load(testConfig(t, 2, origin.URL)); !errors.Is(err, errReverted) {
+		t.Fatalf("Load of a reverted revision on an edge that runs another = %v", err)
+	}
+}
+
 // A failure to persist the reverted revisions is raised as an alarm.
 func TestRevertedStateWriteFailureRaisesAlarm(t *testing.T) {
 	origin := newOrigin(t, "a")

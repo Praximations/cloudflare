@@ -115,11 +115,13 @@ func (v *View) answer(resp *dns.Msg, q dns.Question, st *Steer, rep *Report) {
 		return
 	}
 	// DS lives on the parent side of a cut (RFC 4035 §3.1.4.1): when we also
-	// serve the parent zone and it delegates this apex, answer from there.
-	if q.Qtype == dns.TypeDS && qname == z.apex {
+	// serve the parent zone and it delegates this apex, answer from there. A
+	// refused parent's cuts are not known: "no DS" from the child could deny
+	// one that exists.
+	if q.Qtype == dns.TypeDS && qname == z.apex && !z.refused {
 		if p, ok := parentName(qname); ok {
 			if pz := v.zoneFor(p); pz != nil {
-				if _, isCut := pz.cuts[qname]; isCut {
+				if _, isCut := pz.cuts[qname]; isCut || pz.refused {
 					z = pz
 				}
 			}
@@ -127,6 +129,10 @@ func (v *View) answer(resp *dns.Msg, q dns.Question, st *Steer, rep *Report) {
 	}
 
 	rep.Zone = z.name
+	if z.refused {
+		resp.Rcode = dns.RcodeRefused // never the parent zone's data or referral
+		return
+	}
 
 	cut, ref := z.cutFor(qname)
 	if ref != nil {

@@ -50,6 +50,10 @@ type Stats struct {
 	// never of EdgeErrors: a forbidden origin is the tenant's
 	// configuration, not an edge fault.
 	OriginForbidden uint64
+	// EdgeTooOld counts requests answered 503 edge_too_old. They are part of
+	// Requests, Errors5xx and EdgeResponses but never of EdgeErrors: the
+	// config asks for this answer.
+	EdgeTooOld uint64
 }
 
 // counters is the atomic backing store of Stats.
@@ -61,6 +65,7 @@ type counters struct {
 	panics        atomic.Uint64
 	hookPanics    atomic.Uint64
 	forbidden     atomic.Uint64
+	tooOld        atomic.Uint64
 }
 
 func (c *counters) load() Stats {
@@ -72,6 +77,7 @@ func (c *counters) load() Stats {
 		Panics:          c.panics.Load(),
 		HookPanics:      c.hookPanics.Load(),
 		OriginForbidden: c.forbidden.Load(),
+		EdgeTooOld:      c.tooOld.Load(),
 	}
 }
 
@@ -107,6 +113,9 @@ func (v *View) countRequest(status int, code string) {
 		}
 		if code == ErrOriginForbidden {
 			c.forbidden.Add(1)
+		}
+		if code == reqctx.ErrEdgeTooOld {
+			c.tooOld.Add(1)
 		}
 	}
 }

@@ -344,7 +344,7 @@ func (e *Edge) noteLKGCorrupt(path string, err error) {
 	var se *edgeconfig.SchemaError
 	switch {
 	case errors.Is(err, edgeconfig.ErrDigestMismatch):
-		cause = "its content does not match its digest: tampered with or corrupted on disk"
+		cause = "its content does not match its digest: tampered with, corrupted on disk, or written again by another program (a config with settings this edge does not know must be copied unchanged)"
 	case errors.As(err, &se):
 		cause = "it holds a schema this build does not support (written by a newer build)"
 	case errors.Is(err, fs.ErrPermission):

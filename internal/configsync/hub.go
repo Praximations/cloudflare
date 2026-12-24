@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/Praximations/cloudflare/internal/edgeconfig"
@@ -48,6 +49,10 @@ const (
 	// Status.Tunnels and Status.Alarms, and the IDs of Status.TunnelAuth,
 	// in bytes.
 	MaxStatusEntryLen = 256
+	// MaxListedSettings bounds Status.IgnoredSettings and
+	// Status.UnmetRequirements; longer lists, and entries longer than
+	// MaxStatusEntryLen, are truncated.
+	MaxListedSettings = 8
 	// MaxSummaryBytes bounds Status.Summary (the telemetry summary), in
 	// bytes; it must be valid JSON.
 	MaxSummaryBytes = 64 << 10
@@ -324,7 +329,7 @@ func (h *Hub) Report(_ context.Context, st Status) error { return h.report(st, t
 // stamped (pollRequest.Sent; zero: unknown, as for Report) brought: a new
 // summary is queued with it (EdgeSummary.Sent).
 func (h *Hub) report(st Status, sent time.Time) error {
-	if err := checkEdgeID(st.EdgeID); err != nil {
+	if err := CheckEdgeID(st.EdgeID); err != nil {
 		return err
 	}
 	if err := checkStatus(&st); err != nil {
@@ -512,7 +517,11 @@ func (h *Hub) edgeStates(summaries bool) []EdgeState {
 	return out
 }
 
-func checkEdgeID(id string) error {
+// CheckEdgeID returns why id cannot be an edge ID, or nil: it has 1 to
+// MaxEdgeIDLen bytes of valid UTF-8 without control characters. With a shared
+// token an edge chooses its own ID, and a line break in one would forge lines
+// in the texts operators read.
+func CheckEdgeID(id string) error {
 	switch {
 	case id == "":
 		return errors.New("configsync: edge ID is required")
@@ -520,6 +529,8 @@ func checkEdgeID(id string) error {
 		return fmt.Errorf("configsync: edge ID longer than %d bytes", MaxEdgeIDLen)
 	case !utf8.ValidString(id):
 		return errors.New("configsync: edge ID is not valid UTF-8")
+	case strings.ContainsFunc(id, unicode.IsControl):
+		return errors.New("configsync: edge ID holds a control character")
 	}
 	return nil
 }
@@ -601,8 +612,22 @@ func sanitizeStatus(st Status) Status {
 	if len(st.Unhealthy) > maxUnhealthy {
 		st.Unhealthy = st.Unhealthy[:maxUnhealthy:maxUnhealthy]
 	}
+	st.IgnoredSettings = clipList(st.IgnoredSettings)
+	st.UnmetRequirements = clipList(st.UnmetRequirements)
 	slices.SortFunc(st.TunnelAuth, compareTunnelAuth) // for TunnelEdges
 	return st
+}
+
+// clipList truncates l to MaxListedSettings entries of at most
+// MaxStatusEntryLen bytes, in place.
+func clipList(l []string) []string {
+	if len(l) > MaxListedSettings {
+		l = l[:MaxListedSettings:MaxListedSettings]
+	}
+	for i := range l {
+		l[i] = clipText(l[i], MaxStatusEntryLen)
+	}
+	return l
 }
 
 // clipText truncates s to at most n bytes without splitting a UTF-8
@@ -623,6 +648,8 @@ func cloneStatus(st Status) Status {
 	st.Unhealthy = slices.Clone(st.Unhealthy)
 	st.Labels = maps.Clone(st.Labels)
 	st.Alarms = slices.Clone(st.Alarms)
+	st.IgnoredSettings = slices.Clone(st.IgnoredSettings)
+	st.UnmetRequirements = slices.Clone(st.UnmetRequirements)
 	if st.Reverted != nil {
 		r := *st.Reverted
 		st.Reverted = &r

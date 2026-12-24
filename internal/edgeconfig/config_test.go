@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"testing"
@@ -96,6 +97,55 @@ func TestDecodeSchemaSkew(t *testing.T) {
 		var se *SchemaError
 		if !errors.As(err, &se) || se.Got != schema {
 			t.Fatalf("schema %d: want SchemaError, got %v", schema, err)
+		}
+	}
+}
+
+// A later schema is reported as such, also if a member has a form that this
+// build cannot read.
+func TestDecodeSchemaBeforeMembers(t *testing.T) {
+	for _, member := range []string{`"generated":"today"`, `"platform":{"proxied_ttl":"5m"}`, `"platform":{"proxied_ttl":4294967296}`, `"zones":{}`, `"max_stale":"1d"`, `"max_stale":60`} {
+		var se *SchemaError
+		if _, err := Decode(strings.NewReader(fmt.Sprintf(`{"schema":%d,%s}`, SchemaVersion+1, member))); !errors.As(err, &se) || se.Got != SchemaVersion+1 {
+			t.Errorf("%s in schema %d: %v", member, SchemaVersion+1, err)
+		}
+		if _, err := Decode(strings.NewReader(fmt.Sprintf(`{"schema":%d,%s}`, SchemaVersion, member))); err == nil || errors.As(err, &se) {
+			t.Errorf("%s in schema %d: %v", member, SchemaVersion, err)
+		}
+	}
+	if _, err := Decode(strings.NewReader(fmt.Sprintf(`{"schema":%d,"rev":`, SchemaVersion+1))); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Errorf("truncated: %v", err)
+	}
+}
+
+// endless is a body that never ends.
+type endless struct{ read int }
+
+func (e *endless) Read(p []byte) (int, error) {
+	for i := range p {
+		p[i] = ' '
+	}
+	e.read += len(p)
+	return len(p), nil
+}
+
+// Decode stops where the config ends, or where it is wrong: what a server
+// sends after that costs nothing.
+func TestDecodeReadsNothingAfterTheConfig(t *testing.T) {
+	b, err := encodeBytes(sample())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		text string
+		ok   bool
+	}{{string(b), true}, {fmt.Sprintf(`{"schema":%d}`, SchemaVersion+1), false}, {"!", false}} {
+		var rest endless
+		if _, err := Decode(io.MultiReader(strings.NewReader(tc.text), &rest)); (err == nil) != tc.ok {
+			t.Errorf("%.12s: %v", tc.text, err)
+		}
+		if rest.read > 0 {
+			t.Errorf("%.12s: read %d bytes after it", tc.text, rest.read)
 		}
 	}
 }

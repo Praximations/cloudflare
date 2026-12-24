@@ -2,8 +2,6 @@ package compile
 
 import (
 	"bytes"
-	"encoding/json"
-	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -108,7 +106,7 @@ func TestHSTSCompile(t *testing.T) {
 	}
 }
 
-// Without -zone-hsts the snapshot never carries the field: a zone with the
+// With -zone-hsts=false the snapshot never carries the field: a zone with the
 // most far-reaching policy compiles to the same bytes, digest included, as
 // the same zone without one, and no "hsts" key appears.
 func TestHSTSNotPublishedIsByteIdentical(t *testing.T) {
@@ -141,54 +139,6 @@ func TestHSTSNotPublishedIsByteIdentical(t *testing.T) {
 	}
 	if bytes.Contains(want, []byte(`"hsts"`)) {
 		t.Fatal("basic.golden carries hsts")
-	}
-}
-
-// olderEdgeDecode re-encodes cfg as an edge built before the field reads
-// it: the same struct without ZoneSettings.HSTS (drop the key, which is the
-// last of settings, then Decode, which recomputes the digest).
-func olderEdgeDecode(t *testing.T, cfg *edgeconfig.Config) error {
-	t.Helper()
-	var b bytes.Buffer
-	if err := edgeconfig.Encode(&b, cfg); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := edgeconfig.Decode(bytes.NewReader(b.Bytes())); err != nil {
-		t.Fatalf("a current edge refused the config: %v", err)
-	}
-	dec := json.NewDecoder(&b)
-	dec.UseNumber()
-	var raw map[string]any
-	if err := dec.Decode(&raw); err != nil {
-		t.Fatal(err)
-	}
-	for _, rz := range raw["zones"].([]any) {
-		delete(rz.(map[string]any)["settings"].(map[string]any), "hsts")
-	}
-	old, err := json.Marshal(raw)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = edgeconfig.Decode(bytes.NewReader(old))
-	return err
-}
-
-// What an edge built before the field does with each kind of config: it
-// accepts every config of a control plane without -zone-hsts, or with it
-// while no zone enables HSTS; it rejects a config that carries a policy
-// (digest mismatch) and keeps its last good config. (The real 80e418e
-// decoder gives the same results: see the wiring notes.)
-func TestHSTSOlderEdges(t *testing.T) {
-	policy := model.HSTSSettings{Enabled: true, MaxAge: 31536000, IncludeSubdomains: true}
-	if err := olderEdgeDecode(t, compileHSTSZone(t, policy, false)); err != nil {
-		t.Fatalf("flag off: an older edge refused the config: %v", err)
-	}
-	if err := olderEdgeDecode(t, compileHSTSZone(t, model.HSTSSettings{MaxAge: 300}, true)); err != nil {
-		t.Fatalf("flag on, no zone enabled: an older edge refused the config: %v", err)
-	}
-	err := olderEdgeDecode(t, compileHSTSZone(t, policy, true))
-	if !errors.Is(err, edgeconfig.ErrDigestMismatch) {
-		t.Fatalf("flag on, zone enabled: an older edge got %v, want a digest mismatch", err)
 	}
 }
 

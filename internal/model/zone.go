@@ -409,8 +409,8 @@ const (
 )
 
 // HSTSSettings configures the Strict-Transport-Security header the edge
-// sends on HTTPS responses for the zone's hosts (RFC 6797). It reaches the
-// edges only from a control plane started with -zone-hsts.
+// sends on HTTPS responses for the zone's hosts (RFC 6797). A control plane
+// started with -zone-hsts=false stores it without sending it to the edges.
 type HSTSSettings struct {
 	Enabled bool `json:"enabled"` // default false
 	// MaxAge is the policy's lifetime in seconds, 0..MaxHSTSMaxAge

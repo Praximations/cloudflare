@@ -128,6 +128,10 @@ type checkResult struct {
 	OK    bool   `json:"ok"`
 	Error string `json:"error,omitempty"`
 	edge.Report
+	// DroppedSettings are settings in the file that this build does not
+	// know and no digest covers, so that they are read by nobody: typing
+	// mistakes, or settings added to the file later.
+	DroppedSettings []string `json:"dropped_settings,omitempty"`
 	// Signatures: per signature (at most edgeconfig.MaxSignatures), its key
 	// id, alg, and whether its key is trusted and the signature valid.
 	Signatures []edgeconfig.SignatureCheck `json:"signatures,omitempty"`
@@ -205,6 +209,24 @@ func (res *checkResult) checkSignatures(cfg *edgeconfig.Config, p edgeconfig.Tru
 	return verr
 }
 
+// noteUnknown reports unknown, the settings in cfg's file that this build does
+// not know: ignored ones if cfg keeps them, else dropped ones. Unlike the
+// modules' warnings, those under "config" raise no alarm on an edge.
+func (res *checkResult) noteUnknown(cfg *edgeconfig.Config, unknown []string) {
+	if len(unknown) == 0 {
+		return
+	}
+	format := "settings this edge does not know, which it ignores (a newer control plane wrote them): %s"
+	if !cfg.NewerContent() {
+		res.DroppedSettings = unknown
+		format = "settings this edge does not know and no digest covers, which are dropped (a typing mistake, or added to the file later): %s"
+	}
+	if res.Warnings == nil {
+		res.Warnings = map[string][]string{}
+	}
+	res.Warnings["config"] = []string{fmt.Sprintf(format, strings.Join(unknown, ", "))}
+}
+
 // checkConfig dry-loads the config file as an edge with the trusted keys
 // keyFiles and the required algorithms required would, and prints a JSON
 // report; exit 1 when such an edge would reject it (or it cannot be read).
@@ -221,7 +243,7 @@ func checkConfig(e *env, path string, keyFiles, required []string) int {
 		return e.fail(fmt.Errorf("check-config: %w", err))
 	}
 	var res checkResult
-	cfg, err := configsync.ReadFile(path)
+	cfg, unknown, err := configsync.ReadFileUnknown(path)
 	if err == nil {
 		verr := res.checkSignatures(cfg, p)
 		// The strict check with the required algorithms' keys decides as
@@ -231,6 +253,7 @@ func checkConfig(e *env, path string, keyFiles, required []string) int {
 		if serr := edgeconfig.Verify(cfg, p.RequiredKeys()); verr != nil && err != nil && serr != nil && err.Error() == serr.Error() {
 			err = verr // the signature step failed (not the schema before it)
 		}
+		res.noteUnknown(cfg, unknown)
 	}
 	res.OK = err == nil
 	if err != nil {

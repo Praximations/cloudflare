@@ -43,7 +43,7 @@ const (
 	DefaultWatchdogMaxWindowFactor = 10
 
 	// maxRevertedVersions bounds the revisions the watchdog remembers as
-	// reverted (never re-applied automatically).
+	// reverted (see Watchdog.Reverted).
 	maxRevertedVersions = 64
 )
 
@@ -182,8 +182,9 @@ func (w *Watchdog) Check(g configsync.GateMetrics) (Verdict, string) {
 		g.EdgeErrors, g.Panics, g.Requests, w.o.MinRequests, elapsed.Round(time.Millisecond), w.ver.Rev)
 }
 
-// Reverted reports whether v was marked reverted; such a revision is never
-// re-applied automatically (another revision or epoch is).
+// Reverted reports whether v was marked reverted; such a revision is not
+// re-applied automatically (another revision or epoch is) while the edge
+// runs a config.
 func (w *Watchdog) Reverted(v configsync.Version) bool {
 	return slices.Contains(w.reverted, v)
 }
@@ -200,6 +201,11 @@ func (w *Watchdog) MarkReverted(v configsync.Version) {
 		w.reverted = append(w.reverted[:0], w.reverted[1:]...)
 	}
 	w.reverted = append(w.reverted, v)
+}
+
+// Forget undoes MarkReverted(v): the Edge calls it when it runs v again.
+func (w *Watchdog) Forget(v configsync.Version) {
+	w.reverted = slices.DeleteFunc(w.reverted, func(r configsync.Version) bool { return r == v })
 }
 
 // RevertedVersions returns the remembered reverted revisions, oldest first.

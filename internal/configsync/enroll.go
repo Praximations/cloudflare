@@ -125,7 +125,7 @@ func (id *Identity) RotateAfter() time.Time {
 
 // check validates an identity received from the server or read from disk.
 func (id *Identity) check() error {
-	if err := checkEdgeID(id.NodeID); err != nil {
+	if err := CheckEdgeID(id.NodeID); err != nil {
 		return fmt.Errorf("configsync: identity: %w", err)
 	}
 	if id.Token == "" || len(id.Token) > MaxTokenLen {

@@ -40,7 +40,7 @@ type Options struct {
 
 	// OnQuery, if set, is called once per query, after the response was
 	// written (or failed to be): zone is the name of the zone that
-	// answered without the trailing dot ("" when none did, e.g. REFUSED),
+	// answered without the trailing dot ("" when none did, see Report.Zone),
 	// qtype the first question's type (0 without one), rcode the response
 	// code sent (SERVFAIL after a recovered panic; RcodeDropped when RRL
 	// dropped the response, so nothing was sent) and dur the time spent

@@ -79,7 +79,7 @@ func (zc *zoneCompiler) compile() (edgeconfig.Zone, map[string]edgeconfig.Pool, 
 }
 
 // compileSettings copies the edge-relevant zone settings. hsts publishes
-// an enabled HSTS policy (Platform.ZoneHSTS); without it the snapshot
+// an enabled HSTS policy (Platform.ZoneHSTS); otherwise the snapshot
 // carries none, byte-identical to one from a compiler that predates it.
 // The settings are validated by compileFeatures (a zone whose stored
 // settings are invalid does not compile).

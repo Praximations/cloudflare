@@ -2,6 +2,7 @@ package configsync
 
 import (
 	"bufio"
+	"bytes"
 	"compress/gzip"
 	"context"
 	"errors"
@@ -75,14 +76,27 @@ func syncDir(dir string) {
 // ReadFile reads a config written by WriteFile (or a gzip-compressed one, as
 // served on the wire) and checks its schema version and digest.
 func ReadFile(path string) (*edgeconfig.Config, error) {
-	c, _, _, err := readFile(path)
+	c, _, _, err := readFile(path, nil)
 	return c, err
+}
+
+// ReadFileUnknown is ReadFile, and also returns the settings in the file
+// that this build has no field for (edgeconfig.UnknownSettings): ignored
+// ones if the config keeps them (Config.NewerContent), else ones that no
+// digest covers and that are dropped.
+func ReadFileUnknown(path string) (*edgeconfig.Config, []string, error) {
+	var raw bytes.Buffer
+	c, _, _, err := readFile(path, &raw)
+	if err != nil {
+		return nil, nil, err
+	}
+	return c, edgeconfig.UnknownSettings(raw.Bytes()), nil
 }
 
 // readFile is ReadFile; for a file that does not decode it also returns
 // what its envelope says the config is (envOK false when it cannot be
-// read; see decodeEnvelope).
-func readFile(path string) (c *edgeconfig.Config, env Version, envOK bool, err error) {
+// read; see decodeEnvelope). raw, if not nil, receives the encoding read.
+func readFile(path string, raw io.Writer) (c *edgeconfig.Config, env Version, envOK bool, err error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, Version{}, false, fmt.Errorf("configsync: read file: %w", err)
@@ -91,6 +105,9 @@ func readFile(path string) (c *edgeconfig.Config, env Version, envOK bool, err e
 	r, err := maybeGunzip(bufio.NewReader(f))
 	if err != nil {
 		return nil, Version{}, false, fmt.Errorf("configsync: read file %s: %w", path, err)
+	}
+	if raw != nil {
+		r = io.TeeReader(r, raw)
 	}
 	c, env, envOK, err = decodeEnvelope(r)
 	if err != nil {
@@ -251,7 +268,7 @@ func (s *FileSource) checkLocked() {
 		return
 	}
 	s.seen = fi
-	c, env, envOK, err := readFile(s.path)
+	c, env, envOK, err := readFile(s.path, nil)
 	if err != nil {
 		s.seenOK, s.badErr = false, rejectError(err, env, envOK, nil)
 		s.noteErr(err)
