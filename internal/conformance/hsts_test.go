@@ -7,53 +7,14 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"net/netip"
 	"slices"
 	"strings"
 	"testing"
 
-	"github.com/Praximations/cloudflare/internal/compile"
-	"github.com/Praximations/cloudflare/internal/configsync"
-	"github.com/Praximations/cloudflare/internal/control"
 	"github.com/Praximations/cloudflare/internal/edge/proxy"
 	"github.com/Praximations/cloudflare/internal/edgeconfig"
 	"github.com/Praximations/cloudflare/internal/model"
-	"github.com/Praximations/cloudflare/internal/store"
 )
-
-// newHSTSCP is newCP with -zone-hsts: the zones' hsts settings are
-// published.
-func newHSTSCP(t *testing.T) *cp {
-	t.Helper()
-	st := store.NewMemory()
-	hub := configsync.NewHub(configsync.HubOptions{Logger: quietLogger()})
-	c := &cp{store: st, hub: hub, clock: newClock()}
-	svc, err := control.New(control.Options{
-		Store: st, Hub: hub, Logger: quietLogger(), Now: c.clock.Now,
-		Platform: compile.Platform{
-			EdgeAddrs: []edgeconfig.EdgeAddr{{IP: "192.0.2.10"}},
-			Nameservers: []compile.Nameserver{
-				{Host: "ns1.platform.test", Addrs: []netip.Addr{netip.MustParseAddr("192.0.2.53")}},
-				{Host: "ns2.platform.test", Addrs: []netip.Addr{netip.MustParseAddr("192.0.2.54")}},
-			},
-			Zone:     "platform.test",
-			ZoneHSTS: true,
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	c.svc = svc
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- svc.Run(ctx) }()
-	t.Cleanup(func() {
-		cancel()
-		<-done
-		st.Close()
-	})
-	return c
-}
 
 // stsRendering is the header RFC 6797 section 6.1 defines for h, written
 // independently of the edge's code.
@@ -75,7 +36,7 @@ func stsRendering(h model.HSTSSettings) string {
 // policy the edge would have to correct is refused by the control plane.
 func TestHSTSConformance(t *testing.T) {
 	ctx := context.Background()
-	c := newHSTSCP(t)
+	c := newCP(t)
 	year := int64(model.DefaultHSTSMaxAge)
 	policies := []model.HSTSSettings{
 		{Enabled: true, MaxAge: 0},

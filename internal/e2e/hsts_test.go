@@ -38,11 +38,11 @@ func wantHSTS(t *testing.T, what string, r response, status int, want ...string)
 	}
 }
 
-// TestHSTSEdge: with -zone-hsts, a zone's policy is the only
-// Strict-Transport-Security of its HTTPS answers (proxied, cache hits,
-// firewall blocks and challenges), and no plain HTTP answer carries one
-// (not even the origin's); the edge's value is never stored in the cache;
-// a zone without a policy passes the origin's header on both schemes.
+// TestHSTSEdge: a zone's policy is the only Strict-Transport-Security of its
+// HTTPS answers (proxied, cache hits, firewall blocks and challenges), and
+// no plain HTTP answer carries one (not even the origin's); the edge's value
+// is never stored in the cache; a zone without a policy passes the origin's
+// header on both schemes.
 func TestHSTSEdge(t *testing.T) {
 	env := testenv.Start(t, testenv.Options{Control: func(o *control.Options) { o.Platform.ZoneHSTS = true }})
 	var fetches atomic.Int64
@@ -120,7 +120,7 @@ func TestHSTSEdge(t *testing.T) {
 	wantHSTS(t, "cache HIT stored under the policy, now disabled", r, 200, originHSTS)
 }
 
-// TestHSTSNotPublished: without -zone-hsts a zone can store an enabled
+// TestHSTSNotPublished: with -zone-hsts=false a zone can store an enabled
 // policy; the API warns hsts_not_published, no edge sends it, and the
 // published config carries no hsts key (byte-compatible with edges that
 // predate it).

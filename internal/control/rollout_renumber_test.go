@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
@@ -674,12 +675,19 @@ func TestRestartUnusableFileSetAside(t *testing.T) {
 	c.wantPhase(t, rollout.PhaseHeld, next+1)
 }
 
-// -zone-hsts changes the content like any flag.
+// Publishing HSTS changes the content like any flag. When the start itself
+// publishes it for the first time, no write is waited for: the log says so
+// once, while browsers do not have the policy yet.
 func TestRestartMidRolloutZoneHSTS(t *testing.T) {
 	m := newMidRollout(t, []string{"edge-canary"}, []string{"edge-1", "edge-2"})
-	b := m.restart(t, hstsOn)
+	var logs hstsLog
+	logTo := func(o *Options) { o.Logger = slog.New(slog.NewTextHandler(&logs, nil)) }
+	b := m.restart(t, hstsOn, logTo)
 	if cur := b.hub.Current(); cur.Rev != m.rev {
 		t.Fatalf("no zone enables HSTS, but the flag took revision %d", cur.Rev)
+	}
+	if strings.Contains(logs.String(), "zone hsts") {
+		t.Fatalf("no zone enables HSTS, but logged:\n%s", logs.String())
 	}
 	m = newMidRollout(t, []string{"edge-canary"}, []string{"edge-1", "edge-2"})
 	a := m.restart(t)
@@ -692,8 +700,13 @@ func TestRestartMidRolloutZoneHSTS(t *testing.T) {
 	a.tick()
 	a.wantPhase(t, rollout.PhaseRolling, hsts.Rev)
 	m.stable, m.rev = m.rev, hsts.Rev
-	if cur := m.restart(t, hstsOn).hub.Current(); cur.Rev != hsts.Rev+1 || hstsZones(cur) != 1 {
+	if cur := m.restart(t, hstsOn, logTo).hub.Current(); cur.Rev != hsts.Rev+1 || hstsZones(cur) != 1 {
 		t.Fatalf("published rev %d with %d HSTS zones, want rev %d with 1", cur.Rev, hstsZones(cur), hsts.Rev+1)
+	}
+	want := fmt.Sprintf(`level=WARN msg="zone hsts: 1 zones enable HSTS and the edges may not have it yet: the rollout of rev %d, `+
+		`which this start published, sends it to the edges, and browsers that receive a policy keep it for its max_age`, hsts.Rev+1)
+	if l := logs.String(); strings.Count(l, "zone hsts") != 1 || !strings.Contains(l, want) || !strings.Contains(l, "zones_enabled=1") {
+		t.Fatalf("logged:\n%s\nwant one line with %q and the counts", l, want)
 	}
 }
 

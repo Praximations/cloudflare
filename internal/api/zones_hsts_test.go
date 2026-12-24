@@ -59,7 +59,7 @@ func errFields(t *testing.T, r *response) []string {
 }
 
 // TestHSTSZoneAPI: a zone editor sets settings.hsts through PATCH on a
-// control plane without -zone-hsts; the answers carry the stored policy
+// control plane with -zone-hsts=false; the answers carry the stored policy
 // and the warnings, invalid policies are 422 on the right field.
 func TestHSTSZoneAPI(t *testing.T) {
 	e := newAuthEnv(t)
@@ -197,7 +197,7 @@ func TestHSTSCreateZoneWarnings(t *testing.T) {
 	}
 }
 
-// newAPIZoneHSTS is a control plane started with -zone-hsts behind the API
+// newAPIZoneHSTS is a control plane that publishes HSTS behind the API
 // (no background loops: the zone settings routes do not need them).
 func newAPIZoneHSTS(t *testing.T) *apiEnv {
 	t.Helper()
@@ -241,7 +241,7 @@ func withdrawnWarning(ws []control.ZoneWarning) *control.ZoneWarning {
 // ssl_mode off, which the edge then refuses HTTPS for) or drops its
 // include_subdomains answers hsts_withdrawn; the withdrawal that reaches
 // browsers (enabled with max_age 0) and the disable after it do not. A
-// GET never answers it, and without -zone-hsts nothing warns.
+// GET never answers it, and with -zone-hsts=false nothing warns.
 func TestHSTSWithdrawalWarning(t *testing.T) {
 	e := newAPIZoneHSTS(t)
 	z := e.createZone(t, "w.test")
@@ -279,12 +279,12 @@ func TestHSTSWithdrawalWarning(t *testing.T) {
 		}
 	}
 
-	// Without -zone-hsts the policy is never sent: no hsts_withdrawn.
+	// With -zone-hsts=false the policy is never sent: no hsts_withdrawn.
 	off := newAPI(t)
 	zo := off.createZone(t, "off.test")
 	patchHSTS(t, off, zo.ID, enable)
 	if ws, _ := patchHSTS(t, off, zo.ID, `{"hsts":{"enabled":false}}`); withdrawnWarning(ws) != nil {
-		t.Fatalf("without -zone-hsts disabling answers %+v", ws)
+		t.Fatalf("with -zone-hsts=false disabling answers %+v", ws)
 	}
 }
 

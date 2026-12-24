@@ -178,9 +178,8 @@ func TestControlAndEdge(t *testing.T) {
 		"-edge-addr", "192.0.2.80", "-nameserver", "ns1.platform.test=192.0.2.53", "-nameserver", "ns2.platform.test",
 		"-platform-zone", "platform.test", "-live-window", "10s")
 	url := cp.waitFor(cp.err, regexp.MustCompile(`msg="control plane serving" url=(\S+)`))[1]
-	if !strings.Contains(cp.err.String(), "no saved rollout state") {
-		t.Errorf("control did not explain the seed hold at start:\n%s", cp.err.String())
-	}
+	// The seed hold is explained after that line.
+	cp.waitFor(cp.err, regexp.MustCompile("no saved rollout state"))
 	if !strings.Contains(cp.err.String(), "no certificate issuer") {
 		t.Errorf("control without -dev-ca or -acme-directory did not warn that zones get no certificates:\n%s", cp.err.String())
 	}

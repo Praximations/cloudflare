@@ -10,20 +10,22 @@ import (
 	"github.com/Praximations/cloudflare/internal/configsync"
 	"github.com/Praximations/cloudflare/internal/edgeconfig"
 	"github.com/Praximations/cloudflare/internal/model"
+	"github.com/Praximations/cloudflare/internal/rollout"
 	"github.com/Praximations/cloudflare/internal/store"
 )
 
 // Zone HSTS (model.HSTSSettings): the warnings of a zone's GET, PATCH and
 // POST responses, the operator's ConfigStatus lines and the start-up
-// summary. The setting reaches the edges only from a control plane started
-// with -zone-hsts (compile.Platform.ZoneHSTS): edges built before the
-// field reject every config that carries one (edgeconfig.ZoneSettings.HSTS).
+// summary. platform control publishes the setting to the edges unless it is
+// started with -zone-hsts=false (compile.Platform.ZoneHSTS): edges built
+// before the field reject every config that carries one
+// (edgeconfig.ZoneSettings.HSTS).
 
 // Kinds of HSTS warning (ZoneWarning.Kind). Only a zone with hsts.enabled
 // has any.
 const (
-	// WarnHSTSNotPublished: the control plane runs without -zone-hsts, so
-	// no edge sends the header.
+	// WarnHSTSNotPublished: the control plane runs with -zone-hsts=false,
+	// so no edge sends the header.
 	WarnHSTSNotPublished = "hsts_not_published"
 	// WarnHSTSNoRedirect: always_use_https is off, so a visitor who
 	// arrives over plain HTTP never receives the header.
@@ -41,16 +43,12 @@ const (
 )
 
 // ControlOptionZoneHSTS is the platform control flag that publishes the
-// zones' hsts settings.
+// zones' hsts settings (on by default; =false turns it off).
 const ControlOptionZoneHSTS = "-zone-hsts"
 
 // maxHSTSNames bounds the names one hsts_subdomains_not_https warning
 // lists; it then counts the rest.
 const maxHSTSNames = 5
-
-// maxHSTSRejectWarnings bounds the ConfigStatus lines about edges that
-// rejected a config carrying HSTS; a last line counts the rest.
-const maxHSTSRejectWarnings = 20
 
 // Why a name cannot serve HTTPS through the edge (hsts_subdomains_not_https).
 const (
@@ -82,9 +80,10 @@ func (s *Service) HSTSWarnings(ctx context.Context, z *model.Zone) []ZoneWarning
 	var out []ZoneWarning
 	if !s.platform.ZoneHSTS {
 		out = append(out, ZoneWarning{
-			Kind:    WarnHSTSNotPublished,
-			Field:   "settings.hsts.enabled",
-			Message: "HSTS is stored but the platform does not send it yet; it takes effect when the platform operator enables it",
+			Kind:  WarnHSTSNotPublished,
+			Field: "settings.hsts.enabled",
+			Message: "HSTS is stored but not sent: the platform operator has turned it off for all zones; it takes effect when the operator turns it on. " +
+				"If it was sent before, that ends with the platform's next configuration, and browsers that received it keep it for its max_age",
 		})
 	}
 	if !z.Settings.AlwaysUseHTTPS {
@@ -134,8 +133,8 @@ func (s *Service) HSTSWarnings(ctx context.Context, z *model.Zone) []ZoneWarning
 //   - dropping include_subdomains (with a max_age above 0) leaves it in
 //     place for each host a browser does not visit again.
 //
-// Only a control plane started with -zone-hsts publishes the policy, so
-// only it warns. A max_age that is lowered but stays above 0 is not
+// A control plane started with -zone-hsts=false publishes no policy, so it
+// does not warn. A max_age that is lowered but stays above 0 is not
 // warned about: browsers take it with the next response like any other
 // change.
 func (s *Service) HSTSChangeWarnings(prev model.ZoneSettings, z *model.Zone) []ZoneWarning {
@@ -367,17 +366,13 @@ func hstsZones(cfg *edgeconfig.Config) int {
 	return n
 }
 
-// hstsStatusWarnings returns the ConfigStatus lines about zone HSTS:
-//   - the published config disagrees with -zone-hsts: a flag changed at a
-//     restart takes effect with the next write to the store (the restarted
-//     publisher keeps serving the saved stable revision until then), and
-//     the stable revision edges fall back to still carries HSTS until the
-//     fleet runs a revision without it;
-//   - a live edge rejected a config that carries HSTS with a digest
-//     mismatch: what an edge built before HSTS support reports.
-//
-// edges is the ConfigStatus's edge list.
-func (s *Service) hstsStatusWarnings(ctx context.Context, edges []configsync.EdgeState) []string {
+// hstsStatusWarnings returns the ConfigStatus lines about a published
+// config that disagrees with -zone-hsts: a flag changed at a restart takes
+// effect with the next write to the store (the restarted publisher keeps
+// serving the saved stable revision until then), and the stable revision
+// edges fall back to still carries HSTS until the fleet runs a revision
+// without it. (edge_configs.go names the edges that are too old for HSTS.)
+func (s *Service) hstsStatusWarnings(ctx context.Context) []string {
 	cur := s.hub.Current()
 	if cur == nil {
 		return nil
@@ -386,62 +381,46 @@ func (s *Service) hstsStatusWarnings(ctx context.Context, edges []configsync.Edg
 	if !s.platform.ZoneHSTS {
 		if n := hstsZones(cur); n > 0 {
 			out = append(out, fmt.Sprintf("zone hsts: the published config (rev %d) carries HSTS for %d zones although "+
-				"this control plane runs without %s: it was compiled before a restart and is replaced with the next write "+
+				"this control plane runs with %s=false: it was compiled before a restart and is replaced with the next write "+
 				"to the store (any change, e.g. PATCH /api/v1/zones/{zone_id}/settings with {}); approve that revision if "+
 				"the rollout holds it", cur.Rev, n, ControlOptionZoneHSTS))
 		}
 		if ro := s.rolloutState(); ro.StableKnown && ro.Stable != 0 && ro.Stable != cur.Rev {
 			if st := s.hub.Retained(configsync.Version{Epoch: cur.Epoch, Rev: ro.Stable}); hstsZones(st) > 0 {
-				out = append(out, fmt.Sprintf("zone hsts: the stable revision %d carries HSTS for %d zones: edges built "+
-					"before HSTS support reject it until every edge applied a later revision without it", ro.Stable, hstsZones(st)))
+				out = append(out, fmt.Sprintf("zone hsts: the stable revision %d carries HSTS for %d zones: the edges are served it "+
+					"until the rollout of a later revision without HSTS reaches them (approve that revision if the rollout holds it), and "+
+					"edges built before HSTS support refuse it", ro.Stable, hstsZones(st)))
 			}
 		}
-	} else if hstsZones(cur) == 0 && cur.Epoch == s.store.Epoch() && cur.Rev >= uint64(s.store.Rev()) {
+	} else if n := hstsZones(cur); n > 0 {
+		// After an approval it is too late to turn it off.
+		ro := s.rolloutState()
+		stable := s.hub.Retained(configsync.Version{Epoch: cur.Epoch, Rev: ro.Stable})
+		if ro.Phase == rollout.PhaseHeld && ro.Candidate == cur.Rev && ro.StableKnown && stable != nil && hstsZones(stable) == 0 {
+			out = append(out, fmt.Sprintf("zone hsts: the held revision %d carries HSTS for %d zones, the stable revision %d for none. "+
+				"Its approval %s", cur.Rev, n, stable.Rev, hstsCannotTakeBack))
+		}
+	} else if cur.Epoch == s.store.Epoch() && cur.Rev >= uint64(s.store.Rev()) {
 		if n, err := s.hstsEnabledZones(ctx); err == nil && n > 0 {
-			out = append(out, fmt.Sprintf("zone hsts: %d zones enable HSTS but the published config (rev %d) carries "+
-				"none: it was compiled before this control plane ran with %s; they are published with the next write "+
-				"to the store (any change, e.g. PATCH /api/v1/zones/{zone_id}/settings with {})", n, cur.Rev, ControlOptionZoneHSTS))
+			out = append(out, hstsPendingLine(n, cur.Rev))
 		}
-	}
-	return append(out, s.hstsRejectWarnings(cur, edges)...)
-}
-
-// hstsRejectWarnings returns one line per live edge whose last rejected
-// config failed with a digest mismatch and carries HSTS (or, when that
-// config is no longer retained, while the current one does), at most
-// maxHSTSRejectWarnings, then a line counting the rest. Such an edge
-// reports only "edgeconfig: digest mismatch", and after a downgrade its
-// last-known-good copy reads as tampered with: the line names the likely
-// cause.
-func (s *Service) hstsRejectWarnings(cur *edgeconfig.Config, edges []configsync.EdgeState) []string {
-	var out []string
-	more := 0
-	for _, es := range edges {
-		if !es.Live || es.Rejected == nil || !strings.Contains(es.Error, edgeconfig.ErrDigestMismatch.Error()) {
-			continue
-		}
-		cfg := s.hub.Retained(*es.Rejected)
-		if cfg == nil {
-			cfg = cur
-		}
-		n := hstsZones(cfg)
-		if n == 0 {
-			continue
-		}
-		if len(out) == maxHSTSRejectWarnings {
-			more++
-			continue
-		}
-		out = append(out, fmt.Sprintf("zone hsts: edge %s rejected rev %d (digest mismatch): edges built before zone HSTS "+
-			"support reject every config that carries it, and this one carries HSTS for %d zones; upgrade the edge, or "+
-			"stop publishing HSTS (restart the control plane without %s, write once, approve the revision if it is held, "+
-			"and wait until every edge applied it)", es.EdgeID, es.Rejected.Rev, n, ControlOptionZoneHSTS))
-	}
-	if more > 0 {
-		out = append(out, fmt.Sprintf("zone hsts: ... and %d more edges rejected a config that carries HSTS (digest mismatch)", more))
 	}
 	return out
 }
+
+// hstsPendingLine says that n zones enable HSTS, which the published config
+// rev carries for none.
+func hstsPendingLine(n int, rev uint64) string {
+	return fmt.Sprintf("zone hsts: %d zones enable HSTS but the published config (rev %d) carries "+
+		"none: it was compiled before this control plane, which publishes HSTS (the default). The next write to the "+
+		"store (any change of any zone, or one that the control plane makes itself, such as a certificate renewal, "+
+		"which can be soon) %s", n, rev, hstsCannotTakeBack)
+}
+
+// hstsCannotTakeBack ends a line about HSTS that the edges are about to get
+// for the first time.
+const hstsCannotTakeBack = "sends it to the edges, and browsers that receive a policy keep it for its max_age, whatever changes here " +
+	"later. To prevent that, " + withoutZoneHSTS + " now"
 
 // hstsEnabledZones counts the stored zones with hsts.enabled.
 func (s *Service) hstsEnabledZones(ctx context.Context) (int, error) {
@@ -469,7 +448,7 @@ type HSTSSummary struct {
 }
 
 // ZoneHSTSSummary counts the stored zones' HSTS settings, for the start-up
-// summary of a control plane with -zone-hsts.
+// log.
 func (s *Service) ZoneHSTSSummary(ctx context.Context) (HSTSSummary, error) {
 	zones, err := s.ListZones(ctx)
 	if err != nil {
@@ -501,31 +480,42 @@ func (s *Service) ZoneHSTSSummary(ctx context.Context) (HSTSSummary, error) {
 	return sum, nil
 }
 
-// LogZoneHSTS logs, when this control plane publishes the zones' hsts
-// settings (-zone-hsts), that it does and how many zones that concerns,
-// so that an operator can review them before the first revision rolls
-// out: every enabled zone's policy is published at once, and browsers keep
-// it for its max_age.
-func (s *Service) LogZoneHSTS(ctx context.Context) {
+// warnHSTSPending runs at start, after the first publish; saved is the
+// stable config the state file held (nil: there is no usable file). If saved
+// carries no HSTS and a zone enables it, the edges may be about to get every
+// enabled zone's policy at once, and an operator who did not choose that needs
+// to know before browsers have it. That holds whether this start published it,
+// failed to, or a write came in between. With -zone-hsts=false this logs what
+// ConfigStatus says.
+func (s *Service) warnHSTSPending(ctx context.Context, saved *edgeconfig.Config) {
 	if !s.platform.ZoneHSTS {
+		for _, l := range s.hstsStatusWarnings(ctx) {
+			s.log.Warn(l)
+		}
+		return
+	}
+	if hstsZones(saved) > 0 {
 		return
 	}
 	sum, err := s.ZoneHSTSSummary(ctx)
-	if err != nil {
-		s.log.Error("zone hsts settings are published to edges (-zone-hsts); counting the zones that enable it failed", "err", err)
+	switch {
+	case err != nil:
+		s.log.Error("zone hsts: counting the zones that enable HSTS failed", "err", err)
+		return
+	case sum.Enabled == 0:
 		return
 	}
-	s.log.Info("zone hsts settings are published to edges (-zone-hsts); edges built before HSTS support reject every config that carries one",
-		"zones_enabled", sum.Enabled, "include_subdomains", sum.IncludeSubdomains, "preload", sum.Preload,
-		"zones_with_names_not_https", sum.NotHTTPS)
-}
-
-// warnHSTSPending logs a warning when the config the publisher serves
-// after its start disagrees with -zone-hsts (see hstsStatusWarnings): the
-// restarted control plane keeps serving the saved stable revision, so a
-// changed flag only takes effect with the next write to the store.
-func (s *Service) warnHSTSPending(ctx context.Context) {
-	for _, w := range s.hstsStatusWarnings(ctx, nil) {
-		s.log.Warn(w)
+	var line string
+	switch cur := s.hub.Current(); {
+	case saved == nil:
+		line = fmt.Sprintf("zone hsts: %d zones enable HSTS. Without a usable rollout state file it is not known whether the edges have it "+
+			"already. If they do, there is nothing to do. If not, the rollout that follows this start %s", sum.Enabled, hstsCannotTakeBack)
+	case hstsZones(cur) > 0:
+		line = fmt.Sprintf("zone hsts: %d zones enable HSTS and the edges may not have it yet: the rollout of rev %d, "+
+			"which this start published, %s", sum.Enabled, cur.Rev, hstsCannotTakeBack)
+	default:
+		line = hstsPendingLine(sum.Enabled, cur.Rev)
 	}
+	s.log.Warn(line, "zones_enabled", sum.Enabled, "include_subdomains", sum.IncludeSubdomains, "preload", sum.Preload,
+		"zones_with_names_not_https", sum.NotHTTPS)
 }

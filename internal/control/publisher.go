@@ -25,7 +25,8 @@ type ConfigStatus struct {
 	// e.g. steering kept draining nodes because no active node is left, and
 	// managed certificates whose issuance keeps failing (CertWarnings: one
 	// line per certificate with its last error, at most maxCertWarnings
-	// and a line counting the rest).
+	// and a line counting the rest), and connected edges that refused a
+	// config or leave out a part of it (edge_configs.go).
 	Warnings []string `json:"warnings,omitempty"`
 	// Rollout is the staged rollout's state (rollout.go): phase, stable and
 	// candidate revisions, lane, stage, held violations, halt reason.
@@ -45,7 +46,6 @@ func (s *Service) runPublisher(ctx context.Context) {
 		seed = t.C
 	}
 	s.startPublishing(ctx)
-	s.warnHSTSPending(ctx) // zone_hsts.go: a -zone-hsts change waits for the next write
 	for {
 		select {
 		case <-ctx.Done():
@@ -70,6 +70,7 @@ func (s *Service) startPublishing(ctx context.Context) {
 	s.renumberLatest(ctx) // rollout_renumber.go: the latest revision, if edges may run it with other content
 	s.publish(ctx)
 	s.checkPlatformPending(ctx, saved) // platform_pending.go: a stable one waits for the next write
+	s.warnHSTSPending(ctx, saved)      // zone_hsts.go: so does a -zone-hsts change
 }
 
 // publish compiles the latest committed state, signs it and hands it to the
@@ -208,7 +209,8 @@ func (s *Service) ConfigStatus(ctx context.Context) (ConfigStatus, error) {
 	}
 	st.Warnings = append(st.Warnings, originUnverifiedWarnings(s.hub.Current())...) // origin_ca.go
 	st.Warnings = append(st.Warnings, s.signer.warnings(len(st.Edges))...)          // signing.go: unsigned_config
-	st.Warnings = append(st.Warnings, s.hstsStatusWarnings(ctx, st.Edges)...)       // zone_hsts.go
+	st.Warnings = append(st.Warnings, s.edgeConfigWarnings(ctx, st.Edges)...)       // edge_configs.go
+	st.Warnings = append(st.Warnings, s.hstsStatusWarnings(ctx)...)                 // zone_hsts.go
 	st.Warnings = append(st.Warnings, s.otherContentWarnings(st.Edges)...)          // rollout_renumber.go
 	st.Warnings = append(st.Warnings, s.platformPendingWarnings()...)               // platform_pending.go
 	st.Warnings = append(st.Warnings, s.secretWarnings(ctx)...)                     // secret_rotation.go, secret_acme.go

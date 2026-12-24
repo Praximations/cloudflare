@@ -141,9 +141,9 @@ func (f *controlFlags) define(fs *flag.FlagSet) {
 	fs.Var(&f.originAllow, "origin-allow-cidr", "`CIDR` the edges' -origin-allow-cidr allows: pool origins it covers are neither refused nor warned about (repeatable)")
 	fs.Var(&f.originDeny, "origin-deny-cidr", "`CIDR` the edges' -origin-deny-cidr refuses: pool origins it covers are refused (repeatable)")
 
-	fs.BoolVar(&f.zoneHSTS, strings.TrimPrefix(control.ControlOptionZoneHSTS, "-"), false,
-		"every edge runs a build that supports zone HSTS: publish the zones' hsts settings (edges built before it "+
-			"reject every config that carries one and keep their last good config; a change takes effect with the next write)")
+	fs.BoolVar(&f.zoneHSTS, strings.TrimPrefix(control.ControlOptionZoneHSTS, "-"), true,
+		"send the zones' hsts settings to the edges; "+control.ControlOptionZoneHSTS+"=false stores them only (a change takes effect with "+
+			"the next write; edges built before HSTS support refuse every config that carries one and keep their last good config)")
 	f.report.define(fs) // cryptoreport.go
 }
 
@@ -268,8 +268,6 @@ func runControl(ctx context.Context, e *env, f *controlFlags) int {
 		e.log.Info("dev CA certificate written (also served at GET /api/v1/dev_ca)", "file", caFile)
 	}
 	logDevCAExpiry(e.log, ctl.DevCA) // cryptoreport.go
-	// Zone HSTS (-zone-hsts): how many zones it publishes, for review.
-	ctl.Service.LogZoneHSTS(ctx)
 	if !f.devCA && f.acmeDirectory == "" {
 		e.log.Warn("no certificate issuer: zones get no certificates, so HTTPS does not work; set -dev-ca or -acme-directory")
 	}

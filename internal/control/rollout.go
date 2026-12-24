@@ -257,6 +257,9 @@ type rolloutManager struct {
 	written     rolloutPersisted  // what the state file holds
 	persistErr  string
 
+	notes        map[string]edgeNote // per edge (edge_configs.go)
+	nextRefusals time.Time           // no refusal is logged before
+
 	persistMutex sync.Mutex       // serialises state file writes; guards the two fields below
 	encodedStab  []byte           // file encoding of the stable config of encodedOf
 	encodedOf    rolloutPersisted // epoch and stable revision only
@@ -1211,6 +1214,7 @@ func (s *Service) rolloutTick() {
 	r.mu.Lock()
 	defer s.rolloutEffects(r.unlockAfter)
 	edges := s.hub.EdgesWithoutSummary()
+	s.logRefusalsLocked(edges) // edge_configs.go
 	if !r.seeding {
 		s.noteReportsLocked(edges)
 	}

@@ -558,7 +558,7 @@ func (s *Service) secretInPlace(r *secretRotation) (bool, string) {
 }
 
 // edgeNames is a list of edges for a message: the first maxWaitingEdges,
-// each with what it runs, and how many there are.
+// each with what add was told about it, and how many there are.
 type edgeNames struct {
 	names []string
 	n     int
@@ -566,7 +566,10 @@ type edgeNames struct {
 
 func (l *edgeNames) add(id, what string) {
 	if l.n++; l.n <= maxWaitingEdges {
-		l.names = append(l.names, id+" ("+what+")")
+		if what != "" {
+			id += " (" + what + ")"
+		}
+		l.names = append(l.names, id)
 	}
 }
 

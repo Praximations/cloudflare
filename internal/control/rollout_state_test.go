@@ -2,17 +2,24 @@ package control
 
 import (
 	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/Praximations/cloudflare/internal/configsync"
 	"github.com/Praximations/cloudflare/internal/edgeconfig"
+	"github.com/Praximations/cloudflare/internal/model"
 	"github.com/Praximations/cloudflare/internal/rollout"
+	"github.com/Praximations/cloudflare/internal/store"
 )
 
 // The state file is read back only if it is exactly what was written for
@@ -113,4 +120,116 @@ func TestRolloutStateFileBudget(t *testing.T) {
 	if f, _, err := readRolloutFile(old); err != nil || f.Budget != nil {
 		t.Fatalf("file without a budget: %+v, %v", f, err)
 	}
+}
+
+// addUnknownSetting rewrites the state file at path as a newer build of the
+// control plane would have written it: its config holds a setting that this
+// build does not know, which the digest covers. It returns that digest.
+func addUnknownSetting(t *testing.T, path string) string {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var f rolloutFile
+	if err := json.Unmarshal(raw, &f); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := edgeconfig.Decode(bytes.NewReader(f.Config))
+	if err != nil {
+		t.Fatal(err)
+	}
+	enc := func(c edgeconfig.Config) []byte {
+		var b bytes.Buffer
+		if err := edgeconfig.Encode(&b, &c); err != nil {
+			t.Fatal(err)
+		}
+		return bytes.Replace(bytes.TrimSuffix(b.Bytes(), []byte("\n")), []byte(`"ssl_mode":`), []byte(`"x_test_setting":true,"ssl_mode":`), 1)
+	}
+	bare := *cfg
+	bare.Rev, bare.Digest, bare.Generated, bare.Signatures = 0, "", time.Time{}, nil
+	sum := sha256.Sum256(enc(bare))
+	full := *cfg
+	full.Digest = hex.EncodeToString(sum[:])
+	f.Config = enc(full)
+	if raw, err = json.Marshal(f); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return full.Digest
+}
+
+// A control plane started on the state file of a newer build (a downgrade)
+// does not use a saved config that holds settings it does not know: it edits
+// copies of its stable config. It says so, keeps the file aside, and no edge
+// gets the revision it compiles itself before somebody approves it.
+func TestRestartOnNewerBuildsState(t *testing.T) {
+	m := &midRollout{st: store.NewMemory(), file: filepath.Join(t.TempDir(), "rollout.json")}
+	t.Cleanup(func() { m.st.Close() })
+	a := newRolloutEnv(t, m.st, m.withFile)
+	z := a.zone(t, "example.com")
+	m.rev = a.publish(t).Rev
+	edges := []string{"edge-canary", "edge-1", "edge-2"}
+	for _, e := range edges {
+		a.report(t, e, cohortOf(e), m.rev)
+	}
+	a.tick()
+	a.wantPhase(t, rollout.PhaseComplete, m.rev)
+	digest := addUnknownSetting(t, m.file)
+
+	const reason = "was written by a newer build of the control plane: its config holds settings this build does not know and cannot publish (zones[].settings.x_test_setting)"
+	if _, _, err := readRolloutFile(m.file); err == nil || !strings.Contains(err.Error(), reason) {
+		t.Fatalf("reading the file: %v, want %q", err, reason)
+	}
+
+	var logs hstsLog
+	b := m.newProcess(t, func(o *Options) { o.Logger = slog.New(slog.NewTextHandler(&logs, nil)) })
+	run := func(id string, rev uint64, digest string) {
+		t.Helper()
+		if err := b.hub.Report(context.Background(), configsync.Status{EdgeID: id, Cohort: cohortOf(id), MaxSchema: edgeconfig.SchemaVersion,
+			Applied: configsync.Version{Epoch: m.st.Epoch(), Rev: rev}, AppliedDigest: digest}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, e := range edges {
+		run(e, m.rev, digest)
+	}
+	b.start(t)
+	b.endRound()
+	for range 3 {
+		b.tick()
+	}
+	if l := logs.String(); !strings.Contains(l, "level=ERROR") || !strings.Contains(l, reason) {
+		t.Fatalf("logged:\n%s\nwant an error with %q", l, reason)
+	}
+	if _, err := os.Stat(m.file + ".unusable"); err != nil {
+		t.Fatalf("the file is not kept aside: %v", err)
+	}
+	cur := b.hub.Current()
+	if cur.Rev != m.rev+1 || cur.NewerContent() {
+		t.Fatalf("published rev %d (settings of a newer build: %t), want rev %d compiled here", cur.Rev, cur.NewerContent(), m.rev+1)
+	}
+	b.wantPhase(t, rollout.PhaseHeld, cur.Rev)
+	for _, e := range edges {
+		if tg, ok := b.svc.RolloutTarget(e, cohortOf(e)); ok && tg == cur.Rev {
+			t.Fatalf("%s is served rev %d without an approval", e, tg)
+		}
+	}
+
+	// Approved, it rolls out in stages, and further changes work.
+	if _, err := b.svc.ApproveRollout(context.Background(), cur.Rev); err != nil {
+		t.Fatal(err)
+	}
+	b.tick()
+	if tg := b.targets(); tg[cur.Rev] != 1 {
+		t.Fatalf("after the approval: targets %v, want rev %d on the canary alone", tg, cur.Rev)
+	}
+	walkRollout(t, b, cur.Rev)
+	b.record(t, z.ID, "www.example.com", model.TypeA, "192.0.2.80", false)
+	next := b.publish(t)
+	b.tick()
+	b.wantPhase(t, rollout.PhaseRolling, next.Rev)
+	walkRollout(t, b, next.Rev)
 }

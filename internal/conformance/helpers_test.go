@@ -65,7 +65,8 @@ func newCP(t *testing.T) *cp {
 				{Host: "ns1.platform.test", Addrs: []netip.Addr{netip.MustParseAddr("192.0.2.53")}},
 				{Host: "ns2.platform.test", Addrs: []netip.Addr{netip.MustParseAddr("192.0.2.54")}},
 			},
-			Zone: "platform.test",
+			Zone:     "platform.test",
+			ZoneHSTS: true, // as platform control sets it by default
 		},
 	})
 	if err != nil {

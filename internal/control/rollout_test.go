@@ -127,10 +127,11 @@ func (e *rolloutEnv) wantPhase(t *testing.T, phase rollout.Phase, candidate uint
 	return st
 }
 
-// report records a status for edgeID applying rev of the store's epoch.
+// report records a status for edgeID, an edge of this build, applying rev of
+// the store's epoch.
 func (e *rolloutEnv) report(t *testing.T, edgeID, cohort string, rev uint64) {
 	t.Helper()
-	st := configsync.Status{EdgeID: edgeID, Cohort: cohort}
+	st := configsync.Status{EdgeID: edgeID, Cohort: cohort, MaxSchema: edgeconfig.SchemaVersion}
 	if rev != 0 {
 		st.Applied = configsync.Version{Epoch: e.store.Epoch(), Rev: rev}
 	}

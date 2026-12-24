@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io/fs"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -21,7 +23,8 @@ import (
 	"github.com/miekg/dns"
 )
 
-// hstsOn is an Options mod for a control plane started with -zone-hsts.
+// hstsOn is an Options mod for a control plane that publishes HSTS: platform
+// control without -zone-hsts=false.
 func hstsOn(o *Options) { o.Platform.ZoneHSTS = true }
 
 // hstsSettings are zone settings without automatic certificates and with
@@ -94,6 +97,11 @@ func TestHSTSWarningKinds(t *testing.T) {
 				// A tenant reads these: no operator flag, no edge builds.
 				if strings.Contains(w.Message, ControlOptionZoneHSTS) || strings.Contains(w.Message, "edge build") {
 					t.Errorf("%s: message shows platform internals: %q", w.Kind, w.Message)
+				}
+				// The operator turns it off most likely because it was on.
+				if w.Kind == WarnHSTSNotPublished && !strings.Contains(w.Message, "If it was sent before, that ends with the platform's next configuration, "+
+					"and browsers that received it keep it for its max_age") {
+					t.Errorf("%s: %q says nothing about a policy that was sent", w.Kind, w.Message)
 				}
 			}
 		})
@@ -427,9 +435,7 @@ func (b *hstsLog) String() string {
 
 func TestHSTSStartupSummary(t *testing.T) {
 	ctx := context.Background()
-	var logs hstsLog
-	logTo := func(o *Options) { o.Logger = slog.New(slog.NewTextHandler(&logs, nil)) }
-	e := newEnv(t, hstsOn, logTo)
+	e := newEnv(t, hstsOn)
 	year := int64(model.DefaultHSTSMaxAge)
 	for name, h := range map[string]model.HSTSSettings{
 		"a.test": {Enabled: true, MaxAge: year},
@@ -452,27 +458,11 @@ func TestHSTSStartupSummary(t *testing.T) {
 	if want := (HSTSSummary{Enabled: 3, IncludeSubdomains: 2, Preload: 1, NotHTTPS: 1}); sum != want {
 		t.Fatalf("summary %+v, want %+v", sum, want)
 	}
-	e.svc.LogZoneHSTS(ctx)
-	out := logs.String()
-	for _, want := range []string{
-		"zone hsts settings are published to edges (-zone-hsts); edges built before HSTS support reject every config that carries one",
-		"zones_enabled=3", "include_subdomains=2", "preload=1", "zones_with_names_not_https=1",
-	} {
-		if !strings.Contains(out, want) {
-			t.Fatalf("log %q lacks %q", out, want)
-		}
-	}
-
-	// Without the flag: no line.
-	var quiet hstsLog
-	off := newEnv(t, func(o *Options) { o.Logger = slog.New(slog.NewTextHandler(&quiet, nil)) })
-	off.svc.LogZoneHSTS(ctx)
-	if quiet.String() != "" {
-		t.Fatalf("logged without -zone-hsts: %q", quiet.String())
-	}
 }
 
-func hstsStatusLines(t *testing.T, svc *Service) []string {
+// statusLines returns ConfigStatus's warnings that start with one of
+// prefixes.
+func statusLines(t *testing.T, svc *Service, prefixes ...string) []string {
 	t.Helper()
 	st, err := svc.ConfigStatus(context.Background())
 	if err != nil {
@@ -480,18 +470,39 @@ func hstsStatusLines(t *testing.T, svc *Service) []string {
 	}
 	var out []string
 	for _, w := range st.Warnings {
-		if strings.HasPrefix(w, "zone hsts: ") {
+		if slices.ContainsFunc(prefixes, func(p string) bool { return strings.HasPrefix(w, p) }) {
 			out = append(out, w)
 		}
 	}
 	return out
 }
 
+func hstsStatusLines(t *testing.T, svc *Service) []string {
+	t.Helper()
+	return statusLines(t, svc, "zone hsts: ")
+}
+
+// oldEdge reports the canary as an edge built before HSTS support: it runs
+// runs and, if refused is not 0, refused that revision.
+func oldEdge(t *testing.T, e *rolloutEnv, runs, refused uint64) {
+	t.Helper()
+	st := configsync.Status{EdgeID: "edge-canary", Cohort: rollout.CohortCanary, Applied: configsync.Version{Epoch: e.store.Epoch(), Rev: runs}}
+	if refused != 0 {
+		st.Rejected = &configsync.Version{Epoch: e.store.Epoch(), Rev: refused}
+		st.Error = "configsync: poll: " + edgeconfig.ErrDigestMismatch.Error() + " (have 00, computed 11)"
+	}
+	if err := e.hub.Report(context.Background(), st); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // An edge built before HSTS support rejects a config that carries it with
-// a digest mismatch, which halts the rollout; ConfigStatus names the cause.
-// After a restart without -zone-hsts the store's latest revision compiles
-// without HSTS: it takes a new number, since the edges rejected the old one
-// (rollout_renumber.go), and the halt record holds it for approval.
+// a digest mismatch, which halts the rollout; ConfigStatus names the edge,
+// the cause and both ways out. Both work: after a restart with
+// -zone-hsts=false the store's latest revision compiles without HSTS (it takes
+// a new number, since the edges rejected the old one, rollout_renumber.go), and
+// after an upgrade of the edge the next write carries it; the halt holds
+// either for approval.
 func TestHSTSOldEdgeRejectsAndBackOut(t *testing.T) {
 	ctx := context.Background()
 	file := filepath.Join(t.TempDir(), "rollout.json")
@@ -499,13 +510,14 @@ func TestHSTSOldEdgeRejectsAndBackOut(t *testing.T) {
 	t.Cleanup(func() { st.Close() })
 	withFile := func(o *Options) { o.RolloutStateFile = file }
 
-	a := newRolloutEnv(t, st, withFile, hstsOn)
+	var logs hstsLog
+	a := newRolloutEnv(t, st, withFile, hstsOn, func(o *Options) { o.Logger = slog.New(slog.NewTextHandler(&logs, nil)) })
 	z, _, err := a.svc.CreateZone(ctx, "example.com", noAutoCert())
 	if err != nil {
 		t.Fatal(err)
 	}
 	stable := a.publish(t)
-	a.report(t, "edge-canary", rollout.CohortCanary, stable.Rev)
+	oldEdge(t, a, stable.Rev, 0)
 	a.report(t, "edge-1", "", stable.Rev)
 	a.tick()
 	if l := hstsStatusLines(t, a.svc); l != nil {
@@ -522,28 +534,31 @@ func TestHSTSOldEdgeRejectsAndBackOut(t *testing.T) {
 	}
 	a.wantPhase(t, rollout.PhaseRolling, cand.Rev)
 	a.tick()
-	// The canary runs an old build: its decoder rejects the candidate.
-	rej := configsync.Version{Epoch: a.store.Epoch(), Rev: cand.Rev}
-	if err := a.hub.Report(ctx, configsync.Status{
-		EdgeID: "edge-canary", Cohort: rollout.CohortCanary,
-		Applied:  configsync.Version{Epoch: a.store.Epoch(), Rev: stable.Rev},
-		Rejected: &rej,
-		Error:    "configsync: poll: " + edgeconfig.ErrDigestMismatch.Error() + " (have 00, computed 11)",
-	}); err != nil {
-		t.Fatal(err)
+	// The fleet line names the edge before it refuses anything.
+	if l := hstsStatusLines(t, a.svc); len(l) != 1 || !strings.HasPrefix(l[0], "zone hsts: 1 connected edge(s) are too old for HSTS: edge-canary. ") {
+		t.Fatalf("status lines while the candidate rolls: %q", l)
 	}
+	// The canary runs an old build: its decoder rejects the candidate.
+	oldEdge(t, a, stable.Rev, cand.Rev)
 	a.tick()
 	a.wantPhase(t, rollout.PhaseHalted, cand.Rev)
-	lines := hstsStatusLines(t, a.svc)
-	if len(lines) != 1 || !strings.Contains(lines[0], fmt.Sprintf("edge edge-canary rejected rev %d (digest mismatch)", cand.Rev)) ||
-		!strings.Contains(lines[0], "carries HSTS for 1 zones") || !strings.Contains(lines[0], "restart the control plane without -zone-hsts") {
-		t.Fatalf("status lines %q", lines)
+	a.tick()
+	lines := statusLines(t, a.svc, "edge_refuses_config: ")
+	want := []string{
+		fmt.Sprintf("edge edge-canary refused revision %d and still runs revision %d", cand.Rev, stable.Rev),
+		"digest mismatch", "too old for HSTS, which the published config has for 1 zone(s)", "Upgrade the edge, or restart the control plane with -zone-hsts=false, or stop the edge", "Then make any write",
+	}
+	if len(lines) != 1 || slices.ContainsFunc(want, func(w string) bool { return !strings.Contains(lines[0], w) }) {
+		t.Fatalf("status lines %q, want one with each of %q", lines, want)
+	}
+	if n := strings.Count(logs.String(), "edge_refuses_config"); n != 1 || !strings.Contains(logs.String(), `level=WARN msg="edge_refuses_config: edge edge-canary`) {
+		t.Fatalf("the refusal is logged %d times, want once as a warning:\n%s", n, logs.String())
 	}
 
-	// Back out: restart without -zone-hsts. The latest revision now
+	// Back out: restart with -zone-hsts=false. The latest revision now
 	// compiles without HSTS, yet the halt of its first content holds it.
 	b := newRolloutEnv(t, st, withFile)
-	b.report(t, "edge-canary", rollout.CohortCanary, stable.Rev)
+	oldEdge(t, b, stable.Rev, cand.Rev)
 	b.report(t, "edge-1", "", stable.Rev)
 	b.start(t)
 	b.endRound()
@@ -562,6 +577,12 @@ func TestHSTSOldEdgeRejectsAndBackOut(t *testing.T) {
 	if l := hstsStatusLines(t, b.svc); l != nil {
 		t.Fatalf("status lines after the back-out: %q", l)
 	}
+	// This process does not know what the refused revision held. The approval
+	// is enough if it was HSTS.
+	notNeeded := "that config probably has a setting that the edge does not know. If that is HSTS, the edge needs no upgrade: this control plane does not send it (-zone-hsts=false). Then make any write "
+	if l := statusLines(t, b.svc, "edge_refuses_config: "); len(l) != 1 || !strings.Contains(l[0], notNeeded) {
+		t.Fatalf("status lines after the back-out: %q, want one with %q", l, notNeeded)
+	}
 	if _, err := b.svc.ApproveRollout(ctx, cur.Rev); err != nil {
 		t.Fatal(err)
 	}
@@ -569,6 +590,240 @@ func TestHSTSOldEdgeRejectsAndBackOut(t *testing.T) {
 	if tg, _ := b.svc.RolloutTarget("edge-canary", ""); tg != cur.Rev {
 		t.Fatalf("canary target %d after approval, want %d", tg, cur.Rev)
 	}
+	oldEdge(t, b, cur.Rev, cand.Rev)
+	if l := statusLines(t, b.svc, "edge_refuses_config: "); l != nil {
+		t.Fatalf("status lines although the edge runs a later revision: %q", l)
+	}
+
+	// The other way out, instead: upgrade the edge, write, approve.
+	a.report(t, "edge-canary", rollout.CohortCanary, stable.Rev)
+	a.tick()
+	if l := statusLines(t, a.svc, "edge_refuses_config: ", "zone hsts: "); l != nil {
+		t.Fatalf("status lines after the upgrade: %q", l)
+	}
+	a.wantPhase(t, rollout.PhaseHalted, cand.Rev) // the halt stays until somebody acts
+	if _, _, err := a.svc.UpdateZoneSettings(ctx, z.ID, zs, 0); err != nil {
+		t.Fatal(err)
+	}
+	next := a.publish(t)
+	a.wantPhase(t, rollout.PhaseHeld, next.Rev)
+	if _, err := a.svc.ApproveRollout(ctx, next.Rev); err != nil {
+		t.Fatal(err)
+	}
+	walkRollout(t, a, next.Rev)
+	if hstsZones(next) != 1 {
+		t.Fatal("the revision after the upgrade carries no HSTS")
+	}
+}
+
+// An installation that stored HSTS while it was not sent is upgraded to a
+// control plane that sends it (the default). The start publishes nothing and
+// says once what the next write does; the next write, of another tenant,
+// rolls out in stages like any change.
+func TestHSTSStoredBeforeUpgrade(t *testing.T) {
+	ctx := context.Background()
+	file := filepath.Join(t.TempDir(), "rollout.json")
+	st := store.NewMemory()
+	t.Cleanup(func() { st.Close() })
+	withFile := func(o *Options) { o.RolloutStateFile = file }
+	year := int64(model.DefaultHSTSMaxAge)
+	edges := []string{"edge-canary", "edge-1", "edge-2"}
+
+	old := newRolloutEnv(t, st, withFile)
+	for name, h := range map[string]model.HSTSSettings{
+		"a.test": {Enabled: true, MaxAge: year},
+		"b.test": {Enabled: true, MaxAge: year, IncludeSubdomains: true, Preload: true},
+	} {
+		z, _, err := old.svc.CreateZone(ctx, name, hstsSettings(h, true))
+		if err != nil {
+			t.Fatal(err)
+		}
+		old.record(t, z.ID, "mail."+name, model.TypeA, "192.0.2.25", false)
+	}
+	other := old.zone(t, "c.test") // another tenant's
+	stable := old.publish(t)
+	for _, e := range edges {
+		old.report(t, e, cohortOf(e), stable.Rev)
+	}
+	old.tick()
+	old.wantPhase(t, rollout.PhaseComplete, stable.Rev)
+	if hstsZones(stable) != 0 {
+		t.Fatal("test bug: the old control plane publishes HSTS")
+	}
+
+	var logs hstsLog
+	e := newRolloutEnv(t, st, withFile, hstsOn, func(o *Options) { o.Logger = slog.New(slog.NewTextHandler(&logs, nil)) })
+	for _, id := range edges {
+		e.report(t, id, cohortOf(id), stable.Rev)
+	}
+	e.start(t)
+	e.endRound()
+	for range 3 {
+		e.tick()
+	}
+	if cur := e.hub.Current(); cur.Rev != stable.Rev || cur.Digest != stable.Digest || uint64(st.Rev()) != stable.Rev {
+		t.Fatalf("the start published rev %d (store %d), want the stable %d unchanged", cur.Rev, st.Rev(), stable.Rev)
+	}
+	e.wantPhase(t, rollout.PhaseComplete, stable.Rev)
+	var warned []string
+	for _, l := range strings.Split(logs.String(), "\n") {
+		if strings.Contains(l, "zone hsts") {
+			warned = append(warned, l)
+		}
+	}
+	for _, want := range []string{
+		"level=WARN", "2 zones enable HSTS", "The next write to the store", "or one that the control plane makes itself", "keep it for its max_age", "restart the control plane with -zone-hsts=false now",
+		"zones_enabled=2", "include_subdomains=1", "preload=1", "zones_with_names_not_https=1",
+	} {
+		if len(warned) != 1 || !strings.Contains(warned[0], want) {
+			t.Fatalf("logged %q, want one line with %q", warned, want)
+		}
+	}
+	if l := hstsStatusLines(t, e.svc); len(l) != 1 || !strings.HasPrefix(l[0], fmt.Sprintf("zone hsts: 2 zones enable HSTS but the published config (rev %d) carries none", stable.Rev)) {
+		t.Fatalf("status lines %q", l)
+	}
+
+	e.record(t, other.ID, "www.c.test", model.TypeA, "192.0.2.80", false)
+	next := e.publish(t)
+	e.tick()
+	e.wantPhase(t, rollout.PhaseRolling, next.Rev)
+	if tg := e.targets(); hstsZones(next) != 2 || tg[next.Rev] != 1 || tg[stable.Rev] != 2 {
+		t.Fatalf("rev %d with %d HSTS zones reaches %v, want 2 zones on the canary alone first", next.Rev, hstsZones(next), tg)
+	}
+	walkRollout(t, e, next.Rev)
+	if l := hstsStatusLines(t, e.svc); l != nil {
+		t.Fatalf("status lines after the rollout: %q", l)
+	}
+}
+
+// The start warns of HSTS that the edges may not have, whatever happens
+// between its first publish and the warning, and each start does until they
+// have it.
+func TestHSTSStartWarns(t *testing.T) {
+	ctx := context.Background()
+	// An installation of a control plane that stored HSTS and did not send it.
+	old := func(t *testing.T) (*midRollout, *rolloutEnv) {
+		m := &midRollout{st: store.NewMemory(), file: filepath.Join(t.TempDir(), "rollout.json"), on: []string{"edge-canary", "edge-1"}}
+		t.Cleanup(func() { m.st.Close() })
+		e := newRolloutEnv(t, m.st, m.withFile)
+		if _, _, err := e.svc.CreateZone(ctx, "example.com", hstsSettings(model.HSTSSettings{Enabled: true, MaxAge: model.DefaultHSTSMaxAge}, true)); err != nil {
+			t.Fatal(err)
+		}
+		e.zones(t, 12)
+		m.rev = e.publish(t).Rev
+		for _, id := range m.on {
+			e.report(t, id, cohortOf(id), m.rev)
+		}
+		e.tick()
+		e.wantPhase(t, rollout.PhaseComplete, m.rev)
+		return m, e
+	}
+	process := func(t *testing.T, m *midRollout, logs *hstsLog) *rolloutEnv {
+		return m.newProcess(t, hstsOn, func(o *Options) { o.Logger = slog.New(slog.NewTextHandler(logs, nil)) })
+	}
+	want := func(t *testing.T, logs *hstsLog, line string) {
+		t.Helper()
+		l := logs.String()
+		if strings.Count(l, "zone hsts: ") != 1 || !strings.Contains(l, `level=WARN msg="zone hsts: 1 zones enable HSTS`+line) ||
+			!strings.Contains(l, "To prevent that, restart the control plane with -zone-hsts=false now") || !strings.Contains(l, "zones_enabled=1") {
+			t.Fatalf("logged:\n%s\nwant one warning with %q and the counts", l, line)
+		}
+	}
+
+	t.Run("a write comes in between", func(t *testing.T) {
+		m, _ := old(t)
+		var logs hstsLog
+		b := process(t, m, &logs)
+		if tm := b.svc.rolloutStart(); tm != nil {
+			tm.Stop()
+		}
+		saved := b.hub.Current() // the rest is startPublishing
+		b.svc.renumberLatest(ctx)
+		b.svc.publish(ctx)
+		b.zone(t, "late.test") // e.g. of the certificate manager
+		b.svc.warnHSTSPending(ctx, saved)
+		want(t, &logs, fmt.Sprintf(" but the published config (rev %d) carries none", m.rev))
+		if next := b.publish(t); hstsZones(next) != 1 {
+			t.Fatal("test bug: the write does not send HSTS")
+		}
+	})
+
+	t.Run("the first publish fails", func(t *testing.T) {
+		m, e := old(t)
+		e.zone(t, "late.test")
+		e.publish(t) // edges may run it without HSTS: with HSTS it needs a new number
+		e.tick()
+		var logs hstsLog
+		b := process(t, m, &logs)
+		b.svc.store = failingStore{m.st, fs.ErrPermission}
+		m.begin(t, b)
+		if cur := b.hub.Current(); cur.Rev != m.rev {
+			t.Fatalf("test bug: rev %d is published", cur.Rev)
+		}
+		want(t, &logs, fmt.Sprintf(" but the published config (rev %d) carries none", m.rev))
+	})
+
+	t.Run("no usable state file", func(t *testing.T) {
+		m, _ := old(t)
+		if err := os.WriteFile(m.file, []byte("{"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var logs hstsLog
+		m.begin(t, process(t, m, &logs))
+		want(t, &logs, ". Without a usable rollout state file it is not known whether the edges have it already. If they do, there is nothing to do. "+
+			"If not, the rollout that follows this start sends it to the edges, ")
+	})
+
+	t.Run("while the first revision with it is held", func(t *testing.T) {
+		m, _ := old(t)
+		var logs hstsLog
+		b := process(t, m, &logs)
+		m.begin(t, b)
+		want(t, &logs, " but the published config")
+		zs, err := b.svc.ListZones(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, z := range zs { // another tenant's guarded change
+			if z.Name != "example.com" {
+				if _, err := b.svc.DeleteZone(ctx, z.ID, 0); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		check := func(b *rolloutEnv, held *edgeconfig.Config) {
+			t.Helper()
+			b.wantPhase(t, rollout.PhaseHeld, held.Rev)
+			line := fmt.Sprintf("zone hsts: the held revision %d carries HSTS for 1 zones, the stable revision %d for none. Its approval sends it to the edges, ", held.Rev, m.rev)
+			if l := hstsStatusLines(t, b.svc); len(l) != 1 || !strings.HasPrefix(l[0], line) || !strings.Contains(l[0], "To prevent that, restart the control plane with -zone-hsts=false now") {
+				t.Fatalf("status lines %q, want one with %q", l, line)
+			}
+		}
+		held := b.publish(t)
+		check(b, held)
+
+		var again hstsLog
+		c := process(t, m, &again)
+		m.begin(t, c)
+		want(t, &again, fmt.Sprintf(" and the edges may not have it yet: the rollout of rev %d, which this start published, ", held.Rev))
+		check(c, held)
+		if _, err := c.svc.ApproveRollout(ctx, held.Rev); err != nil {
+			t.Fatal(err)
+		}
+		if l := hstsStatusLines(t, c.svc); l != nil {
+			t.Fatalf("status lines after the approval: %q", l)
+		}
+		walkRollout(t, c, held.Rev)
+
+		// The edges have it: nothing to warn of any more.
+		var quiet hstsLog
+		m.rev = held.Rev
+		d := process(t, m, &quiet)
+		m.begin(t, d)
+		if l := hstsStatusLines(t, d.svc); l != nil || strings.Contains(quiet.String(), "zone hsts: ") {
+			t.Fatalf("status lines %q, logged:\n%s", l, quiet.String())
+		}
+	})
 }
 
 // walkRollout applies every target and passes every bake until the
@@ -588,7 +843,7 @@ func walkRollout(t *testing.T, e *rolloutEnv, rev uint64) {
 	t.Fatalf("rollout of %d did not complete: %+v", rev, e.state())
 }
 
-// A restart that only flips -zone-hsts changes nothing published: the
+// A restart that only turns -zone-hsts off or on changes nothing published: the
 // saved stable revision is served again until the next write to the
 // store. ConfigStatus (and the start-up log) say so, and also that the
 // stable revision still carries HSTS until the fleet runs one without it.
@@ -604,7 +859,7 @@ func TestHSTSFlagChangeTakesEffectWithNextWrite(t *testing.T) {
 		e.report(t, "edge-2", "", rev)
 	}
 
-	// Published with -zone-hsts.
+	// Published.
 	a := newRolloutEnv(t, st, withFile, hstsOn)
 	z, _, err := a.svc.CreateZone(ctx, "example.com",
 		hstsSettings(model.HSTSSettings{Enabled: true, MaxAge: model.DefaultHSTSMaxAge}, true))
@@ -621,12 +876,11 @@ func TestHSTSFlagChangeTakesEffectWithNextWrite(t *testing.T) {
 		t.Fatalf("status lines while flag and config agree: %q", l)
 	}
 
-	// Restart without it: nothing changes until a write.
+	// Restart with -zone-hsts=false: nothing changes until a write.
 	var logs hstsLog
 	b := newRolloutEnv(t, st, withFile, func(o *Options) { o.Logger = slog.New(slog.NewTextHandler(&logs, nil)) })
 	edges(b, stable.Rev)
 	b.start(t)
-	b.svc.warnHSTSPending(ctx)
 	b.endRound()
 	b.tick()
 	if cur := b.hub.Current(); cur.Rev != stable.Rev || cur.Digest != stable.Digest || hstsZones(cur) != 1 {
@@ -634,7 +888,7 @@ func TestHSTSFlagChangeTakesEffectWithNextWrite(t *testing.T) {
 			cur.Rev, cur.Digest, hstsZones(cur), stable.Rev)
 	}
 	lines := hstsStatusLines(t, b.svc)
-	wantLine := fmt.Sprintf("zone hsts: the published config (rev %d) carries HSTS for 1 zones although this control plane runs without -zone-hsts", stable.Rev)
+	wantLine := fmt.Sprintf("zone hsts: the published config (rev %d) carries HSTS for 1 zones although this control plane runs with -zone-hsts=false", stable.Rev)
 	if len(lines) != 1 || !strings.HasPrefix(lines[0], wantLine) {
 		t.Fatalf("status lines %q, want %q", lines, wantLine)
 	}
@@ -648,6 +902,12 @@ func TestHSTSFlagChangeTakesEffectWithNextWrite(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	oldEdge(t, b, 0, stable.Rev) // joins and refuses the stable revision
+	takeOut := "It may be too old for HSTS, which the published config has for 1 zone(s). Upgrade the edge, or let the next write take HSTS out (this control plane runs with -zone-hsts=false), or stop the edge "
+	if l := statusLines(t, b.svc, "edge_refuses_config: "); len(l) != 1 || !strings.Contains(l[0], takeOut) {
+		t.Fatalf("status lines %q, want one with %q", l, takeOut)
+	}
+	edges(b, stable.Rev)
 	if _, _, err := b.svc.UpdateZoneSettings(ctx, z.ID, cz.Settings, 0); err != nil {
 		t.Fatal(err)
 	}
@@ -665,8 +925,12 @@ func TestHSTSFlagChangeTakesEffectWithNextWrite(t *testing.T) {
 	if l := hstsStatusLines(t, b.svc); l != nil {
 		t.Fatalf("status lines after the rollout: %q", l)
 	}
+	oldEdge(t, b, 0, next.Rev) // refuses the published config, which has no HSTS
+	if l := statusLines(t, b.svc, "edge_refuses_config: "); len(l) != 1 || strings.Contains(l[0], "HSTS") {
+		t.Fatalf("status lines %q, want one without HSTS, which is not the cause", l)
+	}
 
-	// The other way: restart with -zone-hsts over a stable without it.
+	// The other way: publish HSTS again over a stable without it.
 	c := newRolloutEnv(t, st, withFile, hstsOn)
 	edges(c, next.Rev)
 	c.start(t)
@@ -692,51 +956,5 @@ func TestHSTSFlagChangeTakesEffectWithNextWrite(t *testing.T) {
 	}
 	if l := hstsStatusLines(t, c.svc); l != nil {
 		t.Fatalf("status lines after the write: %q", l)
-	}
-}
-
-// The reject lines are bounded, ignore edges whose rejection is not a
-// digest mismatch, and ignore configs without HSTS.
-func TestHSTSRejectWarningsBounded(t *testing.T) {
-	ctx := context.Background()
-	e := newRolloutEnv(t, nil, hstsOn)
-	if _, _, err := e.svc.CreateZone(ctx, "example.com",
-		hstsSettings(model.HSTSSettings{Enabled: true, MaxAge: model.DefaultHSTSMaxAge}, true)); err != nil {
-		t.Fatal(err)
-	}
-	cfg := e.publish(t)
-	rej := configsync.Version{Epoch: e.store.Epoch(), Rev: cfg.Rev}
-	report := func(id, msg string) {
-		if err := e.hub.Report(ctx, configsync.Status{EdgeID: id, Rejected: &rej, Error: msg}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	for i := range maxHSTSRejectWarnings + 3 {
-		report(fmt.Sprintf("edge-%02d", i), edgeconfig.ErrDigestMismatch.Error()+" (have 00, computed 11)")
-	}
-	report("edge-other", "edgeconfig: unsupported schema version 9")
-	lines := hstsStatusLines(t, e.svc)
-	if len(lines) != maxHSTSRejectWarnings+1 {
-		t.Fatalf("%d lines, want %d: %q", len(lines), maxHSTSRejectWarnings+1, lines)
-	}
-	if last := lines[maxHSTSRejectWarnings]; last != "zone hsts: ... and 3 more edges rejected a config that carries HSTS (digest mismatch)" {
-		t.Fatalf("last line %q", last)
-	}
-	for _, l := range lines {
-		if strings.Contains(l, "edge-other") {
-			t.Fatalf("a rejection that is not a digest mismatch is listed: %q", l)
-		}
-	}
-
-	// A digest mismatch of a config without HSTS is someone else's problem.
-	plain := newRolloutEnv(t, nil, hstsOn)
-	plain.zone(t, "example.com")
-	pc := plain.publish(t)
-	prej := configsync.Version{Epoch: plain.store.Epoch(), Rev: pc.Rev}
-	if err := plain.hub.Report(ctx, configsync.Status{EdgeID: "edge-1", Rejected: &prej, Error: edgeconfig.ErrDigestMismatch.Error()}); err != nil {
-		t.Fatal(err)
-	}
-	if l := hstsStatusLines(t, plain.svc); l != nil {
-		t.Fatalf("status lines for a config without HSTS: %q", l)
 	}
 }

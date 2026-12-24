@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/Praximations/cloudflare/internal/edgeconfig"
 	"github.com/Praximations/cloudflare/internal/rollout"
@@ -130,9 +131,14 @@ func writeRolloutFile(path string, f *rolloutFile) (err error) {
 func removeRolloutFile(path string) error { return os.Remove(path) }
 
 // readRolloutFile reads and checks the file at path: its format, that the
-// config decodes (schema and digest) and that it is the stable revision of
-// the recorded epoch. A missing file yields an error matching
-// fs.ErrNotExist.
+// config decodes (schema and digest), that this build knows all of it and
+// that it is the stable revision of the recorded epoch. A missing file yields
+// an error matching fs.ErrNotExist.
+//
+// The guard, the lanes and the change budget work on edited copies of the
+// stable config, which a config with settings this build does not know does
+// not allow (edgeconfig.ErrEditedConfig). No other config comes from outside
+// this process.
 func readRolloutFile(path string) (*rolloutFile, *edgeconfig.Config, error) {
 	fh, err := os.Open(path)
 	if err != nil {
@@ -161,6 +167,9 @@ func readRolloutFile(path string) (*rolloutFile, *edgeconfig.Config, error) {
 		return nil, nil, fmt.Errorf("control: rollout state %s: %w", path, err)
 	}
 	switch {
+	case cfg.NewerContent():
+		return nil, nil, fmt.Errorf("control: rollout state %s was written by a newer build of the control plane: its config holds settings "+
+			"this build does not know and cannot publish (%s)", path, truncate(strings.Join(cfg.IgnoredSettings(), ", "), maxEdgeText))
 	case cfg.Digest == "":
 		return nil, nil, fmt.Errorf("control: rollout state %s: the config has no digest", path)
 	case cfg.Epoch != f.Epoch || cfg.Rev != f.Stable || f.Stable == 0:
