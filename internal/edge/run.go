@@ -387,6 +387,12 @@ func (e *Edge) newServer(h http.Handler, maxHeaderBytes int) *http.Server {
 // reading all of it) gets one more d for the server to drain what is left,
 // then the deadline is cleared.
 //
+// A body read to its end stays at its end: later reads return EOF without
+// asking net/http, which closes an HTTP/1 request body when the response
+// starts and then fails its reads. The transport reads a body once more
+// after its last byte: a failure there would make it drop the origin's
+// connection and cut the response of an origin that answered at once.
+//
 // Once the handler has returned the body no longer touches deadlines,
 // whoever still reads or closes it (a transport may, from its own
 // goroutine): the connection may be serving its next request by then, and
@@ -417,6 +423,8 @@ type idleBody struct {
 	ctl  *http.ResponseController
 	idle time.Duration
 
+	eof bool // rc returned EOF; used only by Read
+
 	mu    sync.Mutex
 	armed time.Time // when the deadline was last pushed; zero: never
 	state bodyState
@@ -433,10 +441,14 @@ const (
 )
 
 func (b *idleBody) Read(p []byte) (int, error) {
+	if b.eof {
+		return 0, io.EOF
+	}
 	b.arm(false)
 	n, err := b.rc.Read(p)
 	switch {
 	case err == io.EOF:
+		b.eof = true
 		b.end(bodyDone)
 	case err != nil:
 		b.end(bodyFailed)
@@ -751,9 +763,10 @@ func (e *Edge) disarmPoll() bool {
 // config source's contact does not count: config polls that succeed say
 // nothing about a feed endpoint that keeps failing (missing on an older
 // control plane, not routed by a proxy, undecodable), whose retries must
-// still reach the backoff cap. Requests start at least backoffMin apart: feeds
-// are not signed, so anyone who answers for the control plane can have a new
-// one ready each time. A control plane makes one every few seconds at most.
+// still reach the backoff cap. After a new feed the next request starts at
+// least backoffMin after the last one: feeds are not signed, so anyone who
+// answers for the control plane can have a new one ready each time. A control
+// plane makes one every few seconds at most.
 func (e *Edge) feedLoop(ctx context.Context) {
 	var have configsync.FeedVersion
 	var fails failures

@@ -369,6 +369,30 @@ func TestRequestBodyIdleTimeoutKeepsSlowUploadsAndLongResponses(t *testing.T) {
 	})
 }
 
+// A body read to its end keeps saying so after the response has started
+// (net/http closes the request body then): the transport reads once more
+// after the last byte, and an error there would cut the response.
+func TestBodyIdleEndOutlivesTheResponseStart(t *testing.T) {
+	again := make(chan error, 1)
+	srv := httptest.NewServer(bodyIdle(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got, err := io.ReadAll(r.Body); err != nil || string(got) != "hello" {
+			t.Errorf("body %q %v", got, err)
+		}
+		w.(http.Flusher).Flush()
+		_, err := r.Body.Read(make([]byte, 1))
+		again <- err
+	}), time.Minute))
+	defer srv.Close()
+	resp, err := http.Post(srv.URL, "text/plain", strings.NewReader("hello"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if err := <-again; err != io.EOF {
+		t.Fatalf("read after the end: %v, want EOF", err)
+	}
+}
+
 // deadlineWriter records the read deadlines set through an
 // http.ResponseController; after done it fails the test instead.
 type deadlineWriter struct {
