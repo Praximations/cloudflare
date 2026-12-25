@@ -340,6 +340,33 @@ func TestUnreadableConfigRefused(t *testing.T) {
 	r.want(t, "nor the next time", 1, 2)
 }
 
+// A refusal of a revision that this control plane has not sent the edge has a
+// line of its own: the usual one would have the operator repair or stop a sound
+// edge. Once the edge got that revision and refuses it, it is the usual one, in
+// the log too.
+func TestRefusalOfWhatWasNotSent(t *testing.T) {
+	r := newRefusing(t)
+	cand := r.roll(t)
+	line := func(logged int, want string) {
+		t.Helper()
+		r.clk.Advance(time.Minute)
+		r.tick()
+		r.wantPhase(t, rollout.PhaseRolling, cand)
+		lines := statusLines(t, r.svc, "edge_refuses_config: ")
+		if n := strings.Count(r.logs.String(), "edge_refuses_config: "); len(lines) != 1 || !strings.HasPrefix(lines[0], want) || n != logged {
+			t.Fatalf("status lines %q, %d warnings logged; want %q and %d", lines, n, want, logged)
+		}
+	}
+	r.refuse(t, "edge-canary", r.stable.Rev, cand, "no signature")
+	line(1, fmt.Sprintf("edge_refuses_config: edge edge-canary refused a config that claimed to be revision %d and still runs revision %d. This control plane has not sent it that revision since it started. "+
+		`Its reason: "no signature". Something else may answer the edge in place of the control plane: check the way between them. `+
+		"This refusal alone does not stop a rollout. An edge that does not take its revision stops it after the apply timeout. "+
+		"An earlier process of the control plane may also have sent it that revision. If so: Fix what the reason names ", cand, r.stable.Rev))
+	r.serve(t, "edge-canary", r.stable.Rev, cand)
+	r.refuse(t, "edge-canary", r.stable.Rev, cand, "no signature")
+	line(2, fmt.Sprintf("edge_refuses_config: edge edge-canary refused revision %d and still runs revision %d: ", cand, r.stable.Rev))
+}
+
 // Each edge can report 8 long names, and a line shows those of 5 edges: the
 // rest costs nothing.
 func TestEdgeNamesNotShownCostNothing(t *testing.T) {

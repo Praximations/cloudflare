@@ -1241,10 +1241,10 @@ func (s *Service) rolloutTick() {
 // LiveWindow after its last report, possibly before its apply timeout), so
 // a candidate that kills the edges it reaches would walk through the fleet
 // one edge at a time and never halt. An edge silent before the candidate
-// targeted it is left out, as the controller expects. So is a rejection
-// reported before its revision was published: it says nothing about the
-// candidate of that number. If the edge refuses that one for the same reason,
-// the apply timeout halts the rollout.
+// targeted it is left out, as the controller expects. So is the rejection of
+// a config that the Hub had not served the edge (RejectedEarly): it says
+// nothing about the candidate of that number. If the edge refuses the
+// candidate itself for the same reason, the apply timeout halts the rollout.
 func (s *Service) observedLocked(edges []configsync.EdgeState) []configsync.Status {
 	r := s.rollout
 	st := r.ctrl.State()

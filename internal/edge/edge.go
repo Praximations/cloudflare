@@ -809,8 +809,8 @@ func (e *Edge) installLocked(g *generation, watch bool) {
 // takenLocked is called when the edge has taken ver from its source. The
 // refusal of a config that claimed to be ver, or a later revision, is no
 // longer reported: the control plane would read it as a refusal of its own
-// config of that number, now or once it publishes one, and halt its rollout.
-// e.mu is held.
+// config of that number, and halt its rollout. One of an earlier build does so
+// also for a number that it publishes later. e.mu is held.
 func (e *Edge) takenLocked(ver configsync.Version) {
 	if r := e.rejected; r != nil && (*r == ver || e.claimed && r.Epoch == ver.Epoch && r.Rev > ver.Rev) {
 		e.rejected, e.errMsg = nil, ""

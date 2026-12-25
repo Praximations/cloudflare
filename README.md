@@ -1788,9 +1788,8 @@ when they are decoded; the edge refuses them and stays at about 30 MB.
 - reports the refusal to the control plane at once (`rejected` and `error`
   of that edge, and the line `edge_refuses_config`, in `GET
   /api/v1/config/status`), logs ERROR `config rejected; keeping the current
-  config` and counts it in `edge_rejects_total`. If the config is the
-  revision that is being rolled out, the rollout halts. Once the edge has
-  taken a later config, the line goes away; `rejected` and `error` can stay;
+  config` and counts it in `edge_rejects_total`. Once the edge has taken a
+  later config, the line goes away; `rejected` and `error` can stay;
 - waits, and asks for the config again. The first pause is at most 1
   second, each further one can be twice as long as the one before, at most
   30 seconds. At that length an edge asks about every 16 seconds on average,
@@ -1802,6 +1801,26 @@ offers it a config that is signed as it requires, the edge takes that one
 after its current pause, even if the config has the revision number of the
 refused one.
 
+**When a refusal halts a rollout.** An edge can report only which revision
+the refused config claimed to be. So a refusal counts only if the control
+plane has sent the edge this revision, or a later one, since it started:
+
+- if it has, and the revision is the one being rolled out, the rollout halts
+  at once, with `rejected by <edge>: <reason>`;
+- if it has not, the refusal alone halts nothing. The line
+  `edge_refuses_config` then says that the config `claimed to be` that
+  revision. Something else may answer the edge in place of the control
+  plane, or the control plane sent the revision before its last restart;
+- a refused config that names no revision halts a rollout that has reached
+  this edge, with `unnamed rejection by <edge> ...`.
+
+An edge that does not take its revision stops the rollout in the second case
+too, but later: with `apply timeout <edge>`, 2 minutes after the rollout has
+reached that edge. After a restart of the control plane a rollout starts
+again at its first stage, so for the last edges that takes more than 8
+minutes. A revision that an edge has run and found faulty halts the rollout
+in every case.
+
 The reason is in `error` and in the log line (`err`). `configsync: poll: `
 stands before all but those of the first row:
 
@@ -1811,7 +1830,7 @@ stands before all but those of the first row:
 | `edgeconfig: digest mismatch (have ..., computed ...)` | the content is not what was signed: something changed or rewrote it on the way |
 | `edgeconfig: unsupported schema N ...` | the config needs a newer edge |
 | `edgeconfig: decode: not in the form a control plane writes: ...` | it is not a config, or a program between the control plane and the edge rewrote it (white space or another order of the members is enough, even if the content is the same) |
-| `edgeconfig: decode: cut short, or followed by something else`; for a compressed answer also `edgeconfig: decode: unexpected EOF` and `edgeconfig: decode: gzip: ...` | the end is missing, something was added, or the compressed bytes are damaged |
+| `edgeconfig: decode: cut short, or followed by something else`; for a compressed answer also `edgeconfig: decode: unexpected EOF`, `edgeconfig: decode: gzip: ...` and `gunzip: ...` | the end is missing, something was added, or the compressed bytes are damaged |
 | `edgeconfig: decode: the answer is larger than the limit of 268435456 bytes` | more than 256 MiB as sent, see below |
 
 If the config claims to be the revision that the edge runs, or one it went
@@ -1824,6 +1843,10 @@ goes back to its own copy.
 An answer that the connection cut off, or that has the revision the edge
 already has, is no refusal: the edge logs WARN `config source unavailable;
 serving the current config`. It waits after such an answer in the same way.
+But an answer can be cut so that the edge cannot see it, for example by a
+proxy that sends no length and closes the connection early. That is a
+refusal like any other (`unexpected EOF`), and can halt a rollout. The
+control plane itself always sends the length.
 
 **Size.** An edge with trusted keys takes at most 256 MiB for one answer, as
 sent. A control plane sends configs compressed, and `-max-config-bytes`
@@ -1840,13 +1863,15 @@ an edge with trusted keys:
 - keep new configs from it, or hand it an older one that the control plane
   signed. The alarm `stale` shows the first only while the host sends no
   empty answers: those say that there is nothing new;
-- halt a rollout. An answer that nobody signed but that claims to be the
-  revision being rolled out makes the edge report that it refused this
-  revision. The next one then waits for your approval. The same can happen
-  if the claim names the number that the control plane uses next. If it
-  names a later one, the control plane shows `edge_refuses_config`, and a
-  certificate check through DNS (ACME dns-01) can fail and is tried again,
-  until the edge takes its next genuine config;
+- halt a rollout that has reached this edge: by the apply timeout if it
+  keeps the revision from the edge, or at once with an answer that names no
+  revision, or that claims to be the revision after the control plane has
+  sent it. The next revision then waits for your approval. Before the
+  rollout has reached the edge, such answers halt nothing;
+- make the control plane skip revision numbers, once for each edge until the
+  control plane starts again. An approval can then get 409 (`edges run
+  another revision with the number ...`): approve the revision that `GET
+  /api/v1/config/rollout` shows after that;
 - use its CPU: the check of one answer can keep one CPU busy for up to 45
   seconds, and with the pauses about 70 % of one CPU over time (an
   estimate). On an edge with a single CPU the median DNS answer then took
@@ -1860,7 +1885,8 @@ an edge with trusted keys:
 first. A small compressed file can take gigabytes there, so use only files
 from places you trust.
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §6g and §6j, and D61.
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §6e, §6g and
+§6j, and D61.
 
 ## Rotating the platform secret
 
@@ -2228,21 +2254,23 @@ with `epoch`, `rev`, `digest` and `ignored_settings`. Ignored settings
 raise no alarm.
 
 **Lines about edges in `warnings` of `GET /api/v1/config/status`.** They
-name connected edges only. When all edges are up to date and run the
-current config, the first four are absent.
+name connected edges only. When every edge is up to date, runs the current
+config and has refused no other, only the `zone hsts` lines can show.
 
 | Line starts with | Meaning | What to do |
 |------------------|---------|------------|
-| `edge_refuses_config: edge E refused ...` | this edge refused a config, or went back from it because of faults. The line says what the edge runs instead: an older config, which it serves for all zones, or nothing. It gets no change until it accepts one. A rollout stops when this edge refuses its revision, certificate renewals included. The line repeats the edge's own reason | Do what the line says: upgrade the edge, fix what the reason names, or stop the edge if nobody needs it. After you stop an edge, wait until the line is gone, about 90 seconds (the control plane's `-live-window`). Then, if the rollout stopped, make any write (for example `PATCH /api/v1/zones/{zone_id}/settings` with `{}`) and approve its revision if the rollout holds it (`POST /api/v1/config/rollout/approve`). An edge that went back because of faults takes only a later revision: it always needs that write |
+| `edge_refuses_config: edge E refused revision N ...`, or `... refused a config that it could not read ...` | this edge refused a config, or went back from it because of faults. The line says what the edge runs instead: an older config, which it serves for all zones, or nothing. It gets no change until it accepts one. A rollout stops when this edge refuses its revision, certificate renewals included. The line repeats the edge's own reason | Do what the line says: upgrade the edge, fix what the reason names, or stop the edge if nobody needs it. After you stop an edge, wait until the line is gone, about 90 seconds (the control plane's `-live-window`). Then, if the rollout stopped, make any write (for example `PATCH /api/v1/zones/{zone_id}/settings` with `{}`) and approve its revision if the rollout holds it (`POST /api/v1/config/rollout/approve`). An edge that went back because of faults takes only a later revision: it always needs that write |
+| `edge_refuses_config: edge E refused a config that claimed to be revision N ...` | the control plane has not sent this edge that revision since it started. Something else may answer the edge in its place, or the control plane sent the revision before its last restart. This refusal alone stops no rollout (see [Answers that an edge does not trust](#answers-that-an-edge-does-not-trust)) | Check the way between the edge and the control plane: the edge's `-control` URL, DNS and proxies. If the control plane sent the revision before a restart, do what the row above says |
 | `earlier_edges: N connected edge(s) run an earlier build: ...` | these edges are older than this version and refuse a whole config that holds a setting they do not know | Upgrade them before you upgrade the control plane again |
 | `ignored_settings: N connected edge(s) ignore settings ...` | these edges serve without the named settings | Upgrade them to use the settings |
 | `unmet_requirements: N connected edge(s) do not have what some zones need: ...` | for a name that starts with `dns:`, these edges answer the DNS queries of the zones that need it with REFUSED; for every other name, their requests with 503 `edge_too_old`. They serve all other zones | Upgrade them soon: visitors get errors |
 | `zone hsts: ...` | see [HSTS](#hsts) | |
 
 `edge_refuses_config` has one line per edge, at most 20, and then one that
-counts the rest. The control plane also logs each refusal once (WARN), and
-new ones at most once a minute for all edges together. The other lines name
-at most 5 edges and count the rest.
+counts the rest. The control plane also logs each refusal once (WARN), or
+twice if its line changes from the second form to the first, and new ones at
+most once a minute for all edges together. The other lines name at most 5
+edges and count the rest.
 
 ### Checking a config file against an edge version
 
@@ -2413,12 +2441,25 @@ the file on disk is unchanged and still good.
   - some reasons in `error` have new words: `edgeconfig: decode: not in the
     form a control plane writes: ...` and `edgeconfig: decode: cut short, or
     followed by something else`. Change alerts that look for the old ones.
+- **A refusal halts a rollout only if the control plane has sent the edge
+  that revision** since it started. Before, any answer that claimed to be
+  the revision being rolled out, or the next one, halted the rollout. The
+  price: if the control plane is restarted while an edge refuses its
+  revision, the rollout halts by the apply timeout, not at once (see
+  [Answers that an edge does not
+  trust](#answers-that-an-edge-does-not-trust)). This needs only the new
+  control plane, not new edges.
 - **Origins may send at most 128 KiB of response headers** (before: 10 MiB).
   An origin that sends more gets its visitors a 502 (see
   [Origins](#origins-client-ip-tls-errors-and-private-cas)). Origins behind
   a tunnel keep their limit of 1 MiB.
 - **Lines that Go's HTTP client writes by itself are debug lines now**, in
   every command. A peer could fill the disk with them.
+- **Answers to requests with a body are cut less often.** A visitor who sent
+  a body over HTTP/1 could get status 200 and an incomplete answer when the
+  origin answered at once and sent the answer in parts. That is fixed. An
+  origin that answers before the whole body has arrived can still have its
+  answer cut.
 - **Health checks of type `tcp` try two ports** when the origin has no
   port: 80 and 443, at the same time. The check passes if one of them
   accepts a connection. Before, the edge tried port 80 only. For an exact

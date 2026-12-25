@@ -256,18 +256,19 @@ with it. They still do not report their build, or what they support.
 ### Defense status (2026-12-24, signatures checked before decoding)
 
 This round (`modern-defenses.md` §4.6, DECISIONS D61) changed these
-capabilities; §4, §6c, §6g, §6j and §11 of `docs/ARCHITECTURE.md` describe
-the result.
+capabilities; §4, §6c, §6e, §6g, §6j and §11 of `docs/ARCHITECTURE.md`
+describe the result.
 
 | # | Capability | Change |
 |---|---|---|
 | 2 | Load balancing | A direct origin may send at most 128 KiB of response headers (before: 10 MiB); more is 502 `origin_unreachable` |
 | 11 | Traffic monitoring | `edge_rejects_total` counts every refusal, also when the same config is refused again. Lines that Go's HTTP client writes itself are debug lines |
-| 13 | Config sync | An edge with trusted keys checks what its control URL answers before it decodes it, takes at most 256 MiB for one answer, and asks again after a growing pause when it refused one. The form of the encoding is part of the contract with edges in use |
+| 13 | Config sync | An edge with trusted keys checks what its control URL answers before it decodes it, takes at most 256 MiB for one answer, and asks again after a growing pause when it refused one. The control plane counts a refusal only of a revision that it has served the edge since it started. The form of the encoding is part of the contract with edges in use |
 
 Not changed: an edge without trusted keys decodes whatever it is sent;
 config files are decoded before they are checked; the health feed is not
-signed; an unsigned answer can still halt a rollout.
+signed; a host in the control plane's place can still halt a rollout that has
+reached the edge.
 
 **Dependency-tier rule.** Enforce it in `internal/archtest` and with runtime egress allowlists.
 

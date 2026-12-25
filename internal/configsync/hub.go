@@ -133,7 +133,6 @@ type Hub struct {
 
 	mu       sync.Mutex
 	cur      *published
-	top      Version               // the highest revision published, by an earlier process too (PublishedBefore)
 	retained map[uint64]*published // configs of cur's epoch by revision, cur included; at most MaxRetained
 	pins     []uint64              // revisions eviction keeps (Pin)
 	gen      uint64                // advanced by every Publish and Retarget
@@ -161,7 +160,9 @@ type published struct {
 
 type edgeRecord struct {
 	st       Status
-	early    bool // see EdgeState.RejectedEarly
+	served   Version   // see EdgeState.Served
+	early    bool      // see EdgeState.RejectedEarly
+	sent     time.Time // the send time of the request that brought st; zero: unknown
 	lastSeen time.Time
 	// sums are the edge's summaries the reader has not read yet, oldest
 	// first (summaries.go); the newest shares its bytes with st.Summary
@@ -179,11 +180,18 @@ type EdgeState struct {
 	// (HubOptions.Target) or the latest config. 0 while the edge is held or
 	// nothing is published.
 	Target uint64 `json:"target"`
-	// RejectedEarly: the edge reported this refusal (Rejected and Error)
-	// before the revision was published, so what it refused is not that
-	// revision: somebody else answered it, or it is from before the store was
-	// restored from a backup. A refusal of the revision itself for the same
-	// reason cannot be told from it.
+	// Served is the highest revision this Hub served the edge (Handler,
+	// SourceFor). An edge that reports with Hub.Report counts as served the
+	// latest config: Hub.Next does not know who asks.
+	Served Version `json:"-"`
+	// RejectedEarly: when the edge first reported this refusal (Rejected and
+	// Error), this Hub had not served it that revision. What it refused came
+	// from an earlier process of the control plane, or from something that
+	// answers in place of the control plane and can name any number. If the
+	// edge refuses the revision itself for the same reason later, that looks
+	// the same. Never set for a refusal that names no revision, nor for one
+	// with AlarmWatchdogNoFallback: the edge took that config, so it was
+	// genuine.
 	RejectedEarly bool `json:"-"`
 }
 
@@ -279,27 +287,11 @@ func (h *Hub) Publish(c *edgeconfig.Config) {
 		}
 	}
 	h.cur = &published{cfg: c, gz: gz}
-	h.raiseTopLocked(Of(c))
 	h.retained[c.Rev] = h.cur
 	h.evictLocked()
 	h.log.Info("config published", "epoch", c.Epoch, "rev", c.Rev, "digest", c.Digest, "bytes", len(gz))
 	h.wakeLocked()
 	h.notifyLocked()
-}
-
-// PublishedBefore tells the Hub that an earlier process may have published
-// the revisions of epoch up to rev, so that an edge that says it refused one
-// of them is believed (EdgeState.RejectedEarly). Call it before edges report.
-func (h *Hub) PublishedBefore(epoch string, rev uint64) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.raiseTopLocked(Version{Epoch: epoch, Rev: rev})
-}
-
-func (h *Hub) raiseTopLocked(v Version) {
-	if v.Epoch != h.top.Epoch || v.Rev > h.top.Rev {
-		h.top = v
-	}
 }
 
 // Current returns the current config, or nil before the first Publish.
@@ -347,12 +339,13 @@ func (h *Hub) next(ctx context.Context, have Version) (*published, error) {
 // reporting limits (see MaxCohortLen and the constants around it) is
 // rejected with an error that names the limit; Error, Reverted.Reason and
 // Unhealthy are truncated instead.
-func (h *Hub) Report(_ context.Context, st Status) error { return h.report(st, time.Time{}) }
+func (h *Hub) Report(_ context.Context, st Status) error { return h.report(st, time.Time{}, false) }
 
 // report is Report for a status that a request whose send time the edge
 // stamped (pollRequest.Sent; zero: unknown, as for Report) brought: a new
-// summary is queued with it (EdgeSummary.Sent).
-func (h *Hub) report(st Status, sent time.Time) error {
+// summary is queued with it (EdgeSummary.Sent). noted says that noteServed is
+// told what the edge is served.
+func (h *Hub) report(st Status, sent time.Time, noted bool) error {
 	if err := CheckEdgeID(st.EdgeID); err != nil {
 		return err
 	}
@@ -374,14 +367,41 @@ func (h *Hub) report(st Status, sent time.Time) error {
 	}
 	h.queueSummaryLocked(rec, &rec.st, &st, sent)
 	rec.noteApplied(st.Applied, now)
+	if !noted && h.cur != nil {
+		rec.serve(h.cur)
+	}
 	// A refusal told again counts from the first time.
 	if r, was := st.Rejected, rec.st.Rejected; r == nil || was == nil || *r != *was || st.Error != rec.st.Error {
-		rec.early = r != nil && r.Epoch == h.top.Epoch && r.Rev > h.top.Rev
+		if sent.Before(rec.sent) {
+			// A later report came first: the edge may have taken that
+			// revision since. If it still refuses it, or its clock went
+			// back, its next request says so again.
+			st.Rejected, st.Error, r = nil, "", nil
+		}
+		rec.early = r != nil && r.Epoch != "" && r.Rev != 0 && (r.Epoch != rec.served.Epoch || r.Rev > rec.served.Rev) &&
+			(*r != st.Applied || !slices.Contains(st.Alarms, AlarmWatchdogNoFallback))
 	}
-	rec.st = st
+	rec.st, rec.sent = st, sent
 	rec.lastSeen = now
 	h.notifyLocked()
 	return nil
+}
+
+// noteServed notes that edgeID gets p; call it before p is sent, so that the
+// edge's refusal of p comes later. Edges report before they first ask for a
+// config, so the edge is known.
+func (h *Hub) noteServed(edgeID string, p *published) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if rec := h.edges[edgeID]; rec != nil {
+		rec.serve(p)
+	}
+}
+
+func (rec *edgeRecord) serve(p *published) {
+	if rec.served.OlderThan(p.cfg) {
+		rec.served = Of(p.cfg)
+	}
 }
 
 // touch marks a known edge as seen now. It reports whether the edge is known.
@@ -440,7 +460,7 @@ func (h *Hub) isLive(rec *edgeRecord, now time.Time) bool {
 // later) of the current epoch. It returns nil at once when no edge is live,
 // a *RejectedError as soon as a live edge reports that it rejected a config
 // at or after rev without having applied one, and ctx's error if ctx ends
-// first. A rejection reported before that config was published
+// first. A rejection of a config that this Hub had not served the edge
 // (EdgeState.RejectedEarly) does not count. Edges that stop reporting drop
 // out of the live set after LiveWindow and are no longer waited for.
 func (h *Hub) WaitApplied(ctx context.Context, rev uint64) error {
@@ -531,6 +551,7 @@ func (h *Hub) edgeStates(summaries bool) []EdgeState {
 			Status:        cloneStatus(st),
 			LastSeen:      rec.lastSeen,
 			Live:          h.isLive(rec, now),
+			Served:        rec.served,
 			RejectedEarly: rec.early,
 		})
 	}

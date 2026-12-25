@@ -107,19 +107,21 @@ type refusal struct {
 	refused configsync.Version // names no revision if the edge could not read even that
 	reason  string
 	back    bool // the edge ran it and went back because of faults
+	unsent  bool // this control plane has not served the edge that revision
 }
 
 // edgeNote is what the rollout loop remembers of an edge's reports.
 type edgeNote struct {
 	ran    uint64             // the highest revision of this store it ran
 	logged configsync.Version // the last refusal whose line was logged,
+	unsent bool               // which line it was,
 	reason string             // and why: the only thing that tells two unreadable configs apart
 }
 
 // refusalsLocked returns what the connected ones of edges refuse now. An edge
-// reports the last config it refused until it restarts, and the last one it
-// went back from after that too. Either counts while the edge should run that
-// revision, or has run no later one.
+// can report the last config it refused until it restarts, and it reports the
+// last one it went back from after that too. Either counts while the edge
+// should run that revision, or has run no later one.
 func (s *Service) refusalsLocked(edges []configsync.EdgeState) []refusal {
 	var out []refusal
 	r, epoch := s.rollout, s.store.Epoch()
@@ -150,6 +152,7 @@ func (s *Service) refusalsLocked(edges []configsync.EdgeState) []refusal {
 			f.reason = e.Error
 		case rejected != nil && refuses(*rejected) && (reverted == nil || reverted.From != *rejected):
 			f.refused, f.reason = *rejected, e.Error
+			f.unsent = rejected.Rev > e.Served.Rev
 		case reverted != nil && refuses(reverted.From):
 			f.refused, f.reason, f.back = reverted.From, reverted.Reason, true
 		default:
@@ -187,14 +190,17 @@ func (s *Service) refusedLine(f refusal) string {
 	if unnamed(f.refused) {
 		what = "a config that it could not read"
 	}
-	runs := fmt.Sprintf("still runs revision %d: it serves all zones as they were then, and gets no change until it accepts one", f.Applied.Rev)
+	runs := fmt.Sprintf("still runs revision %d", f.Applied.Rev)
+	stays := runs + ": it serves all zones as they were then, and gets no change until it accepts one"
 	switch {
 	case f.Applied.Rev == 0:
 		runs = "runs no config: it serves nothing"
+		stays = runs
 	case f.Applied.Epoch != s.store.Epoch():
-		runs = "still runs a config of another store: it serves that one, and gets no change of this store until it accepts one"
+		runs = "still runs a config of another store"
+		stays = runs + ": it serves that one, and gets no change of this store until it accepts one"
 	case !unnamed(f.refused) && f.Applied.Rev > f.refused.Rev:
-		runs = fmt.Sprintf("still runs revision %d, although it should go back to revision %d", f.Applied.Rev, f.refused.Rev)
+		stays = fmt.Sprintf("%s, although it should go back to revision %d", runs, f.refused.Rev)
 	}
 	stop := fmt.Sprintf("stop the edge if nobody needs it and wait until GET /api/v1/config/status no longer shows this line (about %s)", s.hub.LiveWindow())
 	do, then := "", "Then"
@@ -221,8 +227,15 @@ func (s *Service) refusedLine(f refusal) string {
 			}
 		}
 	}
+	if f.unsent {
+		return fmt.Sprintf("edge_refuses_config: edge %s refused a config that claimed to be revision %d and %s. This control plane has not sent it that revision since it started. "+
+			"Its reason: %q. Something else may answer the edge in place of the control plane: check the way between them. "+
+			"This refusal alone does not stop a rollout. An edge that does not take its revision stops it after the apply timeout. "+
+			"An earlier process of the control plane may also have sent it that revision. If so: %s. %s %s.",
+			f.EdgeID, f.refused.Rev, runs, truncate(f.reason, maxEdgeText), do, then, writeAndApprove)
+	}
 	return fmt.Sprintf("edge_refuses_config: edge %s refused %s and %s. A rollout stops when this edge refuses its revision, certificate "+
-		"renewals included. Its reason: %q. %s. %s %s.", f.EdgeID, what, runs, truncate(f.reason, maxEdgeText), do, then, writeAndApprove)
+		"renewals included. Its reason: %q. %s. %s %s.", f.EdgeID, what, stays, truncate(f.reason, maxEdgeText), do, then, writeAndApprove)
 }
 
 // logRefusalsLocked logs the line of each edge that refuses a config, once
@@ -245,9 +258,9 @@ func (s *Service) logRefusalsLocked(edges []configsync.EdgeState) {
 	var fresh []refusal
 	for _, f := range s.refusalsLocked(edges) {
 		n := notes[f.EdgeID]
-		if n.logged != f.refused || unnamed(f.refused) && n.reason != f.reason {
+		if n.logged != f.refused || n.unsent != f.unsent || unnamed(f.refused) && n.reason != f.reason {
 			fresh = append(fresh, f)
-			n.logged, n.reason = f.refused, f.reason
+			n.logged, n.unsent, n.reason = f.refused, f.unsent, f.reason
 			notes[f.EdgeID] = n
 		}
 	}

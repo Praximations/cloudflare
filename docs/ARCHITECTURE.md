@@ -1145,8 +1145,9 @@ itself, and Pebble does not check CAA records.
    the canary forever. A challenge-only revision waits too.
 6. **Halts.** The candidate halts, and every edge goes back to the stable
    revision, when:
-   - an edge reports it rejected (`Status.Rejected`) or reverted it, or an
-     edge running it reports a panic;
+   - an edge reports that it refused the candidate (`Status.Rejected`; which
+     refusals count, see below) or reverted it, or an edge running it reports
+     a panic;
    - its 5xx ratio exceeds the control group's (edges on the stable
      revision) by more than 0.02 (`MaxErrorRateDelta`), once both groups
      served 200 requests (`MinRequests`); below that the comparison
@@ -1163,14 +1164,38 @@ itself, and Pebble does not check CAA records.
      text again cannot be told apart from an old rejection; the apply
      timeout catches that edge instead.
 
+   **Which refusals count.** An edge reports which revision a refused config
+   claimed to be, and whoever answers it in place of the control plane can
+   claim any number (§6g). So the Hub remembers the highest revision it has
+   served each edge, and marks a refusal of a higher one as early when the
+   edge first reports it (`EdgeState.RejectedEarly`; `Hub.report`). An early
+   refusal halts no rollout and fails no wait (step 9); it only has a status
+   line (§7). It stays early while the edge reports the same one, that is the
+   same revision and reason, also after the Hub has served the revision.
+   - A genuine refusal is therefore early if the edge reported it to this
+     process before this process served it the revision, for example from
+     before a restart of the control plane, or if the edge still reports a
+     claim of the same number with the same reason. The edge does not take
+     the revision, so the rollout halts by the apply timeout once it has
+     reached the edge's stage. After a restart it begins again at the canary:
+     in the normal lane that takes about 2, 4, 6 or 8 minutes for an edge of
+     the first, second, third or last stage.
+   - A watchdog's refusal of the config that the edge runs, with nothing to
+     go back to (alarm `watchdog_no_fallback`), is never early: the edge took
+     that config, and no apply timeout could halt the rollout.
+   - Requests of an edge can overtake each other. A new refusal in a request
+     that was sent (`sent`, §6g) before the last one received is dropped. If
+     it still holds, the next request repeats it.
+
    An edge that ignores settings it does not know, or lacks what a zone
    needs, has applied the revision: that halts nothing (§4). An edge that
    refuses configs stays in the rollout, and halts each one whose revision
    it refuses, until it is upgraded or stopped. A stopped edge still counts
    for the live window (90s, `-live-window`). `GET /config/status` names
    each such edge with its reason (`edge_refuses_config`, §7), and the
-   rollout loop logs the same line once as a WARN for each edge and refused
-   revision, new ones at most once a minute for all edges together
+   rollout loop logs the same line as a WARN once for each edge and refused
+   revision, and again when the line takes its other form. New ones are
+   logged at most once a minute for all edges together
    (`control/edge_configs.go`).
 
    `POST /config/rollout/abort` halts by hand. **Halts are sticky:** every
@@ -1186,6 +1211,11 @@ itself, and Pebble does not check CAA records.
    stage, else the stable revision. It returns 0 (hold: the edge keeps what
    it runs) while nothing is approved, and never falls back to the latest
    revision. A target may be older than what the edge runs (after a halt).
+   One exception: an edge of an earlier build remembers a claimed number as
+   fetched, says that it has it, and would never be sent the genuine
+   revision. If its target is a revision that it refused early and has not
+   been served, the Hub serves it the config it runs (`offerAgainLocked`).
+   That changes nothing on the edge, and it asks for the target next.
    `Hub.Retarget` wakes the long-polls when targets move. In-process edges
    use `Hub.SourceFor(edgeID)`; `Hub` itself still serves the latest
    revision. Without the Target hook, every edge gets the latest revision,
@@ -1199,8 +1229,13 @@ itself, and Pebble does not check CAA records.
    publish, approve or abort, and, while a candidate rolls in a lane without
    bakes, whenever the Hub sees an edge report (at most one run per 100ms).
 9. `GET /api/v1/config/status?wait_rev=N` blocks until every live edge has
-   applied revision N. Tests use it. With staging, that takes the whole
-   rollout, and never ends for a held revision.
+   applied revision N or a later one, or until one of them refuses such a
+   revision (502; early refusals do not count, step 6). With staging, that
+   takes the whole rollout, and never ends for a held revision. The solvers
+   of ACME challenges wait in the same way (`Hub.WaitApplied`). A halt by the
+   apply timeout does not end a wait: it goes on until the edges have the
+   revision or a later one, or to its own limit, for a certificate order 30
+   minutes.
 
 **Restart safety.** The rollout controller lives in memory; its state is
 saved in `-rollout-state-file` (default: the store file plus `.rollout`,
@@ -1603,10 +1638,13 @@ edges can watch a file).
   same revision, or of a later one that was only such a claim
   (`takenLocked`). A signed config that does not load stays reported, and so
   does the refusal of an earlier revision, which the control plane then
-  ignores.
+  ignores. What it makes of a claim is in §6e, step 6.
 - Transport errors, HTTP errors, a content type that is not a config and
   bodies cut short are not rejections; they are retried (WARN `config source
-  unavailable; serving the current config`). A body that was cut short, or
+  unavailable; serving the current config`). HTTP has to show the cut: if a
+  proxy sends no length and closes the connection early, or ends a chunked
+  body there, the config is a corrupt one and is refused. The control plane
+  always sends a `Content-Length`. A body that was cut short, or
   that did not arrive before the poll's deadline (45s), and an answer with
   the version the edge has (`configsync.AnswerError`) cost CPU time to check
   as well. They have a failure count of their own, with the same rule.
@@ -3491,7 +3529,7 @@ the grace window (§6f).
   | 413 | `too_large`: request body over its bound (1 MiB for most writes) |
   | 422 | validation failed |
   | 429 | `rate_limited` (enrollment, rotation) |
-  | 502 | `config_rejected`: `wait_rev` saw an edge reject the revision; `acme_ca_error`: the CA refused the account key change, or could not be asked about the account before it; nothing changed |
+  | 502 | `config_rejected`: `wait_rev` saw an edge refuse the revision, or a later one, that it was served (§6e); `acme_ca_error`: the CA refused the account key change, or could not be asked about the account before it; nothing changed |
   | 503 | `canceled`: the request was canceled (e.g. at shutdown); `unavailable`: no control service configured; `audit_unavailable`: the audit log cannot be written, so the change was refused and nothing changed; `acme_rollover_unresolved`: the outcome of an account key change is not known yet (§6d) |
   | 504 | `timeout`: `wait_rev` timed out, or an account key rollover waited 2 minutes for a running account registration or key check (nothing was sent to the CA) |
 
@@ -3528,8 +3566,8 @@ account key's: `platform_secret_rotation_stalled`,
 connector key (§6k). It carries no per-edge telemetry summary.
 
 **Lines about the edges' configs** (`control/edge_configs.go`; §4). They
-name connected edges only, and a fleet that is up to date and runs what it
-should has none:
+name connected edges only. A fleet that is up to date, runs what it should
+and has refused nothing else has none:
 
 - `edge_refuses_config: edge E refused revision X and ...`: the edge
   refused a config, or ran it and went back from it. The refused revision
@@ -3549,8 +3587,18 @@ should has none:
     faults does not take that revision again, but tries the next one, so
     after the fix it always needs a write.
 
+  If this process has not served the edge that revision (§6e, step 6), the
+  line has another form: `edge_refuses_config: edge E refused a config that
+  claimed to be revision X and ... This control plane has not sent it that
+  revision since it started.` It says that something else may answer the
+  edge, so that the way between the two needs a check, and that this refusal
+  alone does not stop a rollout. It ends with the advice above, for a
+  revision that an earlier process sent. It gives way to the usual line once
+  the edge has been served the revision and still refuses it.
+
   At most 20 lines, then one that counts the rest. Which case it is, is
-  decided from fields of the report, never from the text of the reason.
+  decided from fields of the report and from what the Hub has served, never
+  from the text of the reason.
 - `earlier_edges: N connected edge(s) run an earlier build: ...`: their
   reports have no `max_schema`, so they refuse a whole config that holds a
   setting they do not know. Upgrade them before the control plane is
@@ -3579,7 +3627,7 @@ policy for its `max_age`, and that a restart with `-zone-hsts=false`
 prevents it now.
 
 `?wait_rev=N` waits until every live edge has applied N (`timeout` default
-30s, at most 60s; 504 `timeout`, 502 `config_rejected`).
+30s, at most 60s; 504 `timeout`, 502 `config_rejected`; §6e, step 9).
 
 **Pools and the origin dial policy.** Pool writes judge each origin IP
 with the same classes as the edges' dial policy (§6c), mirrored by
@@ -4349,7 +4397,9 @@ create/rotate responses — never in GET or list responses, and never in logs.
   the tests next to it (`internal/edge/refused_config_test.go`) run an edge
   against a host that answers in place of its control plane: memory, pauses,
   reports, claims of other revisions. `internal/assemble/controlkex_limits_test.go`
-  does so for response headers and HTTP/2 frames.
+  does so for response headers and HTTP/2 frames. Which refusals the control
+  plane counts is in `internal/configsync/rejected_early_test.go` and
+  `internal/control/rollout_early_refusal_test.go`.
 - **Key exchange (§6i):** `testenv.Options.ControlTLS` serves the
   control plane over TLS with a dev-CA certificate for `localhost` (it
   needs `HTTPSync`), `ControlTLSConfig` adjusts its TLS config (for
@@ -4736,16 +4786,17 @@ oversight.
     needs that. Empty answers count as contact, so with them the alarm
     `stale` is not raised. Two genuine revisions in turn keep the edge
     loading.
-  - Halt a rollout: an unsigned answer that claims to be the candidate makes
-    the edge report that it refused it. The same happens if the claim names
-    exactly the next number that the control plane publishes. The control
-    plane skips a number that an edge names beyond its latest (§6e), but only
-    once for each edge until it starts again. The next revision then waits
-    for an approval.
-  - With a claim of a later revision, make every wait for this edge fail
-    (`GET /config/status?wait_rev=`, and the wait of an ACME dns-01
-    challenge, which is tried again) until the edge takes its next genuine
-    config. Until then `edge_refuses_config` names the edge.
+  - Halt a rollout that has reached the edge. If the host keeps the candidate
+    from the edge, the apply timeout halts it. Two kinds of answers halt it
+    at once, because nothing tells them from a genuine refusal (§6e, step 6):
+    an unsigned one that claims to be the candidate, once the Hub has served
+    the edge the candidate (also if that answer did not arrive), and one that
+    names no revision (11 bytes are enough, `{"hello":1}`). The next revision
+    then waits for an approval.
+  - Make the store skip numbers with a claim beyond the latest revision, once
+    for each edge and process. The approval of a revision that is held at
+    that moment then gets 409, and a later one follows (§6e, "A store
+    restored from a backup").
   - Use CPU time. Checking one answer can keep a CPU busy until the poll's
     deadline (45s): 16 MiB of empty dynamic deflate blocks cost 12.4s. The
     size of an answer says little about it, so only the pause bounds it: about
@@ -4757,6 +4808,15 @@ oversight.
   - Use about 650 MiB of memory for a moment, with an answer of 256 MiB.
   - Send any health feed. Feeds are not signed; the floors of §6b bound what
     a wrong one withholds.
+
+  An edge of an earlier build can also miss a revision for good, if it was
+  sent a false claim of exactly that number and the Hub has no config to
+  serve it in between (§6e, step 7): the edge runs none, or one that the Hub
+  no longer holds. A rollout of that revision halts by the apply timeout. The
+  edge takes the next revision.
+- **A config that is cut on its way (§6g)** is a refusal if HTTP does not
+  show the cut, and halts the rollout (`rejected by E: configsync: poll:
+  edgeconfig: decode: unexpected EOF`).
 - **What is decoded unchecked (§6j).** An edge without trusted keys decodes
   whatever its control URL answers. `-config-file` and `check-config` decode
   a file before they check it, so a small file from an untrusted place can
@@ -4876,6 +4936,12 @@ oversight.
   them fails on purpose. The connector package's goroutine-leak check
   does not look for net/http's HTTP/2 goroutines (the tunnel package's
   does).
+- **Answers before the end of an upload (§6c).** Over HTTP/1, the answer of
+  an origin that does not wait for the whole request body can reach the
+  visitor late and incomplete (measured: 25 of 64 KB, when the origin
+  answered during an upload of 100 KB). net/http closes the request body once
+  the answer starts, so the upload to the origin fails, and with it the
+  connection that the answer comes from.
 - **HTTP/2 write-idle residue.** For about 4% of small HTTP/2 responses
   without Content-Length that the handler never flushed, the stream's
   write timer fires after the stream closed and sends one redundant

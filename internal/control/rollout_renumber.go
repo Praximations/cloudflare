@@ -129,8 +129,9 @@ const (
 )
 
 // passNumbersInUse makes the store skip the numbers in use, if it has not
-// passed them: an edge never fetches a number again that it runs or refused.
-// What the store holds then rolls out as a change like any other.
+// passed them: an edge never fetches a number again that it runs, that its
+// watchdog reverted or that did not load. What the store holds then rolls out
+// as a change like any other.
 func (s *Service) passNumbersInUse(ctx context.Context) error {
 	r := s.rollout
 	latest := uint64(s.store.Rev())

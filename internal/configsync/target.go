@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"time"
 
 	"github.com/Praximations/cloudflare/internal/edgeconfig"
 )
@@ -149,7 +150,7 @@ func (h *Hub) reportedCohortLocked(edgeID string) string {
 
 // nextFor blocks until the config edge edgeID should run differs from have
 // and returns it, or returns ctx's error once ctx ends. Without
-// HubOptions.Target it is next.
+// HubOptions.Target it is next. offerAgainLocked tells of the one exception.
 func (h *Hub) nextFor(ctx context.Context, edgeID string, have Version) (*published, error) {
 	if h.target == nil {
 		return h.next(ctx, have)
@@ -170,6 +171,9 @@ func (h *Hub) nextFor(ctx context.Context, edgeID string, have Version) (*publis
 		)
 		if !stale {
 			p, exact = h.resolveLocked(rev, ok)
+			if exact && Of(p.cfg) == have {
+				p = h.offerAgainLocked(edgeID, p)
+			}
 		}
 		h.mu.Unlock()
 		if stale {
@@ -190,6 +194,22 @@ func (h *Hub) nextFor(ctx context.Context, edgeID string, have Version) (*publis
 		case <-wake:
 		}
 	}
+}
+
+// offerAgainLocked returns what to serve an edge that says it has its target
+// p. An edge of an earlier build says so too after it refused a config that
+// only claimed to be p, and never asks for p then. If this Hub has not served
+// it p, it is served the config it runs: that changes nothing on the edge,
+// which asks for p next.
+func (h *Hub) offerAgainLocked(edgeID string, p *published) *published {
+	rec := h.edges[edgeID]
+	if rec == nil || !rec.early || *rec.st.Rejected != Of(p.cfg) || !rec.served.OlderThan(p.cfg) || rec.st.Applied.Epoch != p.cfg.Epoch {
+		return p
+	}
+	if runs := h.retained[rec.st.Applied.Rev]; runs != nil {
+		return runs
+	}
+	return p
 }
 
 // fillTargets sets Target on every state: the revision the Hub serves the
@@ -245,6 +265,7 @@ func (s *edgeSource) Next(ctx context.Context, have Version) (*edgeconfig.Config
 		cancel()
 		switch {
 		case err == nil:
+			s.h.noteServed(s.id, p)
 			return p.cfg, nil
 		case ctx.Err() != nil:
 			return nil, ctx.Err()
@@ -255,14 +276,14 @@ func (s *edgeSource) Next(ctx context.Context, have Version) (*edgeconfig.Config
 	}
 }
 
-func (s *edgeSource) Report(ctx context.Context, st Status) error {
+func (s *edgeSource) Report(_ context.Context, st Status) error {
 	if st.EdgeID == "" {
 		st.EdgeID = s.id
 	}
 	if st.EdgeID != s.id {
 		return fmt.Errorf("configsync: status for edge %q reported through source of edge %q", st.EdgeID, s.id)
 	}
-	return s.h.Report(ctx, st)
+	return s.h.report(st, time.Time{}, true)
 }
 
 func (s *edgeSource) NextFeed(ctx context.Context, have FeedVersion) (*Feed, error) {

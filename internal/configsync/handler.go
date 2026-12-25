@@ -37,12 +37,13 @@ type pollRequest struct {
 	// stamp it. The Hub keeps it, as the edge sent it, with the summary
 	// the request brings (EdgeSummary.Sent): with the Hub's receive time
 	// it bounds the edge's clock offset more tightly than Status.Reported,
-	// which is older by however long the status waited to be sent. It is
-	// outside the status: it does not count against MaxSummaryBytes or
-	// any other reporting limit. Its value is never checked here (an edge
-	// clock far off is not a reason to refuse a poll; the reader judges
-	// it), but like any field it must decode: a value that is not an RFC
-	// 3339 time makes the request malformed (400).
+	// which is older by however long the status waited to be sent. By it
+	// the Hub also tells that a later request of the edge came first
+	// (Hub.report). It is outside the status: it does not count against
+	// MaxSummaryBytes or any other reporting limit. Its value is never
+	// checked here (an edge clock far off is not a reason to refuse a poll;
+	// the reader judges it), but like any field it must decode: a value that
+	// is not an RFC 3339 time makes the request malformed (400).
 	Sent time.Time `json:"sent,omitzero"`
 }
 
@@ -154,6 +155,7 @@ func (h *Hub) servePoll(w http.ResponseWriter, r *http.Request) {
 	if !h.edgeAuth(w, token, req.EdgeID) { // again: revoked during the wait?
 		return
 	}
+	h.noteServed(req.EdgeID, p)
 	writeConfig(w, p)
 }
 
@@ -258,7 +260,7 @@ func (h *Hub) recordPoll(_ context.Context, req pollRequest) (int, error) {
 		h.touch(req.EdgeID)
 		return 0, nil
 	}
-	if err := h.report(*req.Status, req.Sent); err != nil {
+	if err := h.report(*req.Status, req.Sent, true); err != nil {
 		if errors.Is(err, errTooManyEdges) {
 			return http.StatusServiceUnavailable, err
 		}

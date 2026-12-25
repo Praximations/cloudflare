@@ -743,10 +743,12 @@ signatures of what its control URL answers before it decodes it
 (DECISIONS D61; after d7ab43e). Before, 12 KB that nobody signed could
 make it use 3 GB; now such an answer takes it to about 30 MB. Response
 headers and HTTP/2 frames on the control link have limits of their own.
+An unsigned answer no longer halts a rollout that has not reached the edge.
 Open: unsigned configs are still accepted, and an edge without trusted
-keys decodes whatever it is sent; config files are decoded first; an
-unsigned answer can still halt a rollout and keep a CPU busy; the health
-feed is not signed; trust settings are read only at start.
+keys decodes whatever it is sent; config files are decoded first; a host
+in the control plane's place can still halt a rollout that has reached the
+edge, and keep a CPU busy; the health feed is not signed; trust settings
+are read only at start.
 
 - **Attack stopped.**
   - Two attacks prepared for the future: stripping an ML-DSA signature

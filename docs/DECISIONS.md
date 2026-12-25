@@ -2271,10 +2271,13 @@ gzip hides the text: 12 KB that nobody signed cost an edge 3 GB or more. So
 whoever answers in place of the control plane, a mirror for example, could
 not change a config, but could stop edges with one small answer, and the
 signatures did not help. The worst of 28 forms of such answers took an edge
-to 4.1 GB. Three more things came to light:
+to 4.1 GB. Four more things came to light:
 - an edge counted a config as fetched although it had refused it for its
   signatures. One unsigned answer that named the next revision made the edge
   miss the genuine config of that number;
+- an edge can report only what a refused config claims to be. One unsigned
+  answer to any edge could halt a rollout if it named the rolling or the next
+  revision, and make certificate orders fail if it named a later one;
 - net/http accepts 10 MiB of response headers and quotes parts of them in
   errors. With 40 requests at once, a direct origin with such headers took an
   edge over the 5 GB that it was allowed in the test;
@@ -2302,13 +2305,21 @@ to 4.1 GB. Three more things came to light:
    its last good one, it is not reported as a refusal. If it only claimed to
    be a later revision, the report is dropped when the edge takes its next
    genuine config.
-5. **Limits for what a peer can send around it:** 64 KiB of response headers
+5. **The control plane counts a refusal only of a revision that it has served
+   the edge** since it started. Any other refusal is shown, but it halts no
+   rollout and fails no wait. A genuine one among them, for example from
+   before a restart, halts the rollout by the apply timeout instead of at
+   once. An edge of an earlier build counts a claimed revision as fetched; it
+   is served what it runs once more, so that it asks for the genuine one
+   (ARCHITECTURE §6e, steps 6 and 7).
+6. **Limits for what a peer can send around it:** 64 KiB of response headers
    and HTTP/2 frames of 16 KiB on the control link, 128 KiB of response
    headers from direct origins, short error texts in log lines, and lines
    that Go's HTTP client writes itself at debug level only.
 
-Nothing changes on the wire or in the control plane, so there is no new
-upgrade order: an upgraded edge is protected with every control plane in use.
+Nothing changes on the wire, and there is no new upgrade order: an upgraded
+edge is protected with every control plane in use, and point 5 holds for
+edges of every build.
 
 **Alternatives considered.**
 - *Limit the size after decompression, the compression ratio, or the number
@@ -2335,6 +2346,15 @@ upgrade order: an upgraded edge is protected with every control plane in use.
 - *Restart the pause after an empty answer.* Rejected. A host that sends a
   hostile and an empty answer in turn would keep the pause below 1s, and
   each check costs CPU time.
+- *Count a refusal if its revision was published when the report arrived.*
+  Rejected. Most edges are served a candidate only minutes after it is
+  published, and an edge that somebody else answers often cannot report
+  before that is over. In both cases a claim would still halt the rollout.
+- *Believe every refusal after a restart*, as the process before may have
+  served the revision. Rejected. An edge of an earlier build goes on
+  reporting a claim after it has taken the genuine revision, so a restart
+  would halt a good rollout. The other side costs only time: a genuine
+  refusal from before the restart halts by the apply timeout.
 - *A limit of 128 or 512 MiB.* Rejected. The first refuses configs that a
   control plane may publish by default. The second lets every hostile answer
   take twice the memory, for configs that only a raised limit allows.
@@ -2342,8 +2362,8 @@ upgrade order: an upgraded edge is protected with every control plane in use.
   to it.* Rejected. A caller who forgets it has no protection and no sign of
   that.
 
-**Consequences.** The six worst answers cost 24 to 31 MB instead of 3.1 to
-4.1 GB, about what an idle edge uses. Large answers cost one and a half to
+**Consequences.** The six worst answers take an edge to 24 to 31 MB instead
+of 3.1 to 4.1 GB; an idle edge uses 20 to 25 MB. Large answers cost one and a half to
 four times their size, and some more than before: 250 MiB of compressed
 blocks that hold nothing took 23 MiB and now take 441 MiB, because the edge
 keeps the bytes until it has checked them. A good config takes 10 to 50 ms
@@ -2364,16 +2384,17 @@ Limits:
 - With a raised `-max-config-bytes`, a config with very many certificates can
   be larger than 256 MiB as sent. Edges with trusted keys refuse it, and the
   control plane does not warn.
-- An unsigned answer can still halt a rollout, if it claims to be the
-  revision being rolled out or exactly the next one that is published. One
-  that claims to be a later revision makes waits for this edge fail until it
-  takes its next genuine config, ACME dns-01 challenges included.
 - A host in the control plane's place can withhold configs, and replay
   genuine ones. The health feed is not signed.
+- Such a host can still halt a rollout that has reached the edge: by
+  withholding the revision, by an unsigned answer that claims to be the
+  revision once the edge has been served it, or by an answer that names no
+  revision. The last two cannot be told from a genuine refusal.
+- A config that is cut on its way counts as refused if HTTP does not show the
+  cut (a proxy that sends no length). That halts the rollout, as before.
 - An origin that needs more than 128 KiB of response headers gets a 502.
 - At debug level nothing bounds the lines that Go's HTTP client writes.
 
-Revisit if configs come near 256 MiB as sent, if unsigned claims halt
-rollouts in practice (the control plane could ignore a refusal that is older
-than the revision it names), or when unsigned configs are no longer
-accepted by default.
+Revisit if configs come near 256 MiB as sent, if cut configs halt rollouts
+in practice (an edge could ask again before it reports one that ends too
+early), or when unsigned configs are no longer accepted by default.

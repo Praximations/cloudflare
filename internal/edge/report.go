@@ -52,7 +52,7 @@ const (
 const (
 	AlarmStale              = "stale"
 	AlarmLoadWarnings       = "load_warnings"
-	AlarmWatchdogNoFallback = "watchdog_no_fallback"
+	AlarmWatchdogNoFallback = configsync.AlarmWatchdogNoFallback
 	AlarmLKGWriteFailed     = "lkg_write_failed"
 	// AlarmRevertedWriteFailed: the reverted revisions could not be
 	// persisted, so a restart could re-apply one.

@@ -33,6 +33,11 @@ func (v Version) OlderThan(c *edgeconfig.Config) bool {
 	return c.Epoch != v.Epoch || c.Rev > v.Rev
 }
 
+// AlarmWatchdogNoFallback is the alarm (Status.Alarms) of an edge whose
+// watchdog refused the config that it runs, while there is none to go back to:
+// that config stays Applied and is Rejected too.
+const AlarmWatchdogNoFallback = "watchdog_no_fallback"
+
 // Status is what an edge reports about itself (contract C2). It feeds the
 // rollout gates, health aggregation and fleet views. All fields except
 // EdgeID are optional so older edges stay compatible.
