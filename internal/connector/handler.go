@@ -17,10 +17,26 @@ import (
 // connector is not a hop the origin should see.
 var forwardedHeaders = []string{"Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto"}
 
+// hintsWriter keeps a 1xx answer of the local service from ending the process.
+// When the edge resets the stream, net/http's HTTP/2 server may go on reading
+// the header map after WriteHeader has returned, while ReverseProxy clears it
+// for the final answer. With this key, which a 1xx never carries, the server
+// reads a copy.
+type hintsWriter struct{ http.ResponseWriter }
+
+func (w hintsWriter) WriteHeader(code int) {
+	if code < 200 {
+		w.Header()["Content-Length"] = nil
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w hintsWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
 // newHandler returns the handler serving tunnel requests: a reverse proxy to
 // target that preserves Host and X-Forwarded-* and streams both directions.
 func newHandler(target *url.URL, transport http.RoundTripper, log *slog.Logger) http.Handler {
-	return &httputil.ReverseProxy{
+	proxy := &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(target) // scheme, host, base path and query of the service
 			pr.Out.Host = pr.In.Host
@@ -43,6 +59,7 @@ func newHandler(target *url.URL, transport http.RoundTripper, log *slog.Logger) 
 		},
 		ErrorLog: slog.NewLogLogger(log.Handler(), slog.LevelWarn),
 	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { proxy.ServeHTTP(hintsWriter{w}, r) })
 }
 
 // decodeReply parses the edge's hello reply.

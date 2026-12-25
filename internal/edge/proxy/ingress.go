@@ -339,6 +339,13 @@ type responseRecorder struct {
 }
 
 func (w *responseRecorder) WriteHeader(code int) {
+	if code < 200 {
+		// When the visitor resets the stream, net/http's HTTP/2 server may go on
+		// reading this map after WriteHeader has returned, while the caller
+		// clears it for the final answer: a fatal error for the process. With
+		// this key, which a 1xx never carries, the server reads a copy.
+		w.Header()["Content-Length"] = nil
+	}
 	if w.status == 0 {
 		w.applySTS() // before every status line, 1xx included
 		if code >= 200 {
