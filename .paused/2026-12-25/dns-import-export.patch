@@ -1,0 +1,2538 @@
+diff --git a/internal/api/api.go b/internal/api/api.go
+index b61390d..bbcbac8 100644
+--- a/internal/api/api.go
++++ b/internal/api/api.go
+@@ -141,6 +141,7 @@ func (s *server) routes(mux *http.ServeMux) {
+ 	s.handle(mux, zone+"/dns_records/{record_id}", methods{
+ 		"GET": s.getRecord, "PUT": s.putRecord, "PATCH": s.patchRecord, "DELETE": s.deleteRecord,
+ 	})
++	s.recordBulkRoutes(mux) // records_bulk.go
+ 
+ 	s.handle(mux, zone+"/routes", methods{"GET": s.listRoutes, "POST": s.createRoute})
+ 	s.handle(mux, zone+"/routes/{route_id}", methods{"GET": s.getRoute, "PUT": s.putRoute, "DELETE": s.deleteRoute})
+@@ -308,6 +309,7 @@ func (s *server) accessLog(next http.Handler) http.Handler {
+ // statusRecorder captures the status code and body size of a response.
+ type statusRecorder struct {
+ 	http.ResponseWriter
++	counts map[string]int // for the call's audit outcome (noteCounts)
+ 	status int
+ 	bytes  int64
+ 	wrote  bool
+diff --git a/internal/api/audit.go b/internal/api/audit.go
+index 520fff8..f35f51a 100644
+--- a/internal/api/audit.go
++++ b/internal/api/audit.go
+@@ -144,7 +144,8 @@ type AuditEntry struct {
+ 	// invalid_token, token_expired, forbidden, enroll_refused,
+ 	// rotate_refused) or a token_reload_failed's error.
+ 	Reason string `json:"reason,omitempty"`
+-	// Counts are a token_reload's tokens per role.
++	// Counts are a token_reload's tokens per role, or how many records an
++	// outcome's batch or import created, updated and deleted.
+ 	Counts map[string]int `json:"counts,omitempty"`
+ 	Prev   string         `json:"prev"`
+ 	Hash   string         `json:"hash"`
+@@ -800,7 +801,7 @@ func (s *server) audited(w http.ResponseWriter, r *http.Request, p Principal, h
+ 	defer func() {
+ 		v := recover()
+ 		out := base
+-		out.Kind, out.Status = AuditOutcome, rec.status
++		out.Kind, out.Status, out.Counts = AuditOutcome, rec.status, rec.counts
+ 		if v != nil {
+ 			out.Status = http.StatusInternalServerError
+ 		}
+@@ -815,6 +816,13 @@ func (s *server) audited(w http.ResponseWriter, r *http.Request, p Principal, h
+ 	h(rec, r)
+ }
+ 
++// noteCounts records what a call changed for its audit outcome.
++func noteCounts(w http.ResponseWriter, counts map[string]int) {
++	if rec, ok := w.(*statusRecorder); ok {
++		rec.counts = counts
++	}
++}
++
+ // auditAuthFailure writes a rate-limited auth_failure entry for a refused
+ // request (status 401 or 403) and sets its X-Request-ID.
+ func (s *server) auditAuthFailure(w http.ResponseWriter, r *http.Request, p Principal, status int, reason string) {
+diff --git a/internal/api/auth.go b/internal/api/auth.go
+index d80504c..7208194 100644
+--- a/internal/api/auth.go
++++ b/internal/api/auth.go
+@@ -82,6 +82,9 @@ var routePermissions = map[string]routeRule{
+ 
+ 	"GET /api/v1/zones/{zone_id}/dns_records":                   zoneRead,
+ 	"POST /api/v1/zones/{zone_id}/dns_records":                  zoneWrite,
++	"POST /api/v1/zones/{zone_id}/dns_records/batch":            {perm: PermZoneWrite, zoneParam: "zone_id", dryRun: true},
++	"POST /api/v1/zones/{zone_id}/dns_records/import":           {perm: PermZoneWrite, zoneParam: "zone_id", dryRun: true},
++	"GET /api/v1/zones/{zone_id}/dns_records/export":            zoneRead,
+ 	"GET /api/v1/zones/{zone_id}/dns_records/{record_id}":       zoneRead,
+ 	"PUT /api/v1/zones/{zone_id}/dns_records/{record_id}":       zoneWrite,
+ 	"PATCH /api/v1/zones/{zone_id}/dns_records/{record_id}":     zoneWrite,
+diff --git a/internal/api/records_bulk.go b/internal/api/records_bulk.go
+new file mode 100644
+index 0000000..8fda467
+--- /dev/null
++++ b/internal/api/records_bulk.go
+@@ -0,0 +1,97 @@
++package api
++
++import (
++	"io"
++	"mime"
++	"net/http"
++
++	"github.com/Praximations/cloudflare/internal/control"
++)
++
++// recordBulkRoutes registers the calls that read or change many records of a
++// zone. They are registered without handle: its fallback for the other
++// methods would conflict with "GET .../dns_records/{record_id}". Another
++// method on these paths is a call for a record of that ID, which no record
++// has.
++func (s *server) recordBulkRoutes(mux *http.ServeMux) {
++	const records = "/api/v1/zones/{zone_id}/dns_records"
++	mux.HandleFunc("POST "+records+"/batch", s.guard("POST", records+"/batch", s.batchRecords))
++	mux.HandleFunc("POST "+records+"/import", s.guard("POST", records+"/import", s.importRecords))
++	mux.HandleFunc("GET "+records+"/export", s.guard("GET", records+"/export", s.exportRecords))
++}
++
++// batchRecords applies control.RecordChanges in one revision; ?dry_run=true
++// only checks them. An update carries the version it expects itself.
++func (s *server) batchRecords(w http.ResponseWriter, r *http.Request) {
++	dry, err := dryRun(r)
++	if err != nil {
++		s.fail(w, r, err)
++		return
++	}
++	if r.Header.Get("If-Match") != "" {
++		s.fail(w, r, badRequest("If-Match does not apply to a batch: put the version you expect into each update"))
++		return
++	}
++	var ch control.RecordChanges
++	if err := decodeJSON(w, r, &ch); err != nil {
++		s.fail(w, r, err)
++		return
++	}
++	res, err := s.svc.ChangeRecords(r.Context(), r.PathValue("zone_id"), ch, dry)
++	if err != nil {
++		s.fail(w, r, err)
++		return
++	}
++	if !res.DryRun {
++		noteCounts(w, map[string]int{"created": len(res.Created), "updated": len(res.Updated), "deleted": len(res.Deleted)})
++	}
++	setRevision(w, res.Rev)
++	writeJSON(w, http.StatusOK, res)
++}
++
++// importRecords adds the records of a zone file; ?dry_run=true only checks
++// it.
++func (s *server) importRecords(w http.ResponseWriter, r *http.Request) {
++	dry, err := dryRun(r)
++	if err != nil {
++		s.fail(w, r, err)
++		return
++	}
++	if ct := r.Header.Get("Content-Type"); ct != "" {
++		// "curl -d @file" sends a form, without the line breaks of the file.
++		if t, _, _ := mime.ParseMediaType(ct); t != "text/plain" && t != "text/dns" {
++			s.fail(w, r, &requestError{status: http.StatusUnsupportedMediaType, code: "unsupported_media_type",
++				msg: "send the zone file as it is, with Content-Type: text/dns (curl: --data-binary @file, not -d)"})
++			return
++		}
++	}
++	file, err := readBody(w, r)
++	if err != nil {
++		s.fail(w, r, err)
++		return
++	}
++	res, err := s.svc.ImportRecords(r.Context(), r.PathValue("zone_id"), string(file), dry)
++	if err != nil {
++		s.fail(w, r, err)
++		return
++	}
++	if !res.DryRun {
++		noteCounts(w, map[string]int{"created": len(res.Created), "updated": 0, "deleted": 0})
++	}
++	setRevision(w, res.Rev)
++	writeJSON(w, http.StatusOK, res)
++}
++
++// exportRecords answers the zone's records as a zone file.
++func (s *server) exportRecords(w http.ResponseWriter, r *http.Request) {
++	file, err := s.svc.ExportRecords(r.Context(), r.PathValue("zone_id"))
++	if err != nil {
++		s.fail(w, r, err)
++		return
++	}
++	h := w.Header()
++	h.Set("Content-Type", "text/dns; charset=utf-8")
++	h.Set("Cache-Control", "no-store")
++	h.Set("X-Content-Type-Options", "nosniff")
++	_, _ = io.WriteString(w, file)
++}
+diff --git a/internal/api/records_bulk_test.go b/internal/api/records_bulk_test.go
+new file mode 100644
+index 0000000..ca812a9
+--- /dev/null
++++ b/internal/api/records_bulk_test.go
+@@ -0,0 +1,263 @@
++package api
++
++import (
++	"fmt"
++	"net/http"
++	"path/filepath"
++	"reflect"
++	"strings"
++	"testing"
++
++	"github.com/Praximations/cloudflare/internal/model"
++)
++
++const bulkZoneFile = `$TTL 600
++@	IN	SOA	ns1.old.example. host.old.example. 1 2 3 4 5
++@	MX	10 mx.example.net. ; mail
++www	10	A	192.0.2.1 ; proxied
++www	TXT	"x"
++`
++
++// bulkAnswer is the answer of a batch or an import.
++type bulkAnswer struct {
++	Created, Updated []model.Record
++	Deleted          []string
++	Unchanged        int
++	Adjusted         []struct {
++		Line   int
++		Reason string
++	}
++	Skipped []struct {
++		Line               int
++		Name, Type, Reason string
++	}
++	Rev    uint64
++	DryRun bool `json:"dry_run"`
++}
++
++// changes returns what the call did, without what differs between a dry run
++// and the call itself.
++func (a bulkAnswer) changes() bulkAnswer {
++	a.Rev, a.DryRun = 0, false
++	for _, recs := range [][]model.Record{a.Created, a.Updated} {
++		for i := range recs {
++			recs[i].Meta = model.Meta{}
++		}
++	}
++	return a
++}
++
++// A dry run of an import or a batch gives the answer of the call itself and
++// makes no revision; the call makes one.
++func TestRecordBulkCalls(t *testing.T) {
++	e := newAPI(t)
++	path := filepath.Join(t.TempDir(), "audit.jsonl")
++	a := e.withOptions(t, Options{Tokens: []string{testToken}, Audit: openTestAudit(t, path, AuditOptions{})})
++	z := a.createZone(t, "example.com")
++	records := "/api/v1/zones/" + z.ID + "/dns_records"
++
++	call := func(path string, body any, hdr ...string) bulkAnswer {
++		t.Helper()
++		rev := uint64(e.store.Rev())
++		var dry, real bulkAnswer
++		r := a.do(t, "POST", path+"?dry_run=true", body, hdr...).write(t, http.StatusOK)
++		r.decode(t, &dry)
++		if !dry.DryRun || dry.Rev != rev || r.rev(t) != rev || uint64(e.store.Rev()) != rev {
++			t.Fatalf("%s: dry run: %+v, store at %d, want %d", path, dry, e.store.Rev(), rev)
++		}
++		r = a.do(t, "POST", path, body, hdr...).write(t, http.StatusOK)
++		r.decode(t, &real)
++		if real.DryRun || real.Rev != rev+1 || r.rev(t) != rev+1 || uint64(e.store.Rev()) != rev+1 {
++			t.Fatalf("%s: %+v, store at %d, want %d", path, real, e.store.Rev(), rev+1)
++		}
++		out := real
++		if d, r := dry.changes(), real.changes(); !reflect.DeepEqual(d, r) {
++			t.Errorf("%s: dry run %+v\ncall %+v", path, d, r)
++		}
++		return out
++	}
++
++	got := call(records+"/import", bulkZoneFile, "Content-Type", "text/dns; charset=utf-8")
++	if len(got.Created) != 3 || len(got.Adjusted) != 1 || got.Adjusted[0].Line != 4 || len(got.Skipped) != 1 || got.Skipped[0].Type != "SOA" {
++		t.Errorf("import: %+v", got)
++	}
++	recs := decodeList[model.Record](t, a.do(t, "GET", records, nil).want(t, http.StatusOK))
++	id := func(typ model.RecordType) string {
++		for _, r := range recs {
++			if r.Type == typ {
++				return r.ID
++			}
++		}
++		t.Fatalf("no %s record in %+v", typ, recs)
++		return ""
++	}
++	got = call(records+"/batch", map[string]any{
++		"delete": []string{id("TXT")},
++		"update": []any{map[string]any{"id": id("A"), "ttl": 60, "comment": nil}},
++		"create": []any{map[string]any{"name": "www", "type": "TXT", "content": "y"}, map[string]any{"name": "www", "type": "AAAA", "content": "2001:db8::1", "proxied": true}},
++	})
++	if len(got.Created) != 2 || len(got.Updated) != 1 || !got.Updated[0].Proxied || got.Updated[0].Name != "www.example.com" || len(got.Deleted) != 1 {
++		t.Errorf("batch: %+v", got)
++	}
++	// A record as the API returns it can be sent back as an update.
++	call(records+"/batch", map[string]any{"update": decodeList[any](t, a.do(t, "GET", records+"?type=MX", nil).want(t, http.StatusOK))})
++
++	r := a.do(t, "GET", records+"/export", nil).want(t, http.StatusOK)
++	if ct := r.header.Get("Content-Type"); ct != "text/dns; charset=utf-8" {
++		t.Errorf("export: Content-Type %q", ct)
++	}
++	for _, want := range []string{"$ORIGIN example.com.\n", "\n@ 600 IN MX 10 mx.example.net. ; mail\n", "\nwww 60 IN A 192.0.2.1 ; proxied\n"} {
++		if !strings.Contains(string(r.body), want) {
++			t.Errorf("export lacks %q:\n%s", want, r.body)
++		}
++	}
++	// Refused calls count nothing.
++	a.do(t, "POST", records+"/import", "x A 1.2.3\n").want(t, http.StatusUnprocessableEntity)
++
++	var counts []string
++	for _, en := range readAudit(t, path) {
++		if en.Kind == AuditIntent && en.Counts != nil {
++			t.Errorf("intent with counts: %+v", en)
++		}
++		if en.Kind == AuditOutcome && strings.Contains(en.Path, "/dns_records/") {
++			counts = append(counts, fmt.Sprintf("%s %d %v", en.Path[strings.LastIndex(en.Path, "/")+1:], en.Status, en.Counts))
++		}
++	}
++	want := []string{
++		"import?dry_run=true 200 map[]", "import 200 map[created:3 deleted:0 updated:0]",
++		"batch?dry_run=true 200 map[]", "batch 200 map[created:2 deleted:1 updated:1]",
++		"batch?dry_run=true 200 map[]", "batch 200 map[created:0 deleted:0 updated:1]",
++		"import 422 map[]",
++	}
++	if !reflect.DeepEqual(counts, want) {
++		t.Errorf("audit outcomes %q, want %q", counts, want)
++	}
++}
++
++func TestRecordBulkRefuses(t *testing.T) {
++	e := newAPI(t)
++	z := e.createZone(t, "example.com")
++	records := "/api/v1/zones/" + z.ID + "/dns_records"
++	rev := e.store.Rev()
++	many := make([]any, 501)
++	for i := range many {
++		many[i] = map[string]any{"name": fmt.Sprintf("h%d", i), "type": "A", "content": "192.0.2.1"}
++	}
++	for _, tc := range []struct {
++		name, method, path string
++		body               any
++		contentType        string
++		status             int
++		code               string
++		want               string // part of the answer
++	}{
++		{"bad line", "POST", "/import", "a A 192.0.2.1\nb A 1.2.3\n", "text/plain", 422, "validation_failed", `"field":"line 2"`},
++		{"form", "POST", "/import", bulkZoneFile, "application/x-www-form-urlencoded", 415, "unsupported_media_type", "--data-binary"},
++		{"JSON", "POST", "/import", `{"file":"x"}`, "application/json", 415, "unsupported_media_type", "text/dns"},
++		{"too large", "POST", "/import", strings.Repeat("; comment\n", 1<<20/10+1), "text/dns", 413, "too_large", "1 MiB"},
++		{"dry run without a value", "POST", "/import?dry_run", bulkZoneFile, "", 400, "bad_request", "dry_run"},
++		{"501 changes", "POST", "/batch", map[string]any{"create": many}, "", 422, "validation_failed", "the maximum is 500"},
++		{"position", "POST", "/batch", map[string]any{"create": []any{many[0], map[string]any{"name": "a", "type": "A", "content": "x"}}}, "", 422, "validation_failed", `"field":"create[1].content"`},
++		{"unknown member", "POST", "/batch", map[string]any{"replace": true}, "", 400, "bad_request", "replace"},
++		{"batch with If-Match", "POST", "/batch", map[string]any{}, "", 400, "bad_request", "put the version you expect into each update"},
++		{"batch dry run without a value", "POST", "/batch?dry_run", map[string]any{}, "", 400, "bad_request", "dry_run"},
++		{"reading an import", "GET", "/import", nil, "", 404, "not_found", ""},
++		{"writing an export", "POST", "/export", nil, "", 405, "method_not_allowed", ""},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			var hdr []string
++			if tc.contentType != "" {
++				hdr = []string{"Content-Type", tc.contentType}
++			}
++			if strings.HasSuffix(tc.name, "If-Match") {
++				hdr = []string{"If-Match", `"1"`}
++			}
++			r := e.do(t, tc.method, records+tc.path, tc.body, hdr...).want(t, tc.status)
++			if code := r.errCode(t); code != tc.code || !strings.Contains(string(r.body), tc.want) {
++				t.Errorf("%s", r.body)
++			}
++			if e.store.Rev() != rev {
++				t.Error("a refused call made a revision")
++			}
++		})
++	}
++	for _, c := range [][2]string{{"POST", "import"}, {"POST", "batch"}, {"GET", "export"}} {
++		e.do(t, c[0], "/api/v1/zones/zn_missing/dns_records/"+c[1], map[string]any{}).want(t, http.StatusNotFound)
++	}
++}
++
++// HTTPS and SVCB records hold addresses in the open: no call puts one beside
++// a proxied record.
++func TestHTTPSRecordNeverBesideProxied(t *testing.T) {
++	e := newAPI(t)
++	z := e.createZone(t, "example.com")
++	records := "/api/v1/zones/" + z.ID + "/dns_records"
++	e.do(t, "POST", records, map[string]any{"name": "p", "type": "A", "content": "192.0.2.1", "proxied": true}).write(t, http.StatusCreated)
++	var https model.Record
++	e.do(t, "POST", records, map[string]any{"name": "h", "type": "HTTPS", "content": "1 . ipv4hint=192.0.2.1"}).write(t, http.StatusCreated).decode(t, &https)
++	e.do(t, "POST", records, map[string]any{"name": "h", "type": "A", "content": "192.0.2.1"}).write(t, http.StatusCreated)
++	rev := e.store.Rev()
++	rec := func(name, typ, content string, proxied bool) map[string]any {
++		return map[string]any{"name": name, "type": typ, "content": content, "proxied": proxied}
++	}
++	beside, proxied := rec("p", "SVCB", "1 . ipv4hint=192.0.2.1", false), rec("h", "CNAME", "x.example.net", true)
++	for _, c := range []struct {
++		method, path string
++		body         any
++	}{
++		{"POST", "", beside},
++		{"POST", "", proxied},
++		{"PATCH", "/" + https.ID, map[string]any{"name": "p"}},
++		{"POST", "/batch", map[string]any{"create": []any{beside}}},
++		{"POST", "/batch", map[string]any{"create": []any{proxied}}},
++		{"POST", "/batch", map[string]any{"update": []any{map[string]any{"id": https.ID, "name": "p"}}}},
++		{"POST", "/import", "p HTTPS 1 . ipv4hint=192.0.2.1\n"},
++		{"POST", "/import", "h CNAME x.example.net. ; proxied\n"},
++	} {
++		r := e.do(t, c.method, records+c.path, c.body).want(t, http.StatusUnprocessableEntity)
++		if !strings.Contains(string(r.body), "cannot coexist") {
++			t.Errorf("%s %s %v: %s", c.method, c.path, c.body, r.body)
++		}
++	}
++	if e.store.Rev() != rev {
++		t.Error("a refused call made a revision")
++	}
++}
++
++// A zone's viewer may export, only its editor may import and batch, and
++// neither reaches another zone.
++func TestRecordBulkPermissions(t *testing.T) {
++	e := newAPI(t)
++	z, other := e.createZone(t, "example.com"), e.createZone(t, "example.org")
++	file := writeTokenFile(t, filepath.Join(t.TempDir(), "tokens"),
++		tokDef{name: "view", secret: "s-view", role: RoleViewer, zones: []string{z.ID}},
++		tokDef{name: "edit", secret: "s-edit", role: RoleEditor, zones: []string{z.ID}})
++	store, err := NewTokenStore([]string{file}, 0, nil, quietLogger())
++	if err != nil {
++		t.Fatal(err)
++	}
++	a := e.withOptions(t, Options{TokenStore: store})
++	for _, c := range []struct {
++		secret, method, call string
++		own                  int
++	}{
++		{"s-view", "GET", "export", http.StatusOK},
++		{"s-view", "POST", "import", http.StatusForbidden},
++		{"s-view", "POST", "import?dry_run=true", http.StatusForbidden},
++		{"s-view", "POST", "batch", http.StatusForbidden},
++		{"s-edit", "GET", "export", http.StatusOK},
++		{"s-edit", "POST", "import", http.StatusOK},
++		{"s-edit", "POST", "batch", http.StatusOK},
++	} {
++		body := "{}"
++		if strings.HasPrefix(c.call, "import") {
++			body = "; nothing\n"
++		}
++		a.as(t, c.secret, c.method, "/api/v1/zones/"+z.ID+"/dns_records/"+c.call, body).want(t, c.own)
++		foreign := a.as(t, c.secret, c.method, "/api/v1/zones/"+other.ID+"/dns_records/"+c.call, body)
++		missing := a.as(t, c.secret, c.method, "/api/v1/zones/zn_missing/dns_records/"+c.call, body)
++		if foreign.status < 400 || foreign.status != missing.status || string(foreign.body) != string(missing.body) {
++			t.Errorf("%s %s: another zone %d %s, a missing one %d %s", c.secret, c.call, foreign.status, foreign.body, missing.status, missing.body)
++		}
++	}
++}
+diff --git a/internal/conformance/testdata/vocabulary.txt b/internal/conformance/testdata/vocabulary.txt
+index 4de4a6f..7dae306 100644
+--- a/internal/conformance/testdata/vocabulary.txt
++++ b/internal/conformance/testdata/vocabulary.txt
+@@ -147,3 +147,7 @@ tunnels[].name:tunnel-auth/1.mode secret
+ tunnels[].name:tunnel-auth/1.mode secret_or_key
+ tunnels[].name:tunnel-auth/1.keys[].alg ed25519
+ tunnels[].name:tunnel-auth/1.keys[].alg mldsa65
++zones[].records:type HTTPS = ignore: an edge parses and serves every record type that its DNS library knows, and it has known this one since the first release
++zones[].records:type SSHFP = ignore: an edge parses and serves every record type that its DNS library knows, and it has known this one since the first release
++zones[].records:type SVCB = ignore: an edge parses and serves every record type that its DNS library knows, and it has known this one since the first release
++zones[].records:type TLSA = ignore: an edge parses and serves every record type that its DNS library knows, and it has known this one since the first release
+diff --git a/internal/control/records.go b/internal/control/records.go
+index 1b0d3c1..9f5ca2c 100644
+--- a/internal/control/records.go
++++ b/internal/control/records.go
+@@ -2,6 +2,9 @@ package control
+ 
+ import (
+ 	"context"
++	"errors"
++	"fmt"
++	"slices"
+ 	"strings"
+ 
+ 	"github.com/Praximations/cloudflare/internal/compile"
+@@ -164,6 +167,340 @@ func (s *Service) DeleteRecord(ctx context.Context, zoneID, id string, version u
+ 	})
+ }
+ 
++// MaxRecordChanges bounds the changes of one ChangeRecords call.
++const MaxRecordChanges = 500
++
++// maxEntryErrors bounds the errors listed for one ChangeRecords or
++// ImportRecords call.
++const maxEntryErrors = 50
++
++// RecordChanges are changes to the records of one zone. They are applied
++// together: deletes, then updates, then creates.
++type RecordChanges struct {
++	Delete []string       `json:"delete"` // record IDs
++	Update []RecordUpdate `json:"update"`
++	Create []model.Record `json:"create"`
++}
++
++// RecordUpdate changes the fields that are set of the record ID. Version is
++// the expected version (0 = unconditional); the other Meta fields and ZoneID
++// are ignored.
++type RecordUpdate struct {
++	model.Meta
++	ZoneID  string            `json:"zone_id"`
++	Name    *string           `json:"name"`
++	Type    *model.RecordType `json:"type"`
++	Content *string           `json:"content"`
++	TTL     *uint32           `json:"ttl"`
++	Proxied *bool             `json:"proxied"`
++	Comment *string           `json:"comment"`
++}
++
++// RecordChangesResult is what ChangeRecords did, or with DryRun would do.
++type RecordChangesResult struct {
++	Created []*model.Record `json:"created"`
++	Updated []*model.Record `json:"updated"`
++	Deleted []string        `json:"deleted"`
++	Rev     model.Rev       `json:"rev"`
++	DryRun  bool            `json:"dry_run,omitempty"`
++}
++
++// ChangeRecords applies ch to zone zoneID in one revision, or nothing at
++// all. The zone's rules are checked on the records as they are after every
++// change, so two records can swap their names. An error names every invalid
++// entry by its position, such as "create[12]". With dryRun nothing is
++// committed.
++func (s *Service) ChangeRecords(ctx context.Context, zoneID string, ch RecordChanges, dryRun bool) (*RecordChangesResult, error) {
++	if n := len(ch.Delete) + len(ch.Update) + len(ch.Create); n > MaxRecordChanges {
++		return nil, model.Invalid("", "%d changes in one call; the maximum is %d", n, MaxRecordChanges)
++	}
++	var res *RecordChangesResult
++	rev, err := s.store.Update(ctx, func(tx store.Tx) error {
++		c, err := newRecordSet(tx, zoneID)
++		if err != nil {
++			return err
++		}
++		for i, id := range ch.Delete {
++			if cur := c.take(fmt.Sprintf("delete[%d]", i), id); cur != nil {
++				c.deleted = append(c.deleted, cur)
++			}
++		}
++		for i, u := range ch.Update {
++			c.update(fmt.Sprintf("update[%d]", i), u)
++		}
++		for i := range ch.Create {
++			at, rec := fmt.Sprintf("create[%d]", i), ch.Create[i]
++			rec.ZoneID = c.zone.ID
++			if err := prepareRecord(c.zone, &rec, nil); err != nil {
++				c.errs.add(at, err)
++				continue
++			}
++			c.create(at, &rec)
++		}
++		res = &RecordChangesResult{Created: c.created, Updated: c.updated, Deleted: append([]string{}, ch.Delete...)}
++		return s.applyRecordSet(tx, c, dryRun)
++	})
++	if res != nil {
++		res.Rev, res.DryRun, err = s.finishRecordSet(rev, err)
++	}
++	if err != nil {
++		return nil, err
++	}
++	return res, nil
++}
++
++// recordSet is a set of changes to the records of one zone within one
++// transaction.
++type recordSet struct {
++	zone   *model.Zone
++	before []*model.Record          // the stored records
++	left   map[string]*model.Record // of before, by ID: those no change names
++	at     map[string]string        // record ID -> the entry that changes it
++
++	deleted, updated, created []*model.Record
++	errs                      entryErrors
++}
++
++func newRecordSet(tx store.Tx, zoneID string) (*recordSet, error) {
++	z, err := getZone(tx, zoneID)
++	if err != nil {
++		return nil, err
++	}
++	before, err := store.List[*model.Record](tx, model.KindRecord, z.ID)
++	if err != nil {
++		return nil, err
++	}
++	c := &recordSet{zone: z, before: before, left: make(map[string]*model.Record, len(before)), at: make(map[string]string),
++		updated: []*model.Record{}, created: []*model.Record{}}
++	for _, r := range before {
++		c.left[r.ID] = r
++	}
++	return c, nil
++}
++
++// take returns the stored record id for the entry at, which changes or
++// deletes it. It reports an ID that is unknown or already taken and then
++// returns nil.
++func (c *recordSet) take(at, id string) *model.Record {
++	cur := c.left[id]
++	switch other, taken := c.at[id]; {
++	case cur != nil:
++		c.at[id] = at
++		delete(c.left, id)
++	case taken:
++		c.errs.add(at, model.Invalid("id", "%s changes record %q already", other, id))
++	default:
++		c.errs.add(at, model.Invalid("id", "the zone has no record %q", id))
++	}
++	return cur
++}
++
++func (c *recordSet) update(at string, u RecordUpdate) {
++	cur := c.take(at, u.ID)
++	if cur == nil {
++		return
++	}
++	if u.Version != 0 && u.Version != cur.Version {
++		c.errs.add(at, model.Invalid("version", "the record has changed: it is at version %d now", cur.Version))
++		return
++	}
++	rec := *cur
++	setIf(&rec.Name, u.Name)
++	setIf(&rec.Type, u.Type)
++	setIf(&rec.Content, u.Content)
++	setIf(&rec.TTL, u.TTL)
++	setIf(&rec.Proxied, u.Proxied)
++	setIf(&rec.Comment, u.Comment)
++	if err := prepareRecord(c.zone, &rec, nil); err != nil {
++		c.errs.add(at, err)
++		return
++	}
++	c.updated = append(c.updated, &rec)
++}
++
++// setIf stores *v in p unless v is nil.
++func setIf[T any](p, v *T) {
++	if v != nil {
++		*p = *v
++	}
++}
++
++// create adds r, which prepareRecord accepted, as a new record.
++func (c *recordSet) create(at string, r *model.Record) {
++	r.Meta = model.Meta{ID: model.NewID(model.PrefixRecord)}
++	c.at[r.ID] = at
++	c.created = append(c.created, r)
++}
++
++// check checks every new and changed record against the zone's final
++// records.
++func (c *recordSet) check() {
++	var final []*model.Record
++	for _, r := range c.before {
++		if c.left[r.ID] != nil {
++			final = append(final, r)
++		}
++	}
++	changed := append(append([]*model.Record{}, c.updated...), c.created...)
++	ix := newRecordIndex(c.zone, append(final, changed...))
++	for _, r := range changed {
++		if len(c.errs.Errors) >= maxEntryErrors {
++			return
++		}
++		o, err := conflict(c.zone, r, ix.related(r))
++		if err == nil {
++			continue
++		}
++		where := c.at[o.ID]
++		if where == "" {
++			where = fmt.Sprintf("existing record %s: %s %s %s", o.ID, o.Name, o.Type, truncate(o.Content, 100))
++		}
++		var ve *model.ValidationError
++		if errors.As(err, &ve) {
++			ve.Errors[0].Message += " (" + where + ")"
++		}
++		c.errs.add(c.at[r.ID], err)
++	}
++}
++
++// applyRecordSet checks c, writes it and dry-runs the zone. A set without
++// changes writes nothing. With dryRun it returns errDryRun once everything
++// has passed.
++func (s *Service) applyRecordSet(tx store.Tx, c *recordSet, dryRun bool) error {
++	c.check()
++	if err := c.errs.Err(); err != nil {
++		return err
++	}
++	if n := len(c.left) + len(c.updated) + len(c.created); n > compile.MaxRecordsPerZone {
++		return model.Invalid("", "the zone would hold %d records; the maximum is %d", n, compile.MaxRecordsPerZone)
++	}
++	for _, r := range c.deleted {
++		if err := store.Delete(tx, model.KindRecord, r.ID, r.Version); err != nil {
++			return err
++		}
++	}
++	for _, r := range c.updated {
++		if err := store.Update(tx, model.KindRecord, r); err != nil {
++			return err
++		}
++	}
++	for _, r := range c.created {
++		if err := store.Create(tx, model.KindRecord, r); err != nil {
++			return err
++		}
++	}
++	if len(c.updated)+len(c.created) > 0 {
++		if err := s.dryRunRecords(tx, c.zone); err != nil {
++			return err
++		}
++	}
++	switch {
++	case dryRun:
++		return errDryRun
++	case len(c.deleted)+len(c.updated)+len(c.created) == 0:
++		return nil
++	}
++	return touchZone(tx, c.zone)
++}
++
++// finishRecordSet turns the outcome of a transaction that ended with
++// applyRecordSet into the revision of its answer. A dry run answers with the
++// current one.
++func (s *Service) finishRecordSet(rev model.Rev, err error) (model.Rev, bool, error) {
++	if errors.Is(err, errDryRun) {
++		return s.store.Rev(), true, nil
++	}
++	return rev, false, err
++}
++
++// entryErrors collects the errors of a request's entries.
++type entryErrors struct{ model.ValidationError }
++
++// add adds err, found in the entry at. Errors beyond maxEntryErrors are
++// dropped.
++func (e *entryErrors) add(at string, err error) {
++	e.Merge(at, err)
++	e.Errors = e.Errors[:min(len(e.Errors), maxEntryErrors)]
++}
++
++// recordKey names a record by what it says.
++type recordKey struct {
++	name    string
++	typ     model.RecordType
++	content string
++}
++
++func keyOf(r *model.Record) recordKey { return recordKey{r.Name, r.Type, r.Content} }
++
++// recordIndex finds the records that a record's zone rules depend on,
++// without looking at every pair of records. But for identical records, the
++// rules look only at a record's name, type and proxied value. So of each such
++// kind the index keeps two records: one of them is not the record that is
++// checked.
++type recordIndex struct {
++	zone  *model.Zone
++	same  map[recordKey][]*model.Record // identical records
++	at    map[string][]*model.Record    // by name
++	cuts  map[string][]*model.Record    // the NS records by delegated name
++	below map[string][]*model.Record    // by delegated name: the records at or below it
++}
++
++func newRecordIndex(z *model.Zone, recs []*model.Record) *recordIndex {
++	ix := &recordIndex{zone: z, same: make(map[recordKey][]*model.Record, len(recs)), at: make(map[string][]*model.Record, len(recs)),
++		cuts: make(map[string][]*model.Record), below: make(map[string][]*model.Record)}
++	for _, r := range recs {
++		if k := keyOf(r); len(ix.same[k]) < 2 {
++			ix.same[k] = append(ix.same[k], r)
++		}
++		addKind(ix.at, r.Name, r)
++		if isCut(z, r) {
++			addKind(ix.cuts, r.Name, r)
++		}
++	}
++	if len(ix.cuts) == 0 {
++		return ix
++	}
++	for _, r := range recs {
++		for n := r.Name; n != z.Name; n = parentName(n) {
++			if ix.cuts[n] != nil {
++				addKind(ix.below, n, r)
++			}
++		}
++	}
++	return ix
++}
++
++// addKind adds r to the records of name in m unless they hold two of its
++// kind already.
++func addKind(m map[string][]*model.Record, name string, r *model.Record) {
++	n := 0
++	for _, o := range m[name] {
++		if o.Type == r.Type && o.Proxied == r.Proxied && (o.Name == name) == (r.Name == name) {
++			n++
++		}
++	}
++	if n < 2 {
++		m[name] = append(m[name], r)
++	}
++}
++
++// related returns the records that conflict has to check r against: those
++// identical to it, those at its name, the delegations above it and, when r
++// delegates its name, the records below it.
++func (ix *recordIndex) related(r *model.Record) []*model.Record {
++	out := slices.Concat(ix.same[keyOf(r)], ix.at[r.Name])
++	if isCut(ix.zone, r) {
++		out = append(out, ix.below[r.Name]...)
++	}
++	if len(ix.cuts) == 0 || r.Name == ix.zone.Name {
++		return out
++	}
++	for n := parentName(r.Name); n != ix.zone.Name; n = parentName(n) {
++		out = append(out, ix.cuts[n]...)
++	}
++	return out
++}
++
+ // getRecord loads record id and checks that it belongs to zone zoneID.
+ func getRecord(tx store.Tx, zoneID, id string) (*model.Record, error) {
+ 	r, err := store.Get[*model.Record](tx, model.KindRecord, id)
+@@ -200,10 +537,12 @@ func prepareRecord(z *model.Zone, r *model.Record, others []*model.Record) error
+ 
+ // checkRecordRules enforces the zone-level record rules: the name lies in
+ // the zone; no user NS at the apex; an apex CNAME must be proxied; a CNAME
+-// is alone at its name; the A, AAAA and CNAME records at a name agree on
+-// Proxied; no exact duplicates; and at or below an NS delegation (other than
+-// at the apex) only the NS set itself and unproxied A/AAAA glue may exist.
+-// It reports the first violation.
++// is alone at its name, except that a proxied one may stand beside records
++// that are neither A, AAAA, CNAME nor NS; the A, AAAA and CNAME records at a
++// name agree on Proxied; no HTTPS or SVCB record beside a proxied one; no
++// exact duplicates; and at or below an NS delegation (other than at the apex)
++// only the NS set itself and unproxied A/AAAA glue may exist. It reports the
++// first violation.
+ func checkRecordRules(z *model.Zone, r *model.Record, others []*model.Record) error {
+ 	if !model.InZone(r.Name, z.Name) {
+ 		return model.Invalid("name", "%s is not inside zone %s", r.Name, z.Name)
+@@ -216,18 +555,25 @@ func checkRecordRules(z *model.Zone, r *model.Record, others []*model.Record) er
+ 			return model.Invalid("type", "a CNAME at the zone apex must be proxied")
+ 		}
+ 	}
++	_, err := conflict(z, r, others)
++	return err
++}
++
++// conflict returns the first of others that r cannot exist with, and why;
++// nil, nil when there is none. r itself is skipped.
++func conflict(z *model.Zone, r *model.Record, others []*model.Record) (*model.Record, error) {
+ 	for _, o := range others {
+ 		if o.ID == r.ID {
+ 			continue
+ 		}
+ 		if err := checkSameName(r, o); err != nil {
+-			return err
++			return o, err
+ 		}
+ 		if err := checkDelegation(z, r, o); err != nil {
+-			return err
++			return o, err
+ 		}
+ 	}
+-	return nil
++	return nil, nil
+ }
+ 
+ // checkSameName checks r against another record o at the same name.
+@@ -235,11 +581,23 @@ func checkSameName(r, o *model.Record) error {
+ 	if o.Name != r.Name {
+ 		return nil
+ 	}
++	// c is the CNAME of the pair, if there is one, and beside the other.
++	c, beside := r, o
++	if o.Type == model.TypeCNAME {
++		c, beside = o, r
++	}
+ 	switch {
+ 	case r.Type == model.TypeCNAME && o.Type == model.TypeCNAME:
+ 		return model.Invalid("type", "%s already has a CNAME record", r.Name)
+-	case r.Type == model.TypeCNAME || o.Type == model.TypeCNAME:
+-		return model.Invalid("type", "a CNAME cannot coexist with other records at %s", r.Name)
++	case r.Proxied && hasAddressHints(o.Type) || o.Proxied && hasAddressHints(r.Type):
++		return model.Invalid("type", "HTTPS and SVCB records cannot coexist with a proxied record at %s: their address hints would publish the address that the proxy hides", r.Name)
++	case c.Type != model.TypeCNAME:
++	case beside.Type.Proxiable() || beside.Type == model.TypeNS:
++		return model.Invalid("type", "a CNAME cannot coexist with A, AAAA and NS records at %s", r.Name)
++	case !c.Proxied:
++		return model.Invalid("type", "a CNAME that is not proxied cannot coexist with other records at %s", r.Name)
++	}
++	switch {
+ 	case r.Type == o.Type && r.Content == o.Content:
+ 		return model.Invalid("content", "an identical %s record already exists at %s", r.Type, r.Name)
+ 	case r.Type.Proxiable() && o.Type.Proxiable() && r.Proxied != o.Proxied:
+@@ -248,6 +606,12 @@ func checkSameName(r, o *model.Record) error {
+ 	return nil
+ }
+ 
++// hasAddressHints reports whether records of type t can hold addresses of the
++// service they describe.
++func hasAddressHints(t model.RecordType) bool {
++	return t == model.TypeHTTPS || t == model.TypeSVCB
++}
++
+ // checkDelegation checks r against another record o for the delegation
+ // rule, in both directions: r below o's cut, and o below r's cut.
+ func checkDelegation(z *model.Zone, r, o *model.Record) error {
+diff --git a/internal/control/records_changes_test.go b/internal/control/records_changes_test.go
+new file mode 100644
+index 0000000..066f293
+--- /dev/null
++++ b/internal/control/records_changes_test.go
+@@ -0,0 +1,231 @@
++package control
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"math/rand/v2"
++	"slices"
++	"strings"
++	"testing"
++
++	"github.com/Praximations/cloudflare/internal/compile"
++	"github.com/Praximations/cloudflare/internal/model"
++	"github.com/Praximations/cloudflare/internal/store"
++)
++
++func TestChangeRecords(t *testing.T) {
++	ctx := context.Background()
++	e := newEnv(t)
++	z := e.zone(t, "example.com")
++	a := e.record(t, z.ID, "a", model.TypeA, "192.0.2.1", false)
++	b := e.record(t, z.ID, "b", model.TypeCNAME, "x.example.net.", false)
++	old := e.record(t, z.ID, "old", model.TypeTXT, "x", false)
++	rev := e.store.Rev()
++
++	// Two records swap their names, which no order of single calls allows,
++	// and a created record takes the place of a deleted one.
++	ch := RecordChanges{
++		Delete: []string{old.ID},
++		Update: []RecordUpdate{
++			{Meta: model.Meta{ID: a.ID}, Name: new("b"), Comment: new("was a")},
++			{Meta: model.Meta{ID: b.ID, Version: b.Version}, Name: new("a.example.com."), TTL: new(uint32(60))},
++		},
++		Create: []model.Record{{Name: "old", Type: model.TypeTXT, Content: "x", TTL: 120}},
++	}
++	want := []string{
++		`a.example.com 60 CNAME x.example.net. proxied=false ""`,
++		`b.example.com 300 A 192.0.2.1 proxied=false "was a"`,
++		`old.example.com 120 TXT "x" proxied=false ""`,
++	}
++	for _, dryRun := range []bool{true, false} {
++		before := lines(e.records(t, z.ID))
++		res, err := e.svc.ChangeRecords(ctx, z.ID, ch, dryRun)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if got := lines(append(slices.Clone(res.Updated), res.Created...)); !slices.Equal(got, want) || !slices.Equal(res.Deleted, ch.Delete) {
++			t.Errorf("dry run %v: %q, deleted %v", dryRun, got, res.Deleted)
++		}
++		if res.Updated[0].ID != a.ID || res.Updated[1].ID != b.ID || res.DryRun != dryRun {
++			t.Errorf("dry run %v: %+v", dryRun, res)
++		}
++		stored := lines(e.records(t, z.ID))
++		if dryRun {
++			if res.Rev != rev || e.store.Rev() != rev || !slices.Equal(stored, before) {
++				t.Fatalf("dry run changed something: rev %d, store %d, want %d", res.Rev, e.store.Rev(), rev)
++			}
++			continue
++		}
++		if res.Rev != rev+1 || e.store.Rev() != rev+1 || e.zoneContentRev(t, z.ID) != rev+1 {
++			t.Errorf("rev %d, store %d; want one revision, %d", res.Rev, e.store.Rev(), rev+1)
++		}
++		if !slices.Equal(stored, want) {
++			t.Errorf("stored %q", stored)
++		}
++	}
++	got, err := e.svc.GetRecord(ctx, z.ID, a.ID)
++	if err != nil || got.Version != 2 || !got.CreatedAt.Equal(a.CreatedAt) {
++		t.Errorf("updated record %+v, %v", got, err)
++	}
++
++	// Without changes there is no revision.
++	res, err := e.svc.ChangeRecords(ctx, z.ID, RecordChanges{}, false)
++	if err != nil || res.Rev != rev+1 || e.store.Rev() != rev+1 || res.Created == nil || res.Updated == nil || res.Deleted == nil {
++		t.Errorf("empty call: %+v, %v", res, err)
++	}
++	if _, err := e.svc.ChangeRecords(ctx, "zn_missing", RecordChanges{}, false); !errors.Is(err, store.ErrNotFound) {
++		t.Errorf("missing zone: %v", err)
++	}
++}
++
++func TestChangeRecordsRefuses(t *testing.T) {
++	ctx := context.Background()
++	e := newEnv(t)
++	z, other := e.zone(t, "example.com"), e.zone(t, "example.org")
++	www := e.record(t, z.ID, "www", model.TypeCNAME, "x.example.net.", true)
++	txt := e.record(t, z.ID, "www", model.TypeTXT, strings.Repeat("long ", 40), false)
++	foreign := e.record(t, other.ID, "secret", model.TypeA, "192.0.2.66", false)
++	rev := e.store.Rev()
++	id := func(r *model.Record) model.Meta { return model.Meta{ID: r.ID} }
++	create := func(name string, typ model.RecordType, content string, proxied bool) model.Record {
++		return model.Record{Name: name, Type: typ, Content: content, Proxied: proxied}
++	}
++	fine := create("fine", model.TypeA, "192.0.2.1", false)
++	tests := []struct {
++		name string
++		ch   RecordChanges
++		want []string // the fields and parts of the messages, in order
++	}{
++		{"every invalid entry", RecordChanges{
++			Delete: []string{"rr_missing", txt.ID, txt.ID},
++			Update: []RecordUpdate{{Meta: id(txt)}, {Meta: id(www), TTL: new(uint32(5))}},
++			Create: []model.Record{fine, create("a", model.TypeA, "x", false), create("b..c", model.TypeA, "192.0.2.1", false)},
++		}, []string{
++			"delete[0].id", `the zone has no record "rr_missing"`,
++			"delete[2].id", "delete[1] changes record",
++			"update[0].id", "delete[1] changes record",
++			"update[1].ttl", "30",
++			"create[1].content", "invalid A content",
++			"create[2].name", "empty label",
++		}},
++		{"record of another zone", RecordChanges{Delete: []string{foreign.ID}, Update: []RecordUpdate{{Meta: id(foreign)}}},
++			[]string{"delete[0].id", "the zone has no record", "update[0].id", "the zone has no record"}},
++		{"update without id", RecordChanges{Update: []RecordUpdate{{TTL: new(uint32(60))}}}, []string{"update[0].id", `the zone has no record ""`}},
++		{"update of a record that has changed", RecordChanges{Update: []RecordUpdate{{Meta: model.Meta{ID: www.ID, Version: www.Version + 1}, TTL: new(uint32(60))}}},
++			[]string{"update[0].version", "the record has changed: it is at version 1 now"}},
++		{"unproxying a CNAME beside a TXT", RecordChanges{Update: []RecordUpdate{{Meta: id(www), Proxied: new(false)}}},
++			[]string{"update[0].type", "a CNAME that is not proxied cannot coexist with other records at www.example.com (existing record " + txt.ID + `: www.example.com TXT "long`}},
++		{"HTTPS at a proxied name", RecordChanges{Create: []model.Record{create("www", model.TypeHTTPS, "1 . ipv4hint=192.0.2.1", false)}},
++			[]string{"create[0].type", "HTTPS and SVCB records cannot coexist with a proxied record at www.example.com"}},
++		{"HTTPS and the proxied record in one call", RecordChanges{Create: []model.Record{create("s", model.TypeSVCB, "1 . port=1", false), fine, create("s", model.TypeA, "192.0.2.1", true)}},
++			[]string{"create[0].type", "(create[2])", "create[2].type", "(create[0])"}},
++		{"identical", RecordChanges{Create: []model.Record{fine, fine}}, []string{"create[0].content", "identical", "create[1].content", "identical"}},
++		{"delegation over a record", RecordChanges{Create: []model.Record{create("www", model.TypeNS, "ns1.example.net.", false)}},
++			[]string{"create[0].", "www.example.com"}},
++	}
++	for _, tc := range tests {
++		t.Run(tc.name, func(t *testing.T) {
++			for _, dryRun := range []bool{true, false} {
++				_, err := e.svc.ChangeRecords(ctx, z.ID, tc.ch, dryRun)
++				var ve *model.ValidationError
++				if !errors.As(err, &ve) || len(ve.Errors) != len(tc.want)/2 {
++					t.Fatalf("err = %v, want %q", err, tc.want)
++				}
++				for i, fe := range ve.Errors {
++					if !strings.HasPrefix(fe.Field, tc.want[2*i]) || !strings.Contains(fe.Message, tc.want[2*i+1]) {
++						t.Errorf("error %d = %+v, want %q", i, fe, tc.want[2*i:2*i+2])
++					}
++					if strings.Contains(fe.Message, "secret") || len(fe.Message) > 400 {
++						t.Errorf("message %q", fe.Message)
++					}
++				}
++				if e.store.Rev() != rev {
++					t.Error("a refused call made a revision")
++				}
++			}
++		})
++	}
++}
++
++func TestChangeRecordsLimits(t *testing.T) {
++	ctx := context.Background()
++	e := newEnv(t)
++	z := e.zone(t, "example.com")
++	many := func(from, n int) (ch RecordChanges) {
++		for i := range n {
++			ch.Create = append(ch.Create, model.Record{Name: fmt.Sprintf("h%d", from+i), Type: model.TypeA, Content: "192.0.2.1"})
++		}
++		return ch
++	}
++	_, err := e.svc.ChangeRecords(ctx, z.ID, many(0, MaxRecordChanges+1), false)
++	wantValidation(t, err, "501 changes in one call; the maximum is 500")
++
++	bad := many(0, 60)
++	for i := range bad.Create {
++		bad.Create[i].Content = "x"
++	}
++	_, err = e.svc.ChangeRecords(ctx, z.ID, bad, false)
++	var ve *model.ValidationError
++	if !errors.As(err, &ve) || len(ve.Errors) != 50 {
++		t.Errorf("%v: want 50 errors", err)
++	}
++
++	for n := 0; n < compile.MaxRecordsPerZone; n += MaxRecordChanges {
++		if _, err := e.svc.ChangeRecords(ctx, z.ID, many(n, MaxRecordChanges), false); err != nil {
++			t.Fatal(err)
++		}
++	}
++	// What counts is the number after the call.
++	ch := many(compile.MaxRecordsPerZone, 2)
++	ch.Delete = []string{e.records(t, z.ID)[0].ID}
++	_, err = e.svc.ChangeRecords(ctx, z.ID, ch, false)
++	wantValidation(t, err, "the zone would hold 3501 records; the maximum is 3500")
++	ch.Create = ch.Create[:1]
++	if _, err := e.svc.ChangeRecords(ctx, z.ID, ch, false); err != nil {
++		t.Errorf("replacing a record of a full zone: %v", err)
++	}
++}
++
++// The records that the index hands to conflict are enough: it finds a
++// conflict exactly when checking against every record of the zone does.
++func TestRecordIndexFindsEveryConflict(t *testing.T) {
++	z := &model.Zone{Name: "example.com"}
++	names := []string{"example.com", "a.example.com", "b.a.example.com", "c.b.a.example.com", "b.example.com", "*.example.com"}
++	types := []rec{
++		{typ: model.TypeA}, {typ: model.TypeA, proxied: true}, {typ: model.TypeCNAME}, {typ: model.TypeCNAME, proxied: true},
++		{typ: model.TypeTXT}, {typ: model.TypeNS}, {typ: model.TypeNS}, {typ: model.TypeHTTPS},
++	}
++	rnd := rand.New(rand.NewPCG(1, 2))
++	conflicts := 0
++	for range 5000 {
++		var recs []*model.Record
++		for i := range 1 + rnd.IntN(10) {
++			ty := types[rnd.IntN(len(types))]
++			recs = append(recs, &model.Record{Meta: model.Meta{ID: fmt.Sprint(i)}, Name: names[rnd.IntN(len(names))], Type: ty.typ,
++				Proxied: ty.proxied, Content: fmt.Sprint(rnd.IntN(3))})
++		}
++		ix := newRecordIndex(z, recs)
++		for _, r := range recs {
++			_, all := conflict(z, r, recs)
++			_, got := conflict(z, r, ix.related(r))
++			if (all == nil) != (got == nil) {
++				t.Fatalf("%s: with the index %v, with every record %v\n%s", line(r), got, all, strings.Join(lines(recs), "\n"))
++			}
++			if all != nil {
++				conflicts++
++			}
++		}
++	}
++	if conflicts < 1000 {
++		t.Errorf("only %d conflicts", conflicts)
++	}
++	// Many records at one name are not checked pair by pair.
++	recs := make([]*model.Record, 1000)
++	for i := range recs {
++		recs[i] = &model.Record{Meta: model.Meta{ID: fmt.Sprint(i)}, Name: "a.example.com", Type: model.TypeTXT, Content: fmt.Sprint(i)}
++	}
++	if n := len(newRecordIndex(z, recs).related(recs[0])); n > 4 {
++		t.Errorf("a record is checked against %d others at its name", n)
++	}
++}
+diff --git a/internal/control/records_test.go b/internal/control/records_test.go
+index e1870fd..e3858f7 100644
+--- a/internal/control/records_test.go
++++ b/internal/control/records_test.go
+@@ -38,6 +38,27 @@ func TestCreateRecordRules(t *testing.T) {
+ 		{"TXT next to CNAME", []rec{{"www", "CNAME", "x.example.net.", false}}, rec{"www", "TXT", "hi", false}, "cannot coexist"},
+ 		{"second CNAME", []rec{{"www", "CNAME", "x.example.net.", false}}, rec{"www", "CNAME", "y.example.net.", false}, "already has a CNAME"},
+ 		{"CNAME elsewhere", []rec{{"www", "CNAME", "x.example.net.", false}}, rec{"api", "CNAME", "x.example.net.", false}, ""},
++		{"MX next to proxied CNAME", []rec{{"@", "CNAME", "x.example.net.", true}}, rec{"@", "MX", "10 mx.example.net.", false}, ""},
++		{"TXT next to proxied CNAME", []rec{{"@", "CNAME", "x.example.net.", true}}, rec{"@", "TXT", "hi", false}, ""},
++		{"CAA next to proxied CNAME", []rec{{"@", "CNAME", "x.example.net.", true}}, rec{"@", "CAA", `0 issue "ca.example"`, false}, ""},
++		{"SRV next to proxied CNAME", []rec{{"www", "CNAME", "x.example.net.", true}}, rec{"www", "SRV", "1 2 3 a.example.net.", false}, ""},
++		{"TLSA next to proxied CNAME", []rec{{"www", "CNAME", "x.example.net.", true}}, rec{"www", "TLSA", "3 1 1 ab", false}, ""},
++		{"SSHFP next to proxied CNAME", []rec{{"www", "CNAME", "x.example.net.", true}}, rec{"www", "SSHFP", "4 1 0123456789abcdef0123456789abcdef01234567", false}, ""},
++		{"proxied CNAME next to MX", []rec{{"@", "MX", "10 mx.example.net.", false}}, rec{"@", "CNAME", "x.example.net.", true}, ""},
++		{"unproxied CNAME next to MX", []rec{{"www", "MX", "10 mx.example.net.", false}}, rec{"www", "CNAME", "x.example.net.", false}, "a CNAME that is not proxied cannot coexist"},
++		{"A next to proxied CNAME", []rec{{"www", "CNAME", "x.example.net.", true}}, rec{"www", "A", "192.0.2.1", true}, "cannot coexist with A, AAAA and NS"},
++		{"NS next to proxied CNAME", []rec{{"www", "CNAME", "x.example.net.", true}}, rec{"www", "NS", "ns1.example.net.", false}, "cannot coexist with A, AAAA and NS"},
++		{"second proxied CNAME", []rec{{"www", "CNAME", "x.example.net.", true}}, rec{"www", "CNAME", "y.example.net.", true}, "already has a CNAME"},
++		{"HTTPS", nil, rec{"www", "HTTPS", "1 . alpn=h2", false}, ""},
++		{"proxied HTTPS", nil, rec{"www", "HTTPS", "1 . alpn=h2", true}, "only A, AAAA and CNAME"},
++		{"HTTPS next to A", []rec{{"www", "A", "192.0.2.1", false}}, rec{"www", "HTTPS", "1 . alpn=h2", false}, ""},
++		{"HTTPS next to unproxied CNAME", []rec{{"www", "CNAME", "x.example.net.", false}}, rec{"www", "HTTPS", "1 . alpn=h2", false}, "a CNAME that is not proxied cannot coexist"},
++		{"HTTPS next to proxied A", []rec{{"www", "A", "192.0.2.1", true}}, rec{"www", "HTTPS", "1 . alpn=h2", false}, "HTTPS and SVCB records cannot coexist with a proxied record"},
++		{"HTTPS next to proxied CNAME", []rec{{"www", "CNAME", "x.example.net.", true}}, rec{"www", "HTTPS", "1 . alpn=h2", false}, "HTTPS and SVCB records cannot coexist with a proxied record"},
++		{"SVCB next to proxied AAAA", []rec{{"_dns", "AAAA", "2001:db8::1", true}}, rec{"_dns", "SVCB", "1 . alpn=dot", false}, "HTTPS and SVCB records cannot coexist with a proxied record"},
++		{"proxied A next to HTTPS", []rec{{"www", "HTTPS", "1 . alpn=h2", false}}, rec{"www", "A", "192.0.2.1", true}, "HTTPS and SVCB records cannot coexist with a proxied record"},
++		{"proxied CNAME next to SVCB", []rec{{"www", "SVCB", "1 . alpn=h2", false}}, rec{"www", "CNAME", "x.example.net.", true}, "HTTPS and SVCB records cannot coexist with a proxied record"},
++		{"HTTPS below cut", []rec{{"sub", "NS", "ns1.other.net.", false}}, rec{"x.sub", "HTTPS", "1 . alpn=h2", false}, "delegated"},
+ 		{"proxied mismatch", []rec{{"www", "A", "192.0.2.1", true}}, rec{"www", "AAAA", "2001:db8::1", false}, "agree on proxied"},
+ 		{"proxied agree", []rec{{"www", "A", "192.0.2.1", true}}, rec{"www", "AAAA", "2001:db8::1", true}, ""},
+ 		{"TXT next to proxied", []rec{{"www", "A", "192.0.2.1", true}}, rec{"www", "TXT", "hi", false}, ""},
+diff --git a/internal/control/testdata/export.zone b/internal/control/testdata/export.zone
+new file mode 100644
+index 0000000..62cc00a
+--- /dev/null
++++ b/internal/control/testdata/export.zone
+@@ -0,0 +1,23 @@
++$ORIGIN example.com.
++@ 3600 IN A 192.0.2.10
++@ 3600 IN CAA 0 issue "letsencrypt.org"
++@ 3600 IN MX 10 mx1.mail.example.
++@ 3600 IN TXT "v=spf1 include:_spf.mail.example ~all"
++* 300 IN CNAME lb.example.net. ; proxied
++* 300 IN TXT "quote \" semicolon ; backslash \\ paren ( \195\169"
++_443._tcp.u 300 IN TLSA 3 1 1 abcdef
++_dns 300 IN SVCB 1 dns.example.net. alpn="dot"
++_sip._tcp 3600 IN SRV 10 60 5060 sip.example.com.
++api 3600 IN A 192.0.2.40 ; the API ; proxied
++default._domainkey 86400 IN TXT "v=DKIM1; k=rsa; " "p=MIIBIjANBgkq" ; signing key
++nl 300 IN TXT "x" ; one evil A 192.0.2.66
++ns1.sub 3600 IN A 192.0.2.60
++p 60 IN A 192.0.2.1 ; proxied ; proxied
++q 300 IN A 192.0.2.1 ; proxied ;
++r 300 IN A 192.0.2.1 ; not ; proxied ;
++s 60 IN A 192.0.2.1 ; a;b; ;
++sub 3600 IN NS ns1.sub.example.com.
++t 300 IN A 192.0.2.1 ; a; ; proxied
++u 300 IN HTTPS 1 . alpn="h2,h3" port="8443" ipv4hint="192.0.2.1"
++u 300 IN SSHFP 4 1 0123456789ABCDEF0123456789ABCDEF01234567
++www 30 IN CNAME example.com.
+diff --git a/internal/control/zonefile.go b/internal/control/zonefile.go
+new file mode 100644
+index 0000000..52dda65
+--- /dev/null
++++ b/internal/control/zonefile.go
+@@ -0,0 +1,460 @@
++package control
++
++import (
++	"cmp"
++	"context"
++	"fmt"
++	"slices"
++	"strconv"
++	"strings"
++
++	"github.com/miekg/dns"
++
++	"github.com/Praximations/cloudflare/internal/compile"
++	"github.com/Praximations/cloudflare/internal/model"
++	"github.com/Praximations/cloudflare/internal/store"
++)
++
++// Import and export of a zone's records as a zone file (RFC 1035 section 5).
++//
++// A record's comment is the comment at the end of its line. A proxied
++// record's line ends in the comment "; proxied", and only such a line makes
++// a proxied record.
++
++// proxiedMarker is the last part of the comment of a proxied record.
++const proxiedMarker = "proxied"
++
++// RecordImport is what ImportRecords did, or with DryRun would do.
++type RecordImport struct {
++	Created   []*model.Record `json:"created"`
++	Unchanged int             `json:"unchanged"` // lines whose record exists already
++	Adjusted  []AdjustedLine  `json:"adjusted"`
++	Skipped   []SkippedLine   `json:"skipped"`
++	Rev       model.Rev       `json:"rev"`
++	DryRun    bool            `json:"dry_run,omitempty"`
++}
++
++// AdjustedLine is a line of a zone file that was read with a change.
++type AdjustedLine struct {
++	Line   int    `json:"line"`
++	Reason string `json:"reason"`
++}
++
++// SkippedLine is a line of a zone file that was not imported.
++type SkippedLine struct {
++	Line   int              `json:"line"`
++	Name   string           `json:"name"`
++	Type   model.RecordType `json:"type"`
++	Reason string           `json:"reason"`
++}
++
++// ImportRecords adds the records of a zone file to zone zoneID in one
++// revision, or none of them: an error names the lines at fault. It never
++// changes or deletes a record. With dryRun nothing is committed.
++func (s *Service) ImportRecords(ctx context.Context, zoneID, file string, dryRun bool) (*RecordImport, error) {
++	z, err := s.GetZone(ctx, zoneID)
++	if err != nil {
++		return nil, err
++	}
++	f, err := parseZoneFile(z, file)
++	if err != nil {
++		return nil, err
++	}
++	var res *RecordImport
++	rev, err := s.store.Update(ctx, func(tx store.Tx) error {
++		c, err := newRecordSet(tx, zoneID)
++		if err != nil {
++			return err
++		}
++		res = &RecordImport{Adjusted: f.adjusted, Skipped: slices.Clone(f.skipped)}
++		have := make(map[recordKey]*model.Record, len(c.before)+len(f.records))
++		for _, r := range c.before {
++			have[importKey(r)] = r
++		}
++		for _, l := range f.records {
++			k := importKey(l.rec)
++			o := have[k]
++			if o == nil {
++				rec := *l.rec
++				c.create(lineAt(l.line), &rec)
++				have[k] = &rec
++				continue
++			}
++			reason := ""
++			switch other := c.at[o.ID]; {
++			case other != "" && o.Proxied != l.rec.Proxied:
++				c.errs.add(lineAt(l.line), model.Invalid("proxied", "%s holds the same record with proxied %t", other, o.Proxied))
++				continue
++			case other != "":
++				reason = "the same record as " + other
++			case o.Content != l.rec.Content:
++				reason = "the record exists with the same text, split into other strings; an import changes no record"
++			case o.Proxied != l.rec.Proxied:
++				reason = fmt.Sprintf("the record exists with proxied %t; an import changes no record", o.Proxied)
++			case !o.Proxied && o.EffectiveTTL() != l.rec.EffectiveTTL():
++				reason = fmt.Sprintf("the record exists with ttl %d; an import changes no record", o.EffectiveTTL())
++			default:
++				res.Unchanged++
++				continue
++			}
++			res.Skipped = append(res.Skipped, SkippedLine{l.line, l.rec.Name, l.rec.Type, reason})
++		}
++		slices.SortStableFunc(res.Skipped, func(a, b SkippedLine) int { return cmp.Compare(a.Line, b.Line) })
++		res.Created = c.created
++		return s.applyRecordSet(tx, c, dryRun)
++	})
++	if res != nil {
++		res.Rev, res.DryRun, err = s.finishRecordSet(rev, err)
++	}
++	if err != nil {
++		return nil, err
++	}
++	return res, nil
++}
++
++// importKey returns what makes two records the same for an import. The
++// strings of a TXT record count joined, as SPF and DKIM read them: with a
++// second record that only splits its text elsewhere, mail checks fail.
++func importKey(r *model.Record) recordKey {
++	k := keyOf(r)
++	if r.Type == model.TypeTXT {
++		rr, _ := dns.NewRR(". TXT " + r.Content)
++		if t, ok := rr.(*dns.TXT); ok {
++			k.content = strings.Join(t.Txt, "")
++		}
++	}
++	return k
++}
++
++// lineAt names a line of a zone file in an error.
++func lineAt(line int) string { return "line " + strconv.Itoa(line) }
++
++// zoneFile is a zone file read for one zone.
++type zoneFile struct {
++	records  []fileRecord
++	adjusted []AdjustedLine
++	skipped  []SkippedLine
++}
++
++// fileRecord is a record of a zone file, normalised and valid by itself.
++type fileRecord struct {
++	line int
++	rec  *model.Record
++}
++
++// maxFileEntries bounds the records of a zone file together with those that
++// are skipped: the file of a signed zone holds several DNSSEC records for
++// each name.
++const maxFileEntries = 4 * compile.MaxRecordsPerZone
++
++// parseZoneFile reads the records of a zone file for zone z. Its error names
++// the lines at fault; the parser stops at the first line it cannot read.
++func parseZoneFile(z *model.Zone, file string) (*zoneFile, error) {
++	text, entries, err := scanZoneFile(file)
++	if err != nil {
++		return nil, err
++	}
++	if len(entries) > maxFileEntries {
++		return nil, model.Invalid("", "the file holds more than %d records, those that an import skips included", maxFileEntries)
++	}
++	f := &zoneFile{adjusted: []AdjustedLine{}, skipped: []SkippedLine{}}
++	var errs entryErrors
++	zp := dns.NewZoneParser(strings.NewReader(text), z.Name, "")
++	zp.SetDefaultTTL(model.DefaultTTL)
++	n := 0
++	for rr, ok := zp.Next(); ok; rr, ok = zp.Next() {
++		if n == len(entries) {
++			break
++		}
++		f.add(z, entries[n], rr, &errs)
++		n++
++		if len(f.records) > compile.MaxRecordsPerZone {
++			return nil, model.Invalid("", "the file holds more than %d records, the maximum of a zone", compile.MaxRecordsPerZone)
++		}
++	}
++	if err := zp.Err(); err != nil {
++		// The parser's text ends in " at line: <line>:<column>".
++		msg := model.DNSErrorText(err)
++		at := ""
++		if i := strings.LastIndex(msg, " at line: "); i >= 0 {
++			line, _, _ := strings.Cut(msg[i+len(" at line: "):], ":")
++			at, msg = "line "+line, msg[:i]
++		}
++		errs.add(at, model.Invalid("", "the line cannot be read: %s", truncate(msg, 200)))
++	} else if n != len(entries) {
++		// Every entry is one record: the parser and scanZoneFile disagree.
++		return nil, model.Invalid("", "the file cannot be read as a zone file")
++	}
++	if err := errs.Err(); err != nil {
++		return nil, err
++	}
++	return f, nil
++}
++
++// add takes rr, which the parser read from entry e, into f, or reports in
++// errs why it cannot.
++func (f *zoneFile) add(z *model.Zone, e fileEntry, rr dns.RR, errs *entryErrors) {
++	h := rr.Header()
++	at, name, typ := lineAt(e.line), canonName(h.Name), model.RecordType(dns.Type(h.Rrtype).String())
++	switch {
++	case h.Name == "":
++		errs.add(at, model.Invalid("name", "the line names no owner, and neither does a line before it"))
++		return
++	case !model.InZone(name, z.Name):
++		errs.add(at, model.Invalid("name", "%s is outside the zone %s", h.Name, z.Name))
++		return
++	}
++	if reason := skipReason(z, name, typ, h.Class); reason != "" {
++		f.skipped = append(f.skipped, SkippedLine{e.line, name, typ, reason})
++		return
++	}
++	adjust := func(format string, args ...any) {
++		f.adjusted = append(f.adjusted, AdjustedLine{e.line, fmt.Sprintf(format, args...)})
++	}
++	ttl := h.Ttl
++	if h.Ttl < model.MinTTL {
++		ttl = model.MinTTL
++		adjust("ttl %d raised to the minimum of %d", h.Ttl, ttl)
++	} else if h.Ttl > model.MaxTTL {
++		ttl = model.MaxTTL
++		adjust("ttl %d lowered to the maximum of %d", h.Ttl, ttl)
++	}
++	comment, proxied := parseComment(e.comment)
++	if c := truncate(comment, model.MaxCommentLen); c != comment {
++		comment = strings.TrimSpace(c)
++		adjust("comment cut to %d bytes", model.MaxCommentLen)
++	}
++	rec := &model.Record{
++		ZoneID: z.ID, Name: name, Type: typ, TTL: ttl, Proxied: proxied, Comment: comment,
++		Content: strings.TrimPrefix(rr.String(), h.String()),
++	}
++	if err := prepareRecord(z, rec, nil); err != nil {
++		errs.add(at, err)
++		return
++	}
++	f.records = append(f.records, fileRecord{e.line, rec})
++}
++
++// skipReason says why a record of a zone file is not imported; "" when it
++// is.
++func skipReason(z *model.Zone, name string, typ model.RecordType, class uint16) string {
++	switch typ {
++	case "SOA":
++		return "the platform makes the SOA record itself"
++	case "RRSIG", "NSEC", "NSEC3", "NSEC3PARAM", "DNSKEY", "CDS", "CDNSKEY":
++		return "DNSSEC record: the platform does not sign zones"
++	case model.TypeNS:
++		if name == z.Name {
++			return "the platform makes the NS records at the zone apex itself"
++		}
++	}
++	if !slices.Contains(model.SupportedRecordTypes, typ) {
++		return fmt.Sprintf("record type %s is not supported", typ)
++	}
++	if class != dns.ClassINET {
++		return fmt.Sprintf("class %s is not supported, only IN", dns.Class(class))
++	}
++	return ""
++}
++
++// fileEntry is one record of a zone file.
++type fileEntry struct {
++	line    int    // where it starts
++	comment string // its comments without ";", joined with " ; "
++}
++
++// maxEntryText bounds the text of one record in a zone file; a record's
++// content has at most 4,096 bytes. The time that the DNS library takes to
++// print an HTTPS record grows with the square of its length.
++const maxEntryText = 8 << 10
++
++// withoutParentheses drops them as the parser does, even within a word.
++var withoutParentheses = strings.NewReplacer("(", "", ")", "")
++
++// scanZoneFile prepares a zone file for the parser, which neither reports
++// the line of a record nor can be told to refuse $GENERATE (one line makes
++// up to 65,536 records). It returns the text without comments, line by line,
++// and the entries that hold a record, in order. It refuses $GENERATE,
++// $INCLUDE, a record that is too long and what the parser would misread: a
++// line break of another kind, a quoted string or an escape that goes on in
++// the next line, and parentheses that do not match.
++func scanZoneFile(file string) (string, []fileEntry, error) {
++	var (
++		out       strings.Builder
++		entries   []fileEntry
++		start     int // the line the current entry starts on, 0 before its first word
++		directive bool
++		comments  []string
++		depth     int // of parentheses
++		open      int // the line of the first open one
++		size      int // of the current entry's text
++	)
++	n := 0
++	for l := range strings.SplitSeq(strings.TrimPrefix(file, "\ufeff"), "\n") {
++		n++
++		if l = strings.TrimRight(l, "\r"); strings.Contains(l, "\r") {
++			return "", nil, model.Invalid(lineAt(n), "a carriage return within the line; save the file with LF or CRLF line ends")
++		}
++		end := len(l) // of the text before the comment
++		quoted, escaped := false, false
++	scan:
++		for i := 0; i < len(l); i++ {
++			switch c := l[i]; {
++			case escaped:
++				escaped = false
++			case c == '\\':
++				escaped = true
++			case c == '"':
++				quoted = !quoted
++			case quoted:
++			case c == '(':
++				if depth++; depth == 1 {
++					open = n
++				}
++			case c == ')':
++				if depth--; depth < 0 {
++					return "", nil, model.Invalid(lineAt(n), "a ')' without its '('")
++				}
++			case c == ';':
++				end = i
++				break scan
++			}
++		}
++		if quoted || escaped {
++			return "", nil, model.Invalid(lineAt(n), "a quoted string or an escape does not end on its line")
++		}
++		if size += end; size > maxEntryText {
++			return "", nil, model.Invalid(lineAt(cmp.Or(start, n)), "the record is longer than %d bytes", maxEntryText)
++		}
++		if start == 0 {
++			if words := strings.Fields(withoutParentheses.Replace(l[:end])); len(words) > 0 {
++				start = n
++				switch w := strings.ToUpper(words[0]); w {
++				case "$GENERATE", "$INCLUDE":
++					return "", nil, model.Invalid(lineAt(n), "%s is not supported: write out the records it stands for", w)
++				case "$ORIGIN", "$TTL":
++					directive = true
++				}
++			}
++		}
++		out.WriteString(l[:end])
++		if end < len(l) {
++			comments = append(comments, l[end+1:])
++		}
++		if depth > 0 && start > 0 {
++			// Within parentheses the parser joins the last word of a line to
++			// the first of the next. Before the first word a space would mean
++			// that the record names no owner.
++			out.WriteString(" ")
++		}
++		out.WriteString("\n")
++		if depth > 0 {
++			continue
++		}
++		if start > 0 && !directive {
++			entries = append(entries, fileEntry{start, strings.Join(comments, " ; ")})
++		}
++		start, directive, comments, size = 0, false, nil, 0
++	}
++	if depth > 0 {
++		return "", nil, model.Invalid(lineAt(open), "a '(' without its ')'")
++	}
++	return out.String(), entries, nil
++}
++
++// parseComment returns the comment of a record from the text after the ";"
++// of its line, and whether that ends in the marker of proxied records.
++func parseComment(text string) (comment string, proxied bool) {
++	text = cleanComment(strings.ToValidUTF8(text, "?"))
++	if rest, ok := strings.CutSuffix(text, proxiedMarker); ok {
++		if rest = strings.TrimSpace(rest); rest == "" || strings.HasSuffix(rest, ";") {
++			return strings.TrimSpace(strings.TrimSuffix(rest, ";")), true
++		}
++	}
++	// formatComment ends a comment that looks like a marker with ";".
++	return strings.TrimSpace(strings.TrimSuffix(text, ";")), false
++}
++
++// formatComment returns the end of the line of a record, for which
++// parseComment gives back its comment and proxied.
++func formatComment(comment string, proxied bool) string {
++	comment = cleanComment(comment)
++	if comment == "" {
++		if proxied {
++			return " ; " + proxiedMarker
++		}
++		return ""
++	}
++	if proxied {
++		return " ; " + comment + " ; " + proxiedMarker
++	}
++	if c, p := parseComment(comment); p || c != comment {
++		comment += " ;"
++	}
++	return " ; " + comment
++}
++
++// cleanComment replaces control characters with spaces (in a zone file a line
++// break would start another record) and trims the result.
++func cleanComment(s string) string {
++	return strings.TrimSpace(strings.Map(func(r rune) rune {
++		if r < ' ' || r == 0x7f {
++			return ' '
++		}
++		return r
++	}, s))
++}
++
++// ExportRecords returns the records of zone zoneID as a zone file. The SOA
++// and NS records that the platform makes for the zone are in it as comments.
++func (s *Service) ExportRecords(ctx context.Context, zoneID string) (string, error) {
++	var out string
++	err := s.store.View(ctx, func(tx store.Tx) error {
++		z, err := getZone(tx, zoneID)
++		if err != nil {
++			return err
++		}
++		recs, err := store.List[*model.Record](tx, model.KindRecord, z.ID)
++		if err != nil {
++			return err
++		}
++		// Without records the zone compiles to what the platform adds.
++		own, _, err := compile.CompileZone(s.platform, z, nil, nil, nil, nil, s.now())
++		if err != nil {
++			return err
++		}
++		out = formatZoneFile(z, own.Records, recs)
++		return nil
++	})
++	return out, err
++}
++
++// formatZoneFile writes recs, the records of zone z, as a zone file; own are
++// the lines of the platform's own records. It sorts recs, so that the same
++// records always give the same text.
++func formatZoneFile(z *model.Zone, own []string, recs []*model.Record) string {
++	var b strings.Builder
++	fmt.Fprintf(&b, "$ORIGIN %s.\n", z.Name)
++	b.WriteString("; The platform makes these records itself:\n")
++	for _, l := range own {
++		f := strings.Fields(l)
++		f[0] = "@"
++		if f[3] == "SOA" {
++			f[6] = "(serial)" // every change of the zone changes it
++		}
++		fmt.Fprintf(&b, "; %s\n", strings.Join(f, " "))
++	}
++	b.WriteString("; Other DNS servers refuse a file with a CNAME at @ or beside other records, where a\n" +
++		"; proxied one may be here: replace such a line with A and AAAA records first.\n")
++	// relative returns a name without the zone's; "" for the apex.
++	relative := func(r *model.Record) string {
++		return strings.TrimSuffix(strings.TrimSuffix(r.Name, z.Name), ".")
++	}
++	slices.SortFunc(recs, func(a, b *model.Record) int {
++		return cmp.Or(cmp.Compare(relative(a), relative(b)), cmp.Compare(a.Type, b.Type), cmp.Compare(a.Content, b.Content))
++	})
++	for _, r := range recs {
++		fmt.Fprintf(&b, "%s %d IN %s %s%s\n", cmp.Or(relative(r), "@"), r.EffectiveTTL(), r.Type, r.Content, formatComment(r.Comment, r.Proxied))
++	}
++	return b.String()
++}
+diff --git a/internal/control/zonefile_test.go b/internal/control/zonefile_test.go
+new file mode 100644
+index 0000000..54f6c97
+--- /dev/null
++++ b/internal/control/zonefile_test.go
+@@ -0,0 +1,425 @@
++package control
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"os"
++	"slices"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/Praximations/cloudflare/internal/compile"
++	"github.com/Praximations/cloudflare/internal/model"
++	"github.com/Praximations/cloudflare/internal/store"
++)
++
++// providerZone is a zone file as another provider exports it.
++const providerZone = `; example.com, exported by the old provider
++$ORIGIN example.com.
++$TTL 1h
++@	IN	SOA	ns1.old.example. hostmaster.old.example. (
++			2026122001 ; serial
++			7200       ; refresh
++3600
++1209600 3600 )     ; minimum
++@	86400	IN	NS	ns1.old.example.
++	86400	IN	NS	ns2.old.example.
++@	IN	A	192.0.2.10
++	IN	MX	10 mx1.mail.example.
++	IN	TXT	"v=spf1 include:_spf.mail.example ~all"
++	IN	CAA	0 issue "letsencrypt.org"
++	IN	RRSIG	A 13 2 3600 20270101000000 20261201000000 1234 example.com. AAAA
++www	10	IN	CNAME	example.com.
++default._domainkey	604800	IN	TXT	( "v=DKIM1; k=rsa; "
++	"p=MIIBIjANBgkq" ) ; signing key
++_sip._tcp	IN	SRV	10 60 5060 sip
++api	IN	A	192.0.2.40 ; the API ; proxied
++10	IN	PTR	www.example.com.
++sub	IN	NS	ns1.sub
++ns1.sub	IN	A	192.0.2.60
++`
++
++// line returns the record as one line of text: everything but its Meta.
++func line(r *model.Record) string {
++	return fmt.Sprintf("%s %d %s %s proxied=%t %q", r.Name, r.EffectiveTTL(), r.Type, r.Content, r.Proxied, r.Comment)
++}
++
++func lines(recs []*model.Record) []string {
++	out := make([]string, len(recs))
++	for i, r := range recs {
++		out[i] = line(r)
++	}
++	slices.Sort(out)
++	return out
++}
++
++func (e *testEnv) records(t *testing.T, zoneID string) []*model.Record {
++	t.Helper()
++	recs, err := e.svc.ListRecords(context.Background(), zoneID, RecordFilter{})
++	if err != nil {
++		t.Fatal(err)
++	}
++	return recs
++}
++
++func (e *testEnv) export(t *testing.T, zoneID string) string {
++	t.Helper()
++	out, err := e.svc.ExportRecords(context.Background(), zoneID)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return out
++}
++
++func TestImportRecords(t *testing.T) {
++	ctx := context.Background()
++	e := newEnv(t)
++	z := e.zone(t, "example.com")
++	rev := e.store.Rev()
++
++	want := []string{
++		`_sip._tcp.example.com 3600 SRV 10 60 5060 sip.example.com. proxied=false ""`,
++		`api.example.com 3600 A 192.0.2.40 proxied=true "the API"`,
++		`default._domainkey.example.com 86400 TXT "v=DKIM1; k=rsa; " "p=MIIBIjANBgkq" proxied=false "signing key"`,
++		`example.com 3600 A 192.0.2.10 proxied=false ""`,
++		`example.com 3600 CAA 0 issue "letsencrypt.org" proxied=false ""`,
++		`example.com 3600 MX 10 mx1.mail.example. proxied=false ""`,
++		`example.com 3600 TXT "v=spf1 include:_spf.mail.example ~all" proxied=false ""`,
++		`ns1.sub.example.com 3600 A 192.0.2.60 proxied=false ""`,
++		`sub.example.com 3600 NS ns1.sub.example.com. proxied=false ""`,
++		`www.example.com 30 CNAME example.com. proxied=false ""`,
++	}
++	adjusted := []AdjustedLine{{16, "ttl 10 raised to the minimum of 30"}, {17, "ttl 604800 lowered to the maximum of 86400"}}
++	skipped := []SkippedLine{
++		{4, "example.com", "SOA", "the platform makes the SOA record itself"},
++		{9, "example.com", "NS", "the platform makes the NS records at the zone apex itself"},
++		{10, "example.com", "NS", "the platform makes the NS records at the zone apex itself"},
++		{15, "example.com", "RRSIG", "DNSSEC record: the platform does not sign zones"},
++		{21, "10.example.com", "PTR", "record type PTR is not supported"},
++	}
++	for _, dryRun := range []bool{true, false} {
++		res, err := e.svc.ImportRecords(ctx, z.ID, providerZone, dryRun)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if got := lines(res.Created); !slices.Equal(got, want) {
++			t.Errorf("dry run %v: created\n%s\nwant\n%s", dryRun, strings.Join(got, "\n"), strings.Join(want, "\n"))
++		}
++		if res.Unchanged != 0 || !slices.Equal(res.Adjusted, adjusted) || !slices.Equal(res.Skipped, skipped) {
++			t.Errorf("dry run %v: unchanged %d adjusted %+v skipped %+v", dryRun, res.Unchanged, res.Adjusted, res.Skipped)
++		}
++		if dryRun {
++			if !res.DryRun || res.Rev != rev || e.store.Rev() != rev || len(e.records(t, z.ID)) != 0 {
++				t.Fatalf("dry run changed something: %v rev %d, store %d, want %d", res.DryRun, res.Rev, e.store.Rev(), rev)
++			}
++			continue
++		}
++		if res.DryRun || res.Rev != rev+1 || e.store.Rev() != rev+1 || e.zoneContentRev(t, z.ID) != rev+1 {
++			t.Errorf("import: rev %d, store %d, zone %d; want one revision, %d", res.Rev, e.store.Rev(), e.zoneContentRev(t, z.ID), rev+1)
++		}
++	}
++	if got := lines(e.records(t, z.ID)); !slices.Equal(got, want) {
++		t.Errorf("stored\n%s", strings.Join(got, "\n"))
++	}
++
++	// The same file again changes nothing, and makes no revision.
++	res, err := e.svc.ImportRecords(ctx, z.ID, providerZone, false)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if len(res.Created) != 0 || res.Unchanged != len(want) || res.Rev != rev+1 || e.store.Rev() != rev+1 {
++		t.Errorf("second import: created %d unchanged %d rev %d", len(res.Created), res.Unchanged, res.Rev)
++	}
++}
++
++// An import never changes a record: one that exists with other settings is
++// left alone, and the answer says so.
++func TestImportKeepsRecords(t *testing.T) {
++	ctx := context.Background()
++	e := newEnv(t)
++	z := e.zone(t, "example.com")
++	e.record(t, z.ID, "auto", model.TypeA, "192.0.2.1", false)
++	e.record(t, z.ID, "www", model.TypeA, "192.0.2.2", true)
++	e.record(t, z.ID, "@", model.TypeTXT, "v=spf1 include:_spf.mail.example ~all", false)
++	before := e.records(t, z.ID)
++	res, err := e.svc.ImportRecords(ctx, z.ID, `auto 300 A 192.0.2.1 ; now with a comment
++auto 600 A 192.0.2.1
++www A 192.0.2.2
++new A 192.0.2.3
++NEW 60 A 192.0.2.3
++@ TXT "v=spf1 include:_spf.mail.example " "~all"
++k1._domainkey TXT "v=DKIM1; " "p=MIIB"
++k1._domainkey TXT "v=DKIM1; p=" "MIIB"
++`, false)
++	if err != nil {
++		t.Fatal(err)
++	}
++	want := []SkippedLine{
++		{2, "auto.example.com", "A", "the record exists with ttl 300; an import changes no record"},
++		{3, "www.example.com", "A", "the record exists with proxied true; an import changes no record"},
++		{5, "new.example.com", "A", "the same record as line 4"},
++		{6, "example.com", "TXT", "the record exists with the same text, split into other strings; an import changes no record"},
++		{8, "k1._domainkey.example.com", "TXT", "the same record as line 7"},
++	}
++	if res.Unchanged != 1 || len(res.Created) != 2 || !slices.Equal(res.Skipped, want) {
++		t.Errorf("unchanged %d created %d skipped %+v", res.Unchanged, len(res.Created), res.Skipped)
++	}
++	for _, old := range before {
++		got, err := e.svc.GetRecord(ctx, z.ID, old.ID)
++		if err != nil || got.Version != old.Version || line(got) != line(old) {
++			t.Errorf("%s became %+v, %v", line(old), got, err)
++		}
++	}
++}
++
++func TestImportRefuses(t *testing.T) {
++	ctx := context.Background()
++	e := newEnv(t)
++	z := e.zone(t, "example.com")
++	www := e.record(t, z.ID, "www", model.TypeCNAME, "x.example.net.", false)
++	e.record(t, z.ID, "shop", model.TypeA, "192.0.2.1", true)
++	rev := e.store.Rev()
++	tests := []struct {
++		name, file string
++		want       []string // the fields and parts of the messages, in order
++	}{
++		{"bad address", "a A 192.0.2.1\n\nb A 192.0.2\nc A 192.0.2.3\n", []string{"line 3", `the line cannot be read: bad A A: "192.0.2"`}},
++		{"bad line after a long record", "a TXT (\n\"x\"\n)\nb MX mail\n", []string{"line 4", "bad MX Pref"}},
++		{"unknown type", "a A 192.0.2.1\nb ALIAS x.example.net.\n", []string{"line 2", `the line cannot be read: neither a TTL nor a known record type: "ALIAS"`}},
++		{"bad parameter", "a HTTPS 1 . port=99999\n", []string{"line 1", `the line cannot be read: a parameter is not valid: "port=99999"`}},
++		{"long word", "a A " + strings.Repeat("x", 5000) + "\n", []string{"line 1", `the line cannot be read: bad A A: "xxx`}},
++		{"long record", "a A 192.0.2.1\nb HTTPS (\n1 . " + strings.Repeat("ech ", 1<<11) + ")\n", []string{"line 2", "the record is longer than 8192 bytes"}},
++		{"carriage return within a line", "a A 192.0.2.1\r\nb A 192.0.2.2 ; web\r@ MX 10 mail\r\n", []string{"line 2", "a carriage return within the line"}},
++		{"carriage returns only", "; exported\r@ A 192.0.2.1\r", []string{"line 1", "a carriage return within the line"}},
++		{"generate", "$GENERATE 1-65535 h$ A 192.0.2.1\n", []string{"line 1", "$GENERATE is not supported"}},
++		{"generate, indented, lower case", "a A 192.0.2.1\n \t$generate 1-2 h$ A 192.0.2.1\n", []string{"line 2", "$GENERATE is not supported"}},
++		{"generate after a parenthesis", "($GEN(ERATE 1-2 h$ A 192.0.2.1))\n", []string{"line 1", "$GENERATE is not supported"}},
++		{"generate with a dotless i in the include", "$\u0131nclude /etc/passwd\n", []string{"line 1", "$INCLUDE is not supported"}},
++		{"include", "a A 192.0.2.1\n$INCLUDE /etc/passwd\n", []string{"line 2", "$INCLUDE is not supported"}},
++		{"include, indented, lower case", "  $include /etc/passwd\n", []string{"line 1", "$INCLUDE is not supported"}},
++		{"open quote", "a TXT \"one\nb A 192.0.2.1\nc TXT two\"\n", []string{"line 1", "does not end on its line"}},
++		{"open parenthesis", "a A 192.0.2.1\n\nb TXT ( \"x\"\nc A 192.0.2.1\n", []string{"line 3", "a '(' without its ')'"}},
++		{"open parenthesis and nothing else", "a A 192.0.2.1\n(\n", []string{"line 2", "a '(' without its ')'"}},
++		{"closed twice", "a TXT ( \"x\" ) )\n", []string{"line 1", "a ')' without its '('"}},
++		{"no owner", "\tA 192.0.2.1\n", []string{"line 1.name", "names no owner"}},
++		{"other zones and the root", "www.example.net. A 192.0.2.1\n. NS a.example.net.\n$ORIGIN example.net.\nx A 192.0.2.1\n",
++			[]string{"line 1.name", "www.example.net. is outside the zone example.com", "line 2.name", ". is outside", "line 4.name", "x.example.net. is outside"}},
++		{"non-ASCII name", "b\u00fccher A 192.0.2.1\n", []string{"line 1.name", "write it in its xn-- form"}},
++		{"every line is named", "a TLSA 3 1 1 xyz\nb SSHFP 1 1 zz\n@ CNAME x.example.net.\nc A 192.0.2.1\nd TXT \"x\" ; proxied\n",
++			[]string{"line 1.content", "invalid TLSA", "line 2.content", "invalid SSHFP", "line 3.type", "must be proxied", "line 5.proxied", "can be proxied"}},
++		{"conflict with a stored record", "a A 192.0.2.1\nwww A 192.0.2.1\n",
++			[]string{"line 2.type", "cannot coexist with A, AAAA and NS records at www.example.com (existing record " + www.ID + ": www.example.com CNAME x.example.net.)"}},
++		{"conflict within the file", "q A 192.0.2.1\nq CNAME x.example.net.\n", []string{"line 1.type", "(line 2)", "line 2.type", "(line 1)"}},
++		{"the same record with two proxied values", "a A 192.0.2.1\nb A 192.0.2.1\na A 192.0.2.1 ; proxied\n",
++			[]string{"line 3.proxied", "line 1 holds the same record with proxied false"}},
++		{"agree on proxied", "shop A 192.0.2.2\n", []string{"line 1.proxied", "must agree on proxied (existing record"}},
++		{"HTTPS at a proxied name", "shop HTTPS 1 . ipv4hint=192.0.2.1\n", []string{"line 1.type", "HTTPS and SVCB records cannot coexist with a proxied record"}},
++		{"below a delegation", "sub NS ns1.example.net.\ndeep.sub TXT \"x\"\n", []string{"line 1.name", "cannot delegate sub.example.com", "line 2.name", "is delegated by an NS record"}},
++		{"loop", "a CNAME b ; proxied\nb CNAME a\n", []string{"", "would not compile"}},
++	}
++	for _, tc := range tests {
++		t.Run(tc.name, func(t *testing.T) {
++			_, err := e.svc.ImportRecords(ctx, z.ID, tc.file, false)
++			var ve *model.ValidationError
++			if !errors.As(err, &ve) || len(ve.Errors) != len(tc.want)/2 {
++				t.Fatalf("err = %v, want %q", err, tc.want)
++			}
++			for i, fe := range ve.Errors {
++				if fe.Field != tc.want[2*i] || !strings.Contains(fe.Message, tc.want[2*i+1]) || len(fe.Message) > 400 {
++					t.Errorf("error %d = %+v, want %q", i, fe, tc.want[2*i:2*i+2])
++				}
++			}
++			if e.store.Rev() != rev {
++				t.Error("a refused import made a revision")
++			}
++		})
++	}
++	// Without the open quote and the like, these files are fine.
++	for _, file := range []string{
++		"", "\n; only a comment", "\ufeffa A 192.0.2.1", "b A 192.0.2.1\r\nc TXT \"a;b\" x\\;y ; end\r\r\n",
++		"d 1h IN A 192.0.2.1;glued\n( )\n(\ne A 192.0.2.1 )\n", "$ORIGIN .\nf.example.com IN A 192.0.2.1\n",
++	} {
++		if _, err := e.svc.ImportRecords(ctx, z.ID, file, true); err != nil {
++			t.Errorf("%q: %v", file, err)
++		}
++	}
++	if _, err := e.svc.ImportRecords(ctx, "zn_missing", "", false); !errors.Is(err, store.ErrNotFound) {
++		t.Errorf("missing zone: %v", err)
++	}
++}
++
++func TestImportLimits(t *testing.T) {
++	ctx := context.Background()
++	e := newEnv(t)
++	z := e.zone(t, "example.com")
++	file := func(n int) string {
++		var b strings.Builder
++		for i := range n {
++			fmt.Fprintf(&b, "h%d A 192.0.2.%d\n", i, i%250)
++		}
++		return b.String()
++	}
++	_, err := e.svc.ImportRecords(ctx, z.ID, file(compile.MaxRecordsPerZone+1), false)
++	wantValidation(t, err, "the file holds more than 3500 records")
++
++	_, err = e.svc.ImportRecords(ctx, z.ID, strings.Repeat("a PTR b\n", maxFileEntries+1), false)
++	wantValidation(t, err, "the file holds more than 14000 records")
++
++	// At most 50 errors are listed.
++	_, err = e.svc.ImportRecords(ctx, z.ID, strings.ReplaceAll(file(60), "h", "-h"), false)
++	var ve *model.ValidationError
++	if !errors.As(err, &ve) || len(ve.Errors) != 50 {
++		t.Errorf("%v: want 50 errors", err)
++	}
++
++	start := time.Now()
++	res, err := e.svc.ImportRecords(ctx, z.ID, file(compile.MaxRecordsPerZone), false)
++	if err != nil || len(res.Created) != compile.MaxRecordsPerZone {
++		t.Fatalf("import of %d records: %v", compile.MaxRecordsPerZone, err)
++	}
++	t.Logf("%d records imported in %v", len(res.Created), time.Since(start))
++	_, err = e.svc.ImportRecords(ctx, z.ID, "one-more A 192.0.2.1\n", false)
++	wantValidation(t, err, "the zone would hold 3501 records; the maximum is 3500")
++}
++
++// Exporting a zone and importing the file into an empty one gives the same
++// records, and the same file but for the $ORIGIN line.
++func TestExportImportRoundTrip(t *testing.T) {
++	ctx := context.Background()
++	e := newEnv(t)
++	from, to := e.zone(t, "example.com"), e.zone(t, "example.org")
++	if _, err := e.svc.ImportRecords(ctx, from.ID, providerZone, false); err != nil {
++		t.Fatal(err)
++	}
++	for i, r := range []model.Record{
++		{Name: "*", Type: model.TypeCNAME, Content: "lb.example.net", Proxied: true},
++		{Name: "*", Type: model.TypeTXT, Content: `quote " semicolon ; backslash \ paren ( é`},
++		{Name: "p", Type: model.TypeA, Content: "192.0.2.1", Proxied: true, TTL: 60, Comment: "proxied"},
++		{Name: "q", Type: model.TypeA, Content: "192.0.2.1", Comment: "proxied"},
++		{Name: "r", Type: model.TypeA, Content: "192.0.2.1", Comment: "not ; proxied"},
++		{Name: "s", Type: model.TypeA, Content: "192.0.2.1", Comment: "a;b;", TTL: 60},
++		{Name: "t", Type: model.TypeA, Content: "192.0.2.1", Comment: "a;", Proxied: true},
++		{Name: "u", Type: model.TypeHTTPS, Content: `1 . alpn="h2,h3" port=8443 ipv4hint=192.0.2.1`},
++		{Name: "_443._tcp.u", Type: model.TypeTLSA, Content: "3 1 1 ABCDEF"},
++		{Name: "u", Type: model.TypeSSHFP, Content: "4 1 0123456789abcdef0123456789abcdef01234567"},
++		{Name: "_dns", Type: model.TypeSVCB, Content: "1 DNS.example.net alpn=dot"},
++	} {
++		if _, _, err := e.svc.CreateRecord(ctx, from.ID, &r); err != nil {
++			t.Fatalf("record %d: %v", i, err)
++		}
++	}
++	// A line break in a comment does not start another line.
++	if _, _, err := e.svc.CreateRecord(ctx, from.ID, &model.Record{Name: "nl", Type: model.TypeTXT, Content: "x", Comment: "one\nevil A 192.0.2.66"}); err != nil {
++		t.Fatal(err)
++	}
++
++	file := e.export(t, from.ID)
++	if golden, err := os.ReadFile("testdata/export.zone"); err != nil || string(golden) != withoutComments(file) {
++		t.Errorf("export differs from testdata/export.zone (%v):\n%s", err, file)
++	}
++	for _, ns := range from.Nameservers {
++		if want := "\n; @ 86400 IN NS " + ns + ".\n"; !strings.Contains(file, want) {
++			t.Errorf("export lacks %q:\n%s", want, file)
++		}
++	}
++	if want := "\n; @ 3600 IN SOA " + from.Nameservers[0] + ". hostmaster.platform.test. (serial) "; !strings.Contains(file, want) {
++		t.Errorf("export lacks %q:\n%s", want, file)
++	}
++	res, err := e.svc.ImportRecords(ctx, to.ID, strings.Replace(file, "$ORIGIN example.com.", "$ORIGIN example.org.", 1), false)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if len(res.Skipped)+len(res.Adjusted) != 0 {
++		t.Errorf("skipped %+v adjusted %+v", res.Skipped, res.Adjusted)
++	}
++	var want []string
++	for _, l := range lines(e.records(t, from.ID)) {
++		name, rest, _ := strings.Cut(strings.ReplaceAll(l, `one\nevil`, "one evil"), " ")
++		want = append(want, strings.Replace(name, "example.com", "example.org", 1)+" "+rest)
++	}
++	slices.Sort(want)
++	if got := lines(e.records(t, to.ID)); !slices.Equal(got, want) {
++		t.Errorf("imported\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
++	}
++	again := e.export(t, to.ID)
++	if got := strings.Replace(withoutComments(again), "$ORIGIN example.org.", "$ORIGIN example.com.", 1); got != withoutComments(file) {
++		t.Errorf("second export:\n%s\nfirst:\n%s", again, file)
++	}
++	// The file of a zone holds nothing new for that zone.
++	res, err = e.svc.ImportRecords(ctx, from.ID, file, false)
++	if err != nil || len(res.Created)+len(res.Skipped)+len(res.Adjusted) != 0 {
++		t.Errorf("import into the exported zone: %+v, %v", res, err)
++	}
++	if _, err := e.svc.ExportRecords(ctx, "zn_missing"); !errors.Is(err, store.ErrNotFound) {
++		t.Errorf("missing zone: %v", err)
++	}
++}
++
++// withoutComments drops the lines of an export that are comments: they name
++// the platform's nameservers, which differ from zone to zone.
++func withoutComments(file string) string {
++	var b strings.Builder
++	for l := range strings.Lines(file) {
++		if !strings.HasPrefix(l, ";") {
++			b.WriteString(l)
++		}
++	}
++	return b.String()
++}
++
++func FuzzZoneFile(f *testing.F) {
++	f.Add(providerZone)
++	for _, s := range []string{
++		"$GENERATE 1-65535 h$ A 192.0.2.1", "($gen\rerate 1-9 h$ PTR a)", " $INCLUDE /etc/passwd", "$TTL 1w\n$ORIGIN a\nb A 192.0.2.1 ; x ; proxied",
++		"a TXT ( \"x\" ; one\n \"y\" ) ; proxied", "a 0 HTTPS 1 . alpn=h2 key7=\"\\\"\"", "a TYPE1 \\# 4 c0000201", "a CH A 192.0.2.1", "a\\ b TXT \\\"x;y", "a TXT ;\x00", "a TXT x ; " + strings.Repeat("b", 254) + " c",
++	} {
++		f.Add(s)
++	}
++	z := &model.Zone{Meta: model.Meta{ID: "zn_a"}, Name: "example.com"}
++	f.Fuzz(func(t *testing.T, file string) {
++		if len(file) > 1<<14 {
++			return
++		}
++		got, err := parseZoneFile(z, file)
++		if err != nil {
++			var ve *model.ValidationError
++			if !errors.As(err, &ve) || len(ve.Errors) > maxEntryErrors {
++				t.Fatalf("error %v", err)
++			}
++			return
++		}
++		// One line makes one record at most, and a line number exists.
++		n := strings.Count(file, "\n") + 1
++		if len(got.records)+len(got.skipped) > n {
++			t.Fatalf("%d records and %d skipped from %d lines", len(got.records), len(got.skipped), n)
++		}
++		var recs []*model.Record
++		last := 0
++		for _, r := range got.records {
++			if r.line <= last || r.line > n {
++				t.Fatalf("line %d after line %d of %d", r.line, last, n)
++			}
++			last = r.line
++			if err := r.rec.Validate(); err != nil {
++				t.Fatalf("%s: %v", line(r.rec), err)
++			}
++			recs = append(recs, r.rec)
++		}
++		// Written and read again, the records are the same.
++		want := lines(recs)
++		text := formatZoneFile(z, nil, recs)
++		again, err := parseZoneFile(z, text)
++		if err != nil || len(again.adjusted)+len(again.skipped) != 0 {
++			t.Fatalf("reading\n%s: %v", text, err)
++		}
++		recs = nil
++		for _, r := range again.records {
++			recs = append(recs, r.rec)
++		}
++		if have := lines(recs); !slices.Equal(have, want) {
++			t.Fatalf("read\n%s\nwant\n%s", strings.Join(have, "\n"), strings.Join(want, "\n"))
++		}
++	})
++}
+diff --git a/internal/e2e/dns_import_test.go b/internal/e2e/dns_import_test.go
+new file mode 100644
+index 0000000..cca9edf
+--- /dev/null
++++ b/internal/e2e/dns_import_test.go
+@@ -0,0 +1,134 @@
++package e2e
++
++import (
++	"io"
++	"net/http"
++	"slices"
++	"strings"
++	"testing"
++
++	"github.com/miekg/dns"
++
++	"github.com/Praximations/cloudflare/internal/control"
++	"github.com/Praximations/cloudflare/internal/model"
++	"github.com/Praximations/cloudflare/internal/testenv"
++)
++
++// importZone imports a zone file through the API and returns the answer.
++func importZone(t *testing.T, env *testenv.Env, zoneID, file string) control.RecordImport {
++	t.Helper()
++	req, err := http.NewRequest("POST", env.URL+"/api/v1/zones/"+zoneID+"/dns_records/import", strings.NewReader(file))
++	if err != nil {
++		t.Fatal(err)
++	}
++	req.Header.Set("Authorization", "Bearer "+env.AdminToken)
++	req.Header.Set("Content-Type", "text/dns")
++	resp, err := http.DefaultClient.Do(req)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer resp.Body.Close()
++	body, err := io.ReadAll(resp.Body)
++	if err != nil {
++		t.Fatal(err)
++	}
++	r := testenv.Response{Status: resp.StatusCode, Header: resp.Header, Body: body}
++	if r.Status != http.StatusOK {
++		t.Fatalf("import: %d %s", r.Status, r.Body)
++	}
++	var out control.RecordImport
++	r.Decode(t, &out)
++	return out
++}
++
++// TestImportZoneFile moves a domain: the zone file of another provider goes
++// in with one call and one revision, and the edge answers every record of
++// it. Then the apex becomes a proxied CNAME, beside which the mail records
++// stay and are still answered.
++func TestImportZoneFile(t *testing.T) {
++	env := testenv.Start(t, testenv.Options{})
++	ns := env.DNS(0)
++	zone, _ := env.CreateZone("shop.test", nil)
++
++	res := importZone(t, env, zone.ID, `$ORIGIN shop.test.
++$TTL 1h
++@	IN	SOA	ns1.old.example. hostmaster.old.example. ( 2026122001
++			7200 3600 1209600 3600 )
++	IN	NS	ns1.old.example.
++	IN	A	192.0.2.10
++	IN	MX	10 mx1.mail.example.
++	IN	MX	20 mx2.mail.example.
++	IN	TXT	"v=spf1 include:_spf.mail.example ~all"
++	IN	CAA	0 issue "ca.example"
++www	IN	CNAME	shop.test.
++s1._domainkey	IN	TXT	( "v=DKIM1; k=rsa; "
++	"p=MIIBIjANBgkq" )
++_sip._tcp	IN	SRV	10 60 5060 sip
++sip	IN	A	192.0.2.30
++api	IN	CNAME	hosted.example.net. ; proxied
++api	IN	TXT	"beside a proxied CNAME"
++_443._tcp.sip	IN	TLSA	3 1 1 abcdef
++sip	IN	SSHFP	4 1 0123456789abcdef0123456789abcdef01234567
++alt	IN	HTTPS	1 . alpn=h2 ipv4hint=192.0.2.50
++_dns	IN	SVCB	1 dns.shop.test. port=853 alpn=dot
++`)
++	if len(res.Created) != 15 || len(res.Skipped) != 2 {
++		t.Fatalf("created %d, skipped %+v", len(res.Created), res.Skipped)
++	}
++	env.WaitApplied(uint64(res.Rev))
++
++	type question struct {
++		name  string
++		qtype uint16
++		want  []string
++	}
++	check := func(when string, qs []question) {
++		t.Helper()
++		for _, q := range qs {
++			m := ns.Query(q.name, q.qtype)
++			got := answers(m)
++			slices.Sort(got)
++			if m.Rcode != dns.RcodeSuccess || !m.Authoritative || !slices.Equal(got, q.want) {
++				t.Errorf("%s: %s %s: rcode %s, answer %q; want %q", when, q.name, dns.TypeToString[q.qtype], dns.RcodeToString[m.Rcode], got, q.want)
++			}
++		}
++	}
++	mail := []question{
++		{"shop.test", dns.TypeMX, []string{"10 mx1.mail.example.", "20 mx2.mail.example."}},
++		{"shop.test", dns.TypeTXT, []string{`"v=spf1 include:_spf.mail.example ~all"`}},
++		{"shop.test", dns.TypeCAA, []string{`0 issue "ca.example"`}},
++		{"s1._domainkey.shop.test", dns.TypeTXT, []string{`"v=DKIM1; k=rsa; " "p=MIIBIjANBgkq"`}},
++	}
++	check("imported", append([]question{
++		{"shop.test", dns.TypeA, []string{"192.0.2.10"}},
++		{"www.shop.test", dns.TypeCNAME, []string{"shop.test."}},
++		{"_sip._tcp.shop.test", dns.TypeSRV, []string{"10 60 5060 sip.shop.test."}},
++		{"sip.shop.test", dns.TypeA, []string{"192.0.2.30"}},
++		{"api.shop.test", dns.TypeTXT, []string{`"beside a proxied CNAME"`}},
++		{"_443._tcp.sip.shop.test", dns.TypeTLSA, []string{"3 1 1 abcdef"}},
++		{"sip.shop.test", dns.TypeSSHFP, []string{"4 1 0123456789ABCDEF0123456789ABCDEF01234567"}},
++		{"alt.shop.test", dns.TypeHTTPS, []string{`1 . alpn="h2" ipv4hint="192.0.2.50"`}},
++		{"_dns.shop.test", dns.TypeSVCB, []string{`1 dns.shop.test. alpn="dot" port="853"`}},
++	}, mail...))
++	// The names of the platform's servers, not the old provider's.
++	if got := answers(ns.Query("shop.test", dns.TypeNS)); len(got) != 2 || slices.Contains(got, "ns1.old.example.") {
++		t.Errorf("NS %q", got)
++	}
++	edgeAddr := answers(ns.Query("api.shop.test", dns.TypeA))
++	if len(edgeAddr) == 0 {
++		t.Fatal("no address for the proxied name")
++	}
++
++	// A set of changes in one call puts a proxied CNAME in the place of the
++	// apex A record.
++	i := slices.IndexFunc(res.Created, func(r *model.Record) bool { return r.Name == "shop.test" && r.Type == model.TypeA })
++	rev := env.Call("POST", "/api/v1/zones/"+zone.ID+"/dns_records/batch", map[string]any{
++		"delete": []string{res.Created[i].ID},
++		"create": []any{map[string]any{"name": "@", "type": "CNAME", "content": "hosted.example.net", "proxied": true}},
++	}, nil)
++	env.WaitApplied(rev)
++	check("apex CNAME", append([]question{
++		{"shop.test", dns.TypeA, edgeAddr},
++		{"shop.test", dns.TypeCNAME, nil},
++	}, mail...))
++}
+diff --git a/internal/model/names.go b/internal/model/names.go
+index 79b2b38..1f64f67 100644
+--- a/internal/model/names.go
++++ b/internal/model/names.go
+@@ -77,6 +77,8 @@ func checkLabel(l string, allowUnderscore bool) error {
+ 				return errors.New("label may not start or end with '-'")
+ 			}
+ 		case c == '_' && allowUnderscore:
++		case c >= 0x80:
++			return errors.New("invalid character in name (only a-z, 0-9, '-' allowed): write it in its xn-- form")
+ 		default:
+ 			return errors.New("invalid character in name (only a-z, 0-9, '-' allowed)")
+ 		}
+diff --git a/internal/model/names_test.go b/internal/model/names_test.go
+index b10d762..75d8369 100644
+--- a/internal/model/names_test.go
++++ b/internal/model/names_test.go
+@@ -46,6 +46,7 @@ func TestNormalizeName(t *testing.T) {
+ 		{"space inside", "exa mple.com", NameOptions{}, "", "invalid character"},
+ 		{"at sign", "ex@mple.com", NameOptions{}, "", "invalid character"},
+ 		{"non-ascii", "bücher.de", NameOptions{}, "", "invalid character"},
++		{"non-ascii says what to write", "bücher.de", NameOptions{}, "", "write it in its xn-- form"},
+ 		{"slash", "a/b.com", NameOptions{}, "", "invalid character"},
+ 		{"underscore not allowed", "_dmarc.example.com", NameOptions{}, "", "invalid character"},
+ 		{"underscore allowed", "_dmarc.example.com", under, "_dmarc.example.com", ""},
+diff --git a/internal/model/record.go b/internal/model/record.go
+index 3d0f945..cb905a1 100644
+--- a/internal/model/record.go
++++ b/internal/model/record.go
+@@ -1,8 +1,12 @@
+ package model
+ 
+ import (
++	"cmp"
+ 	"fmt"
++	"regexp"
++	"slices"
+ 	"strings"
++	"unicode/utf8"
+ 
+ 	"github.com/miekg/dns"
+ )
+@@ -19,10 +23,15 @@ const (
+ 	TypeNS    RecordType = "NS"
+ 	TypeSRV   RecordType = "SRV"
+ 	TypeCAA   RecordType = "CAA"
++	TypeHTTPS RecordType = "HTTPS"
++	TypeSVCB  RecordType = "SVCB"
++	TypeTLSA  RecordType = "TLSA"
++	TypeSSHFP RecordType = "SSHFP"
+ )
+ 
+ // SupportedRecordTypes lists the types accepted by the API.
+-var SupportedRecordTypes = []RecordType{TypeA, TypeAAAA, TypeCNAME, TypeTXT, TypeMX, TypeNS, TypeSRV, TypeCAA}
++var SupportedRecordTypes = []RecordType{TypeA, TypeAAAA, TypeCNAME, TypeTXT, TypeMX, TypeNS, TypeSRV, TypeCAA,
++	TypeHTTPS, TypeSVCB, TypeTLSA, TypeSSHFP}
+ 
+ func (t RecordType) supported() bool {
+ 	for _, s := range SupportedRecordTypes {
+@@ -41,7 +50,7 @@ const (
+ 	DefaultTTL     uint32 = 300
+ 	MinTTL         uint32 = 30
+ 	MaxTTL         uint32 = 86400
+-	maxCommentLen         = 255
++	MaxCommentLen         = 255 // of a record, in bytes
+ 	maxContentLen         = 4096
+ 	maxTXTChunkLen        = 255
+ )
+@@ -113,8 +122,8 @@ func (r *Record) Validate() error {
+ 	if r.Proxied && !r.Type.Proxiable() {
+ 		ve.Add("proxied", "only A, AAAA and CNAME records can be proxied")
+ 	}
+-	if len(r.Comment) > maxCommentLen {
+-		ve.Add("comment", "longer than %d bytes", maxCommentLen)
++	if len(r.Comment) > MaxCommentLen {
++		ve.Add("comment", "longer than %d bytes", MaxCommentLen)
+ 	}
+ 	return ve.Err()
+ }
+@@ -123,9 +132,10 @@ func (r *Record) Validate() error {
+ // canonical presentation form (as printed by miekg/dns, without the header).
+ // Unquoted TXT content is treated as one literal string (split into 255-byte
+ // chunks); quoted TXT content is parsed as presentation format. Domain names
+-// in RDATA (CNAME, NS, MX, SRV targets) and CAA tags are lowercased, since
+-// DNS compares them case-insensitively. Both the input and the canonical
+-// output must fit in maxContentLen, so the result is always accepted again.
++// in RDATA (CNAME, NS, MX, SRV, HTTPS, SVCB targets) and CAA tags are
++// lowercased, since DNS compares them case-insensitively. Both the input and
++// the canonical output must fit in maxContentLen, so the result is always
++// accepted again.
+ func CanonicalContent(t RecordType, content string) (string, error) {
+ 	content = strings.TrimSpace(content)
+ 	if content == "" {
+@@ -139,7 +149,7 @@ func CanonicalContent(t RecordType, content string) (string, error) {
+ 	}
+ 	rr, err := dns.NewRR("x.invalid. 300 IN " + string(t) + " " + content)
+ 	if err != nil {
+-		return "", fmt.Errorf("invalid %s content: %v", t, trimDNSErr(err))
++		return "", fmt.Errorf("invalid %s content: %s", t, DNSErrorText(err))
+ 	}
+ 	if rr == nil {
+ 		return "", fmt.Errorf("invalid %s content", t)
+@@ -157,15 +167,45 @@ func CanonicalContent(t RecordType, content string) (string, error) {
+ 			return "", fmt.Errorf("AAAA record content must be an IPv6 address")
+ 		}
+ 	case *dns.CNAME:
+-		v.Target = strings.ToLower(v.Target)
++		err = canonicalTarget(&v.Target, content)
+ 	case *dns.NS:
+-		v.Ns = strings.ToLower(v.Ns)
++		err = canonicalTarget(&v.Ns, content)
+ 	case *dns.MX:
+-		v.Mx = strings.ToLower(v.Mx)
++		err = canonicalTarget(&v.Mx, content)
+ 	case *dns.SRV:
+-		v.Target = strings.ToLower(v.Target)
++		err = canonicalTarget(&v.Target, content)
+ 	case *dns.CAA:
+ 		v.Tag = strings.ToLower(v.Tag)
++		if v.Tag == "" || strings.Trim(v.Tag, "abcdefghijklmnopqrstuvwxyz0123456789") != "" {
++			err = fmt.Errorf("a tag has only letters and digits, such as issue or issuewild")
++		}
++	case *dns.HTTPS:
++		err = canonicalSVCB(&v.SVCB, content)
++	case *dns.SVCB:
++		err = canonicalSVCB(v, content)
++	case *dns.TLSA:
++		v.Certificate = strings.ToLower(v.Certificate)
++		if v.Certificate == "" {
++			err = fmt.Errorf("the certificate data is missing")
++		}
++	case *dns.SSHFP:
++		n := len(v.FingerPrint)
++		if n == 0 {
++			err = fmt.Errorf("the fingerprint is missing")
++		} else if v.Type == 1 && n != 40 || v.Type == 2 && n != 64 {
++			err = fmt.Errorf("a fingerprint of type 1 has 40 hexadecimal digits, one of type 2 has 64; this one has %d", n)
++		}
++	}
++	switch t {
++	case TypeHTTPS, TypeSVCB, TypeTLSA, TypeSSHFP:
++		// The parser accepts data of these types that cannot be sent, such
++		// as a fingerprint that is not hexadecimal.
++		if err == nil {
++			_, err = dns.PackRR(rr, make([]byte, 2*maxContentLen), 0, nil, false)
++		}
++	}
++	if err != nil {
++		return "", fmt.Errorf("invalid %s content: %s", t, DNSErrorText(err))
+ 	}
+ 	full := rr.String()
+ 	hdr := rr.Header().String()
+@@ -176,6 +216,63 @@ func CanonicalContent(t RecordType, content string) (string, error) {
+ 	return out, nil
+ }
+ 
++// canonicalTarget lowercases target, a name in content. It refuses a single
++// label or "@" that is written without a final dot: whoever writes that means
++// a name in the zone, and would get one directly below the root.
++func canonicalTarget(target *string, content string) error {
++	if dns.CountLabel(*target) < 2 && !slices.Contains(strings.Fields(content), *target) {
++		return fmt.Errorf("the target must be a full name, such as mail.example.com: the zone's name is not added to it")
++	}
++	*target = strings.ToLower(*target)
++	return nil
++}
++
++// dohPath matches a dohpath parameter: a path with the variable that RFC 9461
++// asks for, and no other.
++var dohPath = regexp.MustCompile(`^/[^{}]*\{\?dns\}[^{}]*$`)
++
++// canonicalSVCB makes the target and the parameters of an SVCB or HTTPS
++// record canonical; the parameters are sorted by key. It refuses what the
++// parser accepts against RFC 9460: a client ignores such a record, and BIND
++// drops the whole answer that holds it.
++func canonicalSVCB(v *dns.SVCB, content string) error {
++	if err := canonicalTarget(&v.Target, content); err != nil {
++		return err
++	}
++	slices.SortStableFunc(v.Value, func(a, b dns.SVCBKeyValue) int { return cmp.Compare(a.Key(), b.Key()) })
++	has := func(k dns.SVCBKey) bool {
++		return slices.ContainsFunc(v.Value, func(p dns.SVCBKeyValue) bool { return p.Key() == k })
++	}
++	for _, p := range v.Value {
++		switch p := p.(type) {
++		case *dns.SVCBMandatory:
++			slices.Sort(p.Code)
++			p.Code = slices.Compact(p.Code)
++			if len(p.Code) == 0 {
++				return fmt.Errorf("mandatory names no key")
++			}
++			for _, k := range p.Code {
++				if k == dns.SVCB_MANDATORY || !has(k) {
++					return fmt.Errorf("mandatory names a key that the record does not have")
++				}
++			}
++		case *dns.SVCBAlpn:
++			if len(p.Alpn) == 0 {
++				return fmt.Errorf("alpn names no protocol")
++			}
++		case *dns.SVCBNoDefaultAlpn:
++			if !has(dns.SVCB_ALPN) {
++				return fmt.Errorf("no-default-alpn needs alpn beside it")
++			}
++		case *dns.SVCBDoHPath:
++			if !dohPath.MatchString(p.Template) || !utf8.ValidString(p.Template) {
++				return fmt.Errorf("dohpath must be a path that holds {?dns}, such as /dns-query{?dns}")
++			}
++		}
++	}
++	return nil
++}
++
+ func quoteTXT(s string) string {
+ 	var parts []string
+ 	for len(s) > 0 {
+@@ -192,10 +289,24 @@ func quoteTXT(s string) string {
+ 	return strings.Join(parts, " ")
+ }
+ 
+-func trimDNSErr(err error) string {
++// dnsErrorTexts replaces the start of texts of the DNS library's parser that
++// give no reason or a misleading one.
++var dnsErrorTexts = [][2]string{
++	{": ", "a parameter is not valid: "},
++	{"not a TTL: ", "neither a TTL nor a known record type: "},
++	{"bad SVCB key: ", "not a parameter's name (write dohpath, not key7): "},
++}
++
++// DNSErrorText returns the text of an error of the DNS library's parser.
++func DNSErrorText(err error) string {
+ 	s := err.Error()
+ 	if i := strings.Index(s, "dns: "); i >= 0 {
+ 		s = s[i+5:]
+ 	}
++	for _, t := range dnsErrorTexts {
++		if rest, ok := strings.CutPrefix(s, t[0]); ok {
++			return t[1] + rest
++		}
++	}
+ 	return s
+ }
+diff --git a/internal/model/record_test.go b/internal/model/record_test.go
+index 386d6a4..ea2cf9f 100644
+--- a/internal/model/record_test.go
++++ b/internal/model/record_test.go
+@@ -50,6 +50,7 @@ func TestCanonicalContent(t *testing.T) {
+ 		{"CAA unquoted value", TypeCAA, `0 issuewild letsencrypt.org`, `0 issuewild "letsencrypt.org"`, ""},
+ 		{"CAA critical flag", TypeCAA, `128 iodef "mailto:sec@example.com"`, `128 iodef "mailto:sec@example.com"`, ""},
+ 		{"CAA missing value", TypeCAA, `0 issue`, "", "invalid CAA content"},
++		{"CAA bad tag", TypeCAA, `0 issue-wild "ca.example"`, "", "invalid CAA content: a tag has only letters and digits"},
+ 
+ 		// TXT: unquoted input is one literal string.
+ 		{"TXT plain", TypeTXT, "hello world", q("hello world"), ""},
+@@ -73,6 +74,53 @@ func TestCanonicalContent(t *testing.T) {
+ 		{"TXT quoted long split", TypeTXT, q(a255 + a45), q(a255) + " " + q(a45), ""},
+ 		{"TXT unterminated quote", TypeTXT, `"abc`, "", "invalid TXT content"},
+ 
++		// HTTPS and SVCB: target lowercased, parameters sorted by key.
++		{"HTTPS", TypeHTTPS, `1 . alpn=h2,h3 ipv4hint=192.0.2.1`, `1 . alpn="h2,h3" ipv4hint="192.0.2.1"`, ""},
++		{"HTTPS sorted", TypeHTTPS, `1 CDN.Example.net. port=8443 alpn=h2 mandatory=port,alpn`, `1 cdn.example.net. mandatory="alpn,port" alpn="h2" port="8443"`, ""},
++		{"HTTPS alias", TypeHTTPS, "0 Other.Example.net", "0 other.example.net.", ""},
++		{"HTTPS mandatory missing", TypeHTTPS, "1 . mandatory=port alpn=h2", "", "invalid HTTPS content: mandatory names a key that the record does not have"},
++		{"HTTPS mandatory itself", TypeHTTPS, "1 . mandatory=mandatory", "", "invalid HTTPS content"},
++		{"HTTPS key twice", TypeHTTPS, "1 . alpn=h2 alpn=h3", "", "invalid HTTPS content"},
++		{"HTTPS bad hint", TypeHTTPS, "1 . ipv4hint=2001:db8::1", "", "invalid HTTPS content"},
++		{"HTTPS without target", TypeHTTPS, "1", "", "invalid HTTPS content"},
++		{"HTTPS mandatory twice", TypeHTTPS, "1 . mandatory=alpn,alpn alpn=h2", `1 . mandatory="alpn" alpn="h2"`, ""},
++		{"HTTPS empty alpn", TypeHTTPS, `1 . alpn=""`, "", "alpn names no protocol"},
++		{"HTTPS no-default-alpn alone", TypeHTTPS, "1 . no-default-alpn port=8443", "", "no-default-alpn needs alpn"},
++		{"HTTPS no-default-alpn", TypeHTTPS, "1 . no-default-alpn alpn=h2", `1 . alpn="h2" no-default-alpn=""`, ""},
++		{"HTTPS bad port says so", TypeHTTPS, "1 . port=99999", "", `invalid HTTPS content: a parameter is not valid: "port=99999"`},
++		{"HTTPS relative target", TypeHTTPS, "1 @ alpn=h2", "", "the target must be a full name"},
++		{"SVCB", TypeSVCB, "1 DNS.example.net port=853 alpn=dot", `1 dns.example.net. alpn="dot" port="853"`, ""},
++		{"SVCB bad priority", TypeSVCB, "x dns.example.net", "", "invalid SVCB content"},
++		{"SVCB dohpath", TypeSVCB, "1 dns.example.net dohpath=/dns-query{?dns}", `1 dns.example.net. dohpath="/dns-query{?dns}"`, ""},
++		{"SVCB dohpath without variable", TypeSVCB, "1 dns.example.net dohpath=/dns-query", "", "dohpath must be a path that holds {?dns}"},
++		{"SVCB dohpath not a path", TypeSVCB, "1 dns.example.net dohpath=q{?dns}", "", "dohpath must be a path"},
++		{"SVCB dohpath open brace", TypeSVCB, "1 dns.example.net dohpath=/{?dns}{", "", "dohpath must be a path"},
++		{"SVCB dohpath not UTF-8", TypeSVCB, `1 dns.example.net dohpath=/\255{?dns}`, "", "dohpath must be a path"},
++		{"SVCB dohpath by number", TypeSVCB, "1 dns.example.net key7=/dns-query{?dns}", "", "write dohpath, not key7"},
++
++		// A target is a full name; one label or "@" would be a name below the root.
++		{"CNAME one label", TypeCNAME, "www", "", "invalid CNAME content: the target must be a full name"},
++		{"CNAME at sign", TypeCNAME, "@", "", "the target must be a full name"},
++		{"CNAME one label with a dot", TypeCNAME, "Localhost.", "localhost.", ""},
++		{"NS one label", TypeNS, "ns1", "", "the target must be a full name"},
++		{"MX one label", TypeMX, "10 mail", "", "the target must be a full name"},
++		{"MX at sign", TypeMX, "10 @", "", "the target must be a full name"},
++		{"MX null", TypeMX, "0 .", "0 .", ""},
++		{"SRV one label", TypeSRV, "1 2 3 sip", "", "the target must be a full name"},
++
++		// TLSA and SSHFP: hexadecimal data in one case.
++		{"TLSA", TypeTLSA, "3 1 1 ABCDEF 0123", "3 1 1 abcdef0123", ""},
++		{"TLSA without data", TypeTLSA, "3 1 1", "", "invalid TLSA content"},
++		{"TLSA not hexadecimal", TypeTLSA, "3 1 1 xyz0", "", "invalid TLSA content"},
++		{"TLSA bad usage", TypeTLSA, "300 1 1 ab", "", "invalid TLSA content"},
++		{"SSHFP", TypeSSHFP, "4 2 " + strings.Repeat("abcdef01 ", 8), "4 2 " + strings.Repeat("ABCDEF01", 8), ""},
++		{"SSHFP SHA-1", TypeSSHFP, "4 1 " + strings.Repeat("ab", 20), "4 1 " + strings.Repeat("AB", 20), ""},
++		{"SSHFP other type", TypeSSHFP, "4 3 ab", "4 3 AB", ""},
++		{"SSHFP cut off", TypeSSHFP, "4 2 " + strings.Repeat("ab", 31), "", "one of type 2 has 64; this one has 62"},
++		{"SSHFP SHA-1 as SHA-256", TypeSSHFP, "4 2 " + strings.Repeat("ab", 20), "", "one of type 2 has 64; this one has 40"},
++		{"SSHFP without data", TypeSSHFP, "4 2", "", "invalid SSHFP content"},
++		{"SSHFP not hexadecimal", TypeSSHFP, "4 2 " + strings.Repeat("xy", 32), "", "invalid SSHFP content: encoding/hex"},
++
+ 		// Limits and empty input.
+ 		{"empty", TypeA, "", "", "content is empty"},
+ 		{"blank", TypeTXT, "   ", "", "content is empty"},

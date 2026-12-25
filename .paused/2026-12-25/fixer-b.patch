@@ -1,5 +1,5 @@
 diff --git a/internal/api/api_test.go b/internal/api/api_test.go
-index a2fd579dbbd9d6a5242f6f9d2c40a6ff904132b7..e7927bd763a11e825ae30f4596d56985b57bad42 100644
+index a2fd579..b44a0dc 100644
 --- a/internal/api/api_test.go
 +++ b/internal/api/api_test.go
 @@ -355,9 +355,10 @@ func TestZonesCRUD(t *testing.T) {
@@ -27,19 +27,25 @@ index a2fd579dbbd9d6a5242f6f9d2c40a6ff904132b7..e7927bd763a11e825ae30f4596d56985
  	var put model.Route
  	e.do(t, "PUT", routes+"/"+rt.ID, map[string]any{"host": "*.example.com", "path_prefix": "/api", "pools": []string{p.ID}}, "If-Match", etag(rt.Version)).
  		write(t, http.StatusOK).decode(t, &put)
-@@ -525,6 +530,10 @@ func TestRoutesAndPools(t *testing.T) {
+@@ -518,10 +523,15 @@ func TestRoutesAndPools(t *testing.T) {
+ 	e.do(t, "PUT", "/api/v1/pools/"+p.ID, map[string]any{"name": "web2", "origins": []map[string]any{{"name": "a", "address": "192.0.2.9"}}}).
+ 		write(t, http.StatusOK)
+ 
++	// The pool has no health_check.
++	health := decodeList[control.OriginHealth](t, e.do(t, "GET", "/api/v1/pools/"+p.ID+"/health", nil).want(t, http.StatusOK))
++	if len(health) != 1 || health[0].Checked || !strings.HasPrefix(health[0].Note, "not checked: ") {
++		t.Errorf("health = %+v, want it not checked", health)
++	}
+ 	if err := e.hub.Report(context.Background(), configsync.Status{EdgeID: "edge-1", Unhealthy: []string{p.ID + "/a"}}); err != nil {
+ 		t.Fatal(err)
+ 	}
+-	health := decodeList[control.OriginHealth](t, e.do(t, "GET", "/api/v1/pools/"+p.ID+"/health", nil).want(t, http.StatusOK))
++	health = decodeList[control.OriginHealth](t, e.do(t, "GET", "/api/v1/pools/"+p.ID+"/health", nil).want(t, http.StatusOK))
  	if len(health) != 1 || health[0].Healthy || len(health[0].UnhealthyOn) != 1 || health[0].UnhealthyOn[0] != "edge-1" {
  		t.Errorf("health = %+v", health)
  	}
-+	// The pool has no health_check.
-+	if health[0].Checked || !strings.HasPrefix(health[0].Note, "not checked: ") {
-+		t.Errorf("health = %+v, want it not checked", health)
-+	}
- 
- 	e.do(t, "DELETE", routes+"/"+rt.ID, nil).write(t, http.StatusNoContent)
- 	e.do(t, "DELETE", "/api/v1/pools/"+p.ID, nil).write(t, http.StatusNoContent)
 diff --git a/internal/api/features_rulesets_test.go b/internal/api/features_rulesets_test.go
-index 3326a80a474ae54bd8b2f6096de250f5390052d1..cc1811e72ab94e3e2e1d613f19af147c10beb00a 100644
+index 3326a80..cc1811e 100644
 --- a/internal/api/features_rulesets_test.go
 +++ b/internal/api/features_rulesets_test.go
 @@ -234,6 +234,47 @@ func TestSecuritySettingsAPI(t *testing.T) {
@@ -91,7 +97,7 @@ index 3326a80a474ae54bd8b2f6096de250f5390052d1..cc1811e72ab94e3e2e1d613f19af147c
  // the limit is accepted next to the costliest managed WAF, which changing
  // the paranoia level cannot then break (the managed rules are accounted
 diff --git a/internal/api/respond.go b/internal/api/respond.go
-index c144c25972c6c8f4c72d210a5f65a623ced2231c..aaeaf6388ebec4e7c8285a87a3b881bff0a4eefc 100644
+index c144c25..aaeaf63 100644
 --- a/internal/api/respond.go
 +++ b/internal/api/respond.go
 @@ -127,6 +127,8 @@ func classify(err error) (int, string, string, []model.FieldError) {
@@ -104,7 +110,7 @@ index c144c25972c6c8f4c72d210a5f65a623ced2231c..aaeaf6388ebec4e7c8285a87a3b881bf
  		return http.StatusConflict, "already_exists", err.Error(), nil
  	case errors.Is(err, control.ErrInUse):
 diff --git a/internal/api/zones.go b/internal/api/zones.go
-index 78bcf5add21a04a0776afc625b1c1d1953c6ffe6..f49233abae43525818d299602b8ab1cdab7f8121 100644
+index 78bcf5a..f49233a 100644
 --- a/internal/api/zones.go
 +++ b/internal/api/zones.go
 @@ -45,9 +45,10 @@ func (s *server) createZone(w http.ResponseWriter, r *http.Request) {
@@ -132,7 +138,7 @@ index 78bcf5add21a04a0776afc625b1c1d1953c6ffe6..f49233abae43525818d299602b8ab1cd
  	*model.Zone
  	Warnings []control.ZoneWarning `json:"warnings,omitempty"`
 diff --git a/internal/archtest/contracts_test.go b/internal/archtest/contracts_test.go
-index a71184492b750f9606cffc2fc7c4b97009c6d5b9..80c9ad2ca09b99ff59b690b6dd18b246f79225cb 100644
+index a711844..80c9ad2 100644
 --- a/internal/archtest/contracts_test.go
 +++ b/internal/archtest/contracts_test.go
 @@ -16,9 +16,11 @@ import (
@@ -162,8 +168,33 @@ index a71184492b750f9606cffc2fc7c4b97009c6d5b9..80c9ad2ca09b99ff59b690b6dd18b246
  func addMap(dst, src map[string]uint64) map[string]uint64 {
  	if dst == nil {
  		dst = map[string]uint64{}
+diff --git a/internal/compile/zone.go b/internal/compile/zone.go
+index 74c4101..490a250 100644
+--- a/internal/compile/zone.go
++++ b/internal/compile/zone.go
+@@ -199,7 +199,7 @@ func (zc *zoneCompiler) explicitRoutes(pools map[string]edgeconfig.Pool) (map[st
+ 			enabled = append(enabled, r)
+ 		}
+ 	}
+-	slices.SortFunc(enabled, compareRoutes)
++	slices.SortFunc(enabled, CompareRoutes)
+ 	out := make(map[string][]edgeconfig.Route)
+ 	for _, r := range enabled {
+ 		if !model.InZone(r.Host, zc.zone.Name) {
+@@ -233,9 +233,9 @@ func (zc *zoneCompiler) explicitRoutes(pools map[string]edgeconfig.Pool) (map[st
+ 	return out, nil
+ }
+ 
+-// compareRoutes orders routes for matching: priority (high first), longer
++// CompareRoutes orders routes for matching: priority (high first), longer
+ // path prefix, older, then ID.
+-func compareRoutes(a, b *model.Route) int {
++func CompareRoutes(a, b *model.Route) int {
+ 	if c := cmp.Compare(b.Priority, a.Priority); c != 0 {
+ 		return c
+ 	}
 diff --git a/internal/connector/connector_test.go b/internal/connector/connector_test.go
-index d1b4d07ebceece4714dc50616ebb5dba4ec90e65..c0d32b4f878dbd99365145e83e878a066ad5294c 100644
+index d1b4d07..c0d32b4 100644
 --- a/internal/connector/connector_test.go
 +++ b/internal/connector/connector_test.go
 @@ -1,10 +1,12 @@
@@ -201,7 +232,7 @@ index d1b4d07ebceece4714dc50616ebb5dba4ec90e65..c0d32b4f878dbd99365145e83e878a06
  // against a hand-written edge and serves a request over it.
  func TestTunnelServesRequests(t *testing.T) {
 diff --git a/internal/connector/handler.go b/internal/connector/handler.go
-index cfb59b045f867ab68636e1fc734a4f04e1b65d8b..95d90661e2a3e16d08f2216c4b881beba2d7f343 100644
+index cfb59b0..95d9066 100644
 --- a/internal/connector/handler.go
 +++ b/internal/connector/handler.go
 @@ -36,7 +36,9 @@ func newHandler(target *url.URL, transport http.RoundTripper, log *slog.Logger)
@@ -216,7 +247,7 @@ index cfb59b045f867ab68636e1fc734a4f04e1b65d8b..95d90661e2a3e16d08f2216c4b881beb
  			w.WriteHeader(http.StatusBadGateway)
  			_, _ = io.WriteString(w, "tunnel connector: local service unreachable\n")
 diff --git a/internal/control/activation.go b/internal/control/activation.go
-index 4013315ca118d579b17a8f615deb5b5bb60f536d..2d8fcb06f1091ca6b9107220193a4324994fc1db 100644
+index 4013315..fbfd0c1 100644
 --- a/internal/control/activation.go
 +++ b/internal/control/activation.go
 @@ -4,6 +4,8 @@ import (
@@ -292,7 +323,7 @@ index 4013315ca118d579b17a8f615deb5b5bb60f536d..2d8fcb06f1091ca6b9107220193a4324
  		changed = true
  	}
  	if z.LastCheck != text {
-@@ -256,18 +253,104 @@ func applyCheck(z *model.Zone, ok, match bool, text string, now time.Time) bool
+@@ -256,18 +253,131 @@ func applyCheck(z *model.Zone, ok, match bool, text string, now time.Time) bool
  	return changed
  }
  
@@ -304,9 +335,18 @@ index 4013315ca118d579b17a8f615deb5b5bb60f536d..2d8fcb06f1091ca6b9107220193a4324
 +// text as a warning of the zone.
 +const checkWarning = "warning: "
 +
++// removeDS starts the part of a LastCheck that asks the zone's owner to
++// remove DS records.
++const removeDS = "remove the DS record"
++
++// dsKept starts the LastCheck of a check that repeats what the last one said
++// about a DS record, because no parent server answered the question.
++const dsKept = checkWarning + "no parent server said this time whether there still is a DS record; the last check said: "
++
 +// checkOutcome returns the status and the LastCheck text that a delegation
 +// lookup with result d, or error err, gives zone z. A failed lookup changes
-+// no status.
++// no status. A zone without assigned nameservers stays pending or active: no
++// lookup says more about it, and only an earlier release made it moved.
 +//
 +// A pending zone becomes active when the parent delegates it to exactly its
 +// assigned nameservers. After that it stays active as long as the parent
@@ -314,15 +354,28 @@ index 4013315ca118d579b17a8f615deb5b5bb60f536d..2d8fcb06f1091ca6b9107220193a4324
 +// still reach the platform: only without any does it become moved, which
 +// stops its certificate renewals, and with one again it is active again.
 +//
-+// A DS record at the parent keeps a zone from becoming active: the platform
-+// does not sign zones, so resolvers that check DNSSEC reject its answers. If
-+// the parent's servers do not say whether there is one, the zone is activated
-+// all the same and the text says so.
++// A DS record at the parent keeps a pending zone from becoming active: the
++// platform does not sign zones, so resolvers that check DNSSEC reject its
++// answers. If the parent's servers do not say whether there is one, the zone
++// is activated all the same and the text says so. If the last check found one,
++// a single check without an answer changes nothing (dsKept): the answer may
++// just be lost.
 +func checkOutcome(z *model.Zone, d Delegation, err error) (model.ZoneStatus, string) {
 +	if err != nil {
 +		return z.Status, truncate("delegation lookup failed: "+err.Error(), maxLastErrorLen)
 +	}
 +	want, got := nameSet(z.Nameservers), nameSet(d.Nameservers)
++	if len(want) == 0 {
++		status, hint := z.Status, ""
++		switch status {
++		case model.ZoneMoved:
++			status = model.ZoneActive
++		case model.ZonePending:
++			hint = "; to activate it, start the control plane with -nameserver, then delete the zone and create it again with its records and routes"
++		}
++		return status, "the zone has no assigned nameservers, because the control plane ran without -nameserver when the zone was created: " +
++			"there is nothing to compare its delegation with, so it stays " + string(status) + hint
++	}
 +	missing, extra := namesNotIn(want, got), namesNotIn(got, want)
 +	expected := "; expected " + strings.Join(want, ", ")
 +
@@ -337,14 +390,18 @@ index 4013315ca118d579b17a8f615deb5b5bb60f536d..2d8fcb06f1091ca6b9107220193a4324
 +		text := "the parent zone delegates to " + strings.Join(got, ", ") + expected
 +		if len(d.DS) > 0 && status == model.ZonePending {
 +			// In a moved zone it is the new provider's and right.
-+			text = "before you change the nameservers, remove the " + dsRecords(d.DS) + " at the registrar, because this platform does not sign zones; " + text
++			text = "before you change the nameservers, " + removeDS + dsTags(d.DS) + " at the registrar and wait until its TTL has passed, often a day: " +
++				"resolvers keep it that long, and this platform does not sign zones; " + text
 +		}
 +		return status, truncate(text, maxLastErrorLen)
 +	}
 +
++	if d.DSErr != nil && strings.Contains(z.LastCheck, removeDS) && !strings.HasPrefix(z.LastCheck, dsKept) {
++		return z.Status, truncate(dsKept+strings.TrimPrefix(z.LastCheck, checkWarning), maxLastErrorLen)
++	}
 +	exact := len(missing) == 0 && len(extra) == 0
 +	status := z.Status
-+	if len(d.DS) == 0 && (exact || status == model.ZoneMoved) {
++	if status == model.ZoneMoved || exact && len(d.DS) == 0 {
 +		status = model.ZoneActive
 +	}
 +	text := "the parent zone delegates to the assigned nameservers (" + strings.Join(want, ", ") + ")"
@@ -364,14 +421,17 @@ index 4013315ca118d579b17a8f615deb5b5bb60f536d..2d8fcb06f1091ca6b9107220193a4324
 -		return "the parent zone delegates to the assigned nameservers (" + want + ")"
 -	case len(nameSet(got)) == 0:
 -		return "the parent zone has no delegation for " + z.Name + "; expected " + want
+-	}
+-	return truncate("the parent zone delegates to "+strings.Join(nameSet(got), ", ")+"; expected "+want, maxLastErrorLen)
 +	case len(d.DS) > 0:
 +		before := ""
 +		if status != model.ZoneActive {
 +			before = ", the zone does not become active before that"
 +		}
 +		// First, so that a long list of nameservers cannot cut it off.
-+		text = "remove the " + dsRecords(d.DS) + " at the registrar" + before + ": this platform does not sign zones, so resolvers " +
-+			"that check DNSSEC, those of certificate authorities included, reject every answer for " + z.Name + "; " + text
++		text = removeDS + dsTags(d.DS) + " at the registrar" + before + ": this platform does not sign zones, so resolvers " +
++			"that check DNSSEC, those of certificate authorities included, reject every answer for " + z.Name +
++			" until the record is gone and its TTL, often a day, has passed; " + text
 +	case d.DSErr != nil:
 +		text += "; it is unknown whether it also publishes a DS record (" + d.DSErr.Error() +
 +			"): if some visitors cannot resolve the zone, look for one at the registrar and remove it"
@@ -382,16 +442,16 @@ index 4013315ca118d579b17a8f615deb5b5bb60f536d..2d8fcb06f1091ca6b9107220193a4324
 +	return status, truncate(text, maxLastErrorLen)
 +}
 +
-+// dsRecords names the DS records with the key tags tags.
-+func dsRecords(tags []uint16) string {
++// dsTags completes removeDS with the key tags of the records.
++func dsTags(tags []uint16) string {
 +	list := make([]string, len(tags))
 +	for i, t := range tags {
 +		list[i] = strconv.Itoa(int(t))
 +	}
 +	if len(list) == 1 {
-+		return "DS record with key tag " + list[0]
++		return " with key tag " + list[0]
 +	}
-+	return "DS records with key tags " + strings.Join(list, ", ")
++	return "s with key tags " + strings.Join(list, ", ")
 +}
 +
 +// namesNotIn returns the names of a that are not in b.
@@ -401,14 +461,13 @@ index 4013315ca118d579b17a8f615deb5b5bb60f536d..2d8fcb06f1091ca6b9107220193a4324
 +		if !slices.Contains(b, n) {
 +			out = append(out, n)
 +		}
- 	}
--	return truncate("the parent zone delegates to "+strings.Join(nameSet(got), ", ")+"; expected "+want, maxLastErrorLen)
++	}
 +	return out
  }
  
  // ForceActivate marks zone id active without checking its delegation. It
 diff --git a/internal/control/activation_test.go b/internal/control/activation_test.go
-index 229b6966b4439a2e52afc51d31ae5215d194aa4b..98c81edfd5fd5fe89311192d11cb6ed99fb0acae 100644
+index 229b696..293e8bc 100644
 --- a/internal/control/activation_test.go
 +++ b/internal/control/activation_test.go
 @@ -7,6 +7,7 @@ import (
@@ -449,7 +508,7 @@ index 229b6966b4439a2e52afc51d31ae5215d194aa4b..98c81edfd5fd5fe89311192d11cb6ed9
  }
  
  func (f *fakeDelegation) count() int {
-@@ -127,6 +130,162 @@ func TestCheckActivationTransitions(t *testing.T) {
+@@ -127,6 +130,246 @@ func TestCheckActivationTransitions(t *testing.T) {
  	}
  }
  
@@ -476,13 +535,13 @@ index 229b6966b4439a2e52afc51d31ae5215d194aa4b..98c81edfd5fd5fe89311192d11cb6ed9
 +	}{
 +		{"delegated", pending, Delegation{Nameservers: both}, active, []string{"delegates to the assigned nameservers"}, "DS", false},
 +		{"delegated with a DS", pending, Delegation{Nameservers: both, DS: []uint16{2371}}, pending,
-+			[]string{"remove the DS record with key tag 2371 at the registrar, the zone does not become active before that", "does not sign zones"}, "", true},
++			[]string{"remove the DS record with key tag 2371 at the registrar, the zone does not become active before that", "does not sign zones", "until the record is gone and its TTL, often a day, has passed"}, "", true},
 +		{"delegated with two DS", pending, Delegation{Nameservers: both, DS: []uint16{7, 2371}}, pending,
 +			[]string{"remove the DS records with key tags 7, 2371 at the registrar"}, "", true},
 +		{"DS unknown", pending, Delegation{Nameservers: both, DSErr: unknown}, active,
 +			[]string{"delegates to the assigned nameservers", "it is unknown whether it also publishes a DS record (asking 192.0.2.1:53 for DS: REFUSED)"}, "", false},
 +		{"not delegated yet, old DS", pending, Delegation{Nameservers: []string{old}, DS: []uint16{9}}, pending,
-+			[]string{"before you change the nameservers, remove the DS record with key tag 9 at the registrar", "delegates to " + old, "expected " + ns1 + ", " + ns2}, "", false},
++			[]string{"before you change the nameservers, remove the DS record with key tag 9 at the registrar and wait until its TTL has passed, often a day", "delegates to " + old, "expected " + ns1 + ", " + ns2}, "", false},
 +		{"pending, an extra nameserver", pending, Delegation{Nameservers: []string{old, ns1, ns2}}, pending,
 +			[]string{"expected " + ns1 + ", " + ns2 + "; remove " + old + " at the registrar"}, "; add", true},
 +
@@ -500,7 +559,7 @@ index 229b6966b4439a2e52afc51d31ae5215d194aa4b..98c81edfd5fd5fe89311192d11cb6ed9
 +
 +		{"moved, still elsewhere", moved, Delegation{Nameservers: []string{old}}, moved, []string{"delegates to " + old}, "", false},
 +		{"moved, back with an extra one", moved, Delegation{Nameservers: []string{old, ns1, ns2}}, active, []string{"remove " + old}, "", true},
-+		{"moved, back with a DS", moved, Delegation{Nameservers: both, DS: []uint16{5}}, moved, []string{"does not become active before that"}, "", true},
++		{"moved, back with a DS", moved, Delegation{Nameservers: both, DS: []uint16{5}}, active, []string{"remove the DS record with key tag 5 at the registrar: this platform"}, "become active", true},
 +	}
 +	for _, tc := range tests {
 +		t.Run(tc.name, func(t *testing.T) {
@@ -554,6 +613,90 @@ index 229b6966b4439a2e52afc51d31ae5215d194aa4b..98c81edfd5fd5fe89311192d11cb6ed9
 +				t.Errorf("warnings %+v, want none", warned)
 +			}
 +		})
++	}
++}
++
++// TestCheckActivationKeepsKnownDS: one check without an answer to the DS
++// question neither activates a zone whose last check found a DS record nor
++// drops its warning. A second one in a row does: servers that never answer
++// must not keep the zone pending, or warned about, for ever.
++func TestCheckActivationKeepsKnownDS(t *testing.T) {
++	ctx := context.Background()
++	fd := &fakeDelegation{}
++	e := newEnv(t, func(o *Options) { o.CheckDelegation = fd.check })
++	z := e.zone(t, "example.com")
++	signed := Delegation{Nameservers: z.Nameservers, DS: []uint16{2371}}
++	silent := Delegation{Nameservers: z.Nameservers, DSErr: errors.New("asking 192.0.2.1:53 for DS: i/o timeout")}
++	check := func(what string, d Delegation, want model.ZoneStatus, ds bool) {
++		t.Helper()
++		fd.answer(d, nil)
++		got, err := e.svc.CheckActivation(ctx, z.ID)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if got.Status != want || strings.Contains(got.LastCheck, "remove the DS record with key tag 2371") != ds {
++			t.Errorf("%s: %s, %q; want %s, asking to remove the DS record: %v", what, got.Status, got.LastCheck, want, ds)
++		}
++		// A repeated text says that it is one, and is a warning of the zone.
++		if repeated := ds && d.DSErr != nil; repeated != strings.HasPrefix(got.LastCheck, "warning: no parent server said this time whether there still is a DS record; the last check said: ") {
++			t.Errorf("%s: %q; want it marked as repeated: %v", what, got.LastCheck, repeated)
++		}
++	}
++	check("at the old provider", Delegation{Nameservers: []string{"ns1.old.test"}, DS: signed.DS}, model.ZonePending, true)
++	check("delegated, no answer for DS", silent, model.ZonePending, true)
++	check("delegated with the DS", signed, model.ZonePending, true)
++	check("no answer for DS again", silent, model.ZonePending, true)
++	check("DS gone", Delegation{Nameservers: z.Nameservers}, model.ZoneActive, false)
++	check("active, DS back", signed, model.ZoneActive, true)
++	check("active, no answer for DS", silent, model.ZoneActive, true)
++	check("active, still no answer for DS", silent, model.ZoneActive, false)
++	check("active, DS back again", signed, model.ZoneActive, true)
++	check("active, no answer for DS again", silent, model.ZoneActive, true)
++	check("gone elsewhere, no answer for DS", Delegation{Nameservers: []string{"ns1.old.test"}, DSErr: silent.DSErr}, model.ZoneMoved, false)
++
++	z = e.zone(t, "example.net")
++	silent.Nameservers = z.Nameservers
++	check("another zone, delegated with the DS", Delegation{Nameservers: z.Nameservers, DS: signed.DS}, model.ZonePending, true)
++	check("no answer for DS", silent, model.ZonePending, true)
++	check("still no answer for DS", silent, model.ZoneActive, false)
++}
++
++// TestCheckActivationWithoutNameservers: a zone created while the control
++// plane ran without -nameserver has none that the parent could name. It stays
++// pending or active: as a moved zone it would lose its renewals, so one that
++// an earlier release marked moved is active again.
++func TestCheckActivationWithoutNameservers(t *testing.T) {
++	ctx := context.Background()
++	fd := &fakeDelegation{}
++	e := newEnv(t, func(o *Options) {
++		o.CheckDelegation = fd.check
++		o.Platform.Nameservers = nil
++	})
++	z := e.zone(t, "app.example.com")
++	for status, want := range map[model.ZoneStatus]model.ZoneStatus{
++		model.ZonePending: model.ZonePending, model.ZoneActive: model.ZoneActive, model.ZoneMoved: model.ZoneActive,
++	} {
++		if _, err := e.store.Update(ctx, func(tx store.Tx) error {
++			cur, err := getZone(tx, z.ID)
++			if err != nil {
++				return err
++			}
++			cur.Status = status
++			return store.Update(tx, model.KindZone, cur)
++		}); err != nil {
++			t.Fatal(err)
++		}
++		for _, d := range []Delegation{{}, {Nameservers: []string{"ns1.old.test"}, DS: []uint16{9}}} {
++			fd.answer(d, nil)
++			got, err := e.svc.CheckActivation(ctx, z.ID)
++			if err != nil {
++				t.Fatal(err)
++			}
++			if got.Status != want || !strings.Contains(got.LastCheck, "no assigned nameservers") || !strings.Contains(got.LastCheck, "-nameserver") ||
++				!strings.Contains(got.LastCheck, "so it stays "+string(want)) || strings.Contains(got.LastCheck, "create it again") != (want == model.ZonePending) {
++				t.Errorf("%s zone, parent delegates to %v: %s, %q; want %s, the missing flag and, if pending, what to do", status, d.Nameservers, got.Status, got.LastCheck, want)
++			}
++		}
 +	}
 +}
 +
@@ -612,7 +755,7 @@ index 229b6966b4439a2e52afc51d31ae5215d194aa4b..98c81edfd5fd5fe89311192d11cb6ed9
  func TestActivationCreatesACMECert(t *testing.T) {
  	ctx := context.Background()
  	fd := &fakeDelegation{}
-@@ -160,8 +319,8 @@ func TestActivationDisabledAndForce(t *testing.T) {
+@@ -160,8 +403,8 @@ func TestActivationDisabledAndForce(t *testing.T) {
  	ctx := context.Background()
  	e := newEnv(t)
  	z := e.zone(t, "example.com")
@@ -623,7 +766,7 @@ index 229b6966b4439a2e52afc51d31ae5215d194aa4b..98c81edfd5fd5fe89311192d11cb6ed9
  	}
  	if _, _, err := e.svc.ForceActivate(ctx, z.ID); !errors.Is(err, ErrForbidden) {
  		t.Errorf("ForceActivate outside dev mode: %v, want ErrForbidden", err)
-@@ -307,8 +466,26 @@ func fakeDNS(w dns.ResponseWriter, req *dns.Msg) {
+@@ -307,8 +550,26 @@ func fakeDNS(w dns.ResponseWriter, req *dns.Msg) {
  		_ = w.WriteMsg(m)
  		return
  	}
@@ -651,7 +794,16 @@ index 229b6966b4439a2e52afc51d31ae5215d194aa4b..98c81edfd5fd5fe89311192d11cb6ed9
  		m.Ns = ns(name, "NS1.Platform.Test.", "ns2.platform.test.")
  	case "x.deep.example.org.":
  		m.Authoritative = true
-@@ -330,18 +507,24 @@ func TestDNSDelegationChecker(t *testing.T) {
+@@ -317,6 +578,8 @@ func fakeDNS(w dns.ResponseWriter, req *dns.Msg) {
+ 		m.Rcode = dns.RcodeRefused
+ 	case "lame.com.":
+ 		m.Ns = ns("com.", "a.tld.test.") // an upward referral: not an answer
++	case "lame-nx.com.":
++		m.Rcode = dns.RcodeNameError // from a server that does not serve com
+ 	case "empty.com.":
+ 		m.Authoritative = true // NODATA from the parent: no delegation
+ 	default:
+@@ -330,18 +593,25 @@ func TestDNSDelegationChecker(t *testing.T) {
  	addr := startDNS(t, fakeDNS)
  	_, port, _ := net.SplitHostPort(addr)
  	check := newDNSChecker(addr, time.Second, port).check
@@ -682,11 +834,12 @@ index 229b6966b4439a2e52afc51d31ae5215d194aa4b..98c81edfd5fd5fe89311192d11cb6ed9
 +		{zone: "empty.com", want: []string{}},
 +		{zone: "refused.com", wantErr: "REFUSED"},
 +		{zone: "lame.com", wantErr: "not authoritative"},
++		{zone: "lame-nx.com", wantErr: "not authoritative"},
 +		{zone: "a.invalid", wantErr: "no parent zone"},
  	}
  	for _, tc := range tests {
  		t.Run(tc.zone, func(t *testing.T) {
-@@ -352,13 +535,72 @@ func TestDNSDelegationChecker(t *testing.T) {
+@@ -352,13 +622,72 @@ func TestDNSDelegationChecker(t *testing.T) {
  				}
  				return
  			}
@@ -760,8 +913,49 @@ index 229b6966b4439a2e52afc51d31ae5215d194aa4b..98c81edfd5fd5fe89311192d11cb6ed9
  func TestDNSDelegationCheckerHonoursContext(t *testing.T) {
  	// A server that never answers: the context bounds the lookup.
  	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+@@ -376,4 +705,9 @@ func TestDNSDelegationCheckerHonoursContext(t *testing.T) {
+ 	if d := time.Since(start); d > 2*time.Second {
+ 		t.Errorf("lookup took %v despite a 100ms context", d)
+ 	}
++	// The error becomes the zone's last_check: with the local port in it, each
++	// check would write a new text.
++	if s := err.Error(); !strings.Contains(s, "udp "+pc.LocalAddr().String()+": i/o timeout") {
++		t.Errorf("error %q, want it to name only the address asked", s)
++	}
+ }
+diff --git a/internal/control/certmanager.go b/internal/control/certmanager.go
+index 4fa11e9..ac0551f 100644
+--- a/internal/control/certmanager.go
++++ b/internal/control/certmanager.go
+@@ -56,8 +56,8 @@ const (
+ const acmeIssuerName = "acme"
+ 
+ // delegationWait is the LastError of an ACME certificate that waits for its
+-// zone's delegation (awaitingDelegation).
+-const delegationWait = "waiting for the zone to be delegated to the platform's nameservers: " +
++// zone to become active (awaitingDelegation).
++const delegationWait = "waiting for the zone to become active (POST /api/v1/zones/{zone_id}/activation_check says what its delegation still needs): " +
+ 	"a wildcard name needs the dns-01 challenge, which the CA can only see once the zone is active"
+ 
+ // awaitingDelegation reports whether managed certificate c cannot be issued
+diff --git a/internal/control/certs_test.go b/internal/control/certs_test.go
+index d88514d..b743122 100644
+--- a/internal/control/certs_test.go
++++ b/internal/control/certs_test.go
+@@ -719,6 +719,11 @@ func TestCertManagerACMEWaitsForDelegation(t *testing.T) {
+ 		t.Errorf("wildcard certificate of a pending zone = status %s, attempts %d, last error %q; want pending, 0 and a delegation note",
+ 			got.Status, got.Attempts, got.LastError)
+ 	}
++	// The zone may be delegated and still pending, e.g. because of a DS record.
++	// Without -delegation-resolver it has no last_check: only the call says so.
++	if !strings.Contains(got.LastError, "POST /api/v1/zones/{zone_id}/activation_check") {
++		t.Errorf("last error %q does not say where the reason is", got.LastError)
++	}
+ 
+ 	fi.set(nil, testCA(t))
+ 	activateZone(t, e, fd, z.ID)
 diff --git a/internal/control/delegation.go b/internal/control/delegation.go
-index 28bc234a802c45ac5296a9da4b685227e27caad1..0b7182a167c79d71b68e8e946c3430fc7c32835f 100644
+index 28bc234..f5e192c 100644
 --- a/internal/control/delegation.go
 +++ b/internal/control/delegation.go
 @@ -18,10 +18,28 @@ const (
@@ -859,7 +1053,31 @@ index 28bc234a802c45ac5296a9da4b685227e27caad1..0b7182a167c79d71b68e8e946c3430fc
  }
  
  // parentServers walks up from zone's parent until a name with NS records is
-@@ -145,6 +180,33 @@ func (c *dnsChecker) askParent(ctx context.Context, addr, zone string) ([]string
+@@ -118,19 +153,15 @@ func (c *dnsChecker) resolveA(ctx context.Context, host string) ([]string, error
+ }
+ 
+ // askParent asks the parent nameserver at addr for NS zone without
+-// recursion and returns the delegated nameservers. NXDOMAIN, or an
+-// authoritative answer without NS records, means no delegation (an empty
+-// set); any other non-answer is an error so the next server is tried.
++// recursion and returns the delegated nameservers. An authoritative answer
++// without NS records, NXDOMAIN included, means no delegation (an empty set);
++// any other non-answer is an error so the next server is tried.
+ func (c *dnsChecker) askParent(ctx context.Context, addr, zone string) ([]string, error) {
+ 	resp, err := c.exchange(ctx, query(zone, dns.TypeNS, false), addr)
+ 	if err != nil {
+ 		return nil, fmt.Errorf("asking %s: %w", addr, err)
+ 	}
+-	switch resp.Rcode {
+-	case dns.RcodeSuccess:
+-	case dns.RcodeNameError:
+-		return []string{}, nil
+-	default:
++	if resp.Rcode != dns.RcodeSuccess && resp.Rcode != dns.RcodeNameError {
+ 		return nil, fmt.Errorf("asking %s: %s", addr, dns.RcodeToString[resp.Rcode])
+ 	}
+ 	if ns := nsTargets(resp.Ns, zone); len(ns) > 0 {
+@@ -145,6 +176,33 @@ func (c *dnsChecker) askParent(ctx context.Context, addr, zone string) ([]string
  	return nil, fmt.Errorf("asking %s: not authoritative for the parent zone", addr)
  }
  
@@ -893,8 +1111,21 @@ index 28bc234a802c45ac5296a9da4b685227e27caad1..0b7182a167c79d71b68e8e946c3430fc
  // exchange sends m to addr over UDP, retrying over TCP if the answer was
  // truncated.
  func (c *dnsChecker) exchange(ctx context.Context, m *dns.Msg, addr string) (*dns.Msg, error) {
+@@ -155,6 +213,12 @@ func (c *dnsChecker) exchange(ctx context.Context, m *dns.Msg, addr string) (*dn
+ 		resp, _, err = tcp.ExchangeContext(ctx, m, addr)
+ 	}
+ 	if err != nil {
++		var op *net.OpError
++		if errors.As(err, &op) {
++			// The local port is another one each time, which would make every
++			// LastCheck a new text.
++			op.Source = nil
++		}
+ 		return nil, err
+ 	}
+ 	if resp == nil {
 diff --git a/internal/control/origin_ca.go b/internal/control/origin_ca.go
-index b12c281f4b1c194bb7811ec33e5bf5f35bf50eb3..a1a58317df0714c0fdf5bcc6a42aca76878bc1e3 100644
+index b12c281..a1a5831 100644
 --- a/internal/control/origin_ca.go
 +++ b/internal/control/origin_ca.go
 @@ -30,6 +30,12 @@ const (
@@ -968,7 +1199,7 @@ index b12c281f4b1c194bb7811ec33e5bf5f35bf50eb3..a1a58317df0714c0fdf5bcc6a42aca76
  }
  
 diff --git a/internal/control/origin_ca_test.go b/internal/control/origin_ca_test.go
-index a81d93cd369803c3003dfeb61307c4284376d6d3..0041263fbf116444a799fbe6723cbd3f2063c691 100644
+index a81d93c..0041263 100644
 --- a/internal/control/origin_ca_test.go
 +++ b/internal/control/origin_ca_test.go
 @@ -182,6 +182,18 @@ func TestZoneWarnings(t *testing.T) {
@@ -991,7 +1222,7 @@ index a81d93cd369803c3003dfeb61307c4284376d6d3..0041263fbf116444a799fbe6723cbd3f
  
  // TestOriginUnverifiedStatus: the config status lists a zone on full with
 diff --git a/internal/control/pools.go b/internal/control/pools.go
-index 9106635b5fbfd6b59a7e272b17142c12f5aef798..dbc2a7d096263dd0e5cfb7c6b5e2f96a860f0f6b 100644
+index 9106635..1d5f379 100644
 --- a/internal/control/pools.go
 +++ b/internal/control/pools.go
 @@ -5,7 +5,9 @@ import (
@@ -1004,21 +1235,24 @@ index 9106635b5fbfd6b59a7e272b17142c12f5aef798..dbc2a7d096263dd0e5cfb7c6b5e2f96a
  	"github.com/Praximations/cloudflare/internal/model"
  	"github.com/Praximations/cloudflare/internal/store"
  )
-@@ -14,8 +16,12 @@ import (
+@@ -14,8 +16,14 @@ import (
  type OriginHealth struct {
  	Name string `json:"name"`
  	// Key is the origin's stable key in compiled configs ("<pool>/<origin>").
 -	Key     string `json:"key"`
+-	Healthy bool   `json:"healthy"` // no live edge reports it unhealthy
 +	Key string `json:"key"`
-+	// Checked: the live edges run health checks against the origin. If not,
-+	// Healthy says nothing about it and Note says why nobody checks.
-+	Checked bool   `json:"checked"`
- 	Healthy bool   `json:"healthy"` // no live edge reports it unhealthy
-+	Note    string `json:"note,omitempty"`
++	// Checked: a live edge runs health checks against the origin. If not,
++	// Healthy says nothing about it.
++	Checked bool `json:"checked"`
++	Healthy bool `json:"healthy"` // no live edge reports it unhealthy
++	// Note says why no edge checks the origin, or that the edges found it
++	// unhealthy with an earlier config.
++	Note string `json:"note,omitempty"`
  	// UnhealthyOn lists the live edges that report the origin unhealthy.
  	UnhealthyOn []string `json:"unhealthy_on"`
  }
-@@ -197,11 +203,22 @@ func poolRoutes(tx store.Tx, id string) ([]*model.Route, error) {
+@@ -197,11 +205,34 @@ func poolRoutes(tx store.Tx, id string) ([]*model.Route, error) {
  // PoolHealth returns the health of every origin of pool id, from the
  // unhealthy origin keys live edges report to the Hub.
  func (s *Service) PoolHealth(ctx context.Context, id string) ([]OriginHealth, error) {
@@ -1036,38 +1270,58 @@ index 9106635b5fbfd6b59a7e272b17142c12f5aef798..dbc2a7d096263dd0e5cfb7c6b5e2f96a
  	if err != nil {
  		return nil, err
  	}
-+	routed := slices.ContainsFunc(routes, func(r *model.Route) bool { return !r.Disabled })
- 	edges := s.hub.EdgesWithoutSummary()
-+	live := slices.ContainsFunc(edges, func(e configsync.EdgeState) bool { return e.Live })
+-	edges := s.hub.EdgesWithoutSummary()
++	// Configs have the current version of the pool from revision since on. 0:
++	// no enabled route uses the pool, so none has it.
++	var since model.Rev
++	for _, r := range routes {
++		if !r.Disabled && (since == 0 || r.ModRev < since) {
++			since = r.ModRev
++		}
++	}
++	if since != 0 {
++		since = max(since, p.ModRev)
++	}
++	edges, epoch := s.hub.EdgesWithoutSummary(), s.store.Epoch()
++	run := slices.ContainsFunc(edges, func(e configsync.EdgeState) bool {
++		return e.Live && e.Applied.Epoch == epoch && e.Applied.Rev >= uint64(since)
++	})
  	out := make([]OriginHealth, 0, len(p.Origins))
  	for _, o := range p.Origins {
  		h := OriginHealth{Name: o.Name, Key: p.ID + "/" + o.Name, UnhealthyOn: []string{}}
-@@ -211,11 +228,32 @@ func (s *Service) PoolHealth(ctx context.Context, id string) ([]OriginHealth, er
+@@ -211,11 +242,39 @@ func (s *Service) PoolHealth(ctx context.Context, id string) ([]OriginHealth, er
  			}
  		}
  		h.Healthy = len(h.UnhealthyOn) == 0
-+		h.Note = notChecked(p, o, routed, live)
++		h.Note = notChecked(p, o, since != 0, run)
 +		h.Checked = h.Note == ""
++		if !h.Checked && !h.Healthy {
++			// The edges that report it do check it, with the config they run: a
++			// held rollout can keep them on that for long.
++			h.Checked = true
++			h.Note = "found unhealthy with an earlier config, from before the last change of the pool or its routes; " +
++				"GET /api/v1/config/rollout shows what the edges run"
++		}
  		out = append(out, h)
  	}
  	return out, nil
  }
  
 +// notChecked says why no edge runs health checks against origin o of pool p,
-+// or returns "" if they do. routed: an enabled route uses the pool. live: an
-+// edge is live.
-+func notChecked(p *model.Pool, o model.Origin, routed, live bool) string {
++// or returns "" if one does. routed: an enabled route uses the pool. run: a
++// live edge runs a config with the current version of the pool.
++func notChecked(p *model.Pool, o model.Origin, routed, run bool) string {
 +	switch {
-+	case p.HealthCheck == nil:
-+		return "not checked: the pool has no health_check, so no edge finds out whether the origin answers; add one"
 +	case o.Disabled:
 +		return "not checked: the origin is disabled"
 +	case strings.HasPrefix(o.Address, model.TunnelPrefix):
 +		return "not checked: health checks do not reach through a tunnel"
++	case p.HealthCheck == nil:
++		return "not checked: the pool has no health_check, so no edge finds out whether the origin answers; add one"
 +	case !routed:
 +		return "not checked: no enabled route uses the pool"
-+	case !live:
-+		return "not checked: no edge is connected"
++	case !run:
++		return "not checked: no connected edge runs the current version of the pool yet; GET /api/v1/config/rollout shows what the edges run"
 +	}
 +	return ""
 +}
@@ -1076,10 +1330,17 @@ index 9106635b5fbfd6b59a7e272b17142c12f5aef798..dbc2a7d096263dd0e5cfb7c6b5e2f96a
  func clonePool(p *model.Pool) *model.Pool {
  	cp := *p
 diff --git a/internal/control/routes.go b/internal/control/routes.go
-index 28379580e78524a6683117620254175a01f56e08..147087001f8baab388f312f1771eed90bd7c9026 100644
+index 2837958..676ad85 100644
 --- a/internal/control/routes.go
 +++ b/internal/control/routes.go
-@@ -11,8 +11,9 @@ import (
+@@ -5,14 +5,16 @@ import (
+ 	"fmt"
+ 	"slices"
+ 
++	"github.com/Praximations/cloudflare/internal/compile"
+ 	"github.com/Praximations/cloudflare/internal/model"
+ 	"github.com/Praximations/cloudflare/internal/store"
+ )
  
  // CreateRoute adds rt to zone zoneID. Its Meta and ZoneID are ignored. The
  // host must lie in the zone, every referenced pool must exist (for a
@@ -1091,7 +1352,7 @@ index 28379580e78524a6683117620254175a01f56e08..147087001f8baab388f312f1771eed90
  func (s *Service) CreateRoute(ctx context.Context, zoneID string, rt *model.Route) (*model.Route, model.Rev, error) {
  	if rt == nil {
  		return nil, 0, model.Invalid("", "route is required")
-@@ -30,6 +31,9 @@ func (s *Service) CreateRoute(ctx context.Context, zoneID string, rt *model.Rout
+@@ -30,6 +32,9 @@ func (s *Service) CreateRoute(ctx context.Context, zoneID string, rt *model.Rout
  		if err := prepareRoute(ctx, tx, z, r, nil); err != nil {
  			return err
  		}
@@ -1101,7 +1362,7 @@ index 28379580e78524a6683117620254175a01f56e08..147087001f8baab388f312f1771eed90
  		if err := store.Create(tx, model.KindRoute, r); err != nil {
  			return err
  		}
-@@ -97,6 +101,13 @@ func (s *Service) UpdateRoute(ctx context.Context, zoneID string, rt *model.Rout
+@@ -97,6 +102,13 @@ func (s *Service) UpdateRoute(ctx context.Context, zoneID string, rt *model.Rout
  		if err := prepareRoute(ctx, tx, z, r, cur.Pools); err != nil {
  			return err
  		}
@@ -1115,13 +1376,15 @@ index 28379580e78524a6683117620254175a01f56e08..147087001f8baab388f312f1771eed90
  		if err := store.Update(tx, model.KindRoute, r); err != nil {
  			return err
  		}
-@@ -171,6 +182,26 @@ func prepareRoute(ctx context.Context, tx store.Tx, z *model.Zone, r *model.Rout
+@@ -171,6 +183,33 @@ func prepareRoute(ctx context.Context, tx store.Tx, z *model.Zone, r *model.Rout
  	return nil
  }
  
 +// checkRouteUnique returns store.ErrExists if another enabled route of r's
 +// zone has r's host and path: only one of the two would ever be used. A
-+// disabled route is not used anyway, so it is no duplicate.
++// disabled route is not used anyway, so it is no duplicate. If the zone holds
++// several such routes from before they were refused, the error names the one
++// in use.
 +func checkRouteUnique(tx store.Tx, r *model.Route) error {
 +	if r.Disabled {
 +		return nil
@@ -1130,20 +1393,25 @@ index 28379580e78524a6683117620254175a01f56e08..147087001f8baab388f312f1771eed90
 +	if err != nil {
 +		return err
 +	}
++	var used *model.Route
 +	for _, o := range routes {
-+		if o.ID != r.ID && !o.Disabled && o.Host == r.Host && o.PathPrefix == r.PathPrefix {
-+			return fmt.Errorf("%w: route %s already has host %s and path prefix %s, and only one of two such routes is used: "+
-+				"change that route, or disable or delete it first", store.ErrExists, o.ID, o.Host, o.PathPrefix)
++		if o.ID != r.ID && !o.Disabled && o.Host == r.Host && o.PathPrefix == r.PathPrefix &&
++			(used == nil || compile.CompareRoutes(o, used) < 0) {
++			used = o
 +		}
 +	}
-+	return nil
++	if used == nil {
++		return nil
++	}
++	return fmt.Errorf("%w: route %s already has host %s and path prefix %s, and only one of two such routes is used: "+
++		"change that route, or disable or delete it first", store.ErrExists, used.ID, used.Host, used.PathPrefix)
 +}
 +
  // cloneRoute returns a copy of r that shares no memory with it.
  func cloneRoute(r *model.Route) *model.Route {
  	cp := *r
 diff --git a/internal/control/routes_pools_test.go b/internal/control/routes_pools_test.go
-index fcab2471e70c0fae1a567ea073fd426584c8c604..e2ca881ebfa9fbe18d14a0e6ea32d66a4e626d8c 100644
+index fcab247..c351f32 100644
 --- a/internal/control/routes_pools_test.go
 +++ b/internal/control/routes_pools_test.go
 @@ -4,6 +4,7 @@ import (
@@ -1154,7 +1422,7 @@ index fcab2471e70c0fae1a567ea073fd426584c8c604..e2ca881ebfa9fbe18d14a0e6ea32d66a
  	"testing"
  
  	"github.com/Praximations/cloudflare/internal/configsync"
-@@ -49,6 +50,72 @@ func TestCreateRouteRules(t *testing.T) {
+@@ -49,6 +50,81 @@ func TestCreateRouteRules(t *testing.T) {
  	}
  }
  
@@ -1220,14 +1488,23 @@ index fcab2471e70c0fae1a567ea073fd426584c8c604..e2ca881ebfa9fbe18d14a0e6ea32d66a
 +		t.Fatal(err)
 +	}
 +	must(update(dup, func(r *model.Route) { r.Description = "still here" }))
-+	must(update(api, func(r *model.Route) { r.Priority = 5 }))
++	// Of several, the error names the one in use: the other could be changed
++	// without any effect.
++	for _, used := range []*model.Route{api, dup, api} {
++		must(update(used, func(r *model.Route) { r.Priority = 5 }))
++		_, err = create(model.Route{Host: "www.example.com", PathPrefix: "/api"})
++		refused("beside duplicates", err, used.ID)
++		must(update(used, func(r *model.Route) { r.Priority = 0 }))
++	}
++	_, err = create(model.Route{Host: "www.example.com", PathPrefix: "/api"})
++	refused("beside equal duplicates", err, api.ID)     // the older one
 +	must(create(model.Route{Host: "shop.example.com"})) // other changes of the zone go on
 +}
 +
  func TestUpdateDeleteRoute(t *testing.T) {
  	ctx := context.Background()
  	e := newEnv(t)
-@@ -194,3 +261,60 @@ func TestPoolHealth(t *testing.T) {
+@@ -194,3 +270,113 @@ func TestPoolHealth(t *testing.T) {
  		t.Errorf("missing pool: %v", err)
  	}
  }
@@ -1273,23 +1550,76 @@ index fcab2471e70c0fae1a567ea073fd426584c8c604..e2ca881ebfa9fbe18d14a0e6ea32d66a
 +	disabled := origin("b")
 +	disabled.Disabled = true
 +
-+	plain := pool("plain", nil, origin("a"))
-+	checked := pool("checked", tcp, origin("a"), disabled, model.Origin{Name: "c", Address: model.TunnelPrefix + tn.ID})
++	tunnel := model.Origin{Name: "c", Address: model.TunnelPrefix + tn.ID}
++	plain := pool("plain", nil, origin("a"), tunnel)
++	checked := pool("checked", tcp, origin("a"), disabled, tunnel)
 +	unused := pool("unused", tcp, origin("a"))
 +	route("www.example.com", plain, false)
 +	route("app.example.com", checked, false)
 +	route("off.example.com", unused, true)
 +
-+	want(checked, "not checked: no edge is connected", "not checked: the origin is disabled", "not checked: health checks do not reach through a tunnel")
-+	if err := e.hub.Report(ctx, configsync.Status{EdgeID: "edge-a"}); err != nil {
++	// An edge checks the origin once it runs a config with the current version
++	// of the pool: a held rollout can keep it from that for long.
++	run := func(epoch string, rev model.Rev, unhealthy ...string) {
++		t.Helper()
++		if err := e.hub.Report(ctx, configsync.Status{EdgeID: "edge-a", Applied: configsync.Version{Epoch: epoch, Rev: uint64(rev)}, Unhealthy: unhealthy}); err != nil {
++			t.Fatal(err)
++		}
++	}
++	const (
++		older    = "not checked: no connected edge runs the current version of the pool"
++		off      = "not checked: the origin is disabled"
++		tunneled = "not checked: health checks do not reach through a tunnel"
++	)
++	epoch, routed := e.store.Epoch(), e.store.Rev()
++	want(checked, older, off, tunneled) // no edge at all
++	run(epoch, checked.ModRev)          // before the route
++	want(checked, older, off, tunneled)
++	run("another-store", routed)
++	want(checked, older, off, tunneled)
++	run(epoch, routed)
++	want(checked, "", off, tunneled)
++	want(plain, "not checked: the pool has no health_check", tunneled)
++	want(unused, "not checked: no enabled route uses the pool")
++
++	upd := *checked
++	upd.HealthCheck = &model.HealthCheck{Type: "http"}
++	if _, _, err := e.svc.UpdatePool(ctx, &upd); err != nil {
 +		t.Fatal(err)
 +	}
-+	want(plain, "not checked: the pool has no health_check")
-+	want(checked, "", "not checked: the origin is disabled", "not checked: health checks do not reach through a tunnel")
-+	want(unused, "not checked: no enabled route uses the pool")
++	want(checked, older, off, tunneled)
++	run(epoch, e.store.Rev())
++	want(checked, "", off, tunneled)
++	// A second route does not make the pool new to the edge.
++	route("more.example.com", checked, false)
++	want(checked, "", off, tunneled)
++
++	// An edge that reports the origin unhealthy checks it, also with a config
++	// from before the last change: the change may be one that no edge sees, or
++	// the one that repairs the origin.
++	down := func(what, note string) {
++		t.Helper()
++		got, err := e.svc.PoolHealth(ctx, checked.ID)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if h := got[0]; !h.Checked || h.Healthy || !slices.Equal(h.UnhealthyOn, []string{"edge-a"}) || !strings.HasPrefix(h.Note, note) || (note == "" && h.Note != "") {
++			t.Errorf("%s: %+v; want it checked and unhealthy, note %q", what, h, note)
++		}
++	}
++	ran, key := e.store.Rev(), checked.ID+"/a"
++	run(epoch, ran, key)
++	down("current config", "")
++	upd.Version, upd.Description = 0, "no edge sees this"
++	if _, _, err := e.svc.UpdatePool(ctx, &upd); err != nil {
++		t.Fatal(err)
++	}
++	down("earlier config", "found unhealthy with an earlier config")
++	run(epoch, ran)
++	want(checked, older, off, tunneled)
 +}
 diff --git a/internal/control/service.go b/internal/control/service.go
-index 536bcc84c12728a71265d6ba26581a77f809d9ef..c358a36275176fdc4673e4523a920cc51934c761 100644
+index 536bcc8..c358a36 100644
 --- a/internal/control/service.go
 +++ b/internal/control/service.go
 @@ -43,9 +43,9 @@ var (
@@ -1306,16 +1636,17 @@ index 536bcc84c12728a71265d6ba26581a77f809d9ef..c358a36275176fdc4673e4523a920cc5
  // Options configures a Service.
  type Options struct {
 diff --git a/internal/model/zone.go b/internal/model/zone.go
-index 1ebdb572893aca6f2519d8fcdbbe8bfc1a45c3d7..636de6f982e7026e920eea17f26a994a4724b151 100644
+index 1ebdb57..dc7c3b0 100644
 --- a/internal/model/zone.go
 +++ b/internal/model/zone.go
-@@ -16,10 +16,11 @@ const (
+@@ -16,10 +16,12 @@ const (
  	// ZonePending: created, delegation not (yet) verified. The zone is already
  	// served by edge DNS and HTTP so there is no gap when the registrar flips NS.
  	ZonePending ZoneStatus = "pending"
 -	// ZoneActive: the parent zone delegates to exactly the assigned nameservers.
 +	// ZoneActive: the parent zone delegated to exactly the assigned
-+	// nameservers, without a DS record, and still names at least one of them.
++	// nameservers, without a known DS record, and still names at least one of
++	// them.
  	ZoneActive ZoneStatus = "active"
 -	// ZoneMoved: was active, delegation went away. Still served; automatic
 -	// certificate renewal stops.
@@ -1324,7 +1655,7 @@ index 1ebdb572893aca6f2519d8fcdbbe8bfc1a45c3d7..636de6f982e7026e920eea17f26a994a
  	ZoneMoved ZoneStatus = "moved"
  )
  
-@@ -355,8 +356,12 @@ const (
+@@ -355,8 +357,12 @@ const (
  const (
  	DefaultCacheMaxObjectSize = 32 << 20
  	MaxCacheObjectSize        = 1 << 30
@@ -1339,7 +1670,7 @@ index 1ebdb572893aca6f2519d8fcdbbe8bfc1a45c3d7..636de6f982e7026e920eea17f26a994a
  )
  
  // CacheSettings configures edge caching for the zone. Freshness follows
-@@ -365,7 +370,7 @@ type CacheSettings struct {
+@@ -365,7 +371,7 @@ type CacheSettings struct {
  	// Enabled turns caching on. New zones default to true; zones stored
  	// before caching existed decode as false (see Normalize).
  	Enabled              bool     `json:"enabled"`

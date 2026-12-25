@@ -133,6 +133,7 @@ type Hub struct {
 
 	mu       sync.Mutex
 	cur      *published
+	top      Version               // the highest revision published, by an earlier process too (PublishedBefore)
 	retained map[uint64]*published // configs of cur's epoch by revision, cur included; at most MaxRetained
 	pins     []uint64              // revisions eviction keeps (Pin)
 	gen      uint64                // advanced by every Publish and Retarget
@@ -160,6 +161,7 @@ type published struct {
 
 type edgeRecord struct {
 	st       Status
+	early    bool // see EdgeState.RejectedEarly
 	lastSeen time.Time
 	// sums are the edge's summaries the reader has not read yet, oldest
 	// first (summaries.go); the newest shares its bytes with st.Summary
@@ -177,6 +179,12 @@ type EdgeState struct {
 	// (HubOptions.Target) or the latest config. 0 while the edge is held or
 	// nothing is published.
 	Target uint64 `json:"target"`
+	// RejectedEarly: the edge reported this refusal (Rejected and Error)
+	// before the revision was published, so what it refused is not that
+	// revision: somebody else answered it, or it is from before the store was
+	// restored from a backup. A refusal of the revision itself for the same
+	// reason cannot be told from it.
+	RejectedEarly bool `json:"-"`
 }
 
 // RejectedError reports that a live edge failed to load a config that
@@ -271,11 +279,27 @@ func (h *Hub) Publish(c *edgeconfig.Config) {
 		}
 	}
 	h.cur = &published{cfg: c, gz: gz}
+	h.raiseTopLocked(Of(c))
 	h.retained[c.Rev] = h.cur
 	h.evictLocked()
 	h.log.Info("config published", "epoch", c.Epoch, "rev", c.Rev, "digest", c.Digest, "bytes", len(gz))
 	h.wakeLocked()
 	h.notifyLocked()
+}
+
+// PublishedBefore tells the Hub that an earlier process may have published
+// the revisions of epoch up to rev, so that an edge that says it refused one
+// of them is believed (EdgeState.RejectedEarly). Call it before edges report.
+func (h *Hub) PublishedBefore(epoch string, rev uint64) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.raiseTopLocked(Version{Epoch: epoch, Rev: rev})
+}
+
+func (h *Hub) raiseTopLocked(v Version) {
+	if v.Epoch != h.top.Epoch || v.Rev > h.top.Rev {
+		h.top = v
+	}
 }
 
 // Current returns the current config, or nil before the first Publish.
@@ -350,6 +374,10 @@ func (h *Hub) report(st Status, sent time.Time) error {
 	}
 	h.queueSummaryLocked(rec, &rec.st, &st, sent)
 	rec.noteApplied(st.Applied, now)
+	// A refusal told again counts from the first time.
+	if r, was := st.Rejected, rec.st.Rejected; r == nil || was == nil || *r != *was || st.Error != rec.st.Error {
+		rec.early = r != nil && r.Epoch == h.top.Epoch && r.Rev > h.top.Rev
+	}
 	rec.st = st
 	rec.lastSeen = now
 	h.notifyLocked()
@@ -412,8 +440,9 @@ func (h *Hub) isLive(rec *edgeRecord, now time.Time) bool {
 // later) of the current epoch. It returns nil at once when no edge is live,
 // a *RejectedError as soon as a live edge reports that it rejected a config
 // at or after rev without having applied one, and ctx's error if ctx ends
-// first. Edges that stop reporting drop out of the live set after LiveWindow
-// and are no longer waited for.
+// first. A rejection reported before that config was published
+// (EdgeState.RejectedEarly) does not count. Edges that stop reporting drop
+// out of the live set after LiveWindow and are no longer waited for.
 func (h *Hub) WaitApplied(ctx context.Context, rev uint64) error {
 	tick := time.NewTicker(h.recheck)
 	defer tick.Stop()
@@ -456,7 +485,7 @@ func (h *Hub) appliedLocked(rev uint64, now time.Time) (bool, error) {
 		if st.Applied.Epoch == epoch && st.Applied.Rev >= rev {
 			continue
 		}
-		if r := st.Rejected; r != nil && r.Epoch == epoch && r.Rev >= rev {
+		if r := st.Rejected; r != nil && !rec.early && r.Epoch == epoch && r.Rev >= rev {
 			if rejected == nil || id < rejected.EdgeID {
 				rejected = &RejectedError{EdgeID: id, Version: *r, Err: st.Error}
 			}
@@ -499,9 +528,10 @@ func (h *Hub) edgeStates(summaries bool) []EdgeState {
 			st.TunnelAuth = nil
 		}
 		out = append(out, EdgeState{
-			Status:   cloneStatus(st),
-			LastSeen: rec.lastSeen,
-			Live:     h.isLive(rec, now),
+			Status:        cloneStatus(st),
+			LastSeen:      rec.lastSeen,
+			Live:          h.isLive(rec, now),
+			RejectedEarly: rec.early,
 		})
 	}
 	h.mu.Unlock()

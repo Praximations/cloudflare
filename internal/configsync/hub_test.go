@@ -295,7 +295,7 @@ func TestHubWaitAppliedImmediate(t *testing.T) {
 		{name: "applied in old epoch", edges: []Status{applied("a", "e0", 9)}, rev: 5, blocks: true},
 		{name: "never applied", edges: []Status{{EdgeID: "a"}}, rev: 1, blocks: true},
 		{name: "rejected", edges: []Status{applied("a", "e1", 5), rejected("b", 4, 5, "e1")}, rev: 5, wantErr: true, wantEdge: "b"},
-		{name: "rejected later rev", edges: []Status{rejected("b", 4, 7, "e1")}, rev: 5, wantErr: true, wantEdge: "b"},
+		{name: "rejected later rev, not published", edges: []Status{rejected("b", 4, 7, "e1")}, rev: 5, blocks: true},
 		{name: "lowest rejecting edge named", edges: []Status{rejected("z", 1, 5, "e1"), rejected("m", 1, 5, "e1")}, rev: 5, wantErr: true, wantEdge: "m"},
 		{name: "rejected earlier rev", edges: []Status{rejected("b", 3, 4, "e1")}, rev: 5, blocks: true},
 		{name: "rejected in old epoch", edges: []Status{rejected("b", 3, 9, "e0")}, rev: 5, blocks: true},

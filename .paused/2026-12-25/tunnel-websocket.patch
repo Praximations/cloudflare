@@ -1,0 +1,2436 @@
+diff --git a/internal/connector/auth_test.go b/internal/connector/auth_test.go
+index 3ee6d33..620aa4a 100644
+--- a/internal/connector/auth_test.go
++++ b/internal/connector/auth_test.go
+@@ -111,14 +111,15 @@ func (b *logBuffer) logger() *slog.Logger { return slog.New(slog.NewTextHandler(
+ 
+ // TestSecretHelloUnchanged: without a key the connector is, on the wire,
+ // the one built at 80e418e: it offers platform-tunnel/1 alone (also to an
+-// edge that prefers /2) and writes the same bytes.
++// edge that prefers /2) and writes the same bytes, with its features at the
++// end, which older edges ignore.
+ func TestSecretHelloUnchanged(t *testing.T) {
+ 	var seen hellosSeen
+ 	e := newFakeEdge(t, func(e *fakeEdge) { e.alpn, e.onLine = []string{ALPN2, ALPN}, seen.record(nil) })
+ 	start(t, testOptions(e.addr), nil)
+ 	e.nextConn(t)
+ 	lines, _ := seen.snapshot()
+-	const want = `platform-tunnel/1 {"v":1,"tunnel_id":"tn_1","secret":"s3cret","connector_id":"c-test","version":"dev"}`
++	const want = `platform-tunnel/1 {"v":1,"tunnel_id":"tn_1","secret":"s3cret","connector_id":"c-test","version":"dev","features":["websocket"]}`
+ 	if len(lines) != 1 || lines[0] != want {
+ 		t.Fatalf("hellos %q, want %q", lines, want)
+ 	}
+diff --git a/internal/connector/connector.go b/internal/connector/connector.go
+index 1c18bf5..3a7fe23 100644
+--- a/internal/connector/connector.go
++++ b/internal/connector/connector.go
+@@ -32,8 +32,8 @@
+ // connection, so edges stop sending new requests, lets in-flight requests
+ // finish for a bounded grace period, then closes.
+ //
+-// Not supported in v1: websocket and other HTTP upgrades (HTTP/2 between
+-// edge and connector cannot carry them; the edge answers them with 501).
++// Websockets are relayed (websocket.go): the hello announces it, and the edge
++// marks the stream of each one. No other protocol upgrade reaches Service.
+ //
+ // The package imports no platform internals: it ships to customer hosts.
+ package connector
+@@ -123,7 +123,8 @@ const (
+ 	shutdownGrace    = 5 * time.Second  // in-flight requests at shutdown
+ 
+ 	// HTTP/2 server side of the tunnel.
+-	maxConcurrentStreams = 250
++	maxConcurrentStreams = 500              // edges use half of them for websockets, so 250 are always left for requests
++	maxReadFrameSize     = 16 << 10         // an edge holds a buffer of this size (up to 512 KiB) for each open websocket or upload
+ 	readIdleTimeout      = 45 * time.Second // edges ping a connection silent for 15s; 45s of silence means a dead edge
+ 	pingTimeout          = 15 * time.Second
+ 	writeByteTimeout     = 30 * time.Second
+@@ -194,7 +195,7 @@ func newRunner(o Options) (*runner, error) {
+ 	if o.Secret != "" {
+ 		line, err = encodeHello(hello{
+ 			V: protocolVersion, TunnelID: o.TunnelID, Secret: o.Secret,
+-			ConnectorID: o.ConnectorID, Version: helloVersion(Version),
++			ConnectorID: o.ConnectorID, Version: helloVersion(Version), Features: []string{featureWebSocket},
+ 		})
+ 		if err != nil {
+ 			return nil, err
+@@ -479,7 +480,7 @@ func (r *runner) helloFor(edge string, cs *tls.ConnectionState, log *slog.Logger
+ 		k := r.o.Key
+ 		line, err = encodeKeyHello(cs, keyHello{
+ 			V: keyProtocolVersion, TunnelID: r.o.TunnelID, ConnectorID: r.o.ConnectorID,
+-			Version: helloVersion(Version), Alg: k.Alg(), KeyID: k.KeyID(),
++			Version: helloVersion(Version), Alg: k.Alg(), KeyID: k.KeyID(), Features: []string{featureWebSocket},
+ 		}, k)
+ 		return line, authKey, err
+ 	}
+@@ -526,6 +527,7 @@ func (r *runner) serveHTTP2(tc *tls.Conn) {
+ 		Protocols:   protos,
+ 		HTTP2: &http.HTTP2Config{
+ 			MaxConcurrentStreams: r.h2.MaxConcurrentStreams,
++			MaxReadFrameSize:     maxReadFrameSize,
+ 			SendPingTimeout:      r.h2.ReadIdleTimeout,
+ 			PingTimeout:          r.h2.PingTimeout,
+ 			WriteByteTimeout:     r.h2.WriteByteTimeout,
+diff --git a/internal/connector/connector_test.go b/internal/connector/connector_test.go
+index d1b4d07..07aa344 100644
+--- a/internal/connector/connector_test.go
++++ b/internal/connector/connector_test.go
+@@ -9,6 +9,7 @@ import (
+ 	"net/http"
+ 	"net/http/httptest"
+ 	"net/url"
++	"reflect"
+ 	"strconv"
+ 	"strings"
+ 	"sync/atomic"
+@@ -253,8 +254,8 @@ func TestTunnelServesRequests(t *testing.T) {
+ 	start(t, o, nil)
+ 
+ 	h := e.nextHello(t)
+-	want := hello{V: 1, TunnelID: "tn_1", Secret: "s3cret", ConnectorID: "c-test", Version: helloVersion(Version)}
+-	if h != want {
++	want := hello{V: 1, TunnelID: "tn_1", Secret: "s3cret", ConnectorID: "c-test", Version: helloVersion(Version), Features: []string{"websocket"}}
++	if !reflect.DeepEqual(h, want) {
+ 		t.Fatalf("hello = %+v, want %+v", h, want)
+ 	}
+ 	cc := e.nextConn(t)
+diff --git a/internal/connector/h2parity_test.go b/internal/connector/h2parity_test.go
+index 3297c3f..cfc4c03 100644
+--- a/internal/connector/h2parity_test.go
++++ b/internal/connector/h2parity_test.go
+@@ -49,8 +49,9 @@ func rawClient(tc *tls.Conn) *http2.Framer {
+ }
+ 
+ // TestH2ServerSettings pins the HTTP/2 SETTINGS and connection window the
+-// connector advertises: the values x/net/http2's Server sent
+-// (MaxConcurrentStreams 250, defaults otherwise).
++// connector advertises: the values x/net/http2's Server sent, except for the
++// streams (it allowed 250) and the frame size (1 MiB), which make room for
++// websockets.
+ func TestH2ServerSettings(t *testing.T) {
+ 	type advertised struct {
+ 		settings map[http2.SettingID]uint32
+@@ -96,8 +97,8 @@ func TestH2ServerSettings(t *testing.T) {
+ 		t.Fatal(a.err)
+ 	}
+ 	want := map[http2.SettingID]uint32{
+-		http2.SettingMaxConcurrentStreams: maxConcurrentStreams,
+-		http2.SettingMaxFrameSize:         1 << 20,
++		http2.SettingMaxConcurrentStreams: 500, // twice the maxWebSockets of internal/edge/tunnel
++		http2.SettingMaxFrameSize:         16 << 10,
+ 		http2.SettingMaxHeaderListSize:    1<<20 + 320, // http.DefaultMaxHeaderBytes, padded as net/http does
+ 		http2.SettingHeaderTableSize:      4096,
+ 		http2.SettingInitialWindowSize:    1 << 20,
+diff --git a/internal/connector/handler.go b/internal/connector/handler.go
+index cfb59b0..c97c2d4 100644
+--- a/internal/connector/handler.go
++++ b/internal/connector/handler.go
+@@ -18,9 +18,10 @@ import (
+ var forwardedHeaders = []string{"Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto"}
+ 
+ // newHandler returns the handler serving tunnel requests: a reverse proxy to
+-// target that preserves Host and X-Forwarded-* and streams both directions.
++// target that preserves Host and X-Forwarded-*, streams both directions and
++// relays websockets (websocket.go).
+ func newHandler(target *url.URL, transport http.RoundTripper, log *slog.Logger) http.Handler {
+-	return &httputil.ReverseProxy{
++	return webSockets(&httputil.ReverseProxy{
+ 		Rewrite: func(pr *httputil.ProxyRequest) {
+ 			pr.SetURL(target) // scheme, host, base path and query of the service
+ 			pr.Out.Host = pr.In.Host
+@@ -30,7 +31,7 @@ func newHandler(target *url.URL, transport http.RoundTripper, log *slog.Logger)
+ 				}
+ 			}
+ 		},
+-		Transport:     transport,
++		Transport:     upgradeTransport{transport},
+ 		FlushInterval: -1, // flush every write: streaming responses stay streaming
+ 		ErrorHandler: func(w http.ResponseWriter, req *http.Request, err error) {
+ 			if req.Context().Err() != nil {
+@@ -42,7 +43,7 @@ func newHandler(target *url.URL, transport http.RoundTripper, log *slog.Logger)
+ 			_, _ = io.WriteString(w, "tunnel connector: local service unreachable\n")
+ 		},
+ 		ErrorLog: slog.NewLogLogger(log.Handler(), slog.LevelWarn),
+-	}
++	})
+ }
+ 
+ // decodeReply parses the edge's hello reply.
+diff --git a/internal/connector/protocol.go b/internal/connector/protocol.go
+index 513c13c..e66e9a8 100644
+--- a/internal/connector/protocol.go
++++ b/internal/connector/protocol.go
+@@ -39,17 +39,21 @@ type hello struct {
+ 	Secret      string `json:"secret"`
+ 	ConnectorID string `json:"connector_id"`
+ 	Version     string `json:"version"`
++	// Features is what the connector can do beyond serving requests
++	// (featureWebSocket).
++	Features []string `json:"features,omitempty"`
+ }
+ 
+ // keyHello is the v2 hello.
+ type keyHello struct {
+-	V           int    `json:"v"`
+-	TunnelID    string `json:"tunnel_id"`
+-	ConnectorID string `json:"connector_id"`
+-	Version     string `json:"version"`
+-	Alg         string `json:"alg"`
+-	KeyID       string `json:"key_id"`
+-	Sig         []byte `json:"sig"`
++	V           int      `json:"v"`
++	TunnelID    string   `json:"tunnel_id"`
++	ConnectorID string   `json:"connector_id"`
++	Version     string   `json:"version"`
++	Alg         string   `json:"alg"`
++	KeyID       string   `json:"key_id"`
++	Sig         []byte   `json:"sig"`
++	Features    []string `json:"features,omitempty"` // as in hello; not signed
+ }
+ 
+ type reply struct {
+diff --git a/internal/connector/relay.go b/internal/connector/relay.go
+new file mode 100644
+index 0000000..65a987b
+--- /dev/null
++++ b/internal/connector/relay.go
+@@ -0,0 +1,193 @@
++package connector
++
++import (
++	"bufio"
++	"bytes"
++	"errors"
++	"io"
++	"sync"
++)
++
++// A websocket crosses a tunnel on one HTTP/2 stream. The bodies of the
++// stream carry records in both directions, with which each end says how much
++// more it takes. HTTP/2 flow control is not enough for that: all streams of a
++// connection share a window, and one websocket whose reader is slow or stuck
++// would keep it from the others. An end takes records in as they come, so a
++// websocket never holds the shared window, and buffers at most relayWindow
++// bytes for its reader.
++//
++// The connector imports no platform package, so this file exists twice, in
++// internal/edge/tunnel and in internal/connector. TestRelayIsOneFile keeps
++// the two equal.
++
++// A record is a kind (one byte), a number (three bytes, big-endian) and, for
++// recordData, as many bytes.
++const (
++	recordData  = 0 // bytes of the websocket
++	recordTaken = 1 // the reader took so many bytes: so many more may follow
++	recordEnd   = 2 // the sender sends no more data (half close)
++)
++
++const (
++	relayWindow = 256 << 10 // bytes sent and not yet taken by the reader, per direction
++	relayRecord = 16 << 10  // the longest record sent, its head included: one HTTP/2 frame
++	relayHead   = 4
++)
++
++var (
++	errRelayOver   = errors.New("tunnel: the websocket's relay is over")
++	errRelayRecord = errors.New("tunnel: malformed websocket record")
++)
++
++// relay is one end of a websocket relayed through a tunnel. One goroutine
++// may read, another one write and close the write side; Close may be called
++// at any time, more than once.
++type relay struct {
++	in  io.ReadCloser  // records of the other end
++	out *io.PipeWriter // records for it; one Write is one record
++
++	mu     sync.Mutex
++	change sync.Cond    // on mu: a field below changed
++	buf    bytes.Buffer // received and not read yet
++	room   int          // bytes the other end takes now
++	ended  bool         // the other end sends no more data
++	err    error        // why the relay is over
++
++	taken  int    // bytes read and not yet told to the other end; for Read alone
++	record []byte // for Write alone
++}
++
++// newRelay returns the end that receives on in and sends on out. Its run must
++// be started.
++func newRelay(in io.ReadCloser, out *io.PipeWriter) *relay {
++	r := &relay{in: in, out: out, room: relayWindow}
++	r.change.L = &r.mu
++	return r
++}
++
++// run takes in the other end's records until the relay is over. It never
++// waits for a reader or a writer of r.
++func (r *relay) run() {
++	r.end(r.receive())
++}
++
++func (r *relay) receive() error {
++	in := bufio.NewReaderSize(r.in, relayRecord)
++	for {
++		head, err := in.Peek(relayHead)
++		if err != nil {
++			return errRelayOver // the stream ended
++		}
++		kind, n := head[0], int(head[1])<<16|int(head[2])<<8|int(head[3])
++		_, _ = in.Discard(relayHead)
++		r.mu.Lock()
++		ok := false
++		switch kind {
++		case recordData:
++			ok = !r.ended && r.buf.Len()+n <= relayWindow
++		case recordTaken:
++			r.room += n
++			ok = r.room <= relayWindow
++			n = 0
++		case recordEnd:
++			r.ended = true
++			ok = n == 0
++		}
++		r.change.Broadcast()
++		r.mu.Unlock()
++		if !ok {
++			return errRelayRecord
++		}
++		for n > 0 {
++			if _, err := in.Peek(1); err != nil {
++				return errRelayOver
++			}
++			p, _ := in.Peek(min(n, in.Buffered()))
++			r.mu.Lock()
++			r.buf.Write(p)
++			r.change.Broadcast()
++			r.mu.Unlock()
++			_, _ = in.Discard(len(p))
++			n -= len(p)
++		}
++	}
++}
++
++// Read returns what the other end sent, also once the relay is over, then
++// io.EOF if the other end closed its write side.
++func (r *relay) Read(p []byte) (int, error) {
++	r.mu.Lock()
++	for r.buf.Len() == 0 && !r.ended && r.err == nil {
++		r.change.Wait()
++	}
++	n, _ := r.buf.Read(p)
++	if r.buf.Len() == 0 && r.buf.Cap() > 4*relayRecord {
++		r.buf = bytes.Buffer{} // an idle websocket keeps no large buffer
++	}
++	ended, err := r.ended, r.err
++	r.mu.Unlock()
++	if n == 0 {
++		if ended {
++			return 0, io.EOF
++		}
++		return 0, err
++	}
++	// Told in steps, so that small messages do not cost a record each.
++	if r.taken += n; r.taken >= relayWindow/4 && !ended {
++		r.send(recordTaken, r.taken)
++		r.taken = 0
++	}
++	return n, nil
++}
++
++// Write sends p, waiting while the other end takes no more.
++func (r *relay) Write(p []byte) (n int, err error) {
++	for n < len(p) {
++		r.mu.Lock()
++		for r.room == 0 && r.err == nil {
++			r.change.Wait()
++		}
++		if err := r.err; err != nil {
++			r.mu.Unlock()
++			return n, err
++		}
++		m := min(len(p)-n, r.room, relayRecord-relayHead)
++		r.room -= m
++		r.mu.Unlock()
++		r.record = append(appendHead(r.record[:0], recordData, m), p[n:n+m]...)
++		if _, err := r.out.Write(r.record); err != nil {
++			return n, err
++		}
++		n += m
++	}
++	return n, nil
++}
++
++// CloseWrite tells the other end that no more data follows. Reading goes on.
++func (r *relay) CloseWrite() error { return r.send(recordEnd, 0) }
++
++// Close ends the relay and with it the stream.
++func (r *relay) Close() error {
++	r.end(errRelayOver)
++	return nil
++}
++
++func (r *relay) end(err error) {
++	r.mu.Lock()
++	if r.err == nil {
++		r.err = err
++	}
++	r.change.Broadcast()
++	r.mu.Unlock()
++	_ = r.out.Close()
++	_ = r.in.Close()
++}
++
++func (r *relay) send(kind byte, n int) error {
++	_, err := r.out.Write(appendHead(nil, kind, n))
++	return err
++}
++
++func appendHead(b []byte, kind byte, n int) []byte {
++	return append(b, kind, byte(n>>16), byte(n>>8), byte(n))
++}
+diff --git a/internal/connector/websocket.go b/internal/connector/websocket.go
+new file mode 100644
+index 0000000..bf89199
+--- /dev/null
++++ b/internal/connector/websocket.go
+@@ -0,0 +1,123 @@
++package connector
++
++import (
++	"context"
++	"errors"
++	"io"
++	"net/http"
++	"strings"
++)
++
++// featureWebSocket in the hello tells the edge that this connector relays
++// websockets. Edges that do not know it ignore it.
++const featureWebSocket = "websocket"
++
++// upgradeHeader marks a stream that carries a websocket: the edge sets it on
++// the request, and the connector on its 200 answer if the local service
++// switched protocols (HTTP/2 has no 101). From then on the bodies of the
++// stream carry records (relay.go). Every other answer is the service's.
++const upgradeHeader = "X-Edge-Tunnel-Upgrade"
++
++// recordsKey is the context key of the edge's records (an io.ReadCloser) in
++// a request for a websocket.
++type recordsKey struct{}
++
++// webSockets serves the streams that the edge marks as websockets with next,
++// a reverse proxy whose transport is an upgradeTransport, and passes every
++// other request on to next as it is.
++func webSockets(next http.Handler) http.Handler {
++	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if up, ok := r.Header[upgradeHeader]; ok {
++			if len(up) != 1 || up[0] != featureWebSocket || r.Method != http.MethodGet {
++				http.Error(w, "tunnel connector: only websocket upgrades are relayed", http.StatusNotImplemented)
++				return
++			}
++			r = r.WithContext(context.WithValue(r.Context(), recordsKey{}, r.Body))
++			r.Body, r.ContentLength = http.NoBody, 0 // the service's request has none
++			w.Header()["Content-Type"] = nil         // not guessed from the records
++		}
++		next.ServeHTTP(w, r)
++	})
++}
++
++// upgradeTransport sends requests to the local service, those for a websocket
++// as an HTTP/1.1 upgrade. It turns the service's 101 into the answer that the
++// edge expects and starts the relay.
++type upgradeTransport struct{ http.RoundTripper }
++
++var errSwitched = errors.New("the service switched protocols (101) without being asked for a websocket, or to another protocol")
++
++// RoundTrip changes req, which is the reverse proxy's own copy.
++func (t upgradeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
++	records, asked := req.Context().Value(recordsKey{}).(io.ReadCloser)
++	delete(req.Header, upgradeHeader)
++	if asked {
++		req.Header["Connection"], req.Header["Upgrade"] = []string{"Upgrade"}, []string{"websocket"}
++	}
++	res, err := t.RoundTripper.RoundTrip(req)
++	if err != nil {
++		return nil, err
++	}
++	delete(res.Header, upgradeHeader)
++	if res.StatusCode != http.StatusSwitchingProtocols {
++		return res, nil
++	}
++	service, ok := res.Body.(io.ReadWriteCloser)
++	if !asked || !ok || !isWebSocket(res.Header) {
++		_ = res.Body.Close()
++		return nil, errSwitched
++	}
++	body, out := io.Pipe()
++	ws := newRelay(records, out)
++	go ws.run()
++	go join(req.Context(), ws, service)
++	delete(res.Header, "Content-Length")
++	res.Header[upgradeHeader] = []string{featureWebSocket}
++	res.StatusCode, res.Status = http.StatusOK, "200 OK"
++	res.Body, res.ContentLength = body, -1
++	return res, nil
++}
++
++// isWebSocket reports whether the header of a 101 switches to a websocket.
++// The edge's proxy asks the same of an origin it reaches directly.
++func isWebSocket(h http.Header) bool {
++	up := h["Upgrade"]
++	if len(up) != 1 || len(up[0]) != len("websocket") || !strings.EqualFold(up[0], "websocket") {
++		return false // the length: EqualFold takes some letters beyond ASCII too
++	}
++	for _, v := range h["Connection"] {
++		for option := range strings.SplitSeq(v, ",") {
++			if strings.EqualFold(strings.TrimSpace(option), "upgrade") {
++				return true
++			}
++		}
++	}
++	return false
++}
++
++// join copies between a websocket's relay and the local service, until both
++// have ended their side, one copy fails, or the stream is over (ctx: also
++// while a copy waits for a service that does not read). Then it closes both.
++func join(ctx context.Context, ws *relay, service io.ReadWriteCloser) {
++	defer ws.Close()
++	defer service.Close()
++	defer context.AfterFunc(ctx, func() { _ = service.Close() })()
++	done := make(chan error, 2)
++	go func() { done <- copyHalf(service, ws) }()
++	go func() { done <- copyHalf(ws, service) }()
++	if err := <-done; err == nil {
++		<-done
++	}
++}
++
++// copyHalf copies one direction and closes the write side of dst at its end.
++func copyHalf(dst io.Writer, src io.Reader) error {
++	if _, err := io.Copy(dst, src); err != nil {
++		return err
++	}
++	cw, ok := dst.(interface{ CloseWrite() error })
++	if !ok {
++		return http.ErrNotSupported
++	}
++	return cw.CloseWrite()
++}
+diff --git a/internal/connector/websocket_test.go b/internal/connector/websocket_test.go
+new file mode 100644
+index 0000000..3c80386
+--- /dev/null
++++ b/internal/connector/websocket_test.go
+@@ -0,0 +1,171 @@
++package connector
++
++import (
++	"bufio"
++	"context"
++	"crypto/tls"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"golang.org/x/net/http2"
++)
++
++// switching is a local service that answers every request with head and then
++// echoes; at the visitor's half close it says goodbye and closes. closed
++// counts the connections it saw end.
++type switching struct {
++	head   string
++	seen   chan http.Header
++	closed atomic.Int32
++}
++
++func (s *switching) ServeHTTP(w http.ResponseWriter, r *http.Request) {
++	s.seen <- r.Header.Clone()
++	if s.head == "" {
++		_, _ = io.WriteString(w, "a page")
++		return
++	}
++	c, brw, err := http.NewResponseController(w).Hijack()
++	if err != nil {
++		return
++	}
++	defer c.Close()
++	defer s.closed.Add(1)
++	_, _ = io.WriteString(c, s.head)
++	if _, err := io.Copy(c, brw); err == nil {
++		_, _ = io.WriteString(c, "goodbye")
++	}
++}
++
++const switched = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: a\r\n\r\n"
++
++// startSwitching runs a connector for a service that answers with head.
++func startSwitching(t *testing.T, head string, tlsOn bool) (*switching, *http2.ClientConn) {
++	t.Helper()
++	s := &switching{head: head, seen: make(chan http.Header, 16)}
++	srv := httptest.NewUnstartedServer(s)
++	if tlsOn {
++		srv.StartTLS()
++	} else {
++		srv.Start()
++	}
++	t.Cleanup(srv.Close)
++	e := newFakeEdge(t, nil)
++	o := testOptions(e.addr)
++	o.Service = srv.URL
++	start(t, o, func(r *runner) {
++		r.grace = 100 * time.Millisecond
++		if tlsOn {
++			r.origin.TLSClientConfig = &tls.Config{RootCAs: srv.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs}
++		}
++	})
++	return s, e.nextConn(t)
++}
++
++// ask sends a request as an edge does for a websocket; mark is the marker's
++// value. The writer sends records.
++func ask(t *testing.T, cc *http2.ClientConn, method, mark string) (*http.Response, *io.PipeWriter) {
++	t.Helper()
++	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
++	t.Cleanup(cancel)
++	body, out := io.Pipe()
++	req, err := http.NewRequestWithContext(ctx, method, "http://app.test/live", body)
++	if err != nil {
++		t.Fatal(err)
++	}
++	req.Header.Set("X-Edge-Tunnel-Upgrade", mark)
++	req.Header.Set("Sec-WebSocket-Key", "k")
++	res, err := cc.RoundTrip(req)
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = out.Close(); _ = res.Body.Close() })
++	return res, out
++}
++
++// TestWebSocketWire pins what a marked stream looks like to an edge, with a
++// service over HTTP and over HTTPS: records written by hand.
++func TestWebSocketWire(t *testing.T) {
++	for _, tlsOn := range []bool{false, true} {
++		s, cc := startSwitching(t, switched+"hi", tlsOn)
++		res, out := ask(t, cc, http.MethodGet, "websocket")
++		if res.StatusCode != http.StatusOK || res.Header.Get("X-Edge-Tunnel-Upgrade") != "websocket" || res.Header.Get("Sec-Websocket-Accept") != "a" || res.Header["Content-Type"] != nil {
++			t.Fatalf("answer: %s %v", res.Status, res.Header)
++		}
++		h := <-s.seen
++		if h.Get("Connection") != "Upgrade" || h.Get("Upgrade") != "websocket" || h.Get("Sec-Websocket-Key") != "k" || h.Get("X-Edge-Tunnel-Upgrade") != "" || h.Get("Transfer-Encoding") != "" {
++			t.Fatalf("the service got %v", h)
++		}
++		in := bufio.NewReader(res.Body)
++		next := func(want string) {
++			t.Helper()
++			b := make([]byte, len(want))
++			if _, err := io.ReadFull(in, b); err != nil || string(b) != want {
++				t.Fatalf("records %q, %v; want %q", b, err, want)
++			}
++		}
++		next("\x00\x00\x00\x02hi")
++		_, _ = io.WriteString(out, "\x00\x00\x00\x05hello")
++		next("\x00\x00\x00\x05hello")
++		_, _ = io.WriteString(out, "\x02\x00\x00\x00") // the visitor closed its write side
++		next("\x00\x00\x00\x07goodbye")
++		next("\x02\x00\x00\x00")
++		if b, err := io.ReadAll(in); err != nil || len(b) != 0 {
++			t.Fatalf("after both ends: %q, %v", b, err)
++		}
++		waitFor(t, "the service's connection to close", func() bool { return s.closed.Load() == 1 })
++	}
++}
++
++// TestOnlyWebSockets: nothing but a marked websocket upgrade switches
++// protocols, whatever the edge or the service says, and a service that
++// switches unasked does not keep its connection.
++func TestOnlyWebSockets(t *testing.T) {
++	for name, tc := range map[string]struct {
++		method, mark string // mark "": an ordinary request
++		head         string // of the service; "": a page
++		status       int
++		body         string
++		asked        bool // the service was asked
++	}{
++		"another protocol asked":       {http.MethodGet, "h2c", switched, 501, "only websocket upgrades", false},
++		"another method":               {http.MethodPost, "websocket", switched, 501, "only websocket upgrades", false},
++		"the service declines":         {http.MethodGet, "websocket", "", 200, "a page", true},
++		"another protocol given":       {http.MethodGet, "websocket", strings.Replace(switched, "websocket", "h2c", 1), 502, "local service", true},
++		"two protocols given":          {http.MethodGet, "websocket", strings.Replace(switched, "websocket", "websocket, h2c", 1), 502, "local service", true},
++		"no Connection: Upgrade":       {http.MethodGet, "websocket", strings.Replace(switched, "Connection: Upgrade", "Connection: keep-alive", 1), 502, "local service", true},
++		"switched, but nobody asked":   {http.MethodGet, "", switched, 502, "local service", true},
++		"switched to nothing, unasked": {http.MethodGet, "", strings.Replace(switched, "Upgrade: websocket\r\n", "", 1), 502, "local service", true},
++		"the service sends the marker": {http.MethodGet, "", "HTTP/1.1 200 OK\r\nX-Edge-Tunnel-Upgrade: websocket\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", 200, "", true},
++		"and so when it was asked":     {http.MethodGet, "websocket", "HTTP/1.1 200 OK\r\nX-Edge-Tunnel-Upgrade: websocket\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", 200, "", true},
++	} {
++		t.Run(name, func(t *testing.T) {
++			s, cc := startSwitching(t, tc.head, false)
++			var res *http.Response
++			if tc.mark == "" {
++				var err error
++				if res, err = get(t, cc, "http://app.test/"); err != nil {
++					t.Fatal(err)
++				}
++			} else {
++				res, _ = ask(t, cc, tc.method, tc.mark)
++			}
++			b, err := io.ReadAll(res.Body)
++			_ = res.Body.Close()
++			if err != nil || res.StatusCode != tc.status || !strings.Contains(string(b), tc.body) || res.Header.Get("X-Edge-Tunnel-Upgrade") != "" {
++				t.Errorf("%s %q %v, %v; want %d %q without the marker", res.Status, b, res.Header, err, tc.status, tc.body)
++			}
++			if asked := len(s.seen) == 1; asked != tc.asked {
++				t.Errorf("the service was asked: %v", asked)
++			}
++			if tc.asked && tc.head != "" {
++				waitFor(t, "the service's connection to close", func() bool { return s.closed.Load() == 1 })
++			}
++		})
++	}
++}
+diff --git a/internal/e2e/feature_tunnel_websocket_test.go b/internal/e2e/feature_tunnel_websocket_test.go
+new file mode 100644
+index 0000000..628571e
+--- /dev/null
++++ b/internal/e2e/feature_tunnel_websocket_test.go
+@@ -0,0 +1,245 @@
++package e2e
++
++import (
++	"bytes"
++	"context"
++	"crypto/tls"
++	"fmt"
++	"io"
++	"log/slog"
++	"net"
++	"net/http"
++	"slices"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"golang.org/x/net/websocket"
++
++	"github.com/Praximations/cloudflare/internal/assemble"
++	"github.com/Praximations/cloudflare/internal/connector"
++	"github.com/Praximations/cloudflare/internal/edge"
++	"github.com/Praximations/cloudflare/internal/edge/egress"
++	"github.com/Praximations/cloudflare/internal/model"
++	"github.com/Praximations/cloudflare/internal/testenv"
++)
++
++// TestFeatureTunnelWebSocket runs websockets (RFC 6455 on both sides) through
++// an edge and a connector to a service the edge cannot reach itself: over
++// HTTP and HTTPS, with everything the zone says about a request applied before
++// a connector hears of it, until the tunnel's secret is replaced.
++func TestFeatureTunnelWebSocket(t *testing.T) {
++	const (
++		marker = "X-Edge-Tunnel-Upgrade" // of the edge, towards the connector
++		period = 10 * time.Minute
++	)
++	clock := &offsetClock{}
++	clock.pinToWindow(period, time.Minute)
++	env := testenv.Start(t, testenv.Options{
++		Edges: 1,
++		Edge: func(i int, c *assemble.EdgeConfig) {
++			tuneEdges(func(_ int, o *edge.Options) { o.Now = clock.Now })(i, c)
++			c.Origins = egress.Policy{}
++		},
++	})
++	var asked, open atomic.Int64
++	ws := websocket.Server{Handler: func(c *websocket.Conn) {
++		open.Add(1)
++		defer open.Add(-1)
++		c.PayloadType = websocket.BinaryFrame
++		_ = websocket.Message.Send(c, "hello "+c.Request().Host+" "+c.Request().Header.Get("X-Forwarded-Proto"))
++		var msg []byte
++		for websocket.Message.Receive(c, &msg) == nil {
++			if websocket.Message.Send(c, msg) != nil {
++				return
++			}
++		}
++	}}
++	origin := env.Origin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		asked.Add(1)
++		if r.Header.Get("X-Edge-Client-Ip") != "127.0.0.1" || r.Header.Get(marker) != "" {
++			t.Errorf("%s: the service got %v", r.URL.Path, r.Header)
++		}
++		switch {
++		case r.Header.Get("Upgrade") != "":
++			ws.ServeHTTP(w, r)
++		case r.URL.Path == "/stream": // a download without an end
++			_ = http.NewResponseController(w).Flush()
++			<-r.Context().Done()
++		default:
++			b, _ := io.ReadAll(r.Body)
++			_, _ = fmt.Fprintf(w, "page, %d bytes sent", len(b))
++		}
++	}))
++
++	zone, _ := env.CreateZone("ws.test", map[string]any{"ssl_mode": "flexible"})
++	var tn struct {
++		ID     string `json:"tunnel_id"`
++		Secret string `json:"tunnel_secret"`
++	}
++	env.Call("POST", "/api/v1/tunnels", map[string]any{"name": "office"}, &tn)
++	pool, _ := env.CreatePool(model.Pool{Name: "office", Origins: []model.Origin{{Name: "connector", Address: "tunnel:" + tn.ID}}})
++	env.CreateRecord(zone.ID, model.Record{Name: "app", Type: "A", Content: "192.0.2.10", Proxied: true})
++	env.CreateRoute(zone.ID, model.Route{Host: "app.ws.test", Pools: []string{pool.ID}})
++	putRules(t, env, zone.ID, "firewall", model.Rule{ID: "no-admin", Expression: `http.path starts_with "/admin"`, Action: "block"})
++	putRules(t, env, zone.ID, "access", model.Rule{ID: "members", Expression: `http.path starts_with "/members" and not auth.valid`, Action: "block"})
++	env.WaitApplied(putRules(t, env, zone.ID, "ratelimit", model.Rule{
++		ID: "few", Expression: `http.path starts_with "/few"`, Action: "rate_limit",
++		Params: &model.RuleParams{RateLimit: &model.RateLimitParams{
++			Characteristics: []string{"ip.src"}, Period: model.Duration(period), Requests: 2, Mitigation: "block",
++		}},
++	}))
++
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	rc := &runningConnector{cancel: cancel, done: make(chan error, 1)}
++	go func() {
++		rc.done <- connector.Run(ctx, connector.Options{
++			Edges: []string{env.Edge(0).Addrs().Tunnel}, ServerName: "localhost", RootCAs: env.Control.DevCA.Pool(),
++			TunnelID: tn.ID, Secret: tn.Secret, Service: origin.URL(), Logger: slog.New(slog.DiscardHandler),
++			MinBackoff: 20 * time.Millisecond, MaxBackoff: 100 * time.Millisecond,
++		})
++	}()
++	attached := func(want bool) {
++		t.Helper()
++		env.Eventually(fmt.Sprintf("tunnel attached: %v", want), func() error {
++			if got := env.Edge(0).Status().Tunnels; slices.Contains(got, tn.ID) != want {
++				return fmt.Errorf("the edge lists %v", got)
++			}
++			return nil
++		})
++	}
++	attached(true)
++
++	client := env.HTTPClient(0)
++	upgrade := func(url string, more ...string) visit {
++		v := visit{url: url, header: map[string]string{
++			"Connection": "Upgrade", "Upgrade": "websocket", "Sec-WebSocket-Version": "13", "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==",
++		}}
++		for i := 0; i < len(more); i += 2 {
++			v.header[more[i]] = more[i+1]
++		}
++		return v
++	}
++	// dial opens a websocket and reads the service's first message.
++	dial := func(url string, more ...string) *websocket.Conn {
++		t.Helper()
++		cfg, err := websocket.NewConfig("ws"+strings.TrimPrefix(url, "http"), url)
++		if err != nil {
++			t.Fatal(err)
++		}
++		for i := 0; i < len(more); i += 2 {
++			cfg.Header.Set(more[i], more[i+1])
++		}
++		scheme, _, _ := strings.Cut(url, ":")
++		var raw net.Conn
++		if scheme == "https" {
++			raw, err = tls.Dial("tcp", env.Edge(0).Addrs().HTTPS, &tls.Config{ServerName: "app.ws.test", RootCAs: env.Control.DevCA.Pool()})
++		} else {
++			raw, err = net.Dial("tcp", env.Edge(0).Addrs().HTTP)
++		}
++		if err != nil {
++			t.Fatal(err)
++		}
++		t.Cleanup(func() { _ = raw.Close() })
++		_ = raw.SetDeadline(time.Now().Add(testenv.WaitTimeout))
++		c, err := websocket.NewClient(cfg, raw)
++		if err != nil {
++			t.Fatalf("%s: %v", url, err)
++		}
++		c.PayloadType = websocket.BinaryFrame
++		var first string
++		if err := websocket.Message.Receive(c, &first); err != nil || first != "hello app.ws.test "+scheme {
++			t.Fatalf("%s: first message %q, %v", url, first, err)
++		}
++		return c
++	}
++	echoes := func(c *websocket.Conn, n int) {
++		t.Helper()
++		sent := bytes.Repeat([]byte{byte(n), 1, 2, 3, 5, 7, 11}, n/7+1)[:n]
++		var got []byte
++		failed := make(chan error, 1)
++		go func() { failed <- websocket.Message.Send(c, sent) }()
++		if err := websocket.Message.Receive(c, &got); err != nil || !bytes.Equal(got, sent) {
++			t.Fatalf("a message of %d bytes: %d bytes back, %v", n, len(got), err)
++		}
++		if err := <-failed; err != nil {
++			t.Fatal(err)
++		}
++	}
++
++	var all []*websocket.Conn
++	for _, scheme := range []string{"http", "https"} {
++		c := dial(scheme + "://app.ws.test/live")
++		for _, n := range []int{1, 125, 126, 65535, 65536, 1 << 20} {
++			echoes(c, n)
++		}
++		all = append(all, c)
++	}
++
++	// A visitor's own marker is removed: it neither turns a request into a
++	// websocket nor disturbs one.
++	r := send(t, client, visit{method: http.MethodPost, url: "http://app.ws.test/", header: map[string]string{marker: "websocket"}, body: "\x02\x00\x00\x00"})
++	expectOrigin(t, "forged marker", r, "page, 4 bytes sent")
++	echoes(dial("http://app.ws.test/live", marker, "h2c"), 10)
++
++	// Everything before the origin comes first.
++	before := asked.Load()
++	expectBlocked(t, "firewall rule", send(t, client, upgrade("http://app.ws.test/admin")), http.StatusForbidden, "no-admin")
++	expectBlocked(t, "forged marker, firewall rule", send(t, client, upgrade("http://app.ws.test/admin", marker, "websocket")), http.StatusForbidden, "no-admin")
++	expectBlocked(t, "access rule", send(t, client, upgrade("http://app.ws.test/members")), http.StatusForbidden, "members")
++	if n := asked.Load(); n != before {
++		t.Fatalf("%d blocked websockets reached the service", n-before)
++	}
++	dial("http://app.ws.test/few")
++	dial("http://app.ws.test/few")
++	if r := send(t, client, upgrade("http://app.ws.test/few")); r.status != http.StatusTooManyRequests || r.header.Get(hdrEdgeError) != "rate_limited" {
++		t.Errorf("over the rate limit: %s", r.describe())
++	}
++	before = asked.Load()
++	patchSettings(t, env, zone.ID, map[string]any{"websockets": false})
++	if r := send(t, client, upgrade("http://app.ws.test/live")); r.status != http.StatusForbidden || r.header.Get(hdrEdgeError) != "websocket_disabled" {
++		t.Errorf("websockets off: %s", r.describe())
++	}
++	if n := asked.Load(); n != before {
++		t.Fatalf("%d refused websockets reached the service", n-before)
++	}
++	// The setting speaks of new websockets.
++	for _, c := range all {
++		echoes(c, 1000)
++	}
++
++	// Replacing the secret ends websockets as it ends every other request.
++	download := make(chan error, 1)
++	req, _ := http.NewRequest(http.MethodGet, "http://app.ws.test/stream", nil)
++	res, err := client.Do(req)
++	if err != nil || res.StatusCode != http.StatusOK {
++		t.Fatal(res, err)
++	}
++	defer res.Body.Close()
++	go func() { _, err := io.ReadAll(res.Body); download <- err }()
++	start := time.Now()
++	env.WaitApplied(env.Call("POST", "/api/v1/tunnels/"+tn.ID+"/rotate_secret", map[string]any{"grace": "0s"}, nil))
++	attached(false)
++	for _, c := range all {
++		var msg []byte
++		if err := websocket.Message.Receive(c, &msg); err == nil {
++			t.Error("a message after the secret was replaced")
++		}
++	}
++	cut := time.Since(start)
++	if err := <-download; err == nil {
++		t.Error("the download ended well")
++	}
++	if d := time.Since(start) - cut; d > time.Second || cut > 8*time.Second { // the drain takes 5 s
++		t.Errorf("websockets ended after %v, a download %v later", cut, d)
++	}
++	env.Eventually("the service's websockets ended", func() error {
++		if n := open.Load(); n != 0 {
++			return fmt.Errorf("%d are open", n)
++		}
++		return nil
++	})
++	rc.stop(t)
++}
+diff --git a/internal/edge/proxy/forward.go b/internal/edge/proxy/forward.go
+index 482ffb5..104b20d 100644
+--- a/internal/edge/proxy/forward.go
++++ b/internal/edge/proxy/forward.go
+@@ -439,7 +439,9 @@ func (f *forwarder) errorHandler(w http.ResponseWriter, r *http.Request, err err
+ 		st.abort = true
+ 		return
+ 	}
+-	f.record(st, false)
++	if !isBusyError(err) { // a tunnel that is full of websockets serves everything else
++		f.record(st, false)
++	}
+ 	if st.allowRetry && isDialError(err) {
+ 		st.retry, st.err = true, err
+ 		return
+@@ -492,7 +494,8 @@ const ErrOriginForbidden = "origin_forbidden"
+ //  2. a tunnel origin and a dial-type error, meaning nothing reached a
+ //     connector (none connected, or none could take the request): 502
+ //     tunnel_unavailable (a 502 as for any origin that cannot be reached;
+-//     the code tells the two apart);
++//     the code tells the two apart), or 503 tunnel_unavailable if the tunnel
++//     works and carries as many websockets as it may;
+ //  3. the origin's certificate failed verification: 502 origin_tls_invalid;
+ //  4. a timeout: 504 origin_timeout. This comes before the TLS handshake
+ //     classes on purpose: a handshake that timed out (the origin accepted
+@@ -511,6 +514,8 @@ func classifyError(err error, tunnel bool, hsErr error) (int, string) {
+ 	switch {
+ 	case egress.IsForbidden(err):
+ 		return http.StatusBadGateway, ErrOriginForbidden
++	case tunnel && isBusyError(err):
++		return http.StatusServiceUnavailable, reqctx.ErrTunnelUnavailable
+ 	case tunnel && isDialError(err):
+ 		return http.StatusBadGateway, reqctx.ErrTunnelUnavailable
+ 	case isTLSVerifyError(err):
+@@ -696,6 +701,13 @@ func (h *handshakeTrace) failed() error {
+ 	return nil
+ }
+ 
++// isBusyError reports whether a tunnel refused a websocket because it carries
++// as many as it may (tunnel.errWebSocketsFull), which is a dial error too.
++func isBusyError(err error) bool {
++	var b interface{ Busy() bool }
++	return errors.As(err, &b) && b.Busy()
++}
++
+ // isDialError reports whether err happened before anything was sent: a
+ // failed TCP connect (refused, unreachable, DNS, dial timeout), a missing
+ // tunnel, or a tunnel without a connector that can take the request (the
+diff --git a/internal/edge/proxy/forward_test.go b/internal/edge/proxy/forward_test.go
+index 65cc3f1..2191b24 100644
+--- a/internal/edge/proxy/forward_test.go
++++ b/internal/edge/proxy/forward_test.go
+@@ -693,6 +693,48 @@ func TestTunnelNotConnectedAfterLookup(t *testing.T) {
+ 	}
+ }
+ 
++// tunnelFull mirrors tunnel.errWebSocketsFull: a tunnel that works and takes
++// no more websockets.
++type tunnelFull struct{}
++
++func (tunnelFull) Error() string { return "tunnel: full of websockets" }
++func (tunnelFull) Busy() bool    { return true }
++
++// TestTunnelFullOfWebSockets: the pool's next origin is asked, then the
++// visitor gets a 503. It is no failure of the origin, which serves all else.
++func TestTunnelFullOfWebSockets(t *testing.T) {
++	full := func(string) (http.RoundTripper, bool) {
++		return roundTripFunc(func(*http.Request) (*http.Response, error) {
++			return nil, &net.OpError{Op: "dial", Net: "tunnel", Err: tunnelFull{}}
++		}), true
++	}
++	other := newEchoOrigin(t, "other")
++	cfg := baseConfig([]edgeconfig.Zone{zoneCfg("z1", "example.com", "flexible",
++		hostCfg("www.example.com", routeCfg("r1", "/", "p1")),
++		hostCfg("one.example.com", routeCfg("r2", "/", "p2")))},
++		poolCfg("p1", "round_robin", edgeconfig.Origin{Name: "a", Address: "tunnel:t1"}, originAt(t, "b", other.URL)),
++		poolCfg("p2", "", edgeconfig.Origin{Name: "a", Address: "tunnel:t1"}))
++	pv := newFakePassive()
++	var c completions
++	edge := newEdge(t, mustBuild(t, newRT(Options{Tunnels: full, Passive: pv, OnComplete: c.hook}), cfg))
++	for range 2 {
++		if r := get(t, edge.URL, "www.example.com", "/"); r.status != 200 || r.header.Get("X-Origin") != "other" {
++			t.Fatalf("with another origin: %d %q", r.status, r.header.Get("X-Edge-Error"))
++		}
++	}
++	if r := get(t, edge.URL, "one.example.com", "/"); r.status != 503 || r.header.Get("X-Edge-Error") != "tunnel_unavailable" {
++		t.Fatalf("without: %d %q", r.status, r.header.Get("X-Edge-Error"))
++	}
++	if last := c.waitFor(t, 3)[2]; last.status != 503 || last.info.EdgeError != reqctx.ErrTunnelUnavailable || last.info.OriginKey != "p2/a" {
++		t.Fatalf("completion %d %q %q", last.status, last.info.EdgeError, last.info.OriginKey)
++	}
++	for _, r := range pv.records() {
++		if !r.ok {
++			t.Fatalf("a full tunnel counted as a failing origin: %v", pv.records())
++		}
++	}
++}
++
+ func TestClientGone(t *testing.T) {
+ 	arrived := make(chan struct{})
+ 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+diff --git a/internal/edge/tunnel/conn.go b/internal/edge/tunnel/conn.go
+index 474ed99..fa6e9a9 100644
+--- a/internal/edge/tunnel/conn.go
++++ b/internal/edge/tunnel/conn.go
+@@ -17,6 +17,7 @@ type conn struct {
+ 	tunnelID    string
+ 	connectorID string
+ 	version     string
++	relaysWS    bool // the connector relays websockets
+ 	remote      string
+ 	cred        credential // what the connector authenticated with
+ 	authed      string     // the method at the hello (AuthMethods)
+@@ -26,6 +27,8 @@ type conn struct {
+ 	cc *clientConn
+ 	wc *watchedConn
+ 
++	webSockets atomic.Int32 // open or being opened (websocket.go)
++
+ 	stopOnce sync.Once
+ 	stop     chan struct{} // closed by kill
+ 	reason   string        // written before stop is closed
+@@ -49,7 +52,7 @@ func (c *conn) hasCapacity() bool { return c.cc.cc.Available() > 0 }
+ // revoked or the registry closes. It always leaves c detached and closed.
+ func (r *Registry) run(c *conn) {
+ 	log := r.log.With("tunnel", c.tunnelID, "connector", c.connectorID, "conn", c.id, "remote", c.remote)
+-	attrs := []any{"version", c.version, "auth", c.authed}
++	attrs := []any{"version", c.version, "auth", c.authed, "websocket", c.relaysWS}
+ 	if c.cred.keyID != "" {
+ 		attrs = append(attrs, "key_id", c.cred.keyID)
+ 	}
+diff --git a/internal/edge/tunnel/e2e_test.go b/internal/edge/tunnel/e2e_test.go
+index bf68e6e..e86a1be 100644
+--- a/internal/edge/tunnel/e2e_test.go
++++ b/internal/edge/tunnel/e2e_test.go
+@@ -223,7 +223,7 @@ func TestEndToEnd(t *testing.T) {
+ 		}
+ 	})
+ 
+-	t.Run("upgrade answered 501 at the edge", func(t *testing.T) {
++	t.Run("upgrade the service does not take", func(t *testing.T) { // websocket_test.go has the others
+ 		before := hits.Load()
+ 		req := newRequest(t, http.MethodGet, "http://app.example.test/echo", nil)
+ 		req.Header.Set("Connection", "Upgrade")
+@@ -234,11 +234,11 @@ func TestEndToEnd(t *testing.T) {
+ 		}
+ 		b, _ := io.ReadAll(res.Body)
+ 		res.Body.Close()
+-		if res.StatusCode != http.StatusNotImplemented || !strings.Contains(string(b), "not supported") {
+-			t.Fatalf("got %d %q", res.StatusCode, b)
++		if res.StatusCode != http.StatusCreated || string(b) != "hello from origin" {
++			t.Fatalf("got %d %q, not the service's answer", res.StatusCode, b)
+ 		}
+-		if hits.Load() != before {
+-			t.Fatal("upgrade request reached the origin")
++		if hits.Load() != before+1 {
++			t.Fatal("upgrade request did not reach the origin")
+ 		}
+ 	})
+ 
+diff --git a/internal/edge/tunnel/h2parity_test.go b/internal/edge/tunnel/h2parity_test.go
+index 3c3eb21..6ae4f6c 100644
+--- a/internal/edge/tunnel/h2parity_test.go
++++ b/internal/edge/tunnel/h2parity_test.go
+@@ -427,11 +427,11 @@ func TestFullConnectionQueues(t *testing.T) {
+ }
+ 
+ // TestRequestsQueueAtConnectorStreamLimit drives a real connector's limit
+-// (250 concurrent streams): the 251st concurrent request waits for a slot
++// (500 concurrent streams): the 501st concurrent request waits for a slot
+ // and succeeds instead of failing as "not connected".
+ func TestRequestsQueueAtConnectorStreamLimit(t *testing.T) {
+ 	const id, secret = "tn_limit", "s"
+-	const limit = 250
++	const limit = 2 * maxWebSockets // the connector's maxConcurrentStreams
+ 	release := make(chan struct{})
+ 	var arrived atomic.Int64
+ 	origin := newLocalServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+diff --git a/internal/edge/tunnel/protocol.go b/internal/edge/tunnel/protocol.go
+index 6c2b425..e644d15 100644
+--- a/internal/edge/tunnel/protocol.go
++++ b/internal/edge/tunnel/protocol.go
+@@ -38,6 +38,10 @@ const (
+ 	maxKeyIDLen     = 64   // key ID
+ )
+ 
++// featureWebSocket in a hello's features says that the connector relays
++// websockets (websocket.go). Unknown features are ignored.
++const featureWebSocket = "websocket"
++
+ // hello is the first message on a tunnel connection, sent by the connector
+ // as one JSON line.
+ type hello struct {
+@@ -46,18 +50,22 @@ type hello struct {
+ 	Secret      string `json:"secret"`
+ 	ConnectorID string `json:"connector_id"`
+ 	Version     string `json:"version"`
++	// Features is what the connector can do beyond serving requests. One
++	// built before there was any sends none.
++	Features []string `json:"features"`
+ }
+ 
+ // keyHello is the first message on a v2 connection, one JSON line. Sig
+ // signs authMessage (auth.go).
+ type keyHello struct {
+-	V           int    `json:"v"`
+-	TunnelID    string `json:"tunnel_id"`
+-	ConnectorID string `json:"connector_id"`
+-	Version     string `json:"version"`
+-	Alg         string `json:"alg"`
+-	KeyID       string `json:"key_id"`
+-	Sig         []byte `json:"sig"` // base64
++	V           int      `json:"v"`
++	TunnelID    string   `json:"tunnel_id"`
++	ConnectorID string   `json:"connector_id"`
++	Version     string   `json:"version"`
++	Alg         string   `json:"alg"`
++	KeyID       string   `json:"key_id"`
++	Sig         []byte   `json:"sig"`      // base64
++	Features    []string `json:"features"` // as in hello; not signed
+ 	// Secret is never sent on v2: a hello that carries one is refused, so
+ 	// that a connector that leaks its secret here is noticed.
+ 	Secret string `json:"secret"`
+diff --git a/internal/edge/tunnel/registry.go b/internal/edge/tunnel/registry.go
+index 6ab269a..a207126 100644
+--- a/internal/edge/tunnel/registry.go
++++ b/internal/edge/tunnel/registry.go
+@@ -17,6 +17,7 @@
+ //     {"v":1,"tunnel_id":…,"secret":…,"connector_id":…,"version":…}
+ //     and on v2 (at most 8 KiB)
+ //     {"v":2,"tunnel_id":…,"connector_id":…,"version":…,"alg":…,"key_id":…,"sig":…}
++//     A connector that relays websockets adds "features":["websocket"].
+ //  3. The edge authenticates it (below) and answers {"ok":true} or
+ //     {"ok":false,"error":…}, closing the connection on failure.
+ //  4. Roles then flip relative to the TCP direction: the EDGE is the HTTP/2
+@@ -50,7 +51,7 @@
+ // GOAWAY it closes once its last stream ends (at once if it has none), and
+ // one that exhausted its stream IDs (after ~1e9 requests) or refused a
+ // request is retired at the next ping tick. A connection at the
+-// connector's concurrency limit (250 streams) is not retired: further
++// connector's concurrency limit (500 streams) is not retired: further
+ // requests queue on it when the tunnel has no connection with a free
+ // stream.
+ //
+@@ -106,8 +107,18 @@
+ // answers 502 (or tries another origin); the edge never waits for the
+ // control plane or for a connector to come back.
+ //
+-// Websocket and other HTTP upgrades are not supported over tunnels in v1
+-// (HTTP/2 cannot carry them without RFC 8441); such requests get 501.
++// # Websockets
++//
++// A websocket takes one stream (websocket.go, relay.go). The edge opens it
++// only on a connection whose connector announced the feature; without one
++// the visitor gets 501, which says to update the connector. The connector
++// asks its local service for the upgrade. If the service refuses, its answer
++// goes to the visitor as it is. A connection carries at most maxWebSockets
++// websockets, so that requests always have streams; when all are taken the
++// visitor gets 503 tunnel_unavailable. An open websocket is a stream like any
++// other: it ends with its connection, and Update cuts it after the drain.
++// Other protocols are never relayed, nor websockets that a visitor opens over
++// HTTP/2 (RFC 8441).
+ package tunnel
+ 
+ import (
+@@ -598,6 +609,7 @@ func (r *Registry) handshake(nc net.Conn, pa *preAuth) (*conn, error) {
+ 		tunnelID:    in.tunnelID,
+ 		connectorID: in.connectorID,
+ 		version:     in.version,
++		relaysWS:    in.relaysWS,
+ 		remote:      remote,
+ 		cred:        in.cred,
+ 		authed:      in.method,
+@@ -619,6 +631,7 @@ func (r *Registry) handshake(nc net.Conn, pa *preAuth) (*conn, error) {
+ // proved, and a reserved connection slot of its tunnel.
+ type authenticated struct {
+ 	tunnelID, connectorID, version string
++	relaysWS                       bool // the connector relays websockets
+ 	cred                           credential
+ 	method                         string // at the time of the hello
+ 	log                            *slog.Logger
+@@ -662,7 +675,7 @@ func (r *Registry) readHello(tc *tls.Conn, remote string) (in authenticated, rea
+ 		if why != "" {
+ 			return malformed(why)
+ 		}
+-		in = authenticated{tunnelID: h.TunnelID, connectorID: h.ConnectorID, version: h.Version}
++		in = authenticated{tunnelID: h.TunnelID, connectorID: h.ConnectorID, version: h.Version, relaysWS: slices.Contains(h.Features, featureWebSocket)}
+ 		in.log = r.log.With("tunnel", h.TunnelID, "connector", h.ConnectorID, "remote", remote, "alg", h.Alg, "key_id", h.KeyID)
+ 		in.cred, in.method, reason = r.authenticateKey(&cs, h)
+ 	} else {
+@@ -670,7 +683,7 @@ func (r *Registry) readHello(tc *tls.Conn, remote string) (in authenticated, rea
+ 		if why != "" {
+ 			return malformed(why)
+ 		}
+-		in = authenticated{tunnelID: h.TunnelID, connectorID: h.ConnectorID, version: h.Version}
++		in = authenticated{tunnelID: h.TunnelID, connectorID: h.ConnectorID, version: h.Version, relaysWS: slices.Contains(h.Features, featureWebSocket)}
+ 		in.log = r.log.With("tunnel", h.TunnelID, "connector", h.ConnectorID, "remote", remote)
+ 		in.cred, in.method, reason = r.authenticateSecret(h)
+ 	}
+diff --git a/internal/edge/tunnel/relay.go b/internal/edge/tunnel/relay.go
+new file mode 100644
+index 0000000..77082ed
+--- /dev/null
++++ b/internal/edge/tunnel/relay.go
+@@ -0,0 +1,193 @@
++package tunnel
++
++import (
++	"bufio"
++	"bytes"
++	"errors"
++	"io"
++	"sync"
++)
++
++// A websocket crosses a tunnel on one HTTP/2 stream. The bodies of the
++// stream carry records in both directions, with which each end says how much
++// more it takes. HTTP/2 flow control is not enough for that: all streams of a
++// connection share a window, and one websocket whose reader is slow or stuck
++// would keep it from the others. An end takes records in as they come, so a
++// websocket never holds the shared window, and buffers at most relayWindow
++// bytes for its reader.
++//
++// The connector imports no platform package, so this file exists twice, in
++// internal/edge/tunnel and in internal/connector. TestRelayIsOneFile keeps
++// the two equal.
++
++// A record is a kind (one byte), a number (three bytes, big-endian) and, for
++// recordData, as many bytes.
++const (
++	recordData  = 0 // bytes of the websocket
++	recordTaken = 1 // the reader took so many bytes: so many more may follow
++	recordEnd   = 2 // the sender sends no more data (half close)
++)
++
++const (
++	relayWindow = 256 << 10 // bytes sent and not yet taken by the reader, per direction
++	relayRecord = 16 << 10  // the longest record sent, its head included: one HTTP/2 frame
++	relayHead   = 4
++)
++
++var (
++	errRelayOver   = errors.New("tunnel: the websocket's relay is over")
++	errRelayRecord = errors.New("tunnel: malformed websocket record")
++)
++
++// relay is one end of a websocket relayed through a tunnel. One goroutine
++// may read, another one write and close the write side; Close may be called
++// at any time, more than once.
++type relay struct {
++	in  io.ReadCloser  // records of the other end
++	out *io.PipeWriter // records for it; one Write is one record
++
++	mu     sync.Mutex
++	change sync.Cond    // on mu: a field below changed
++	buf    bytes.Buffer // received and not read yet
++	room   int          // bytes the other end takes now
++	ended  bool         // the other end sends no more data
++	err    error        // why the relay is over
++
++	taken  int    // bytes read and not yet told to the other end; for Read alone
++	record []byte // for Write alone
++}
++
++// newRelay returns the end that receives on in and sends on out. Its run must
++// be started.
++func newRelay(in io.ReadCloser, out *io.PipeWriter) *relay {
++	r := &relay{in: in, out: out, room: relayWindow}
++	r.change.L = &r.mu
++	return r
++}
++
++// run takes in the other end's records until the relay is over. It never
++// waits for a reader or a writer of r.
++func (r *relay) run() {
++	r.end(r.receive())
++}
++
++func (r *relay) receive() error {
++	in := bufio.NewReaderSize(r.in, relayRecord)
++	for {
++		head, err := in.Peek(relayHead)
++		if err != nil {
++			return errRelayOver // the stream ended
++		}
++		kind, n := head[0], int(head[1])<<16|int(head[2])<<8|int(head[3])
++		_, _ = in.Discard(relayHead)
++		r.mu.Lock()
++		ok := false
++		switch kind {
++		case recordData:
++			ok = !r.ended && r.buf.Len()+n <= relayWindow
++		case recordTaken:
++			r.room += n
++			ok = r.room <= relayWindow
++			n = 0
++		case recordEnd:
++			r.ended = true
++			ok = n == 0
++		}
++		r.change.Broadcast()
++		r.mu.Unlock()
++		if !ok {
++			return errRelayRecord
++		}
++		for n > 0 {
++			if _, err := in.Peek(1); err != nil {
++				return errRelayOver
++			}
++			p, _ := in.Peek(min(n, in.Buffered()))
++			r.mu.Lock()
++			r.buf.Write(p)
++			r.change.Broadcast()
++			r.mu.Unlock()
++			_, _ = in.Discard(len(p))
++			n -= len(p)
++		}
++	}
++}
++
++// Read returns what the other end sent, also once the relay is over, then
++// io.EOF if the other end closed its write side.
++func (r *relay) Read(p []byte) (int, error) {
++	r.mu.Lock()
++	for r.buf.Len() == 0 && !r.ended && r.err == nil {
++		r.change.Wait()
++	}
++	n, _ := r.buf.Read(p)
++	if r.buf.Len() == 0 && r.buf.Cap() > 4*relayRecord {
++		r.buf = bytes.Buffer{} // an idle websocket keeps no large buffer
++	}
++	ended, err := r.ended, r.err
++	r.mu.Unlock()
++	if n == 0 {
++		if ended {
++			return 0, io.EOF
++		}
++		return 0, err
++	}
++	// Told in steps, so that small messages do not cost a record each.
++	if r.taken += n; r.taken >= relayWindow/4 && !ended {
++		r.send(recordTaken, r.taken)
++		r.taken = 0
++	}
++	return n, nil
++}
++
++// Write sends p, waiting while the other end takes no more.
++func (r *relay) Write(p []byte) (n int, err error) {
++	for n < len(p) {
++		r.mu.Lock()
++		for r.room == 0 && r.err == nil {
++			r.change.Wait()
++		}
++		if err := r.err; err != nil {
++			r.mu.Unlock()
++			return n, err
++		}
++		m := min(len(p)-n, r.room, relayRecord-relayHead)
++		r.room -= m
++		r.mu.Unlock()
++		r.record = append(appendHead(r.record[:0], recordData, m), p[n:n+m]...)
++		if _, err := r.out.Write(r.record); err != nil {
++			return n, err
++		}
++		n += m
++	}
++	return n, nil
++}
++
++// CloseWrite tells the other end that no more data follows. Reading goes on.
++func (r *relay) CloseWrite() error { return r.send(recordEnd, 0) }
++
++// Close ends the relay and with it the stream.
++func (r *relay) Close() error {
++	r.end(errRelayOver)
++	return nil
++}
++
++func (r *relay) end(err error) {
++	r.mu.Lock()
++	if r.err == nil {
++		r.err = err
++	}
++	r.change.Broadcast()
++	r.mu.Unlock()
++	_ = r.out.Close()
++	_ = r.in.Close()
++}
++
++func (r *relay) send(kind byte, n int) error {
++	_, err := r.out.Write(appendHead(nil, kind, n))
++	return err
++}
++
++func appendHead(b []byte, kind byte, n int) []byte {
++	return append(b, kind, byte(n>>16), byte(n>>8), byte(n))
++}
+diff --git a/internal/edge/tunnel/relay_test.go b/internal/edge/tunnel/relay_test.go
+new file mode 100644
+index 0000000..6da13f0
+--- /dev/null
++++ b/internal/edge/tunnel/relay_test.go
+@@ -0,0 +1,124 @@
++package tunnel
++
++import (
++	"bytes"
++	"errors"
++	"io"
++	"os"
++	"strings"
++	"testing"
++	"time"
++)
++
++// TestRelayIsOneFile: the connector's copy of relay.go is the edge's.
++func TestRelayIsOneFile(t *testing.T) {
++	ours, err := os.ReadFile("relay.go")
++	if err != nil {
++		t.Fatal(err)
++	}
++	theirs, err := os.ReadFile("../../connector/relay.go")
++	if err != nil {
++		t.Fatal(err)
++	}
++	if want := strings.Replace(string(ours), "package tunnel\n", "package connector\n", 1); want != string(theirs) {
++		t.Fatal("internal/edge/tunnel/relay.go and internal/connector/relay.go differ in more than their package: change both")
++	}
++}
++
++// relayPair returns two connected ends.
++func relayPair() (a, b *relay) {
++	toB, fromA := io.Pipe()
++	toA, fromB := io.Pipe()
++	a, b = newRelay(toA, fromA), newRelay(toB, fromB)
++	go a.run()
++	go b.run()
++	return a, b
++}
++
++// TestRelayBackpressure: a writer waits once the window is full, goes on as
++// the reader takes bytes, and the other direction is not touched by any of it.
++func TestRelayBackpressure(t *testing.T) {
++	a, b := relayPair()
++	defer a.Close()
++	msg, _ := io.ReadAll(payload(1, 3*relayWindow))
++	wrote := make(chan error, 1)
++	go func() {
++		_, err := a.Write(msg)
++		if err == nil {
++			err = a.CloseWrite()
++		}
++		wrote <- err
++	}()
++	waitFor(t, "a full window", func() bool { b.mu.Lock(); defer b.mu.Unlock(); return b.buf.Len() == relayWindow })
++	go func() { _, _ = b.Write([]byte("the other way")) }()
++	if err := expect(a, "the other way"); err != nil {
++		t.Fatal(err)
++	}
++	select {
++	case err := <-wrote:
++		t.Fatalf("three windows were written to a reader that takes nothing: %v", err)
++	case <-time.After(50 * time.Millisecond):
++	}
++	got, err := io.ReadAll(b)
++	if err != nil || !bytes.Equal(got, msg) {
++		t.Fatalf("%d of %d bytes, %v", len(got), len(msg), err)
++	}
++	if err := <-wrote; err != nil {
++		t.Fatal(err)
++	}
++	b.mu.Lock()
++	kept := b.buf.Cap()
++	b.mu.Unlock()
++	if kept > 4*relayRecord {
++		t.Errorf("an empty relay keeps a buffer of %d bytes", kept)
++	}
++	// What was sent before the end can still be read after it.
++	if _, err := b.Write([]byte("last")); err != nil {
++		t.Fatal(err)
++	}
++	waitFor(t, "the last bytes", func() bool { a.mu.Lock(); defer a.mu.Unlock(); return a.buf.Len() == 4 })
++	_ = b.Close()
++	if err := expect(a, "last"); err != nil {
++		t.Fatal(err)
++	}
++	if n, err := a.Read(make([]byte, 1)); n != 0 || err == nil || err == io.EOF {
++		t.Fatalf("a relay cut off reads %d, %v; only a closed write side may read as io.EOF", n, err)
++	}
++	if _, err := a.Write([]byte("x")); err == nil {
++		t.Fatal("wrote to a relay that is over")
++	}
++}
++
++// TestRelayRefusesBadRecords: an end that ignores the window, or sends what is
++// no record, ends its own relay and costs no more memory than one that behaves.
++func TestRelayRefusesBadRecords(t *testing.T) {
++	record := func(kind byte, n int, data int) []byte {
++		return append(appendHead(nil, kind, n), make([]byte, data)...)
++	}
++	full := bytes.Repeat(record(recordData, 1<<14, 1<<14), relayWindow>>14)
++	for name, sent := range map[string][]byte{
++		"data over the window":     append(bytes.Clone(full), record(recordData, 1, 1)...),
++		"a record over the window": record(recordData, relayWindow+1, 0),
++		"the longest record":       record(recordData, 1<<24-1, 0),
++		"more room than was used":  record(recordTaken, 1, 0),
++		"data after the end":       append(record(recordEnd, 0, 0), record(recordData, 1, 1)...),
++		"an end with a number":     record(recordEnd, 1, 0),
++		"an unknown kind":          record(3, 0, 0),
++	} {
++		t.Run(name, func(t *testing.T) {
++			_, out := io.Pipe()
++			r := newRelay(io.NopCloser(io.MultiReader(bytes.NewReader(sent), endlessZeros{})), out)
++			within(t, 5*time.Second, "run", r.run)
++			if !errors.Is(r.err, errRelayRecord) || r.buf.Len() > relayWindow {
++				t.Fatalf("%v, %d bytes buffered", r.err, r.buf.Len())
++			}
++			if _, err := r.Write([]byte("x")); err == nil {
++				t.Fatal("the relay goes on")
++			}
++		})
++	}
++}
++
++type endlessZeros struct{}
++
++func (endlessZeros) Read(p []byte) (int, error) { clear(p); return len(p), nil }
+diff --git a/internal/edge/tunnel/transport.go b/internal/edge/tunnel/transport.go
+index 037515f..86d3bfc 100644
+--- a/internal/edge/tunnel/transport.go
++++ b/internal/edge/tunnel/transport.go
+@@ -14,6 +14,8 @@ import (
+ 	"time"
+ 
+ 	"golang.org/x/net/http2"
++
++	"github.com/Praximations/cloudflare/internal/edge/reqctx"
+ )
+ 
+ // ErrNotConnected means a tunnel has no usable connector connection. It is
+@@ -55,20 +57,24 @@ func (t *tunnelTransport) RoundTrip(req *http.Request) (res *http.Response, err
+ 			res, err = nil, errors.New("tunnel: internal error")
+ 		}
+ 	}()
+-	if req.Header.Get("Upgrade") != "" {
++	bodyless := req.Body == nil || req.Body == http.NoBody
++	upgrade := len(req.Header["Upgrade"]) > 0
++	if upgrade && !(bodyless && req.Method == http.MethodGet && reqctx.UpgradeIsWebSocket(req.Header)) {
+ 		closeBody(req)
+-		return upgradeNotSupported(req), nil
++		return notImplemented(req, otherUpgradeBody), nil
++	}
++	send := t.r.roundTrip
++	if upgrade {
++		send = t.r.openWebSocket
+ 	}
+-	req = withoutConnClose(req)
+-	bodyless := req.Body == nil || req.Body == http.NoBody
+ 	var tried []*conn
+ 	for attempt := 0; attempt < maxAttempts; attempt++ {
+-		c := t.r.pick(t.id, tried)
++		c := t.r.pick(t.id, tried, upgrade)
+ 		if c == nil {
+ 			break
+ 		}
+ 		tried = append(tried, c)
+-		res, err = t.r.roundTrip(c, req)
++		res, err = send(c, req)
+ 		if err == nil || !bodyless || !unprocessed(err) || req.Context().Err() != nil {
+ 			return res, err
+ 		}
+@@ -77,6 +83,11 @@ func (t *tunnelTransport) RoundTrip(req *http.Request) (res *http.Response, err
+ 	if len(tried) == 0 {
+ 		closeBody(req)
+ 		err = ErrNotConnected
++		if upgrade {
++			if err = t.r.noWebSocket(t.id); err == errConnectorTooOld {
++				return notImplemented(req, connectorTooOldBody), nil
++			}
++		}
+ 	}
+ 	// Nothing reached the connector: report it like a failed dial.
+ 	return nil, &net.OpError{Op: "dial", Net: "tunnel", Err: err}
+@@ -109,8 +120,8 @@ func withoutConnClose(req *http.Request) *http.Request {
+ // pick chooses a connection of the tunnel by round robin, skipping exclude
+ // and connections that cannot take new requests (closed, GOAWAY). It prefers
+ // connections with a free stream slot and otherwise queues on the first
+-// usable one.
+-func (r *Registry) pick(tunnelID string, exclude []*conn) *conn {
++// usable one. For a websocket only connections that take one are usable.
++func (r *Registry) pick(tunnelID string, exclude []*conn, webSocket bool) *conn {
+ 	p := r.pool(tunnelID)
+ 	if p == nil || len(p.conns) == 0 {
+ 		return nil
+@@ -120,7 +131,7 @@ func (r *Registry) pick(tunnelID string, exclude []*conn) *conn {
+ 	var fallback *conn
+ 	for i := uint64(0); i < n; i++ {
+ 		c := p.conns[(start+i)%n]
+-		if slices.Contains(exclude, c) || !c.cc.CanTakeNewRequest() {
++		if slices.Contains(exclude, c) || !c.cc.CanTakeNewRequest() || (webSocket && !c.takesWebSocket()) {
+ 			continue
+ 		}
+ 		if c.hasCapacity() {
+@@ -138,7 +149,7 @@ func (r *Registry) pick(tunnelID string, exclude []*conn) *conn {
+ func (r *Registry) roundTrip(c *conn, req *http.Request) (*http.Response, error) {
+ 	ctx, cancel := context.WithCancel(req.Context())
+ 	timer := time.AfterFunc(r.headerTimeout, cancel)
+-	res, err := c.cc.RoundTrip(req.WithContext(ctx))
++	res, err := c.cc.RoundTrip(withoutConnClose(req).WithContext(ctx))
+ 	if !timer.Stop() { // the header timeout fired
+ 		cancel()
+ 		if err == nil {
+@@ -189,6 +200,9 @@ var errHeaderTimeout net.Error = timeoutError{}
+ // converts it into golang.org/x/net/http2.StreamError (not deprecated; the
+ // only exported type carrying the code).
+ func unprocessed(err error) bool {
++	if err == errWebSocketsFull {
++		return true // the last place went to another websocket meanwhile
++	}
+ 	var se http2.StreamError
+ 	if errors.As(err, &se) {
+ 		return se.Code == http2.ErrCodeRefusedStream
+@@ -202,11 +216,10 @@ func unprocessed(err error) bool {
+ 	return false
+ }
+ 
+-const upgradeBody = "protocol upgrades (websocket) are not supported through tunnels\n"
+-
+-// upgradeNotSupported answers an upgrade request with 501. It is a response,
+-// not an error, so a visitor cannot make the tunnel origin look unhealthy.
+-func upgradeNotSupported(req *http.Request) *http.Response {
++// notImplemented answers an upgrade that the tunnel cannot relay with 501. It
++// is a response, not an error, so a visitor cannot make the tunnel origin
++// look unhealthy.
++func notImplemented(req *http.Request, body string) *http.Response {
+ 	return &http.Response{
+ 		Status:     "501 Not Implemented",
+ 		StatusCode: http.StatusNotImplemented,
+@@ -215,10 +228,10 @@ func upgradeNotSupported(req *http.Request) *http.Response {
+ 		ProtoMinor: 1,
+ 		Header: http.Header{
+ 			"Content-Type":   {"text/plain; charset=utf-8"},
+-			"Content-Length": {strconv.Itoa(len(upgradeBody))},
++			"Content-Length": {strconv.Itoa(len(body))},
+ 		},
+-		ContentLength: int64(len(upgradeBody)),
+-		Body:          io.NopCloser(strings.NewReader(upgradeBody)),
++		ContentLength: int64(len(body)),
++		Body:          io.NopCloser(strings.NewReader(body)),
+ 		Request:       req,
+ 	}
+ }
+diff --git a/internal/edge/tunnel/websocket.go b/internal/edge/tunnel/websocket.go
+new file mode 100644
+index 0000000..c402f1a
+--- /dev/null
++++ b/internal/edge/tunnel/websocket.go
+@@ -0,0 +1,105 @@
++package tunnel
++
++import (
++	"errors"
++	"io"
++	"net/http"
++	"slices"
++)
++
++// upgradeHeader marks a stream that carries a websocket: the edge sets it on
++// the request, and the connector on its 200 answer if the local service
++// switched protocols (HTTP/2 has no 101). Any other answer is the service's.
++// From then on the bodies of the stream carry records (relay.go). The proxy
++// removes every X-Edge-* header a visitor sends, so only the edge can ask.
++const upgradeHeader = "X-Edge-Tunnel-Upgrade"
++
++// maxWebSockets is how many websockets one connection carries: half of the
++// streams that a connector with the feature allows, so that the others are
++// always free for requests.
++const maxWebSockets = 250
++
++const (
++	otherUpgradeBody    = "of the protocol upgrades only websocket (a GET without a body) is supported through tunnels\n"
++	connectorTooOldBody = "websockets are not supported by the version of this tunnel's connector: update the connector (platform connector) next to the service\n"
++)
++
++// errConnectorTooOld: no connection of the tunnel is of a connector that
++// relays websockets.
++var errConnectorTooOld = errors.New("tunnel: the connector relays no websockets")
++
++// errWebSocketsFull: every connection that relays websockets carries as many
++// as it may.
++var errWebSocketsFull error = webSocketsFull{}
++
++type webSocketsFull struct{}
++
++func (webSocketsFull) Error() string {
++	return "tunnel: as many websockets are open as the tunnel's connections carry (250 each); run another connector for it"
++}
++
++// Busy tells the proxy that the tunnel works and is full: no failure of the
++// origin.
++func (webSocketsFull) Busy() bool { return true }
++
++func (c *conn) takesWebSocket() bool {
++	return c.relaysWS && c.webSockets.Load() < maxWebSockets
++}
++
++// noWebSocket says why pick found no connection for a websocket.
++func (r *Registry) noWebSocket(tunnelID string) error {
++	p := r.pool(tunnelID)
++	if p == nil {
++		return ErrNotConnected
++	}
++	usable := func(c *conn) bool { return c.cc.CanTakeNewRequest() }
++	switch {
++	case slices.ContainsFunc(p.conns, func(c *conn) bool { return usable(c) && c.relaysWS }):
++		return errWebSocketsFull
++	case slices.ContainsFunc(p.conns, usable):
++		return errConnectorTooOld
++	}
++	return ErrNotConnected
++}
++
++// openWebSocket sends the websocket upgrade req on c. If the local service
++// accepts it, the result is a 101 as a direct origin's, whose body is the
++// relay; else it is the service's answer.
++func (r *Registry) openWebSocket(c *conn, req *http.Request) (*http.Response, error) {
++	release := func() { c.webSockets.Add(-1) }
++	if c.webSockets.Add(1) > maxWebSockets {
++		release()
++		return nil, errWebSocketsFull
++	}
++	records, out := io.Pipe()
++	up := *req
++	up.Header = req.Header.Clone()
++	up.Header.Del("Upgrade")
++	up.Header.Set(upgradeHeader, featureWebSocket)
++	up.Body, up.ContentLength = records, -1
++	res, err := r.roundTrip(c, &up)
++	if err != nil {
++		release()
++		_ = records.Close()
++		return nil, err
++	}
++	if res.StatusCode != http.StatusOK || res.Header.Get(upgradeHeader) != featureWebSocket {
++		release()
++		_ = out.Close()
++		return res, nil
++	}
++	ws := newRelay(res.Body, out)
++	go func() {
++		defer release()
++		ws.run()
++	}()
++	h := res.Header
++	h.Del(upgradeHeader)
++	h.Set("Connection", "Upgrade")
++	h.Set("Upgrade", "websocket")
++	return &http.Response{
++		Status: "101 Switching Protocols", StatusCode: http.StatusSwitchingProtocols,
++		Proto: "HTTP/1.1", ProtoMajor: 1, ProtoMinor: 1,
++		Header: h, Body: ws, Request: req,
++	}, nil
++}
+diff --git a/internal/edge/tunnel/websocket_test.go b/internal/edge/tunnel/websocket_test.go
+new file mode 100644
+index 0000000..e4f2601
+--- /dev/null
++++ b/internal/edge/tunnel/websocket_test.go
+@@ -0,0 +1,619 @@
++package tunnel
++
++import (
++	"bytes"
++	"context"
++	"errors"
++	"fmt"
++	"io"
++	"net"
++	"net/http"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/Praximations/cloudflare/internal/connector"
++	"github.com/Praximations/cloudflare/internal/edgeconfig"
++)
++
++// These tests use the bytes after the 101 as they are, without websocket
++// framing, which neither the edge nor the connector looks at. The end-to-end
++// test in internal/e2e speaks the real protocol.
++
++const welcome = "welcome"
++
++// wsService is a local service whose paths treat a websocket differently. It
++// sends its first bytes in one write with the 101.
++type wsService struct {
++	url     string
++	open    atomic.Int32 // websockets whose handler has not returned
++	headers chan http.Header
++	release chan struct{} // /deaf reads once this is closed
++}
++
++func newWSService(t *testing.T) *wsService {
++	t.Helper()
++	s := &wsService{headers: make(chan http.Header, 1024), release: make(chan struct{})}
++	s.url = newLocalServer(t, s)
++	return s
++}
++
++func (s *wsService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
++	if r.Header.Get("Upgrade") == "" {
++		n, _ := io.Copy(w, r.Body)
++		if n == 0 {
++			_, _ = io.WriteString(w, "page")
++		}
++		return
++	}
++	s.headers <- r.Header.Clone()
++	switch r.URL.Path {
++	case "/refuse":
++		w.Header().Set("Sec-Websocket-Version", "13")
++		w.Header().Set(upgradeHeader, featureWebSocket) // means nothing to the edge
++		http.Error(w, "not this version", http.StatusUpgradeRequired)
++		return
++	case "/ignore":
++		w.Header().Set(upgradeHeader, featureWebSocket)
++		_, _ = io.WriteString(w, "just a page")
++		return
++	}
++	c, brw, err := http.NewResponseController(w).Hijack()
++	if err != nil {
++		return
++	}
++	defer c.Close()
++	s.open.Add(1)
++	defer s.open.Add(-1)
++	head := "HTTP/1.1 101 Switching Protocols\r\nUpgrade: WebSocket\r\nConnection: keep-alive, Upgrade\r\n" +
++		"Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nX-App: 1\r\nX-App: 2\r\n\r\n"
++	first := welcome
++	switch r.URL.Path {
++	case "/other":
++		head = strings.Replace(head, "Upgrade: WebSocket", "Upgrade: foo", 1)
++	case "/greet":
++		b, _ := io.ReadAll(payload(7, 1<<20))
++		first = string(b)
++	}
++	if _, err := io.WriteString(c, head+first); err != nil {
++		return
++	}
++	switch r.URL.Path {
++	case "/other": // was the connection closed?
++		_, _ = io.Copy(io.Discard, brw)
++	case "/bye":
++	case "/half": // answers only once the visitor has closed its write side
++		sum, n, err := sha256Hex(brw)
++		if err == nil {
++			_, _ = fmt.Fprintf(c, "%s %d", sum, n)
++		}
++	case "/deaf":
++		<-s.release
++		_, _ = io.Copy(io.Discard, brw)
++	case "/flood":
++		b := make([]byte, 32<<10)
++		for {
++			if _, err := c.Write(b); err != nil {
++				return
++			}
++		}
++	default:
++		_, _ = io.Copy(c, brw)
++	}
++}
++
++const wsID, wsSecret = "tn_ws", "s3cret"
++
++// startWS runs an edge and a connector for s.
++func startWS(t *testing.T, o Options, s *wsService) (*testEdge, *runningConnector) {
++	t.Helper()
++	e := startEdge(t, o, tun(wsID, wsSecret))
++	c := attachConnector(t, e, s)
++	return e, c
++}
++
++func attachConnector(t *testing.T, e *testEdge, s *wsService) *runningConnector {
++	t.Helper()
++	n := e.connCount(wsID)
++	c := startConnector(t, connector.Options{Edges: []string{e.addr}, TunnelID: wsID, Secret: wsSecret, Service: s.url})
++	waitFor(t, "connection", func() bool { return e.connCount(wsID) == n+1 })
++	return c
++}
++
++func wsRequest(ctx context.Context, path string) *http.Request {
++	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://app.test"+path, nil)
++	if err != nil {
++		panic(err)
++	}
++	req.Header = http.Header{
++		"Connection": {"Upgrade"}, "Upgrade": {"websocket"},
++		"Sec-Websocket-Key": {"dGhlIHNhbXBsZSBub25jZQ=="}, "Sec-Websocket-Version": {"13"},
++		"X-Forwarded-For": {"203.0.113.9"},
++	}
++	return req
++}
++
++// halfCloser is what the proxy uses of a 101's body.
++type halfCloser interface {
++	io.ReadWriteCloser
++	CloseWrite() error
++}
++
++// tryWS opens a websocket through the tunnel, as the proxy does.
++func tryWS(e *testEdge, ctx context.Context, path string) (*http.Response, error) {
++	rt, ok := e.r.RoundTripper(wsID)
++	if !ok {
++		return nil, errors.New("not connected")
++	}
++	return rt.RoundTrip(wsRequest(ctx, path))
++}
++
++func openWS(t *testing.T, e *testEdge, path string) halfCloser {
++	t.Helper()
++	res, err := tryWS(e, t.Context(), path)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if res.StatusCode != http.StatusSwitchingProtocols {
++		b, _ := io.ReadAll(res.Body)
++		_ = res.Body.Close()
++		t.Fatalf("%s: %s %q", path, res.Status, b)
++	}
++	t.Cleanup(func() { _ = res.Body.Close() })
++	return res.Body.(halfCloser)
++}
++
++func expect(r io.Reader, want string) error {
++	b := make([]byte, len(want))
++	if n, err := io.ReadFull(r, b); err != nil {
++		return fmt.Errorf("after %d of %d bytes: %w", n, len(want), err)
++	}
++	if string(b) != want {
++		return fmt.Errorf("%d bytes differ from the %d expected", len(b), len(want))
++	}
++	return nil
++}
++
++// echo sends n bytes and expects them back.
++func echo(ws io.ReadWriter, seed byte, n int64) error {
++	msg, _ := io.ReadAll(payload(seed, n))
++	sent := make(chan error, 1)
++	go func() { _, err := ws.Write(msg); sent <- err }()
++	if err := expect(ws, string(msg)); err != nil {
++		return err
++	}
++	return <-sent
++}
++
++// allReturned waits until no websocket is left anywhere: at the service, in
++// the edge's count, among the streams of the connection.
++func allReturned(t *testing.T, s *wsService, conns ...*conn) {
++	t.Helper()
++	waitFor(t, "the service's websockets to end", func() bool { return s.open.Load() == 0 })
++	for _, c := range conns {
++		waitFor(t, "the places of the websockets", func() bool { return c.webSockets.Load() == 0 })
++		waitFor(t, "their streams", func() bool { return c.cc.cc.InFlight() == 0 })
++	}
++	waitFor(t, "their goroutines", func() bool { return !strings.Contains(leakedStacks(), "(*relay)") })
++}
++
++// TestWebSocket: a websocket through a real connector behaves as one to a
++// direct origin.
++func TestWebSocket(t *testing.T) {
++	s := newWSService(t)
++	e, _ := startWS(t, Options{PingInterval: 20 * time.Millisecond}, s)
++	c := e.conns(wsID)[0]
++
++	res, err := tryWS(e, t.Context(), "/echo?q=1")
++	if err != nil {
++		t.Fatal(err)
++	}
++	if res.StatusCode != http.StatusSwitchingProtocols || res.ProtoMajor != 1 || res.Header.Get("Upgrade") != "websocket" || res.Header.Get("Connection") != "Upgrade" {
++		t.Fatalf("%s %s %v", res.Proto, res.Status, res.Header)
++	}
++	if h := res.Header; h.Get("Sec-Websocket-Accept") == "" || len(h["X-App"]) != 2 || h.Get(upgradeHeader) != "" || h.Get("Content-Type") != "" {
++		t.Fatalf("header of the 101: %v", h)
++	}
++	if res.Request == nil || res.Request.Header.Get("Upgrade") != "websocket" {
++		t.Fatal("the proxy judges a 101 by its request, which asks for no websocket")
++	}
++	h := <-s.headers
++	want := wsRequest(t.Context(), "/").Header
++	for k := range want {
++		if fmt.Sprint(h[k]) != fmt.Sprint(want[k]) {
++			t.Errorf("the service got %s %q, want %q", k, h[k], want[k])
++		}
++	}
++	for k := range h {
++		if strings.HasPrefix(k, "X-Edge-") || k == "Transfer-Encoding" || k == "Content-Length" {
++			t.Errorf("the service got %s %q", k, h[k])
++		}
++	}
++
++	ws := res.Body.(halfCloser)
++	defer ws.Close()
++	if err := expect(ws, welcome); err != nil {
++		t.Fatalf("the service's first bytes: %v", err)
++	}
++	for i, n := range []int64{1, 125, 126, 4 << 10, relayRecord - relayHead, relayRecord, 65536, relayWindow, relayWindow + 1, 1 << 20} {
++		if err := echo(ws, byte(i), n); err != nil {
++			t.Fatalf("%d bytes: %v", n, err)
++		}
++	}
++	time.Sleep(300 * time.Millisecond) // 15 pings with nothing to relay
++	if err := echo(ws, 99, 10); err != nil {
++		t.Fatalf("after a silence: %v", err)
++	}
++
++	// The service's first bytes may be many, and come before the visitor sends any.
++	first, _ := io.ReadAll(payload(7, 1<<20))
++	if err := expect(openWS(t, e, "/greet"), string(first)); err != nil {
++		t.Fatalf("1 MiB sent with the 101: %v", err)
++	}
++
++	// Half close: the service still answers a visitor that closed its write side.
++	half := openWS(t, e, "/half")
++	if _, err := io.Copy(half, payload(3, 3<<20)); err != nil {
++		t.Fatal(err)
++	}
++	if err := half.CloseWrite(); err != nil {
++		t.Fatal(err)
++	}
++	sum, _, _ := sha256Hex(payload(3, 3<<20))
++	if b, err := io.ReadAll(half); err != nil || string(b) != fmt.Sprintf("%s%s %d", welcome, sum, 3<<20) {
++		t.Fatalf("after the half close: %q, %v", b, err)
++	}
++	// The service closes: everything it sent, then the end.
++	if b, err := io.ReadAll(openWS(t, e, "/bye")); err != nil || string(b) != welcome {
++		t.Fatalf("closed by the service: %q, %v", b, err)
++	}
++
++	if code, body := get(t, e, wsID, "http://app.test/"); code != http.StatusOK || body != "page" {
++		t.Fatalf("a request beside them: %d %q", code, body)
++	}
++	if e.connCount(wsID) != 1 || e.conns(wsID)[0] != c {
++		t.Fatal("the connection was replaced")
++	}
++}
++
++// TestWebSocketAnswers: whatever is not a 101 to a websocket reaches the
++// visitor as it is, and only a websocket upgrade reaches the service.
++func TestWebSocketAnswers(t *testing.T) {
++	s := newWSService(t)
++	e, _ := startWS(t, Options{}, s)
++	c := e.conns(wsID)[0]
++	for _, tc := range []struct {
++		path   string
++		edit   func(*http.Request)
++		status int
++		body   string
++		asked  bool // the service was asked
++	}{
++		{"/refuse", nil, http.StatusUpgradeRequired, "not this version\n", true},
++		{"/ignore", nil, http.StatusOK, "just a page", true},
++		{"/other", nil, http.StatusBadGateway, "tunnel connector: local service unreachable\n", true},
++		{"/echo", func(r *http.Request) { r.Header.Set("Upgrade", "h2c") }, http.StatusNotImplemented, otherUpgradeBody, false},
++		{"/echo", func(r *http.Request) { r.Header.Set("Upgrade", "websocket, h2c") }, http.StatusNotImplemented, otherUpgradeBody, false},
++		{"/echo", func(r *http.Request) { r.Header["Upgrade"] = []string{"websocket", "h2c"} }, http.StatusNotImplemented, otherUpgradeBody, false},
++		{"/echo", func(r *http.Request) { r.Method = http.MethodPost }, http.StatusNotImplemented, otherUpgradeBody, false},
++		{"/echo", func(r *http.Request) { r.Body = io.NopCloser(strings.NewReader("x")) }, http.StatusNotImplemented, otherUpgradeBody, false},
++	} {
++		req := wsRequest(t.Context(), tc.path)
++		if tc.edit != nil {
++			tc.edit(req)
++		}
++		res, err := roundTrip(t, e, wsID, req)
++		if err != nil {
++			t.Fatalf("%s: %v", tc.path, err)
++		}
++		b, _ := io.ReadAll(res.Body)
++		_ = res.Body.Close()
++		asked := len(s.headers) == 1
++		if asked {
++			<-s.headers
++		}
++		if res.StatusCode != tc.status || string(b) != tc.body || asked != tc.asked {
++			t.Errorf("%s %v: %d %q, asked %v; want %d %q, %v", tc.path, req.Header["Upgrade"], res.StatusCode, b, asked, tc.status, tc.body, tc.asked)
++		}
++		if tc.path == "/refuse" && res.Header.Get("Sec-Websocket-Version") != "13" {
++			t.Errorf("the service's header is lost: %v", res.Header)
++		}
++	}
++	allReturned(t, s, c)
++}
++
++// TestWebSocketsAtOnce: 200 websockets on one connection, each with traffic of
++// its own.
++func TestWebSocketsAtOnce(t *testing.T) {
++	s := newWSService(t)
++	e, _ := startWS(t, Options{}, s)
++	const n = 200
++	var wg sync.WaitGroup
++	errs := make(chan error, n)
++	all := make(chan struct{})
++	var open atomic.Int32
++	for i := range n {
++		wg.Go(func() {
++			errs <- func() error {
++				res, err := tryWS(e, t.Context(), "/echo")
++				if err != nil {
++					return err
++				}
++				defer res.Body.Close()
++				if res.StatusCode != http.StatusSwitchingProtocols {
++					return errors.New(res.Status)
++				}
++				ws := res.Body.(halfCloser)
++				if err := expect(ws, welcome); err != nil {
++					return err
++				}
++				if open.Add(1) == n {
++					close(all)
++				}
++				<-all // every one is open now
++				for _, size := range []int64{1, 1000, 128 << 10} {
++					if err := echo(ws, byte(i), size); err != nil {
++						return err
++					}
++				}
++				return nil
++			}()
++		})
++	}
++	for range n {
++		select {
++		case err := <-errs:
++			if err != nil {
++				t.Fatal(err)
++			}
++		case <-time.After(30 * time.Second):
++			t.Fatalf("%d of %d open", open.Load(), n)
++		}
++	}
++	wg.Wait()
++	allReturned(t, s, e.conns(wsID)...)
++}
++
++// TestStuckWebSocketsHoldNothingUp: websockets whose visitor or service does
++// not read take nothing from the others on the connection. With HTTP/2 flow
++// control alone, the bytes that one service leaves unread would fill the window
++// that all streams towards the connector share (1 MiB).
++func TestStuckWebSocketsHoldNothingUp(t *testing.T) {
++	s := newWSService(t)
++	e, _ := startWS(t, Options{PingInterval: 50 * time.Millisecond}, s)
++	c := e.conns(wsID)[0]
++	const stuck = 8
++	var wrote [stuck]atomic.Int64
++	for i := range stuck {
++		deaf := openWS(t, e, "/deaf") // the service never reads
++		go func() {
++			b := make([]byte, 32<<10)
++			for {
++				n, err := deaf.Write(b)
++				wrote[i].Add(int64(n))
++				if err != nil {
++					return
++				}
++			}
++		}()
++		openWS(t, e, "/flood") // the visitor never reads
++	}
++	waitFor(t, "the writers to be stuck", func() bool {
++		var before, after int64
++		for i := range wrote {
++			before += wrote[i].Load()
++		}
++		time.Sleep(200 * time.Millisecond)
++		for i := range wrote {
++			after += wrote[i].Load()
++		}
++		return before > 0 && before == after
++	})
++
++	ws := openWS(t, e, "/echo")
++	if err := expect(ws, welcome); err != nil {
++		t.Fatal(err)
++	}
++	start := time.Now()
++	within(t, 10*time.Second, "traffic beside stuck websockets", func() {
++		for i := range 20 {
++			if err := echo(ws, byte(i), 1<<20); err != nil {
++				t.Errorf("websocket: %v", err)
++				return
++			}
++			b, _ := io.ReadAll(payload(byte(i), 1<<20))
++			res, err := roundTrip(t, e, wsID, newRequest(t, http.MethodPost, "http://app.test/", bytes.NewReader(b)))
++			if err != nil {
++				t.Errorf("upload: %v", err)
++				return
++			}
++			got, err := io.ReadAll(res.Body)
++			_ = res.Body.Close()
++			if err != nil || !bytes.Equal(got, b) {
++				t.Errorf("upload and download: %d bytes, %v", len(got), err)
++				return
++			}
++		}
++	})
++	t.Logf("40 MiB each way beside %d stuck websockets in %v", 2*stuck, time.Since(start))
++	if e.connCount(wsID) != 1 || e.conns(wsID)[0] != c {
++		t.Fatal("the connection did not stay (a ping went unanswered?)")
++	}
++	close(s.release)
++}
++
++// TestWebSocketLimit: a connection carries maxWebSockets websockets and
++// always takes requests. Over that another connection is used, then the proxy
++// gets an error that says the tunnel is busy, not broken.
++func TestWebSocketLimit(t *testing.T) {
++	s := newWSService(t)
++	e, _ := startWS(t, Options{}, s)
++	first := e.conns(wsID)[0]
++	open := make([]halfCloser, maxWebSockets)
++	for i := range open {
++		open[i] = openWS(t, e, "/echo")
++	}
++	busy := func() {
++		t.Helper()
++		_, err := tryWS(e, t.Context(), "/echo")
++		var oe *net.OpError
++		var b interface{ Busy() bool }
++		if !errors.As(err, &oe) || oe.Op != "dial" || !errors.As(err, &b) || !b.Busy() {
++			t.Fatalf("one websocket too many: %v", err)
++		}
++	}
++	busy()
++	if code, _ := get(t, e, wsID, "http://app.test/"); code != http.StatusOK {
++		t.Fatalf("a request beside them: %d", code)
++	}
++	attachConnector(t, e, s)
++	second := e.conns(wsID)[1]
++	for range 3 {
++		openWS(t, e, "/echo")
++	}
++	if a, b := first.webSockets.Load(), second.webSockets.Load(); a != maxWebSockets || b != 3 {
++		t.Fatalf("websockets per connection: %d and %d", a, b)
++	}
++	// A place given back is used again.
++	second.webSockets.Add(maxWebSockets) // full
++	busy()
++	_ = open[0].Close()
++	waitFor(t, "a free place", func() bool { return first.webSockets.Load() == maxWebSockets-1 })
++	openWS(t, e, "/echo")
++	busy()
++	second.webSockets.Add(-maxWebSockets)
++}
++
++// TestWebSocketEnds: however a websocket ends, both of its ends see it at
++// once, and its place, stream and goroutines are given back. Each time there
++// are websockets that work, some whose service does not read and some whose
++// visitor does not.
++func TestWebSocketEnds(t *testing.T) {
++	for name, end := range map[string]func(t *testing.T, e *testEdge, rc *runningConnector, visitors []io.Closer){
++		"visitor leaves": func(_ *testing.T, _ *testEdge, _ *runningConnector, visitors []io.Closer) {
++			for _, ws := range visitors {
++				_ = ws.Close()
++				_ = ws.Close() // harmless
++			}
++		},
++		"tunnel deleted": func(_ *testing.T, e *testEdge, _ *runningConnector, _ []io.Closer) {
++			e.r.Update([]edgeconfig.Tunnel{})
++		},
++		"secret replaced": func(_ *testing.T, e *testEdge, _ *runningConnector, _ []io.Closer) {
++			e.r.Update([]edgeconfig.Tunnel{tun(wsID, "another")})
++		},
++		"connection cut": func(_ *testing.T, e *testEdge, _ *runningConnector, _ []io.Closer) {
++			_ = e.conns(wsID)[0].wc.raw.Close()
++		},
++		"connector stops": func(t *testing.T, _ *testEdge, rc *runningConnector, _ []io.Closer) { rc.stop(t) },
++		"edge stops":      func(_ *testing.T, e *testEdge, _ *runningConnector, _ []io.Closer) { _ = e.r.Close() },
++	} {
++		t.Run(name, func(t *testing.T) {
++			s := newWSService(t)
++			e, rc := startWS(t, Options{}, s)
++			e.r.drainTimeout = 200 * time.Millisecond
++			c := e.conns(wsID)[0]
++			var visitors []io.Closer
++			var running sync.WaitGroup
++			for range 3 {
++				for _, path := range []string{"/echo", "/deaf", "/flood"} {
++					ws := skipWelcome(t, openWS(t, e, path))
++					visitors = append(visitors, ws)
++					running.Go(func() {
++						b := make([]byte, 32<<10)
++						for err := error(nil); err == nil; {
++							_, err = ws.Write(b)
++						}
++					})
++					if path != "/flood" { // whose visitor does not read
++						running.Go(func() {
++							if _, err := io.Copy(io.Discard, ws); err == nil {
++								t.Errorf("%s: cut off, and it reads like a close by the service", path)
++							}
++						})
++					}
++				}
++			}
++			time.Sleep(200 * time.Millisecond) // the buffers fill, those of the sockets too
++			start := time.Now()
++			end(t, e, rc, visitors)
++			within(t, 5*time.Second, "the visitors' side", running.Wait)
++			if d := time.Since(start); d > time.Second && name != "connector stops" { // that waits for its grace period
++				t.Errorf("it took %v", d)
++			}
++			for _, ws := range visitors {
++				_ = ws.Close() // as the proxy does when a copy ends
++			}
++			waitFor(t, "the connector to leave the services that do not read", func() bool { return !strings.Contains(leakedStacks(), "connector.join") })
++			close(s.release)
++			allReturned(t, s, c)
++		})
++	}
++
++	// Given up before the service answered.
++	silent, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer silent.Close()
++	s := newWSService(t)
++	s.url = "http://" + silent.Addr().String()
++	e, _ := startWS(t, Options{}, s)
++	ctx, cancel := context.WithCancel(t.Context())
++	done := make(chan error, 1)
++	go func() { _, err := tryWS(e, ctx, "/"); done <- err }()
++	c := e.conns(wsID)[0]
++	waitFor(t, "the pending upgrade", func() bool { return c.webSockets.Load() == 1 })
++	cancel()
++	if err := <-done; !errors.Is(err, context.Canceled) {
++		t.Fatal(err)
++	}
++	allReturned(t, s, c)
++}
++
++// TestOlderConnector: a connector that says nothing of websockets is never
++// asked for one: the visitor learns what to do. A newer connector beside it
++// gets them all.
++func TestOlderConnector(t *testing.T) {
++	s := newWSService(t)
++	e := startEdge(t, Options{}, tun(wsID, wsSecret))
++	var streams atomic.Int32
++	older := newH2Peer(t, attachRaw(t, e, wsID, wsSecret), func(p *h2Peer, id uint32) { streams.Add(1) })
++	waitFor(t, "connection", func() bool { return e.connCount(wsID) == 1 })
++	for range 3 {
++		res, err := tryWS(e, t.Context(), "/echo")
++		if err != nil {
++			t.Fatal(err)
++		}
++		b, _ := io.ReadAll(res.Body)
++		if res.StatusCode != http.StatusNotImplemented || !strings.Contains(string(b), "update the connector") {
++			t.Fatalf("%s %q", res.Status, b)
++		}
++	}
++	attachConnector(t, e, s)
++	for range 4 {
++		if err := echo(skipWelcome(t, openWS(t, e, "/echo")), 1, 1000); err != nil {
++			t.Fatal(err)
++		}
++	}
++	if n := streams.Load(); n != 0 {
++		t.Fatalf("the older connector got %d streams", n)
++	}
++	// Without any usable connection it is a tunnel that is down, as for requests.
++	_ = older.c.Close()
++	e.r.Update([]edgeconfig.Tunnel{})
++	rt := &tunnelTransport{r: e.r, id: wsID}
++	if _, err := rt.RoundTrip(wsRequest(t.Context(), "/")); !errors.Is(err, ErrNotConnected) {
++		t.Fatalf("no connection: %v", err)
++	}
++}
++
++func skipWelcome(t *testing.T, ws halfCloser) halfCloser {
++	t.Helper()
++	if err := expect(ws, welcome); err != nil {
++		t.Fatal(err)
++	}
++	return ws
++}

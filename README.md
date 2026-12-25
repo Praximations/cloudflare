@@ -1779,9 +1779,9 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §6j and D31, D35, D42.
 
 An edge with `-trusted-key-file` checks what its control URL answers while
 it arrives, and decodes it only if the digest matches and the signatures
-satisfy the rule above. Until then an answer costs about the memory of the
-bytes that were sent. 12 KB that nobody signed can take 3 GB when they are
-decoded; the edge refuses them and stays at about 30 MB.
+satisfy the rule above. Until then an answer costs at most a few times the
+memory of the bytes that were sent. 12 KB that nobody signed can take 3 GB
+when they are decoded; the edge refuses them and stays at about 30 MB.
 
 **When an edge refuses a config**, it goes on with the one it has and:
 
@@ -1789,19 +1789,21 @@ decoded; the edge refuses them and stays at about 30 MB.
   of that edge, and the line `edge_refuses_config`, in `GET
   /api/v1/config/status`), logs ERROR `config rejected; keeping the current
   config` and counts it in `edge_rejects_total`. If the config is the
-  revision that is being rolled out, the rollout halts;
+  revision that is being rolled out, the rollout halts. Once the edge has
+  taken a later config, the line goes away; `rejected` and `error` can stay;
 - waits, and asks for the config again. The first pause is at most 1
   second, each further one can be twice as long as the one before, at most
   30 seconds. At that length an edge asks about every 16 seconds on average,
   downloads the whole config each time, and logs and counts each refusal. So
   alert on `edge_rejects_total` going up, not on its value.
 
-You need not restart the edge once the cause is gone: if the control plane
-signs the same revision with a key that the edge trusts, the edge takes it
-after its current pause.
+You need not restart the edge once the cause is gone. When the control plane
+offers it a config that is signed as it requires, the edge takes that one
+after its current pause, even if the config has the revision number of the
+refused one.
 
-The reason is in `error` and in the log line (`err`). Before most of them
-stands `configsync: poll: `:
+The reason is in `error` and in the log line (`err`). `configsync: poll: `
+stands before all but those of the first row:
 
 | Reason | Meaning |
 |--------|---------|
@@ -1809,13 +1811,15 @@ stands `configsync: poll: `:
 | `edgeconfig: digest mismatch (have ..., computed ...)` | the content is not what was signed: something changed or rewrote it on the way |
 | `edgeconfig: unsupported schema N ...` | the config needs a newer edge |
 | `edgeconfig: decode: not in the form a control plane writes: ...` | it is not a config, or a program between the control plane and the edge rewrote it (white space or another order of the members is enough, even if the content is the same) |
-| `edgeconfig: decode: cut short, or followed by something else` | the end is missing, or something was added |
+| `edgeconfig: decode: cut short, or followed by something else`; for a compressed answer also `edgeconfig: decode: unexpected EOF` and `edgeconfig: decode: gzip: ...` | the end is missing, something was added, or the compressed bytes are damaged |
 | `edgeconfig: decode: the answer is larger than the limit of 268435456 bytes` | more than 256 MiB as sent, see below |
 
-If the config claims to be the revision that the edge runs, one it went back
-from because of faults, or its last good one, the edge needs nothing from
-it. It then logs WARN `config refused; the edge needs none for this
-revision` and reports no refusal.
+If the config claims to be the revision that the edge runs, or one it went
+back from because of faults, the edge needs nothing from it. It then logs
+WARN `config refused; the edge needs none for this revision` and reports no
+refusal. The same holds for the edge's last good revision, if only the
+signatures are wrong and the content is the one the edge has: the edge then
+goes back to its own copy.
 
 An answer that the connection cut off, or that has the revision the edge
 already has, is no refusal: the edge logs WARN `config source unavailable;
@@ -1856,7 +1860,7 @@ an edge with trusted keys:
 first. A small compressed file can take gigabytes there, so use only files
 from places you trust.
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §6g and D61.
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §6g and §6j, and D61.
 
 ## Rotating the platform secret
 
@@ -2387,7 +2391,10 @@ the file on disk is unchanged and still good.
   0.1 s. A config that holds settings the edge does not know needs about
   twice the time and, at 50 MB, 460 MB. The edge then also keeps the
   received config, about 50 MB more for as long as it runs that config.
-  Check the memory limit of edges with large configs before the upgrade.
+  These figures are for decoding alone. A whole edge that went from one 50 MB
+  config to the next peaked at about 1.4 GB, or 0.7 GB when most of the size
+  was certificates. Check the memory limit of edges with large configs before
+  the upgrade.
 - **Edges check the signatures before they decode a config** that comes from
   their control URL, if they have `-trusted-key-file` (see [Answers that an
   edge does not trust](#answers-that-an-edge-does-not-trust)). Nothing to
@@ -2410,7 +2417,7 @@ the file on disk is unchanged and still good.
   An origin that sends more gets its visitors a 502 (see
   [Origins](#origins-client-ip-tls-errors-and-private-cas)). Origins behind
   a tunnel keep their limit of 1 MiB.
-- **Lines that Go's HTTP library writes by itself are debug lines now**, in
+- **Lines that Go's HTTP client writes by itself are debug lines now**, in
   every command. A peer could fill the disk with them.
 - **Health checks of type `tcp` try two ports** when the origin has no
   port: 80 and 443, at the same time. The check passes if one of them

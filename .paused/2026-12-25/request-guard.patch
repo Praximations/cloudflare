@@ -1,0 +1,2160 @@
+diff --git a/internal/conformance/request_guard_test.go b/internal/conformance/request_guard_test.go
+new file mode 100644
+index 0000000..493b466
+--- /dev/null
++++ b/internal/conformance/request_guard_test.go
+@@ -0,0 +1,478 @@
++package conformance
++
++import (
++	"bufio"
++	"context"
++	"crypto/tls"
++	"fmt"
++	"io"
++	"net"
++	"net/http"
++	"net/http/httptest"
++	"net/http/httptrace"
++	"net/textproto"
++	"net/url"
++	"slices"
++	"strconv"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/Praximations/cloudflare/internal/control"
++	"github.com/Praximations/cloudflare/internal/edge"
++	"github.com/Praximations/cloudflare/internal/edge/egress"
++	"github.com/Praximations/cloudflare/internal/model"
++	"github.com/Praximations/cloudflare/internal/policy"
++)
++
++// guardHost is the host of the zone the tests of this file attack.
++const guardHost = "www.shop.test"
++
++// guardEdge is an edge that serves guardHost, configured through the control
++// plane, in front of a credulousOrigin. The zone caches (the default), blocks
++// paths under /admin and has a cache rule with an edge TTL for .css files.
++type guardEdge struct {
++	c      *cp
++	zone   *model.Zone
++	edge   *edge.Edge
++	addr   string // of the edge's HTTP listener
++	origin *credulousOrigin
++}
++
++func newGuardEdge(t *testing.T) *guardEdge {
++	t.Helper()
++	ctx := context.Background()
++	g := &guardEdge{c: newCP(t), origin: &credulousOrigin{}}
++	srv := httptest.NewServer(g.origin)
++	t.Cleanup(srv.Close)
++	u, err := url.Parse(srv.URL)
++	if err != nil {
++		t.Fatal(err)
++	}
++	port, err := strconv.ParseUint(u.Port(), 10, 16)
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	st := model.DefaultZoneSettings()
++	st.SSLMode = model.SSLFlexible
++	st.AutoCertificates = false
++	g.zone = g.c.zone(t, "shop.test", &st)
++	pool, _, err := g.c.svc.CreatePool(ctx, &model.Pool{Name: "app", Origins: []model.Origin{{Name: "o", Address: u.Hostname(), Port: uint16(port)}}})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, _, err := g.c.svc.CreateRoute(ctx, g.zone.ID, &model.Route{Host: guardHost, Pools: []string{pool.ID}}); err != nil {
++		t.Fatal(err)
++	}
++	for phase, rules := range map[string][]model.Rule{
++		policy.PhaseFirewall: {
++			{ID: "admin", Expression: `http.path starts_with "/admin"`, Action: "block"},
++			{ID: "header", Expression: `http.request.headers["x-original-url"] == "/seen-by-rules"`, Action: "block"},
++		},
++		policy.PhaseCache: {
++			{ID: "css", Expression: `http.path ends_with ".css"`, Action: "cache", Params: &model.RuleParams{Cache: &model.CacheParams{EdgeTTL: dur(time.Hour)}}},
++		},
++	} {
++		if _, err := g.c.svc.PutRuleset(ctx, g.zone.ID, phase, rules, 0, false); err != nil {
++			t.Fatal(err)
++		}
++	}
++
++	g.edge, err = edge.New(edge.Options{
++		EdgeID: "edge-1", Source: g.c.hub, Logger: quietLogger(), Now: g.c.clock.Now,
++		Origins: egress.Policy{AllowLoopback: true},
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = g.edge.Close() })
++	g.load(t)
++	front := httptest.NewServer(g.edge.Handler())
++	t.Cleanup(front.Close)
++	g.addr = front.Listener.Addr().String()
++	return g
++}
++
++// load publishes what was written to the control plane and gives it to the
++// edge.
++func (g *guardEdge) load(t *testing.T) {
++	t.Helper()
++	if err := g.edge.Load(g.c.published(t)); err != nil {
++		t.Fatal(err)
++	}
++}
++
++// reply is an answer of the edge.
++type reply struct {
++	status int
++	cache  string // Edge-Cache-Status
++	code   string // X-Edge-Error
++	body   string
++}
++
++func (r reply) String() string {
++	return fmt.Sprintf("%d %s%s %q", r.status, r.cache, r.code, r.body)
++}
++
++// visitorConn is a visitor's connection to the edge, on which a test writes
++// requests as an attacker would, byte by byte.
++type visitorConn struct {
++	net.Conn
++	br *bufio.Reader
++}
++
++func (g *guardEdge) dial(t *testing.T) *visitorConn {
++	t.Helper()
++	c, err := net.Dial("tcp", g.addr)
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { c.Close() })
++	_ = c.SetDeadline(time.Now().Add(10 * time.Second))
++	return &visitorConn{c, bufio.NewReader(c)}
++}
++
++// send writes one request with the header lines given and reads the answer.
++func (c *visitorConn) send(t *testing.T, method, host, target string, lines ...string) reply {
++	t.Helper()
++	raw := method + " " + target + " HTTP/1.1\r\nHost: " + host + "\r\n" + strings.Join(append(lines, "", ""), "\r\n")
++	if _, err := io.WriteString(c, raw); err != nil {
++		t.Fatal(err)
++	}
++	res, err := http.ReadResponse(c.br, &http.Request{Method: method})
++	if err != nil {
++		t.Fatalf("%s %s: %v", method, target, err)
++	}
++	r := reply{status: res.StatusCode, cache: res.Header.Get("Edge-Cache-Status"), code: res.Header.Get("X-Edge-Error")}
++	if res.StatusCode != http.StatusSwitchingProtocols {
++		b, err := io.ReadAll(res.Body)
++		if err != nil {
++			t.Fatalf("%s %s: %v", method, target, err)
++		}
++		r.body = string(b)
++	}
++	return r
++}
++
++// get sends a GET on a connection of its own.
++func (g *guardEdge) get(t *testing.T, host, target string, lines ...string) reply {
++	t.Helper()
++	return g.dial(t).send(t, http.MethodGet, host, target, lines...)
++}
++
++// want fails the test unless r has the status, cache status and body given.
++func (r reply) want(t *testing.T, what string, status int, cache, body string) {
++	t.Helper()
++	if r.status != status || r.cache != cache || r.body != body {
++		t.Errorf("%s: got %v, want %v", what, r, reply{status: status, cache: cache, body: body})
++	}
++}
++
++// credulousOrigin believes the headers that common frameworks believe: a
++// path in X-Original-URL or X-Rewrite-URL, a host in X-Host or
++// X-Forwarded-Host, a method in X-HTTP-Method-Override, each also when it is
++// spelled with "_" (as CGI servers do) or "." (as PHP does). It switches to any
++// protocol it is asked for.
++type credulousOrigin struct {
++	mu   sync.Mutex
++	seen []string // "METHOD path" of each request, and what followed on a raw connection
++}
++
++func (o *credulousOrigin) note(s string) {
++	o.mu.Lock()
++	o.seen = append(o.seen, s)
++	o.mu.Unlock()
++}
++
++// log returns every request and raw line that reached the origin.
++func (o *credulousOrigin) log() string {
++	o.mu.Lock()
++	defer o.mu.Unlock()
++	return strings.Join(o.seen, "\n")
++}
++
++// believed returns the first of the named headers, in any spelling.
++func believed(h http.Header, names ...string) string {
++	for _, name := range names {
++		for k, vv := range h {
++			if strings.EqualFold(strings.NewReplacer("_", "-", ".", "-").Replace(k), name) {
++				return vv[0]
++			}
++		}
++	}
++	return ""
++}
++
++func (o *credulousOrigin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
++	path, method := r.URL.Path, r.Method
++	if p := believed(r.Header, "X-Original-URL", "X-Rewrite-URL"); p != "" {
++		path = p
++	}
++	if m := believed(r.Header, "X-HTTP-Method-Override"); m != "" {
++		method = m
++	}
++	o.note(method + " " + path)
++	if up := r.Header.Get("Upgrade"); up != "" {
++		o.switchTo(w, up)
++		return
++	}
++	h := w.Header()
++	h.Set("Content-Type", "text/html; charset=utf-8")
++	switch dir, _, _ := strings.Cut(strings.TrimPrefix(path, "/"), "/"); dir {
++	case "admin":
++		_, _ = io.WriteString(w, "the admin page")
++	case "pub": // a page that links to itself
++		host := believed(r.Header, "X-Host", "X-Forwarded-Host")
++		h.Set("Cache-Control", "public, max-age=60")
++		_, _ = io.WriteString(w, "https://"+host+"/")
++	case "account": // the same private page, whatever follows /account/
++		_, _ = io.WriteString(w, "account of "+r.Header.Get("Cookie"))
++	case "own": // pages with a lifetime of their own
++		h.Set("Cache-Control", "max-age=60")
++		if strings.HasPrefix(path, "/own/missing") {
++			w.WriteHeader(http.StatusNotFound)
++		}
++		_, _ = io.WriteString(w, "page")
++	case "gone": // the usual error page of a web server
++		w.WriteHeader(http.StatusNotFound)
++		_, _ = io.WriteString(w, "not found")
++	case "static":
++		h.Set("Content-Type", "text/css")
++		if method != http.MethodGet {
++			w.WriteHeader(http.StatusMethodNotAllowed)
++			return
++		}
++		_, _ = io.WriteString(w, "body{}")
++	case "hints":
++		h.Set("Link", "</app.css>; rel=preload")
++		w.WriteHeader(http.StatusEarlyHints)
++		h.Set("Cache-Control", "max-age=60")
++		_, _ = io.WriteString(w, "page")
++	default:
++		_, _ = io.WriteString(w, method+" "+path)
++	}
++}
++
++// switchTo answers 101 and echoes every line it then gets.
++func (o *credulousOrigin) switchTo(w http.ResponseWriter, protocol string) {
++	c, brw, err := http.NewResponseController(w).Hijack()
++	if err != nil {
++		return
++	}
++	defer c.Close()
++	_, _ = io.WriteString(c, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: "+protocol+"\r\n\r\n")
++	for {
++		line, err := brw.ReadString('\n')
++		if err != nil {
++			return
++		}
++		o.note("raw: " + line)
++		_, _ = io.WriteString(c, line)
++	}
++}
++
++// Attack 1: the origin writes the port of the Host header into a cacheable
++// page. The page asked for with an odd port must not reach the visitors who
++// use none.
++func TestGuardHostPortDoesNotPoisonCache(t *testing.T) {
++	g := newGuardEdge(t)
++	const plain, odd = "https://" + guardHost + "/", "https://" + guardHost + ":1337/"
++	g.get(t, guardHost+":1337", "/pub/a").want(t, "attacker", 200, "MISS", odd)
++	g.get(t, guardHost, "/pub/a").want(t, "visitor", 200, "MISS", plain)
++	g.get(t, guardHost, "/pub/a").want(t, "next visitor", 200, "HIT", plain)
++	g.get(t, guardHost+":80", "/pub/a").want(t, "visitor who writes the default port", 200, "HIT", plain)
++	g.get(t, guardHost+":1337", "/pub/a").want(t, "attacker again", 200, "HIT", odd)
++
++	// Every other spelling of the host is one and the same to the origin.
++	g.get(t, "WWW.Shop.Test.", "/pub/b").want(t, "attacker with capitals", 200, "MISS", plain)
++	g.get(t, guardHost, "/pub/b").want(t, "visitor", 200, "HIT", plain)
++	// What is no port cannot be keyed. It is no error for the visitor.
++	g.get(t, guardHost+":99999", "/pub/a").want(t, "impossible port", 200, "BYPASS", plain)
++
++	// A purge of the host removes the pages of every port.
++	g.c.clock.Advance(time.Second)
++	if _, _, err := g.c.svc.PurgeCache(context.Background(), g.zone.ID, control.PurgeRequest{Hosts: []string{guardHost}}); err != nil {
++		t.Fatal(err)
++	}
++	g.load(t)
++	g.c.clock.Advance(time.Second)
++	g.get(t, guardHost, "/pub/a").want(t, "after the purge", 200, "MISS", plain)
++	g.get(t, guardHost+":1337", "/pub/a").want(t, "after the purge, odd port", 200, "MISS", odd)
++}
++
++// Attack 2: the origin believes a header that the cache key does not hold.
++func TestGuardUnkeyedHeaderDoesNotPoisonCache(t *testing.T) {
++	g := newGuardEdge(t)
++	for i, line := range []string{"X-Host: evil.test", "X_Host: evil.test", "x-HOST: evil.test", "X.Host: evil.test", "X.Forwarded.Host: evil.test"} {
++		path := fmt.Sprintf("/pub/%d", i)
++		g.get(t, guardHost, path, line).want(t, line, 200, "MISS", "https://"+guardHost+"/")
++		g.get(t, guardHost, path).want(t, "visitor after "+line, 200, "HIT", "https://"+guardHost+"/")
++	}
++	rec := httptest.NewRecorder()
++	g.edge.AdminHandler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
++	if !strings.Contains(rec.Body.String(), "\nedge_request_headers_dropped_total 5\n") {
++		t.Error("/metrics lacks edge_request_headers_dropped_total 5")
++	}
++}
++
++// Attack 3: a signed-in visitor is led to /account/x.css, which the origin
++// answers with the account page and a cache rule for .css files stores.
++func TestGuardPrivatePageUnderStaticName(t *testing.T) {
++	g := newGuardEdge(t)
++	g.get(t, guardHost, "/account/x.css", "Cookie: alice").want(t, "alice", 200, "MISS", "account of alice")
++	g.get(t, guardHost, "/account/x.css").want(t, "attacker", 200, "MISS", "account of ")
++	// The rule reads the decoded path.
++	g.get(t, guardHost, "/account/y.cs%73", "Cookie: alice").want(t, "alice, encoded", 200, "MISS", "account of alice")
++	g.get(t, guardHost, "/account/y.cs%73").want(t, "attacker, encoded", 200, "MISS", "account of ")
++	// The rule still stores real files.
++	g.get(t, guardHost, "/static/app.css").want(t, "file", 200, "MISS", "body{}")
++	g.c.clock.Advance(59 * time.Minute)
++	g.get(t, guardHost, "/static/app.css").want(t, "file", 200, "HIT", "body{}")
++	// The error page of a missing file is shared, but not for the hour.
++	g.get(t, guardHost, "/gone/a.css").want(t, "missing file", 404, "MISS", "not found")
++	g.get(t, guardHost, "/gone/a.css").want(t, "missing file again", 404, "HIT", "not found")
++	g.c.clock.Advance(10 * time.Second)
++	g.get(t, guardHost, "/gone/a.css").want(t, "missing file later", 404, "EXPIRED", "not found")
++	// Pages that say how long they may be stored are stored for as long as
++	// the rule says, a 404 included.
++	g.get(t, guardHost, "/own/x.css").want(t, "own lifetime", 200, "MISS", "page")
++	g.get(t, guardHost, "/own/missing.css").want(t, "404 with its own lifetime", 404, "MISS", "page")
++	g.c.clock.Advance(59 * time.Minute)
++	g.get(t, guardHost, "/own/x.css").want(t, "own lifetime", 200, "HIT", "page")
++	g.get(t, guardHost, "/own/missing.css").want(t, "404 with its own lifetime", 404, "HIT", "page")
++}
++
++// Attack 4: a GET that the origin takes for a DELETE makes it answer 405,
++// which a cache rule stores in place of a file.
++func TestGuardMethodOverrideDoesNotPoisonCache(t *testing.T) {
++	g := newGuardEdge(t)
++	g.get(t, guardHost, "/static/app.css", "X-HTTP-Method-Override: DELETE").want(t, "attacker", 200, "MISS", "body{}")
++	g.get(t, guardHost, "/static/app.css").want(t, "visitor", 200, "HIT", "body{}")
++	// Real APIs use the header on POST.
++	g.dial(t).send(t, http.MethodPost, guardHost, "/api/1", "X-HTTP-Method-Override: DELETE", "Content-Length: 0").
++		want(t, "POST", 200, "", "DELETE /api/1")
++}
++
++// Attack 5: a path in a header gets past the rule that blocks the path.
++func TestGuardPathInHeaderDoesNotPassRules(t *testing.T) {
++	g := newGuardEdge(t)
++	if r := g.get(t, guardHost, "/admin/users"); r.status != 403 || r.code != "blocked" {
++		t.Fatalf("GET /admin/users: %v, want 403 blocked", r)
++	}
++	for _, name := range []string{"X-Original-URL", "X_Original_URL", "x-original_url", "X.Original.URL", "X-Rewrite-URL", "X_Rewrite_URL", "X.Rewrite-URL"} {
++		g.get(t, guardHost, "/", name+": /admin/users").want(t, name, 200, "MISS", "GET /")
++	}
++	if log := g.origin.log(); strings.Contains(log, "/admin") {
++		t.Errorf("the origin served a blocked path:\n%s", log)
++	}
++	// Rules run before the headers are dropped and see them as sent.
++	if r := g.get(t, guardHost, "/", "X-Original-URL: /seen-by-rules"); r.status != 403 || r.code != "blocked" {
++		t.Errorf("a rule on X-Original-URL: %v, want 403 blocked", r)
++	}
++}
++
++// Attack 6: after an upgrade to another protocol the edge would relay raw
++// bytes to the origin, unseen by any rule. Only websockets are relayed.
++func TestGuardOnlyWebSocketsSwitchProtocols(t *testing.T) {
++	g := newGuardEdge(t)
++	websocket := []string{"Connection: Upgrade", "Upgrade: websocket", "Sec-WebSocket-Version: 13", "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ=="}
++	for _, on := range []bool{true, false} {
++		if !on {
++			z, err := g.c.svc.GetZone(context.Background(), g.zone.ID)
++			if err != nil {
++				t.Fatal(err)
++			}
++			st := z.Settings
++			st.WebSockets = false
++			if _, _, err := g.c.svc.UpdateZoneSettings(context.Background(), z.ID, st, 0); err != nil {
++				t.Fatal(err)
++			}
++			g.load(t)
++		}
++		for i, upgrade := range []string{"h2c", "foo", "TLS/1.0", "websocket, h2c", "web\u017focket", "websoc\u212aet"} {
++			t.Run(fmt.Sprintf("%s, websockets %v", upgrade, on), func(t *testing.T) {
++				lines := []string{"Connection: Upgrade, HTTP2-Settings", "HTTP2-Settings: AAMAAABkAAQAAP__", "Upgrade: " + upgrade}
++				if r := g.get(t, guardHost, "/admin/secret", lines...); r.status != 403 || r.code != "blocked" {
++					t.Errorf("on a blocked path: %v, want 403 blocked", r)
++				}
++				// Elsewhere it is a normal request: answered, cached, and
++				// followed on its connection by requests that the rules see.
++				path := fmt.Sprintf("/pub/%v%d", on, i)
++				c := g.dial(t)
++				c.send(t, http.MethodGet, guardHost, path, lines...).want(t, "first", 200, "MISS", "https://"+guardHost+"/")
++				if r := c.send(t, http.MethodGet, guardHost, "/admin/secret"); r.status != 403 || r.code != "blocked" {
++					t.Errorf("the next request on the connection: %v, want 403 blocked", r)
++				}
++				g.get(t, guardHost, path, lines...).want(t, "again", 200, "HIT", "https://"+guardHost+"/")
++			})
++		}
++
++		c := g.dial(t)
++		r := c.send(t, http.MethodGet, guardHost, "/chat", websocket...)
++		if !on {
++			if r.status != 403 || r.code != "websocket_disabled" {
++				t.Errorf("websocket with websockets off: %v, want 403 websocket_disabled", r)
++			}
++			continue
++		}
++		if r.status != http.StatusSwitchingProtocols {
++			t.Fatalf("websocket: %v, want 101", r)
++		}
++		if _, err := io.WriteString(c, "hello\n"); err != nil {
++			t.Fatal(err)
++		}
++		if line, err := c.br.ReadString('\n'); line != "hello\n" {
++			t.Errorf("websocket echo: %q, %v", line, err)
++		}
++	}
++	if log := g.origin.log(); strings.Contains(log, "/admin") {
++		t.Errorf("a request past the rules reached the origin:\n%s", log)
++	}
++}
++
++// With caching on, an origin's 103 Early Hints reach the visitor whose
++// request went to the origin, over HTTP/2. Some HTTP/1.1 clients would take
++// the 103 for the answer.
++func TestGuardEarlyHintsPassTheCache(t *testing.T) {
++	g := newGuardEdge(t)
++	g.get(t, guardHost, "/hints/1").want(t, "over HTTP/1.1", 200, "MISS", "page")
++
++	front := httptest.NewUnstartedServer(g.edge.Handler())
++	front.EnableHTTP2 = true
++	front.TLS = &tls.Config{}
++	front.StartTLS()
++	defer front.Close()
++	client := front.Client()
++	client.Transport.(*http.Transport).TLSClientConfig = &tls.Config{ServerName: guardHost, InsecureSkipVerify: true} // the test server's certificate
++	for _, want := range []struct {
++		cache string
++		hints []string
++	}{{"MISS", []string{"</app.css>; rel=preload"}}, {"HIT", nil}} {
++		var hints []string
++		ctx := httptrace.WithClientTrace(t.Context(), &httptrace.ClientTrace{Got1xxResponse: func(code int, h textproto.MIMEHeader) error {
++			if code == http.StatusEarlyHints {
++				hints = append(hints, h.Get("Link"))
++			}
++			return nil
++		}})
++		req, err := http.NewRequestWithContext(ctx, http.MethodGet, front.URL+"/hints/2", nil)
++		if err != nil {
++			t.Fatal(err)
++		}
++		req.Host = guardHost
++		res, err := client.Do(req)
++		if err != nil {
++			t.Fatal(err)
++		}
++		b, _ := io.ReadAll(res.Body)
++		res.Body.Close()
++		if res.ProtoMajor != 2 || res.StatusCode != 200 || res.Header.Get("Edge-Cache-Status") != want.cache || string(b) != "page" {
++			t.Errorf("%s: %s %d %v %q", want.cache, res.Proto, res.StatusCode, res.Header, b)
++		}
++		if !slices.Equal(hints, want.hints) {
++			t.Errorf("%s: early hints %q, want %q", want.cache, hints, want.hints)
++		}
++	}
++}
+diff --git a/internal/edge/cache/cache.go b/internal/edge/cache/cache.go
+index bae98e8..45f7778 100644
+--- a/internal/edge/cache/cache.go
++++ b/internal/edge/cache/cache.go
+@@ -28,22 +28,33 @@
+ //     ignored: a visitor cannot force origin fetches. This protects the origin.
+ //   - A cache rule's EdgeTTL overrides the origin's freshness lifetime only;
+ //     it never makes a no-store, private or Set-Cookie response storable.
++//     When the origin gave no lifetime (or zero), the rule alone decides, so
++//     two mistakes are avoided: an error answer (404, 405, 410, 414, 501) is
++//     kept for at most 10 seconds and not served stale, and any other HTML
++//     or JSON answer under the name of a static file (/account/x.css), a
++//     redirect included, is not stored.
+ //   - A cache rule's BrowserTTL rewrites Cache-Control to "max-age=N" on
+-//     responses with a cacheable status, except no-store or private ones.
++//     responses with a cacheable status, except no-store or private ones and
++//     those pages under a file name.
+ //   - Vary: only Accept-Encoding is supported. The request's Accept-Encoding
+ //     is normalised to one of three buckets (br, gzip, identity) and the
+ //     normalised value is what the origin sees for cacheable GETs, so a
+ //     variant stored for a bucket is valid for every request in it. A response
+ //     with a Content-Encoding but no Vary is treated as varying on
+ //     Accept-Encoding (defence against origins that forget Vary).
+-//   - Range requests, requests with a body and protocol upgrades are not
++//   - Range requests, requests with a body and websocket upgrades are not
+ //     cached in v1; they pass through.
++//   - The port of the Host header is part of the key (not of the URL purges
++//     match), because the origin sees it and may write it into the page.
++//   - The Link fields of an origin's 103 Early Hints go to the visitor who
++//     caused the fetch, if it speaks HTTP/2, and to no one else; they are not
++//     stored.
+ //   - no-cache, must-revalidate and proxy-revalidate responses are never
+ //     served stale. s-maxage does not imply proxy-revalidate here, so
+ //     stale-while-revalidate works with s-maxage.
+ //   - Unsafe methods (POST, PUT, PATCH, DELETE) invalidate the exact URL
+-//     (every variant) when the origin answers 2xx or 3xx. Location and
+-//     Content-Location targets are not invalidated.
++//     (every variant, not the copies of other ports) when the origin answers
++//     2xx or 3xx. Location and Content-Location targets are not invalidated.
+ //   - A purge of an unknown kind, or purges beyond the per-zone limit, are
+ //     treated as "purge everything" at their time: over-invalidation is safe,
+ //     serving purged content is not.
+diff --git a/internal/edge/cache/directives.go b/internal/edge/cache/directives.go
+index 99abe3a..45b6c8c 100644
+--- a/internal/edge/cache/directives.go
++++ b/internal/edge/cache/directives.go
+@@ -3,6 +3,7 @@ package cache
+ import (
+ 	"errors"
+ 	"net/http"
++	"slices"
+ 	"strconv"
+ 	"strings"
+ 	"time"
+@@ -247,6 +248,7 @@ const (
+ 	reasonEdgeError    = "edge-error"
+ 	reasonTooLarge     = "too-large"
+ 	reasonNoFreshness  = "no-freshness"
++	reasonRuleOnly     = "page-under-file-name"
+ 	reasonStale        = "stale-without-validator"
+ 	reasonBudget       = "buffer-budget"
+ 	reasonClientError  = "client-write-error"
+@@ -289,6 +291,16 @@ func plan(rq *request, status int, h http.Header) (storePlan, string) {
+ 	p.initialAge = parseAge(h)
+ 	if ttl := rq.dir.EdgeTTL; ttl > 0 {
+ 		p.lifetime = min(ttl, maxLifetime)
++		if lt, _ := freshness(cc, h, rq.now); lt == 0 {
++			// Only the rule lets visitors share this answer.
++			switch {
++			case status >= 400:
++				p.lifetime = min(p.lifetime, maxRuleErrorTTL)
++				return p, "" // never served stale
++			case pageUnderFileName(rq.path, h):
++				return p, reasonRuleOnly
++			}
++		}
+ 	} else {
+ 		lt, explicit := freshness(cc, h, rq.now)
+ 		if !explicit {
+@@ -306,6 +318,36 @@ func plan(rq *request, status int, h http.Header) (storePlan, string) {
+ 	return p, ""
+ }
+ 
++// maxRuleErrorTTL bounds how long an error answer (404, 405, 410, 414, 501)
++// is kept when only a rule's edge TTL makes it cacheable: one odd request
++// must not replace a working file for hours. It is not zero, so that a
++// missing file that many pages name costs the origin little.
++const maxRuleErrorTTL = 10 * time.Second
++
++// staticExtensions are the endings of paths that name a static file.
++var staticExtensions = []string{
++	"css", "js", "mjs", "map", "png", "jpg", "jpeg", "gif", "webp", "avif", "svg", "ico",
++	"woff", "woff2", "ttf", "otf", "eot", "mp4", "webm", "mp3", "pdf", "zip",
++}
++
++// pageUnderFileName reports whether an answer is a page or an API's answer,
++// by its content type, although the decoded path ends like a static file.
++// Many applications answer /account/x.css with the page /account, which may
++// be private to the visitor who asked for it. Source maps (.map) are JSON
++// too and are refused with the rest: nothing tells them from an API's answer.
++func pageUnderFileName(path string, h http.Header) bool {
++	ext := path[strings.LastIndexByte(path, '.')+1:]
++	if !slices.Contains(staticExtensions, strings.ToLower(ext)) {
++		return false
++	}
++	ct, _, _ := strings.Cut(h.Get("Content-Type"), ";")
++	switch strings.ToLower(strings.TrimSpace(ct)) {
++	case "text/html", "application/xhtml+xml", "application/json":
++		return true
++	}
++	return false
++}
++
+ // notStoredOutcome classifies a response that is not stored, for the
+ // requests waiting on its flight. Origin errors are failures; a 304 answers a
+ // visitor's own validator; reasons tied to this request or to the edge's
+diff --git a/internal/edge/cache/directives_test.go b/internal/edge/cache/directives_test.go
+index 3fe5178..f094d7c 100644
+--- a/internal/edge/cache/directives_test.go
++++ b/internal/edge/cache/directives_test.go
+@@ -89,10 +89,14 @@ func TestPlan(t *testing.T) {
+ 		auth    bool
+ 		dir     reqctx.CacheDirective
+ 		zone    *zoneCache
++		path    string
+ 		reason  string
+ 		want    storePlan
+ 		ignoreP bool
+ 	}
++	hour := reqctx.CacheDirective{EdgeTTL: time.Hour}
++	fresh := func(d time.Duration) storePlan { return storePlan{lifetime: d, swr: time.Minute, sie: time.Hour} }
++	brief := storePlan{lifetime: 10 * time.Second} // never stale
+ 	tests := []tc{
+ 		{name: "max-age", status: 200, h: []string{"Cache-Control", "max-age=60"}, want: storePlan{lifetime: time.Minute, swr: time.Minute, sie: time.Hour}},
+ 		{name: "every storable status", status: 410, h: []string{"Cache-Control", "max-age=60"}, ignoreP: true},
+@@ -131,6 +135,37 @@ func TestPlan(t *testing.T) {
+ 		{name: "response stale directives without zone settings", status: 200, h: []string{"Cache-Control", "max-age=60, stale-while-revalidate=30, stale-if-error=90"}, zone: &zoneCache{id: "z1", maxObject: 1000},
+ 			want: storePlan{lifetime: time.Minute, swr: 30 * time.Second, sie: 90 * time.Second}},
+ 		{name: "explicit zero stale directive", status: 200, h: []string{"Cache-Control", "max-age=60, stale-while-revalidate=0"}, want: storePlan{lifetime: time.Minute, sie: time.Hour}},
++
++		// Only the rule makes these storable: no page under the name of a
++		// static file.
++		{name: "edge ttl alone: page as css", status: 200, path: "/account/x.css", h: []string{"Content-Type", "text/html; charset=utf-8"}, dir: hour, reason: reasonRuleOnly},
++		{name: "edge ttl alone: xhtml as an image", status: 200, path: "/account/x.PNG", h: []string{"Content-Type", "application/xhtml+xml"}, dir: hour, reason: reasonRuleOnly},
++		{name: "edge ttl alone: json as js", status: 200, path: "/api/me.js", h: []string{"Content-Type", "Application/JSON"}, dir: hour, reason: reasonRuleOnly},
++		{name: "edge ttl alone: a source map is JSON", status: 200, path: "/app.js.map", h: []string{"Content-Type", "application/json"}, dir: hour, reason: reasonRuleOnly},
++		{name: "edge ttl alone: redirect as css", status: 301, path: "/x.css", h: []string{"Content-Type", "text/html"}, dir: hour, reason: reasonRuleOnly},
++		{name: "edge ttl alone: public without a lifetime", status: 200, path: "/x.css", h: []string{"Content-Type", "text/html", "Cache-Control", "public"}, dir: hour, reason: reasonRuleOnly},
++		{name: "edge ttl alone: no-cache", status: 200, path: "/x.css", h: []string{"Content-Type", "text/html", "Cache-Control", "no-cache", "ETag", `"v"`}, dir: hour, reason: reasonRuleOnly},
++		{name: "edge ttl alone: max-age=0", status: 200, path: "/x.css", h: []string{"Content-Type", "text/html", "Cache-Control", "max-age=0"}, dir: hour, reason: reasonRuleOnly},
++		{name: "edge ttl alone: private stays private", status: 200, path: "/x.css", h: []string{"Content-Type", "text/html", "Cache-Control", "private"}, dir: hour, reason: reasonPrivate},
++		{name: "edge ttl alone: a real css file", status: 200, path: "/x.css", h: []string{"Content-Type", "text/css"}, dir: hour, want: fresh(time.Hour)},
++		{name: "edge ttl alone: a page under a page's name", status: 200, path: "/news", h: []string{"Content-Type", "text/html"}, dir: hour, want: fresh(time.Hour)},
++		{name: "edge ttl alone: html file", status: 200, path: "/news.html", h: []string{"Content-Type", "text/html"}, dir: hour, want: fresh(time.Hour)},
++		// The origin's own lifetime decides as before.
++		{name: "edge ttl and max-age: page as css", status: 200, path: "/x.css", h: []string{"Content-Type", "text/html", "Cache-Control", "max-age=5"}, dir: hour, want: fresh(time.Hour)},
++		{name: "edge ttl and expires: page as css", status: 200, path: "/x.css", h: []string{"Content-Type", "text/html", "Expires", now.Add(time.Minute).Format(http.TimeFormat)}, dir: hour, want: fresh(time.Hour)},
++		{name: "max-age without a rule: page as css", status: 200, path: "/x.css", h: []string{"Content-Type", "text/html", "Cache-Control", "max-age=60"}, want: fresh(time.Minute)},
++
++		// An error is kept briefly, whatever its type and name.
++		{name: "edge ttl alone: 404", status: 404, path: "/x.css", dir: hour, want: brief},
++		{name: "edge ttl alone: 404 page as css", status: 404, path: "/x.css", h: []string{"Content-Type", "text/html"}, dir: hour, want: brief},
++		{name: "edge ttl alone: 405", status: 405, path: "/x.css", h: []string{"Content-Type", "text/plain"}, dir: hour, want: brief},
++		{name: "edge ttl alone: 410", status: 410, path: "/old", h: []string{"Content-Type", "text/html"}, dir: hour, want: brief},
++		{name: "edge ttl alone: 414", status: 414, path: "/", dir: hour, want: brief},
++		{name: "edge ttl alone: 501", status: 501, path: "/", dir: hour, want: brief},
++		{name: "edge ttl alone: 404 under a shorter rule", status: 404, path: "/", dir: reqctx.CacheDirective{EdgeTTL: 5 * time.Second}, want: storePlan{lifetime: 5 * time.Second}},
++		{name: "edge ttl alone: 301", status: 301, path: "/", dir: hour, want: fresh(time.Hour)},
++		{name: "edge ttl and max-age: 404", status: 404, path: "/", h: []string{"Cache-Control", "max-age=5"}, dir: hour, want: fresh(time.Hour)},
++		{name: "max-age without a rule: 404", status: 404, path: "/", h: []string{"Cache-Control", "max-age=60"}, want: fresh(time.Minute)},
+ 	}
+ 	for _, tt := range tests {
+ 		t.Run(tt.name, func(t *testing.T) {
+@@ -142,7 +177,7 @@ func TestPlan(t *testing.T) {
+ 			if tt.zone != nil {
+ 				z = tt.zone
+ 			}
+-			rq := &request{z: z, now: now, dir: tt.dir, auth: tt.auth}
++			rq := &request{z: z, now: now, dir: tt.dir, auth: tt.auth, path: tt.path}
+ 			got, reason := plan(rq, tt.status, h)
+ 			if reason != tt.reason {
+ 				t.Fatalf("reason = %q, want %q", reason, tt.reason)
+@@ -154,6 +189,47 @@ func TestPlan(t *testing.T) {
+ 	}
+ }
+ 
++func TestPageUnderFileName(t *testing.T) {
++	html := http.Header{"Content-Type": {"text/html; charset=utf-8"}}
++	for _, ext := range staticExtensions {
++		if !pageUnderFileName("/a/file."+ext, html) || !pageUnderFileName("/a/file."+strings.ToUpper(ext), html) {
++			t.Errorf("a path ending in .%s is not a file name", ext)
++		}
++	}
++	for path, want := range map[string]bool{
++		"":                     false,
++		"/":                    false,
++		"/css":                 false,
++		"/.css":                true,
++		"/account.css/profile": false,
++		"/account/x.css/":      false,
++		"/x.css.html":          false,
++		"/x.html":              false,
++		"/x.json":              false,
++		"/x.min.js":            true,
++		"/x.jsx":               false,
++		"/x.":                  false,
++	} {
++		if got := pageUnderFileName(path, html); got != want {
++			t.Errorf("path %q: %v", path, got)
++		}
++	}
++	for ct, want := range map[string]bool{
++		"":                                false,
++		"text/css":                        false,
++		"text/plain":                      false,
++		"text/html":                       true,
++		"TEXT/HTML ;charset=utf-8":        true,
++		"application/xhtml+xml":           true,
++		"application/json; charset=utf-8": true,
++		"application/javascript":          false,
++	} {
++		if got := pageUnderFileName("/x.css", http.Header{"Content-Type": {ct}}); got != want {
++			t.Errorf("content type %q: %v", ct, got)
++		}
++	}
++}
++
+ func TestStorableStatusSet(t *testing.T) {
+ 	want := map[int]bool{200: true, 203: true, 204: true, 300: true, 301: true, 308: true, 404: true, 405: true, 410: true, 414: true, 501: true}
+ 	for code := 100; code < 600; code++ {
+@@ -171,6 +247,7 @@ func TestNotStoredOutcome(t *testing.T) {
+ 	}{
+ 		{200, reasonPrivate, outcomeUncacheable},
+ 		{200, reasonTooLarge, outcomeUncacheable},
++		{200, reasonRuleOnly, outcomeUncacheable},
+ 		{302, reasonStatus, outcomeUncacheable},
+ 		{503, reasonStatus, outcomeFailed},
+ 		{502, reasonEdgeError, outcomeFailed},
+diff --git a/internal/edge/cache/e2e_test.go b/internal/edge/cache/e2e_test.go
+index 3a71da8..6ebb404 100644
+--- a/internal/edge/cache/e2e_test.go
++++ b/internal/edge/cache/e2e_test.go
+@@ -8,7 +8,9 @@ import (
+ 	"log"
+ 	"net/http"
+ 	"net/http/httptest"
++	"net/http/httptrace"
+ 	"net/http/httputil"
++	"net/textproto"
+ 	"net/url"
+ 	"strings"
+ 	"sync"
+@@ -223,3 +225,112 @@ func TestEndToEnd(t *testing.T) {
+ 		t.Errorf("buffer budget leaked: %d", rt.buffered.Load())
+ 	}
+ }
++
++// TestEarlyHints: the Link field of an origin's 103 reaches the visitor whose
++// request went to the origin, before the answer. It is not stored and not sent
++// to the visitors waiting for that fetch, nor to one who speaks HTTP/1.1: some
++// clients (Python's http.client) take a 103 for the answer.
++func TestEarlyHints(t *testing.T) {
++	atOrigin, release := make(chan struct{}, 1), make(chan struct{})
++	originSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		w.Header().Set("Link", "</a.css>; rel=preload")
++		w.Header().Set("X-Hint", "only in the 103")
++		w.Header().Set("Cache-Tag", "secret")
++		w.WriteHeader(http.StatusEarlyHints)
++		w.Header().Del("X-Hint")
++		w.Header().Del("Cache-Tag")
++		if r.URL.Path == "/wait" {
++			atOrigin <- struct{}{}
++			<-release
++		}
++		w.Header().Set("Cache-Control", "max-age=60")
++		_, _ = io.WriteString(w, "page")
++	}))
++	defer originSrv.Close()
++	u, _ := url.Parse(originSrv.URL)
++	rt := NewRuntime(Options{Logger: quietLogger()})
++	view, err := rt.Build(testConfig(defaultCache()))
++	if err != nil {
++		t.Fatal(err)
++	}
++	stage := view.Stage(httputil.NewSingleHostReverseProxy(u))
++	edge := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		w.Header().Set("X-Stage", "earlier") // set by a stage before the cache
++		info := &reqctx.Info{ID: "e2e", ZoneID: testZone, Host: "example.com"}
++		stage.ServeHTTP(w, r.WithContext(reqctx.With(r.Context(), info)))
++	}))
++	edge.EnableHTTP2 = true
++	edge.StartTLS()
++	defer edge.Close()
++	http2 := edge.Client()
++	tlsConfig := http2.Transport.(*http.Transport).TLSClientConfig.Clone()
++	tlsConfig.NextProtos = nil
++	http1 := &http.Client{Transport: &http.Transport{TLSClientConfig: tlsConfig}}
++	defer http1.CloseIdleConnections()
++	letGo := sync.OnceFunc(func() { close(release) })
++	defer letGo() // before the servers close, which wait for their requests
++
++	type answer struct {
++		hints []http.Header
++		res   *http.Response
++		body  string
++		err   error
++	}
++	get := func(client *http.Client, path string) (a answer) {
++		req, _ := http.NewRequest("GET", edge.URL+path, nil)
++		req.Host = "example.com"
++		req = req.WithContext(httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{
++			Got1xxResponse: func(code int, h textproto.MIMEHeader) error {
++				if code == http.StatusEarlyHints {
++					a.hints = append(a.hints, http.Header(h))
++				}
++				return nil
++			},
++		}))
++		if a.res, a.err = client.Do(req); a.err == nil {
++			defer a.res.Body.Close()
++			b, _ := io.ReadAll(a.res.Body)
++			a.body = string(b)
++		}
++		return a
++	}
++	check := func(what string, a answer, status string, hints int) {
++		t.Helper()
++		if a.err != nil {
++			t.Fatalf("%s: %v", what, a.err)
++		}
++		if len(a.hints) != hints {
++			t.Errorf("%s: %d early hints, want %d", what, len(a.hints), hints)
++		}
++		for _, h := range a.hints {
++			if h.Get("Link") != "</a.css>; rel=preload" || h.Get("X-Hint")+h.Get("Cache-Tag") != "" {
++				t.Errorf("%s: 103 header %v", what, h)
++			}
++		}
++		h := a.res.Header
++		if a.res.StatusCode != 200 || a.body != "page" || h.Get(HeaderCacheStatus) != status || len(h["Link"]) != 1 {
++			t.Errorf("%s: %d %q %v", what, a.res.StatusCode, a.body, h)
++		}
++		if h.Get("X-Hint") != "" || h.Get("X-Stage") != "earlier" {
++			t.Errorf("%s: the 103 changed the header of the answer: %v", what, h)
++		}
++	}
++	check("miss", get(http2, "/a"), StatusMiss, 1)
++	check("hit", get(http2, "/a"), StatusHit, 0)
++	a := get(http1, "/b")
++	check("miss over HTTP/1.1", a, StatusMiss, 0)
++	if a.res.ProtoMajor != 1 {
++		t.Errorf("the HTTP/1.1 visitor got %s", a.res.Proto)
++	}
++
++	leader, waiter := make(chan answer, 1), make(chan answer, 1)
++	go func() { leader <- get(http2, "/wait") }()
++	<-atOrigin
++	go func() { waiter <- get(http2, "/wait") }()
++	waitFor(t, "the second visitor to wait for the fetch", func() bool {
++		return rt.flights.waiting("z1|https|example.com|/wait||ae=gzip") == 1
++	})
++	letGo()
++	check("leader", <-leader, StatusMiss, 1)
++	check("waiter", <-waiter, StatusHit, 0)
++}
+diff --git a/internal/edge/cache/key.go b/internal/edge/cache/key.go
+index d8f8410..5582e38 100644
+--- a/internal/edge/cache/key.go
++++ b/internal/edge/cache/key.go
+@@ -1,6 +1,7 @@
+ package cache
+ 
+ import (
++	"net"
+ 	"net/http"
+ 	"net/url"
+ 	"slices"
+@@ -132,9 +133,10 @@ type request struct {
+ 	head   bool
+ 	auth   bool // Authorization present
+ 	now    time.Time
+-	url    string // "host/path[?query]" (purge matching)
++	url    string // "host/path[?query]" (purge matching), without a port
++	path   string // decoded path
+ 	bucket string // Accept-Encoding bucket
+-	base   string // zoneID|scheme|host|path|query|
++	base   string // zoneID|scheme|host[:port]|path|query|
+ 	// plainKey holds a response that does not vary; varKey the variant of
+ 	// this request's Accept-Encoding bucket. Lookups try plainKey first.
+ 	plainKey, varKey string
+@@ -144,10 +146,13 @@ type request struct {
+ //
+ //	zoneID "|" scheme "|" host "|" path "|" query "|" vary
+ //
+-// where vary is "" (plain) or "ae=<bucket>". Only the query may contain "|"
+-// (zone IDs and hosts with "|" are rejected, escaped paths never contain
+-// it), and vary never does, so the layout is unambiguous. It returns a
+-// non-empty reason when r cannot use the cache.
++// where vary is "" (plain) or "ae=<bucket>", and host carries the port of
++// the Host header unless it is the scheme's default. The origin sees that
++// port and may write it into the page, so each port has its own entries; a
++// purge matches url, which has no port, and removes them all. Only the
++// query may contain "|" (zone IDs and hosts with "|" are rejected, escaped
++// paths never contain it), and vary never does, so the layout is
++// unambiguous. It returns a non-empty reason when r cannot use the cache.
+ func newRequest(z *zoneCache, info *reqctx.Info, r *http.Request, now time.Time) (*request, string) {
+ 	rq := &request{z: z, info: info, now: now, head: r.Method == http.MethodHead}
+ 	if info.Cache != nil {
+@@ -165,6 +170,14 @@ func newRequest(z *zoneCache, info *reqctx.Info, r *http.Request, now time.Time)
+ 	if info.TLS || r.TLS != nil {
+ 		scheme = "https"
+ 	}
++	port, ok := reqctx.VisitorPort(r.Host, scheme == "https")
++	if !ok {
++		return nil, "invalid host"
++	}
++	keyHost := host
++	if port != "" {
++		keyHost = net.JoinHostPort(host, port)
++	}
+ 	path := r.URL.EscapedPath()
+ 	if path == "" {
+ 		path = "/"
+@@ -176,15 +189,16 @@ func newRequest(z *zoneCache, info *reqctx.Info, r *http.Request, now time.Time)
+ 		}
+ 		q = normalizeQuery(r.URL.RawQuery, z.query)
+ 	}
+-	if len(z.id)+len(scheme)+len(host)+len(path)+len(q)+16 > MaxKeyLen {
++	if len(z.id)+len(scheme)+len(keyHost)+len(path)+len(q)+16 > MaxKeyLen {
+ 		return nil, "key too long"
+ 	}
++	rq.path = r.URL.Path
+ 	rq.url = host + path
+ 	if q != "" {
+ 		rq.url += "?" + q
+ 	}
+ 	rq.bucket = encodingBucket(r.Header["Accept-Encoding"])
+-	rq.base = z.id + "|" + scheme + "|" + host + "|" + path + "|" + q + "|"
++	rq.base = z.id + "|" + scheme + "|" + keyHost + "|" + path + "|" + q + "|"
+ 	rq.plainKey = rq.base
+ 	rq.varKey = rq.base + "ae=" + rq.bucket
+ 	return rq, ""
+diff --git a/internal/edge/cache/key_test.go b/internal/edge/cache/key_test.go
+index 7a7debc..d8f4fbe 100644
+--- a/internal/edge/cache/key_test.go
++++ b/internal/edge/cache/key_test.go
+@@ -142,6 +142,36 @@ func TestNewRequestKeys(t *testing.T) {
+ 			wantPlain: "z1|http|example.com|/a%20b/c%7Cd||", wantVar: "z1|http|example.com|/a%20b/c%7Cd||ae=identity",
+ 			wantURL: "example.com/a%20b/c%7Cd",
+ 		},
++		// A port that is not the scheme's default is in the keys, not in
++		// the URL that purges match.
++		{
++			name: "port", mode: queryInclude, target: "http://example.com:1337/p?q",
++			wantPlain: "z1|http|example.com:1337|/p|q|", wantVar: "z1|http|example.com:1337|/p|q|ae=identity", wantURL: "example.com/p?q",
++		},
++		{
++			name: "port over https", mode: queryInclude, target: "http://WWW.Example.com.:8443/p", host: "www.example.com", infoTLS: true,
++			wantPlain: "z1|https|www.example.com:8443|/p||", wantVar: "z1|https|www.example.com:8443|/p||ae=identity", wantURL: "www.example.com/p",
++		},
++		{
++			name: "default port", mode: queryInclude, target: "http://example.com:80/p",
++			wantPlain: "z1|http|example.com|/p||", wantVar: "z1|http|example.com|/p||ae=identity", wantURL: "example.com/p",
++		},
++		{
++			name: "default port over https", mode: queryInclude, target: "http://example.com:443/p", tls: true,
++			wantPlain: "z1|https|example.com|/p||", wantVar: "z1|https|example.com|/p||ae=identity", wantURL: "example.com/p",
++		},
++		{
++			name: "default port of the other scheme", mode: queryInclude, target: "http://example.com:443/p",
++			wantPlain: "z1|http|example.com:443|/p||", wantVar: "z1|http|example.com:443|/p||ae=identity", wantURL: "example.com/p",
++		},
++		{
++			name: "IPv6 literal", mode: queryInclude, target: "http://[2001:DB8::1]/p",
++			wantPlain: "z1|http|2001:db8::1|/p||", wantVar: "z1|http|2001:db8::1|/p||ae=identity", wantURL: "2001:db8::1/p",
++		},
++		{
++			name: "IPv6 literal with a port", mode: queryInclude, target: "http://[2001:DB8::1]:8080/p",
++			wantPlain: "z1|http|[2001:db8::1]:8080|/p||", wantVar: "z1|http|[2001:db8::1]:8080|/p||ae=identity", wantURL: "2001:db8::1/p",
++		},
+ 	}
+ 	for _, tt := range tests {
+ 		t.Run(tt.name, func(t *testing.T) {
+@@ -185,6 +215,14 @@ func TestNewRequestRejects(t *testing.T) {
+ 			t.Errorf("%s: accepted", name)
+ 		}
+ 	}
++	// A host whose port is no port cannot be keyed.
++	for _, host := range []string{"example.com:", "example.com:0", "example.com:65536", "example.com:123456", "example.com:x|y", "[2001:db8::1]:x"} {
++		r := httptest.NewRequest("GET", "http://example.com/", nil)
++		r.Host = host
++		if _, reason := newRequest(z, &reqctx.Info{Host: "example.com"}, r, time.Time{}); reason != "invalid host" {
++			t.Errorf("Host %q: reason %q, want %q", host, reason, "invalid host")
++		}
++	}
+ 	// A long query is fine when the zone ignores queries.
+ 	if _, reason := newRequest(&zoneCache{id: "z1", query: queryIgnore}, &reqctx.Info{}, httptest.NewRequest("GET", long, nil), time.Time{}); reason != "" {
+ 		t.Errorf("ignored long query rejected: %s", reason)
+diff --git a/internal/edge/cache/stage.go b/internal/edge/cache/stage.go
+index c442d06..1ecb46a 100644
+--- a/internal/edge/cache/stage.go
++++ b/internal/edge/cache/stage.go
+@@ -3,6 +3,7 @@ package cache
+ import (
+ 	"context"
+ 	"fmt"
++	"maps"
+ 	"net/http"
+ 	"runtime/debug"
+ 	"strconv"
+@@ -13,13 +14,13 @@ import (
+ )
+ 
+ // Stage returns the cache pipeline stage in front of next (dispatch).
+-// Requests of zones without caching, and protocol upgrades, pass through
+-// untouched.
++// Requests of zones without caching, and websocket upgrades (the only ones
++// the edge relays), pass through untouched.
+ func (v *View) Stage(next http.Handler) http.Handler {
+ 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+ 		info := reqctx.From(r.Context())
+ 		z := v.zones[info.ZoneID]
+-		if z == nil || r.Header.Get("Upgrade") != "" {
++		if z == nil || reqctx.UpgradeIsWebSocket(r.Header) {
+ 			next.ServeHTTP(w, r)
+ 			return
+ 		}
+@@ -52,7 +53,7 @@ func (v *View) handle(z *zoneCache, info *reqctx.Info, w http.ResponseWriter, r
+ 		v.errors.Add(1)
+ 		v.rt.log.Error("cache stage panic; bypassing to origin",
+ 			"request_id", info.ID, "panic", fmt.Sprint(p), "stack", string(debug.Stack()))
+-		if rw.wrote || (st.calledNext && r.Method != http.MethodGet && r.Method != http.MethodHead) {
++		if rw.status != 0 || (st.calledNext && r.Method != http.MethodGet && r.Method != http.MethodHead) {
+ 			return
+ 		}
+ 		v.bypass(st, rw, r, next, info, "internal error")
+@@ -295,6 +296,7 @@ type fetch struct {
+ 	revalidating bool // sent the prior's validators: a 304 refreshes it
+ 	staleOK      bool // prior may be served if the origin fails
+ 	allowStore   bool
++	hints        bool // a visitor waits that can take a 103 (earlyHints)
+ 
+ 	hdr       http.Header
+ 	status    int
+@@ -310,7 +312,7 @@ type fetch struct {
+ 
+ // fetch forwards the request to next and handles the response.
+ func (v *View) fetch(st *stageState, rw *respWriter, r *http.Request, next http.Handler, rq *request, prior *Entry, fl *flight) {
+-	f := &fetch{v: v, rq: rq, w: rw, prior: prior, fl: fl, hdr: make(http.Header)}
++	f := &fetch{v: v, rq: rq, w: rw, prior: prior, fl: fl, hints: r.ProtoAtLeast(2, 0), hdr: make(http.Header)}
+ 	defer f.cleanup()
+ 	out := r
+ 	if !rq.head {
+@@ -351,8 +353,14 @@ func (f *fetch) prepare(h http.Header) {
+ func (f *fetch) Header() http.Header { return f.hdr }
+ 
+ func (f *fetch) WriteHeader(code int) {
+-	if f.status != 0 || code < 200 {
+-		return // informational responses are dropped; repeats ignored (as net/http)
++	if f.status != 0 {
++		return // repeats are ignored (as net/http)
++	}
++	if code < 200 {
++		if code == http.StatusEarlyHints && f.hints {
++			f.earlyHints()
++		}
++		return // other informational responses are dropped
+ 	}
+ 	f.status = code
+ 	switch {
+@@ -389,13 +397,30 @@ func (f *fetch) WriteHeader(code int) {
+ 	}
+ 	dst.Del(headerCacheTag)
+ 	dst.Set(HeaderCacheStatus, status)
+-	f.v.rt.safe(f.v, "browser ttl", func() { applyBrowserTTL(dst, code, f.rq.dir.BrowserTTL) })
++	if f.reason != reasonRuleOnly { // no other cache is to keep that page either
++		f.v.rt.safe(f.v, "browser ttl", func() { applyBrowserTTL(dst, code, f.rq.dir.BrowserTTL) })
++	}
+ 	if t := dst.Values("Trailer"); len(t) > 0 {
+ 		f.trailers = trailerNames(t)
+ 	}
+ 	f.w.WriteHeader(code)
+ }
+ 
++// earlyHints passes the Link fields of an origin's 103 on to the visitor of
++// this fetch. It is never stored. It goes to HTTP/2 visitors only: browsers
++// use it on no other version, and some HTTP/1.1 clients (Python's) take it
++// for the answer and the next answer for that of their next request. Its
++// fields are not part of the final answer, so the visitor's header map is
++// put back afterwards.
++func (f *fetch) earlyHints() {
++	dst := f.w.Header()
++	before := maps.Clone(dst)
++	dst["Link"] = f.hdr["Link"]
++	f.w.WriteHeader(http.StatusEarlyHints)
++	clear(dst)
++	maps.Copy(dst, before)
++}
++
+ // decide runs the storability rules on the response header.
+ func (f *fetch) decide() {
+ 	f.plan, f.reason = plan(f.rq, f.status, f.hdr)
+@@ -747,13 +772,12 @@ func backgroundInfo(src *reqctx.Info, now time.Time) *reqctx.Info {
+ 
+ // ---- visitor writer ---------------------------------------------------------------
+ 
+-// respWriter wraps the visitor's writer: it records whether anything was
+-// sent, strips Cache-Tag from the final response and, in passthrough modes,
+-// adds the cache status header.
++// respWriter wraps the visitor's writer: it records the final status sent,
++// strips Cache-Tag from the final response and, in passthrough modes, adds
++// the cache status header.
+ type respWriter struct {
+ 	http.ResponseWriter
+ 	status      int // final status sent (0 = none yet)
+-	wrote       bool
+ 	cacheStatus string
+ }
+ 
+@@ -766,7 +790,6 @@ func (w *respWriter) WriteHeader(code int) {
+ 			h.Set(HeaderCacheStatus, w.cacheStatus)
+ 		}
+ 	}
+-	w.wrote = true
+ 	w.ResponseWriter.WriteHeader(code)
+ }
+ 
+diff --git a/internal/edge/cache/stage_test.go b/internal/edge/cache/stage_test.go
+index 3d1872c..8dbd9c6 100644
+--- a/internal/edge/cache/stage_test.go
++++ b/internal/edge/cache/stage_test.go
+@@ -545,6 +545,111 @@ func TestUpgradePassesThrough(t *testing.T) {
+ 	}
+ }
+ 
++// Ingress removes an Upgrade to anything but websocket; the stage does not
++// let one past the cache either.
++func TestOtherUpgradesUseTheCache(t *testing.T) {
++	h := newHarness(t, defaultCache())
++	want := StatusMiss
++	for _, upgrade := range []string{"h2c", "websocket, h2c", "web\u017focket", "websoc\u212aet"} {
++		expect(t, h.do("GET", "http://example.com/p", withHeader("Upgrade", upgrade)), 200, want, "origin")
++		want = StatusHit
++	}
++}
++
++// Each port of the Host header has its own entry, since the origin sees the
++// port and may write it into the page. A purge of the host removes them all.
++func TestPortsDoNotShareEntries(t *testing.T) {
++	h := newHarness(t, defaultCache())
++	h.origin.set(func(w http.ResponseWriter, r *http.Request) {
++		respond(200, "https://"+r.Host+"/", "Cache-Control", "public, max-age=3600")(w, r)
++	})
++	targets := map[string]string{ // target -> page
++		"http://example.com:1337/p": "https://example.com:1337/",
++		"http://example.com/p":      "https://example.com/",
++		"http://example.com:8080/p": "https://example.com:8080/",
++	}
++	get := func(want string) {
++		t.Helper()
++		for _, target := range []string{"http://example.com:1337/p", "http://example.com/p", "http://example.com:8080/p"} {
++			expect(t, h.do("GET", target), 200, want, targets[target])
++		}
++	}
++	get(StatusMiss)
++	get(StatusHit)
++	// The default port written out is the plain host.
++	expect(t, h.do("GET", "http://example.com:80/p"), 200, StatusHit, "https://example.com/")
++
++	h.clock.Advance(time.Second)
++	c := defaultCache()
++	c.Purges = []edgeconfig.Purge{{Kind: "host", Values: []string{"example.com"}, At: h.clock.Now()}}
++	h.rebuild(c)
++	h.clock.Advance(time.Second)
++	get(StatusMiss)
++
++	// What is no port cannot be keyed: bypassed, never an error.
++	for range 2 {
++		res := h.do("GET", "http://example.com/p", func(r *http.Request, _ *reqctx.Info) { r.Host = "example.com:99999" })
++		expect(t, res, 200, StatusBypass, "https://example.com:99999/")
++	}
++	get(StatusHit)
++}
++
++// An answer that only a rule's edge TTL makes cacheable: a page under the
++// name of a static file is not stored, an error is kept 10 seconds.
++func TestEdgeTTLAlone(t *testing.T) {
++	h := newHarness(t, defaultCache())
++	rule := withDirective(reqctx.CacheDirective{RuleID: "css", EdgeTTL: time.Hour})
++	h.origin.set(func(w http.ResponseWriter, r *http.Request) {
++		respond(200, "account of "+r.Header.Get("Cookie"), "Content-Type", "text/html")(w, r)
++	})
++	expect(t, h.do("GET", "http://example.com/account/x.css", rule, withHeader("Cookie", "alice")), 200, StatusMiss, "account of alice")
++	expect(t, h.do("GET", "http://example.com/account/x.css", rule), 200, StatusMiss, "account of ")
++
++	h.origin.set(respond(405, "no", "Content-Type", "text/plain"))
++	expect(t, h.do("GET", "http://example.com/static/app.css", rule), 405, StatusMiss, "no")
++	h.origin.set(respond(200, "body{}", "Content-Type", "text/css"))
++	h.clock.Advance(9 * time.Second)
++	expect(t, h.do("GET", "http://example.com/static/app.css", rule), 405, StatusHit, "no")
++	h.clock.Advance(time.Second)
++	expect(t, h.do("GET", "http://example.com/static/app.css", rule), 200, StatusExpired, "body{}")
++	h.clock.Advance(59 * time.Minute)
++	expect(t, h.do("GET", "http://example.com/static/app.css", rule), 200, StatusHit, "body{}")
++
++	// Most servers send the 404 of a missing file as a page. Many visitors
++	// may ask for it: it is shared for the 10 seconds too.
++	h.origin.set(respond(404, "not found", "Content-Type", "text/html"))
++	expect(t, h.do("GET", "http://example.com/static/gone.css", rule), 404, StatusMiss, "not found")
++	h.clock.Advance(9 * time.Second)
++	expect(t, h.do("GET", "http://example.com/static/gone.css", rule), 404, StatusHit, "not found")
++}
++
++// An error that only a rule makes cacheable is not served stale: the zone's
++// stale times would keep it for hours in place of a file that is back.
++func TestEdgeTTLAloneErrorNeverStale(t *testing.T) {
++	h := newHarness(t, &edgeconfig.Cache{StaleWhileRevalidate: dur(time.Hour), StaleIfError: dur(time.Hour)})
++	rule := withDirective(reqctx.CacheDirective{RuleID: "css", EdgeTTL: time.Hour})
++	h.origin.set(respond(405, "no", "Content-Type", "text/plain"))
++	expect(t, h.do("GET", "http://example.com/app.css", rule), 405, StatusMiss, "no")
++	h.clock.Advance(15 * time.Second)
++	h.origin.set(respond(200, "body{}", "Content-Type", "text/css"))
++	expect(t, h.do("GET", "http://example.com/app.css", rule), 200, StatusExpired, "body{}")
++}
++
++// A page the edge does not share under the name of a file gets no
++// "Cache-Control: max-age" from the rule either: a cache behind the edge
++// would share it.
++func TestBrowserTTLNotOnPageUnderFileName(t *testing.T) {
++	h := newHarness(t, defaultCache())
++	rule := withDirective(reqctx.CacheDirective{RuleID: "css", EdgeTTL: time.Hour, BrowserTTL: 24 * time.Hour})
++	for contentType, want := range map[string]string{"text/html": "no-cache", "text/css": "max-age=86400"} {
++		h.origin.set(respond(200, "x", "Content-Type", contentType, "Cache-Control", "no-cache", "ETag", `"1"`))
++		res := h.do("GET", "http://example.com/account/"+contentType+".css", rule)
++		if got := res.Header().Get("Cache-Control"); got != want {
++			t.Errorf("%s: Cache-Control %q, want %q", contentType, got, want)
++		}
++	}
++}
++
+ func TestCacheTagsAndPurges(t *testing.T) {
+ 	type tc struct {
+ 		name   string
+diff --git a/internal/edge/cache/stale_test.go b/internal/edge/cache/stale_test.go
+index 6275d04..7799b3a 100644
+--- a/internal/edge/cache/stale_test.go
++++ b/internal/edge/cache/stale_test.go
+@@ -116,6 +116,23 @@ func TestStaleWhileRevalidateFromHeadUsesGet(t *testing.T) {
+ 	expect(t, h.do("GET", "http://example.com/hd"), 200, StatusHit, "v2")
+ }
+ 
++// No visitor waits for a background refresh: an origin's 103 goes nowhere.
++func TestEarlyHintsOfBackgroundRefresh(t *testing.T) {
++	h := newHarness(t, &edgeconfig.Cache{StaleWhileRevalidate: dur(time.Hour)})
++	h.do("GET", "http://example.com/p")
++	h.clock.Advance(2 * time.Minute)
++	h.origin.set(func(w http.ResponseWriter, r *http.Request) {
++		w.WriteHeader(http.StatusEarlyHints)
++		respond(200, "v2", "Cache-Control", "max-age=60")(w, r)
++	})
++	expect(t, h.do("GET", "http://example.com/p"), 200, StatusStale, "origin")
++	h.rt.bg.Wait()
++	expect(t, h.do("GET", "http://example.com/p"), 200, StatusHit, "v2")
++	if n := h.rt.Stats().Errors; n != 0 {
++		t.Errorf("%d internal errors", n)
++	}
++}
++
+ func TestStaleDisabledByMustRevalidate(t *testing.T) {
+ 	h := newHarness(t, &edgeconfig.Cache{StaleWhileRevalidate: dur(time.Hour), StaleIfError: dur(time.Hour)})
+ 	h.origin.set(respond(200, "v1", "Cache-Control", "max-age=10, must-revalidate"))
+diff --git a/internal/edge/metrics.go b/internal/edge/metrics.go
+index 41089fa..dc4b6dc 100644
+--- a/internal/edge/metrics.go
++++ b/internal/edge/metrics.go
+@@ -93,6 +93,7 @@ func (e *Edge) registerMetrics() {
+ 		{"edge_proxy_origin_forbidden_total", "Requests answered 502 origin_forbidden: the origin dial policy refused the origin address (not an edge error).", px(func(s proxy.Stats) uint64 { return s.OriginForbidden })},
+ 		{"edge_proxy_panics_total", "Panics recovered by the proxy.", px(func(s proxy.Stats) uint64 { return s.Panics })},
+ 		{"edge_proxy_hook_panics_total", "Panics recovered in the request completion hook.", px(func(s proxy.Stats) uint64 { return s.HookPanics })},
++		{"edge_request_headers_dropped_total", "Visitor request headers not passed to an origin because they could replace the path, host, method or client address the edge judged.", px(func(s proxy.Stats) uint64 { return s.HeadersDropped })},
+ 
+ 		{"edge_security_evaluations_total", "Rule expressions evaluated.", sec(func(s security.Stats) uint64 { return s.Evaluations })},
+ 		{"edge_security_matches_total", "Rule expressions that matched.", sec(func(s security.Stats) uint64 { return s.Matches })},
+diff --git a/internal/edge/proxy/forward.go b/internal/edge/proxy/forward.go
+index 4182899..30bd91f 100644
+--- a/internal/edge/proxy/forward.go
++++ b/internal/edge/proxy/forward.go
+@@ -53,6 +53,7 @@ type attempt struct {
+ 	info       *reqctx.Info
+ 	sel        selection
+ 	scheme     string
++	visitHost  string // the visitor's Host in one spelling (visitorHost)
+ 	hostHeader string // Host sent to the origin
+ 	sni        string // TLS server name to the origin ("" for IP hosts)
+ 	verify     bool
+@@ -101,7 +102,8 @@ func (f *forwarder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 
+-	st := &attempt{info: info, hostHeader: r.Host}
++	st := &attempt{info: info, visitHost: visitorHost(r)}
++	st.hostHeader = st.visitHost
+ 	if route != nil && route.hostHeader != "" {
+ 		st.hostHeader = route.hostHeader
+ 	}
+@@ -255,6 +257,22 @@ func (v *View) pick(p *poolView, cands []*originView, info *reqctx.Info) *origin
+ 	}
+ }
+ 
++// visitorHost returns the visitor's Host in one spelling: lower case, no
++// trailing dot, and the port only when it is one and not the scheme's
++// default. The cache keys a page by the same host and port, so nothing else
++// a visitor writes into Host can reach a page that others get.
++func visitorHost(r *http.Request) string {
++	host := normalizeHost(r.Host)
++	port, _ := reqctx.VisitorPort(r.Host, r.TLS != nil)
++	switch {
++	case port != "":
++		return net.JoinHostPort(host, port)
++	case strings.IndexByte(host, ':') >= 0:
++		return "[" + host + "]" // an IPv6 literal
++	}
++	return host
++}
++
+ // rewrite builds the outbound request.
+ func (f *forwarder) rewrite(pr *httputil.ProxyRequest) {
+ 	st := pr.In.Context().Value(attemptKey{}).(*attempt)
+@@ -276,11 +294,17 @@ func (f *forwarder) rewrite(pr *httputil.ProxyRequest) {
+ 		out.Body = &visitorBody{ReadCloser: out.Body, st: st}
+ 	}
+ 
+-	deleteVisitorEdgeHeaders(out.Header)
++	// The visitor's trailers do not reach the origin (ReverseProxy copies the
++	// request before they arrive), so it is told of none. One whose name is
++	// no header name would make the transport refuse the request.
++	out.Trailer = nil
++
++	f.v.countHeadersDropped(deleteVisitorEdgeHeaders(out.Header, out.Method))
+ 	if prior := pr.In.Header["X-Forwarded-For"]; len(prior) > 0 {
+ 		out.Header["X-Forwarded-For"] = append([]string(nil), prior...)
+ 	}
+ 	pr.SetXForwarded()
++	out.Header.Set("X-Forwarded-Host", st.visitHost)
+ 	if st.info.ClientIP.IsValid() {
+ 		ip := st.info.ClientIP.String()
+ 		out.Header.Set(headerEdgeClientIP, ip)
+@@ -289,9 +313,6 @@ func (f *forwarder) rewrite(pr *httputil.ProxyRequest) {
+ 		// always overwritten (there is no passthrough option).
+ 		out.Header.Set(headerRealIP, ip)
+ 		out.Header.Set(headerTrueClientIP, ip)
+-	} else {
+-		out.Header.Del(headerRealIP)
+-		out.Header.Del(headerTrueClientIP)
+ 	}
+ 	if st.info.ID != "" {
+ 		out.Header.Set(headerEdgeRequestID, st.info.ID)
+@@ -360,8 +381,17 @@ func (f *forwarder) roundTrip(req *http.Request) (*http.Response, error) {
+ 	return f.v.rt.transport(k, caRoots).RoundTrip(req)
+ }
+ 
++// errUnaskedUpgrade: the origin answered 101 to a request without a
++// websocket upgrade, or switched to another protocol. ReverseProxy refuses
++// most of these too, but leaves the origin connection open.
++var errUnaskedUpgrade = errors.New("proxy: the origin switched protocols (101) without a websocket upgrade")
++
+ func (f *forwarder) modifyResponse(res *http.Response) error {
+ 	st := res.Request.Context().Value(attemptKey{}).(*attempt)
++	if res.StatusCode == http.StatusSwitchingProtocols &&
++		!(isWebSocketUpgrade(res.Request.Header) && isWebSocketUpgrade(res.Header)) {
++		return errUnaskedUpgrade // the origin connection is closed, errorHandler answers
++	}
+ 	switch {
+ 	case st.bodyFailed.Load():
+ 		// The origin answered a request whose body never fully arrived:
+@@ -389,6 +419,12 @@ func (f *forwarder) modifyResponse(res *http.Response) error {
+ 	return nil
+ }
+ 
++// isWebSocketUpgrade reports whether the header of a request asks for a
++// websocket, or that of a 101 response switches to one.
++func isWebSocketUpgrade(h http.Header) bool {
++	return reqctx.UpgradeIsWebSocket(h) && hasTokenFold(h["Connection"], "upgrade")
++}
++
+ func (f *forwarder) errorHandler(w http.ResponseWriter, r *http.Request, err error) {
+ 	st := r.Context().Value(attemptKey{}).(*attempt)
+ 	if r.Context().Err() != nil || st.bodyFailed.Load() {
+@@ -529,35 +565,55 @@ const (
+ 	headerTrueClientIP = "True-Client-Ip"
+ )
+ 
+-// deleteVisitorEdgeHeaders removes from an outbound request every X-Edge-*
+-// header (deleteEdgeHeaders) and every header whose name, read with "_" as
+-// "-" and ignoring case, is X-Edge-*, X-Real-IP, True-Client-IP or
+-// X-Forwarded-For/-Host/-Proto: the headers the edge sets for the origin.
+-// CGI-style origin servers map both spellings to one variable
+-// (HTTP_X_REAL_IP), so a visitor's "X_Real_IP" would otherwise reach the
+-// origin beside the edge's value and, with last-wins or joining semantics,
+-// replace or pollute it (Go writes headers sorted, and "_" sorts after
+-// "-"). Other headers with underscores pass. It allocates nothing:
+-// names without "_" cost one byte scan.
+-func deleteVisitorEdgeHeaders(h http.Header) {
++// deleteVisitorEdgeHeaders removes from an outbound request the headers that a
++// visitor must not send to an origin, and returns how many it removed: every
++// X-Edge-* header, those of overrideHeaders and, on GET and HEAD, those of
++// methodHeaders.
++//
++// Any byte of a name that is no letter or digit counts as "-". Many origin
++// servers read other bytes like "-" and make one variable of both spellings
++// (HTTP_X_REAL_IP): CGI-style ones "_", PHP also ".". A visitor's "X_Real_IP"
++// or "X.Real.IP" would otherwise reach the origin beside the edge's value and,
++// with last-wins or joining semantics, replace or pollute it (Go writes
++// headers sorted, and "." and "_" sort after "-").
++//
++// Every other header passes, whatever its name. The security stage runs
++// before this, so rules see all headers as sent. It allocates nothing.
++func deleteVisitorEdgeHeaders(h http.Header, method string) int {
++	n := 0
++	read := method == http.MethodGet || method == http.MethodHead
+ 	for k := range h {
+-		if hasEdgePrefix(k) || (strings.IndexByte(k, '_') >= 0 && edgeHeaderAlias(k)) {
++		if foldDashPrefix(k, "x-edge-") || foldDashIn(k, overrideHeaders[:]) || (read && foldDashIn(k, methodHeaders[:])) {
+ 			delete(h, k)
++			n++
+ 		}
+ 	}
++	return n
+ }
+ 
+-// edgeSetHeaders are the lowercase names, other than X-Edge-*, of the
+-// headers the edge sets on requests to origins.
+-var edgeSetHeaders = [...]string{"x-real-ip", "true-client-ip", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto"}
++// overrideHeaders are lowercase names of headers that say something the edge
++// knows better. The first group are those it sets itself for the origin. With
++// the others common frameworks and servers replace the path, host, scheme or
++// client address of a request. The edge's rules and routes judge the real
++// ones and the cache key holds only those, so a visitor could reach a blocked
++// path, or have a page stored for everyone that was made for other values.
++var overrideHeaders = [...]string{
++	"x-real-ip", "true-client-ip", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto",
+ 
+-// edgeHeaderAlias reports whether header name k, read with "_" as "-" and
+-// ignoring ASCII case, starts with "x-edge-" or is one of edgeSetHeaders.
+-func edgeHeaderAlias(k string) bool {
+-	if foldDashPrefix(k, "x-edge-") {
+-		return true
+-	}
+-	for _, name := range edgeSetHeaders {
++	"x-original-url", "x-rewrite-url", "x-original-host", "x-host", "x-middleware-subrequest",
++	"x-forwarded-port", "x-forwarded-prefix", "x-forwarded-scheme", "x-forwarded-server", "x-forwarded-ssl",
++	"x-client-ip", "x-cluster-client-ip", "cf-connecting-ip",
++}
++
++// methodHeaders are lowercase names of headers with which frameworks replace
++// the method. They are dropped on GET and HEAD, whose answers the cache may
++// store; APIs use them on POST, where they pass.
++var methodHeaders = [...]string{"x-http-method-override", "x-http-method", "x-method-override"}
++
++// foldDashIn reports whether k is one of names (lowercase ASCII), read as
++// foldDashPrefix does.
++func foldDashIn(k string, names []string) bool {
++	for _, name := range names {
+ 		if len(k) == len(name) && foldDashPrefix(k, name) {
+ 			return true
+ 		}
+@@ -566,7 +622,8 @@ func edgeHeaderAlias(k string) bool {
+ }
+ 
+ // foldDashPrefix reports whether k starts with lower (lowercase ASCII),
+-// reading "_" in k as "-" and ignoring ASCII case.
++// ignoring ASCII case and reading every byte of k that is no letter or digit
++// as "-".
+ func foldDashPrefix(k, lower string) bool {
+ 	if len(k) < len(lower) {
+ 		return false
+@@ -574,10 +631,10 @@ func foldDashPrefix(k, lower string) bool {
+ 	for i := 0; i < len(lower); i++ {
+ 		c := k[i]
+ 		switch {
+-		case c == '_':
+-			c = '-'
+ 		case 'A' <= c && c <= 'Z':
+ 			c += 'a' - 'A'
++		case ('a' > c || c > 'z') && ('0' > c || c > '9'):
++			c = '-'
+ 		}
+ 		if c != lower[i] {
+ 			return false
+diff --git a/internal/edge/proxy/forward_test.go b/internal/edge/proxy/forward_test.go
+index 62c0fc8..65cc3f1 100644
+--- a/internal/edge/proxy/forward_test.go
++++ b/internal/edge/proxy/forward_test.go
+@@ -94,6 +94,97 @@ func TestForwardHeaders(t *testing.T) {
+ 	}
+ }
+ 
++// The origin gets the visitor's Host in one spelling, as Host and as
++// X-Forwarded-Host. A route's host override stays as written.
++func TestForwardVisitorHost(t *testing.T) {
++	origin := newEchoOrigin(t, "o")
++	cfg := baseConfig([]edgeconfig.Zone{zoneCfg("z1", "example.com", "flexible",
++		hostCfg("www.example.com", routeCfg("r1", "/", "p1")),
++		hostCfg("override.example.com", edgeconfig.Route{ID: "r2", PathPrefix: "/", Pools: []string{"p1"}, HostHeader: "Origin.Internal:8443"}),
++	)}, poolCfg("p1", "round_robin", originAt(t, "a", origin.URL)))
++	edge := newEdge(t, mustBuild(t, newRT(Options{}), cfg))
++	for _, tt := range []struct{ sent, host, forwarded string }{
++		{"www.example.com", "www.example.com", "www.example.com"},
++		{"WWW.Example.COM.", "www.example.com", "www.example.com"},
++		{"WWW.Example.COM.:1337", "www.example.com:1337", "www.example.com:1337"},
++		{"www.example.com:01337", "www.example.com:1337", "www.example.com:1337"},
++		{"www.example.com:443", "www.example.com:443", "www.example.com:443"}, // not the default over HTTP
++		{"www.example.com:80", "www.example.com", "www.example.com"},
++		{"www.example.com:", "www.example.com", "www.example.com"},
++		{"www.example.com:0", "www.example.com", "www.example.com"},
++		{"www.example.com:99999", "www.example.com", "www.example.com"},
++		{"[www.example.com]:80", "www.example.com", "www.example.com"},
++		{"OVERRIDE.example.com:1337", "Origin.Internal:8443", "override.example.com:1337"},
++	} {
++		resp, body := rawExchange(t, edge.Listener.Addr().String(), "GET / HTTP/1.1\r\nHost: "+tt.sent+"\r\n\r\n")
++		if resp.StatusCode != 200 {
++			t.Errorf("Host %q: status %d: %s", tt.sent, resp.StatusCode, body)
++			continue
++		}
++		e := decodeEcho(t, response{status: 200, body: body})
++		if xfh := e.Header["X-Forwarded-Host"]; e.Host != tt.host || !slices.Equal(xfh, []string{tt.forwarded}) {
++			t.Errorf("Host %q: origin saw Host %q and X-Forwarded-Host %q, want %q and %q", tt.sent, e.Host, xfh, tt.host, tt.forwarded)
++		}
++	}
++}
++
++// An origin that switches protocols although the visitor asked for no
++// websocket, or switches to something else, gets its connection closed and
++// the visitor a 502; no bytes are relayed.
++func TestUnaskedUpgradeRefused(t *testing.T) {
++	const websocket = "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
++	for _, tt := range []struct{ name, request, answer string }{
++		{"plain request, no protocol named", "", ""},
++		{"plain request, h2c", "", "Connection: Upgrade\r\nUpgrade: h2c\r\n"},
++		{"plain request, websocket", "", "Connection: Upgrade\r\nUpgrade: websocket\r\n"},
++		{"h2c request", "Connection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAA\r\n", "Connection: Upgrade\r\nUpgrade: h2c\r\n"},
++		{"websocket request, h2c", websocket, "Connection: Upgrade\r\nUpgrade: h2c\r\n"},
++		{"websocket request, no protocol named", websocket, ""},
++	} {
++		t.Run(tt.name, func(t *testing.T) {
++			ln, err := net.Listen("tcp", "127.0.0.1:0")
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer ln.Close()
++			closed := make(chan error, 1)
++			go func() {
++				conn, err := ln.Accept()
++				if err != nil {
++					closed <- err
++					return
++				}
++				defer conn.Close()
++				_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
++				br := bufio.NewReader(conn)
++				if _, err := http.ReadRequest(br); err != nil {
++					closed <- err
++					return
++				}
++				_, _ = io.WriteString(conn, "HTTP/1.1 101 Switching Protocols\r\n"+tt.answer+"\r\n")
++				if n, err := br.WriteTo(io.Discard); n != 0 || err != nil {
++					closed <- fmt.Errorf("%d bytes relayed, then %w", n, err)
++					return
++				}
++				closed <- nil
++			}()
++			pv := newFakePassive()
++			cfg := simpleConfig("flexible", routeCfg("r1", "/", "p1"), poolCfg("p1", "", originAt(t, "a", "http://"+ln.Addr().String())))
++			edge := newEdge(t, mustBuild(t, newRT(Options{Passive: pv}), cfg))
++			resp, body := rawExchange(t, edge.Listener.Addr().String(), "GET / HTTP/1.1\r\nHost: www.example.com\r\n"+tt.request+"\r\n")
++			if resp.StatusCode != http.StatusBadGateway || resp.Header.Get("X-Edge-Error") != "origin_unreachable" {
++				t.Errorf("got %d %v %q, want 502 origin_unreachable", resp.StatusCode, resp.Header, body)
++			}
++			if err := <-closed; err != nil {
++				t.Errorf("the origin's connection was not closed: %v", err)
++			}
++			if got := pv.records(); len(got) != 1 || got[0].ok {
++				t.Errorf("passive health records %+v, want one failure", got)
++			}
++		})
++	}
++}
++
+ func TestSSLModes(t *testing.T) {
+ 	originCA := newTestCA(t, "origin ca")
+ 	otherCA := newTestCA(t, "other ca")
+diff --git a/internal/edge/proxy/ingress.go b/internal/edge/proxy/ingress.go
+index d72a0ce..a24f6f5 100644
+--- a/internal/edge/proxy/ingress.go
++++ b/internal/edge/proxy/ingress.go
+@@ -17,6 +17,8 @@ import (
+ 	"sync/atomic"
+ 	"time"
+ 
++	"golang.org/x/net/http/httpguts"
++
+ 	"github.com/Praximations/cloudflare/internal/edge/reqctx"
+ 	"github.com/Praximations/cloudflare/internal/tlskex"
+ )
+@@ -48,11 +50,14 @@ func clientIP(remoteAddr string) netip.Addr {
+ 
+ // Ingress is the first pipeline stage. It assigns the request ID and the
+ // reqctx.Info, enforces the request bounds (414/431 request_too_large),
+-// rejects ambiguous paths (400 ambiguous_path, see ambiguousPath),
+-// strips inbound X-Edge-* headers, answers ACME http-01 challenges, resolves
+-// the host and zone, and enforces the 421 (unknown host, SNI/zone mismatch),
+-// 508 (CDN loop), 503 edge_too_old (a zone this build cannot serve as it has
+-// to be served), HTTPS redirect and websocket rules. It also recovers panics
++// rejects methods it cannot forward (400 unsupported_method) and ambiguous
++// paths (400 ambiguous_path, see ambiguousPath), strips inbound X-Edge-*
++// headers, answers ACME http-01 challenges, resolves the host and zone, and
++// enforces the 421 (unknown host, SNI/zone mismatch), 508 (CDN loop), 503
++// edge_too_old (a zone this build cannot serve as it has to be served), HTTPS
++// redirect and websocket rules. It removes an Upgrade to anything but
++// websocket, so that the request goes on as a normal one: after a protocol
++// switch the edge relays raw bytes that no rule sees. It also recovers panics
+ // from later stages, counts the request in Stats, writes the access log and
+ // calls Options.OnComplete.
+ func (v *View) Ingress(next http.Handler) http.Handler {
+@@ -70,7 +75,7 @@ func (v *View) Ingress(next http.Handler) http.Handler {
+ 			info.SNI = normalizeHost(r.TLS.ServerName)
+ 		}
+ 		r = r.WithContext(reqctx.With(r.Context(), info))
+-		rec := &responseRecorder{ResponseWriter: w}
++		rec := &responseRecorder{ResponseWriter: w, http10: !r.ProtoAtLeast(1, 1)}
+ 		defer v.finish(rec, r, info)
+ 
+ 		host := normalizeHost(r.Host)
+@@ -95,6 +100,12 @@ func (v *View) Ingress(next http.Handler) http.Handler {
+ 			writeEdgeError(rec, r, info, status, reqctx.ErrRequestTooLarge)
+ 			return
+ 		}
++		if r.Method == http.MethodConnect || !httpguts.ValidHeaderFieldName(r.Method) { // both are tokens
++			// net/http would refuse to send it, and the origin would be
++			// blamed for a request it never got.
++			writeEdgeError(rec, r, info, http.StatusBadRequest, reqctx.ErrUnsupportedMethod)
++			return
++		}
+ 		if ambiguousPath(info.Path) || (r.URL != nil && ambiguousPath(r.URL.EscapedPath())) {
+ 			writeEdgeError(rec, r, info, http.StatusBadRequest, reqctx.ErrAmbiguousPath)
+ 			return
+@@ -147,9 +158,13 @@ func (v *View) Ingress(next http.Handler) http.Handler {
+ 			writeEdgeError(rec, r, info, code, reqctx.ErrHTTPSRedirect)
+ 			return
+ 		}
+-		if !z.settings.WebSockets && hasTokenFold(r.Header["Upgrade"], "websocket") {
+-			writeEdgeError(rec, r, info, http.StatusForbidden, reqctx.ErrWebSocketDisabled)
+-			return
++		if len(r.Header["Upgrade"]) > 0 {
++			if !reqctx.UpgradeIsWebSocket(r.Header) {
++				deleteUpgrade(r.Header)
++			} else if !z.settings.WebSockets {
++				writeEdgeError(rec, r, info, http.StatusForbidden, reqctx.ErrWebSocketDisabled)
++				return
++			}
+ 		}
+ 		next.ServeHTTP(rec, r)
+ 	})
+@@ -240,6 +255,25 @@ func ipString(a netip.Addr) string {
+ 	return a.String()
+ }
+ 
++// deleteUpgrade removes the Upgrade field from h and its token from
++// Connection.
++func deleteUpgrade(h http.Header) {
++	delete(h, "Upgrade")
++	var rest []string
++	for _, v := range h["Connection"] {
++		for el := range strings.SplitSeq(v, ",") {
++			if el = strings.TrimSpace(el); el != "" && !strings.EqualFold(el, "upgrade") {
++				rest = append(rest, el)
++			}
++		}
++	}
++	if len(rest) == 0 {
++		delete(h, "Connection")
++		return
++	}
++	h["Connection"] = []string{strings.Join(rest, ", ")}
++}
++
+ // ambiguousPath reports whether a request path (without the query) could
+ // be read differently by the stages that act on it: the security policy
+ // (http.path: percent-decoded, dot-segments resolved), the router (prefix
+@@ -332,6 +366,7 @@ type responseRecorder struct {
+ 	status   int
+ 	bytes    int64
+ 	hijacked bool
++	http10   bool         // the visitor speaks HTTP/1.0, which has no 1xx answers
+ 	relayed  atomic.Int64 // bytes written to the hijacked connection
+ 
+ 	stsOwn   bool   // the request's zone has an HSTS policy (Ingress)
+@@ -339,6 +374,9 @@ type responseRecorder struct {
+ }
+ 
+ func (w *responseRecorder) WriteHeader(code int) {
++	if code < 200 && w.http10 {
++		return
++	}
+ 	if w.status == 0 {
+ 		w.applySTS() // before every status line, 1xx included
+ 		if code >= 200 {
+diff --git a/internal/edge/proxy/ingress_test.go b/internal/edge/proxy/ingress_test.go
+index 18ec92c..ea2a37a 100644
+--- a/internal/edge/proxy/ingress_test.go
++++ b/internal/edge/proxy/ingress_test.go
+@@ -7,6 +7,7 @@ import (
+ 	"net/http"
+ 	"net/http/httptest"
+ 	"regexp"
++	"slices"
+ 	"strconv"
+ 	"strings"
+ 	"testing"
+@@ -151,6 +152,60 @@ func TestIngressDecisions(t *testing.T) {
+ 	}
+ }
+ 
++// Only the single token "websocket" is an upgrade. Any other Upgrade is
++// removed with its Connection token, and the request goes on as a normal one,
++// also in a zone without websockets.
++func TestIngressUpgrades(t *testing.T) {
++	v := mustBuild(t, newRT(Options{}), ingressConfig())
++	for _, tt := range []struct {
++		name                string
++		upgrade, connection []string
++		websocket           bool
++		wantConnection      []string // of a request that is no websocket
++	}{
++		{name: "websocket", upgrade: []string{"websocket"}, connection: []string{"Upgrade"}, websocket: true},
++		{name: "any case", upgrade: []string{"WebSocket"}, connection: []string{"keep-alive, Upgrade"}, websocket: true},
++		{name: "websocket without the connection token", upgrade: []string{"websocket"}, websocket: true},
++		{name: "h2c", upgrade: []string{"h2c"}, connection: []string{"Upgrade, HTTP2-Settings"}, wantConnection: []string{"HTTP2-Settings"}},
++		{name: "TLS/1.0", upgrade: []string{"TLS/1.0"}, connection: []string{"upgrade"}},
++		{name: "unknown", upgrade: []string{"foo"}, connection: []string{"close", " UPGRADE ,, X-Hop"}, wantConnection: []string{"close, X-Hop"}},
++		{name: "list", upgrade: []string{"websocket, h2c"}, connection: []string{"Upgrade"}},
++		{name: "two fields", upgrade: []string{"websocket", "h2c"}, connection: []string{"Upgrade"}},
++		{name: "websocket twice", upgrade: []string{"websocket", "websocket"}, connection: []string{"Upgrade"}},
++		{name: "version", upgrade: []string{"websocket/13"}, connection: []string{"Upgrade"}},
++		{name: "empty", upgrade: []string{""}, connection: []string{"Upgrade"}},
++		{name: "long s", upgrade: []string{"web\u017focket"}, connection: []string{"Upgrade"}},
++		{name: "Kelvin sign", upgrade: []string{"websoc\u212aet"}, connection: []string{"Upgrade"}},
++		{name: "no upgrade", connection: []string{"keep-alive"}, wantConnection: []string{"keep-alive"}},
++	} {
++		for host, on := range map[string]bool{"www.example.com": true, "www.secure.test": false} {
++			r := httptest.NewRequest(http.MethodGet, "https://"+host+"/", nil)
++			r.Header.Set("X-Other", "kept")
++			for k, vals := range map[string][]string{"Upgrade": tt.upgrade, "Connection": tt.connection} {
++				if vals != nil {
++					r.Header[k] = slices.Clone(vals)
++				}
++			}
++			w, next := serveIngress(v, r)
++			if tt.websocket && !on {
++				assertEdgeError(t, w, http.StatusForbidden, "websocket_disabled")
++				continue
++			}
++			if w.Code != http.StatusOK || !next.called {
++				t.Errorf("%s, websockets %v: status %d, next called %v", tt.name, on, w.Code, next.called)
++				continue
++			}
++			wantUpgrade, wantConnection := []string(nil), tt.wantConnection
++			if tt.websocket {
++				wantUpgrade, wantConnection = tt.upgrade, tt.connection
++			}
++			if !slices.Equal(next.header["Upgrade"], wantUpgrade) || !slices.Equal(next.header["Connection"], wantConnection) || next.header.Get("X-Other") != "kept" {
++				t.Errorf("%s, websockets %v: next saw %v, want Upgrade %q Connection %q", tt.name, on, next.header, wantUpgrade, wantConnection)
++			}
++		}
++	}
++}
++
+ func TestIngressInfo(t *testing.T) {
+ 	v := mustBuild(t, newRT(Options{}), ingressConfig())
+ 
+diff --git a/internal/edge/proxy/request_guard_test.go b/internal/edge/proxy/request_guard_test.go
+new file mode 100644
+index 0000000..9533f4c
+--- /dev/null
++++ b/internal/edge/proxy/request_guard_test.go
+@@ -0,0 +1,189 @@
++package proxy
++
++import (
++	"net/http"
++	"net/http/httptest"
++	"slices"
++	"strings"
++	"testing"
++)
++
++// The headers of overrideHeaders and methodHeaders never reach an origin,
++// however they are spelled; every other header does.
++func TestDeleteVisitorEdgeHeaders(t *testing.T) {
++	spellings := func(name string) []string {
++		return []string{
++			http.CanonicalHeaderKey(name),
++			http.CanonicalHeaderKey(strings.ReplaceAll(name, "-", "_")),
++			strings.ToUpper(strings.Replace(name, "-", "_", 1)),
++			name,
++			http.CanonicalHeaderKey(strings.ReplaceAll(name, "-", ".")), // PHP
++			strings.Replace(name, "-", ".", 1),
++			strings.ReplaceAll(name, "-", "~"),
++		}
++	}
++	always := []string{
++		"x-edge-client-ip", "x-real-ip", "true-client-ip", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto",
++		"x-original-url", "x-rewrite-url", "x-original-host", "x-host", "x-middleware-subrequest",
++		"x-forwarded-port", "x-forwarded-prefix", "x-forwarded-scheme", "x-forwarded-server", "x-forwarded-ssl",
++		"x-client-ip", "x-cluster-client-ip", "cf-connecting-ip",
++	}
++	onRead := []string{"x-http-method-override", "x-http-method", "x-method-override"}
++	kept := []string{
++		"Accept", "Authorization", "Cookie", "Host-X", "X-Hosts", "X-Hos", "X-Original", "X-Original-Urls", "X-Client",
++		"X-Forwarded", "X-Forwarded-Ports", "X-Requested-With", "X-Http", "X_App_Token", "X.App.Token", "X-Real-Ip-Extra",
++		"X-Edge", "Xhost", "X0host", "Sec-Websocket-Key",
++	}
++	for _, method := range []string{"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"} {
++		h := http.Header{}
++		var drop, keep []string
++		for _, name := range always {
++			drop = append(drop, spellings(name)...)
++		}
++		for _, name := range onRead {
++			if method == "GET" || method == "HEAD" {
++				drop = append(drop, spellings(name)...)
++			} else {
++				keep = append(keep, spellings(name)...)
++			}
++		}
++		keep = append(keep, kept...)
++		for _, k := range slices.Concat(drop, keep) {
++			h[k] = []string{"v"}
++		}
++		if len(h) != len(drop)+len(keep) {
++			t.Fatal("the test names a header twice")
++		}
++		if n := deleteVisitorEdgeHeaders(h, method); n != len(drop) {
++			t.Errorf("%s: %d headers dropped, want %d", method, n, len(drop))
++		}
++		for _, k := range drop {
++			if _, ok := h[k]; ok {
++				t.Errorf("%s: %s passed", method, k)
++			}
++		}
++		for _, k := range keep {
++			if _, ok := h[k]; !ok {
++				t.Errorf("%s: %s dropped", method, k)
++			}
++		}
++		if allocs := testing.AllocsPerRun(10, func() { deleteVisitorEdgeHeaders(h, method) }); allocs != 0 {
++			t.Errorf("%s: %v allocations", method, allocs)
++		}
++	}
++}
++
++// Every header kept from an origin is counted, whether the visitor's request
++// is a GET or a POST.
++func TestHeadersDroppedCounted(t *testing.T) {
++	origin := newEchoOrigin(t, "o")
++	rt := newRT(Options{})
++	v := mustBuild(t, rt, simpleConfig("flexible", routeCfg("r1", "/", "p1"), poolCfg("p1", "", originAt(t, "a", origin.URL))))
++	edge := newEdge(t, v)
++	send := func(method string) http.Header {
++		t.Helper()
++		_, body := rawExchange(t, edge.Listener.Addr().String(), method+" / HTTP/1.1\r\nHost: www.example.com\r\nContent-Length: 0\r\n"+
++			"X-Original-URL: /admin\r\nX.Original.URL: /admin\r\nX-Forwarded-Port: 1337\r\nX-HTTP-Method-Override: DELETE\r\nX-Custom: kept\r\n\r\n")
++		return decodeEcho(t, response{status: 200, body: body}).Header
++	}
++	for _, tt := range []struct {
++		method, override string
++		total            uint64
++	}{{"GET", "", 4}, {"POST", "DELETE", 7}} {
++		h := send(tt.method)
++		if h.Get("X-HTTP-Method-Override") != tt.override || h.Get("X-Custom") != "kept" {
++			t.Errorf("%s: origin saw %v, want X-HTTP-Method-Override %q", tt.method, h, tt.override)
++		}
++		for k := range h {
++			if f := strings.ReplaceAll(k, ".", "-"); strings.EqualFold(f, "X-Original-URL") || strings.EqualFold(f, "X-Forwarded-Port") {
++				t.Errorf("%s: origin saw %s", tt.method, k)
++			}
++		}
++		if a, b := rt.Stats().HeadersDropped, v.Stats().HeadersDropped; a != tt.total || b != tt.total {
++			t.Errorf("after %s: %d headers dropped on the runtime and %d on the view, want %d", tt.method, a, b, tt.total)
++		}
++	}
++}
++
++// A PHP origin reads "." and "_" in a header name as "-" and keeps the last
++// value: the visitor's spelling must not arrive beside the edge's.
++func TestDottedClientIPHeadersStripped(t *testing.T) {
++	origin := newEchoOrigin(t, "o")
++	edge := newEdge(t, mustBuild(t, newRT(Options{}), simpleConfig("flexible", routeCfg("r1", "/", "p1"), poolCfg("p1", "", originAt(t, "a", origin.URL)))))
++	_, body := rawExchange(t, edge.Listener.Addr().String(), "GET / HTTP/1.1\r\nHost: www.example.com\r\n"+
++		"X.Real.IP: 6.6.6.6\r\nX.Edge.Client.IP: 6.6.6.6\r\nTrue.Client-IP: 6.6.6.6\r\nX.Forwarded.For: 6.6.6.6\r\nX.Forwarded.Host: evil.test\r\nX-Real-IP: 6.6.6.6\r\n\r\n")
++	h := decodeEcho(t, response{status: 200, body: body}).Header
++	for k, vv := range h {
++		if strings.Contains(k, ".") {
++			t.Errorf("origin saw the visitor's %s %q", k, vv)
++		}
++	}
++	for _, k := range []string{"X-Real-Ip", "X-Edge-Client-Ip", "True-Client-Ip", "X-Forwarded-For"} {
++		if !slices.Equal(h[k], []string{"127.0.0.1"}) {
++			t.Errorf("origin saw %s %q, want the visitor's address", k, h[k])
++		}
++	}
++}
++
++// Requests that net/http refuses to send are no failure of the origin:
++// otherwise a visitor could take healthy origins out of a pool with them.
++func TestVisitorCannotBlameOrigin(t *testing.T) {
++	origin := newEchoOrigin(t, "o")
++	pv := newFakePassive()
++	v := mustBuild(t, newRT(Options{Passive: pv}), simpleConfig("flexible", routeCfg("r1", "/", "p1"), poolCfg("p1", "", originAt(t, "a", origin.URL))))
++	edge := newEdge(t, v)
++	const host = "Host: www.example.com\r\n"
++	for _, tt := range []struct {
++		name, request string
++		status        int
++	}{
++		{"CONNECT", "CONNECT www.example.com:80 HTTP/1.1\r\n" + host + "\r\n", 400},
++		{"CONNECT with a path", "CONNECT /x HTTP/1.1\r\n" + host + "\r\n", 400},
++		{"trailer with a bad name", "POST / HTTP/1.1\r\n" + host + "Transfer-Encoding: chunked\r\nTrailer: foo bar\r\n\r\n3\r\nabc\r\n0\r\n\r\n", 200},
++		{"trailer", "POST / HTTP/1.1\r\n" + host + "Transfer-Encoding: chunked\r\nTrailer: X-Sum\r\n\r\n3\r\nabc\r\n0\r\nX-Sum: 1\r\n\r\n", 200},
++		{"long s in websocket", "GET / HTTP/1.1\r\n" + host + "Connection: Upgrade\r\nUpgrade: web\u017focket\r\n\r\n", 200},
++		{"Kelvin sign in websocket", "GET / HTTP/1.1\r\n" + host + "Connection: Upgrade\r\nUpgrade: websoc\u212aet\r\n\r\n", 200},
++		{"websocket and a Unicode space", "GET / HTTP/1.1\r\n" + host + "Connection: Upgrade\r\nUpgrade: websocket\u00a0\r\n\r\n", 200},
++	} {
++		before := len(pv.records())
++		resp, body := rawExchange(t, edge.Listener.Addr().String(), tt.request)
++		code := ""
++		if tt.status != 200 {
++			code = "unsupported_method"
++		}
++		if resp.StatusCode != tt.status || resp.Header.Get("X-Edge-Error") != code {
++			t.Errorf("%s: got %d %q %q, want %d %q", tt.name, resp.StatusCode, resp.Header.Get("X-Edge-Error"), body, tt.status, code)
++		}
++		for _, r := range pv.records()[before:] {
++			if !r.ok {
++				t.Errorf("%s: recorded as a failure of origin %s", tt.name, r.key)
++			}
++		}
++	}
++	// HTTP/2 lets any text in as the method; HTTP/1.1 answers 400 itself.
++	for _, method := range []string{"GE T", "G\"T", "G\u00e9T", ":ping", "", http.MethodConnect} {
++		r := httptest.NewRequest(http.MethodGet, "http://www.example.com/", nil)
++		r.Method = method
++		w, next := serveIngress(v, r)
++		assertEdgeError(t, w, http.StatusBadRequest, "unsupported_method")
++		if next.called {
++			t.Errorf("method %q passed", method)
++		}
++	}
++	r := httptest.NewRequest("PURGE-ALL", "http://www.example.com/", nil) // odd, but a method
++	if w, next := serveIngress(v, r); w.Code != http.StatusOK || !next.called {
++		t.Errorf("method %s: %d, next called %v", r.Method, w.Code, next.called)
++	}
++}
++
++// HTTP/1.0 has no 1xx answers: an origin's 103 is not passed on to a visitor
++// who speaks it. HTTP/1.1 visitors of a zone without caching get it.
++func TestEarlyHintsNotOverHTTP10(t *testing.T) {
++	_, httpURL, _ := hstsEdges(t)
++	for proto, want := range map[string]int{"HTTP/1.0": http.StatusOK, "HTTP/1.1": http.StatusEarlyHints} {
++		resp, body := rawExchange(t, strings.TrimPrefix(httpURL, "http://"), "GET /early "+proto+"\r\nHost: www.example.com\r\n\r\n")
++		if resp.StatusCode != want {
++			t.Errorf("%s: first answer %d %q, want %d", proto, resp.StatusCode, body, want)
++		}
++	}
++}
+diff --git a/internal/edge/proxy/stats.go b/internal/edge/proxy/stats.go
+index feb12ef..f343e2a 100644
+--- a/internal/edge/proxy/stats.go
++++ b/internal/edge/proxy/stats.go
+@@ -54,6 +54,10 @@ type Stats struct {
+ 	// Requests, Errors5xx and EdgeResponses but never of EdgeErrors: the
+ 	// config asks for this answer.
+ 	EdgeTooOld uint64
++	// HeadersDropped counts the visitor request headers removed on the way
++	// to an origin (deleteVisitorEdgeHeaders), once per attempt at an
++	// origin.
++	HeadersDropped uint64
+ }
+ 
+ // counters is the atomic backing store of Stats.
+@@ -66,6 +70,7 @@ type counters struct {
+ 	hookPanics    atomic.Uint64
+ 	forbidden     atomic.Uint64
+ 	tooOld        atomic.Uint64
++	dropped       atomic.Uint64
+ }
+ 
+ func (c *counters) load() Stats {
+@@ -78,6 +83,7 @@ func (c *counters) load() Stats {
+ 		HookPanics:      c.hookPanics.Load(),
+ 		OriginForbidden: c.forbidden.Load(),
+ 		EdgeTooOld:      c.tooOld.Load(),
++		HeadersDropped:  c.dropped.Load(),
+ 	}
+ }
+ 
+@@ -126,6 +132,15 @@ func (v *View) countPanic() {
+ 	v.rt.stats.panics.Add(1)
+ }
+ 
++// countHeadersDropped records n visitor headers removed from one request, on
++// the View and the Runtime.
++func (v *View) countHeadersDropped(n int) {
++	if n > 0 {
++		v.stats.dropped.Add(uint64(n))
++		v.rt.stats.dropped.Add(uint64(n))
++	}
++}
++
+ // complete calls Options.OnComplete, recovering and counting a panic in it.
+ // Panics are logged at power-of-two counts so a hook that always panics
+ // cannot flood the log.
+diff --git a/internal/edge/reqctx/reqctx.go b/internal/edge/reqctx/reqctx.go
+index 665a198..464468e 100644
+--- a/internal/edge/reqctx/reqctx.go
++++ b/internal/edge/reqctx/reqctx.go
+@@ -191,6 +191,9 @@ const (
+ 	// ("." or "..", also percent-encoded), an encoded slash or backslash
+ 	// (%2F, %5C), a raw backslash, or a ';' (path parameters).
+ 	ErrAmbiguousPath = "ambiguous_path"
++	// ErrUnsupportedMethod (400, ingress): the method is CONNECT, which the
++	// edge does not proxy, or no method name at all (HTTP/2 lets "GE T" in).
++	ErrUnsupportedMethod = "unsupported_method"
+ 	// ErrEdgeTooOld (503, ingress): the request's zone needs something this
+ 	// build does not implement (edgeconfig.Zone.Requires).
+ 	ErrEdgeTooOld = "edge_too_old"
+diff --git a/internal/edge/reqctx/visitor.go b/internal/edge/reqctx/visitor.go
+new file mode 100644
+index 0000000..a262702
+--- /dev/null
++++ b/internal/edge/reqctx/visitor.go
+@@ -0,0 +1,50 @@
++package reqctx
++
++import (
++	"net/http"
++	"strconv"
++	"strings"
++)
++
++// VisitorPort returns the port of a request's Host header: "" when there is
++// none or it is the default port of the scheme (443 over TLS, else 80),
++// otherwise its number without leading zeros. ok is false when what follows
++// the host is not a port of one to five digits from 1 to 65535.
++//
++// The cache key and the Host sent to the origin both use it: an answer that
++// names a port must be stored under that port.
++func VisitorPort(host string, tls bool) (port string, ok bool) {
++	rest := "" // what follows the host
++	if strings.HasPrefix(host, "[") {
++		_, after, found := strings.Cut(host, "]")
++		if !found {
++			return "", false
++		}
++		rest = after
++	} else if i := strings.IndexByte(host, ':'); i >= 0 && strings.LastIndexByte(host, ':') == i {
++		rest = host[i:] // several colons are a bare IPv6 literal without a port
++	}
++	if rest == "" {
++		return "", true
++	}
++	digits, found := strings.CutPrefix(rest, ":")
++	n, err := strconv.ParseUint(digits, 10, 16)
++	if !found || len(digits) > 5 || err != nil || n == 0 {
++		return "", false
++	}
++	if (tls && n == 443) || (!tls && n == 80) {
++		return "", true
++	}
++	return strconv.FormatUint(n, 10), true
++}
++
++// UpgradeIsWebSocket reports whether the Upgrade field of h is the single
++// token "websocket" (any case), the only protocol the edge relays. The length
++// is compared because EqualFold also takes "\u017f" for "s" and "\u212a" for
++// "k": ReverseProxy refuses such a value, which would count as a failure of
++// an origin that was never asked.
++func UpgradeIsWebSocket(h http.Header) bool {
++	const ws = "websocket"
++	up := h["Upgrade"]
++	return len(up) == 1 && len(up[0]) == len(ws) && strings.EqualFold(up[0], ws)
++}
+diff --git a/internal/edge/reqctx/visitor_test.go b/internal/edge/reqctx/visitor_test.go
+new file mode 100644
+index 0000000..18ea5c4
+--- /dev/null
++++ b/internal/edge/reqctx/visitor_test.go
+@@ -0,0 +1,78 @@
++package reqctx
++
++import (
++	"net/http"
++	"testing"
++)
++
++func TestVisitorPort(t *testing.T) {
++	tests := []struct {
++		host string
++		tls  bool
++		port string
++		ok   bool
++	}{
++		{"", false, "", true},
++		{"www.example.com", false, "", true},
++		{"www.example.com.", true, "", true},
++		{"www.example.com:1337", false, "1337", true},
++		{"www.example.com:1337", true, "1337", true},
++		{"www.example.com.:1337", false, "1337", true},
++		{"www.example.com:1", false, "1", true},
++		{"www.example.com:65535", false, "65535", true},
++		// The scheme's default port is no port; the other scheme's is one.
++		{"www.example.com:80", false, "", true},
++		{"www.example.com:443", true, "", true},
++		{"www.example.com:443", false, "443", true},
++		{"www.example.com:80", true, "80", true},
++		// One port, one spelling.
++		{"www.example.com:00080", false, "", true},
++		{"www.example.com:01337", false, "1337", true},
++		{"[2001:db8::1]", false, "", true},
++		{"[2001:db8::1]:80", false, "", true},
++		{"[2001:db8::1]:8080", false, "8080", true},
++		{"2001:db8::1", false, "", true},
++		{"::1", false, "", true},
++
++		{"www.example.com:", false, "", false},
++		{"www.example.com:0", false, "", false},
++		{"www.example.com:00000", false, "", false},
++		{"www.example.com:65536", false, "", false},
++		{"www.example.com:99999", false, "", false},
++		{"www.example.com:000080", false, "", false},
++		{"www.example.com:+80", false, "", false},
++		{"www.example.com:-1", false, "", false},
++		{"www.example.com:0x50", false, "", false},
++		{"www.example.com:1_0", false, "", false},
++		{"www.example.com:http", false, "", false},
++		{"www.example.com:80|x", false, "", false},
++		{"www.example.com:٣٣", false, "", false},
++		{"[2001:db8::1", false, "", false},
++		{"[2001:db8::1]8080", false, "", false},
++		{"[2001:db8::1]:", false, "", false},
++		{"[2001:db8::1]:x", false, "", false},
++		{"[2001:db8::1]:1:2", false, "", false},
++	}
++	for _, tt := range tests {
++		if port, ok := VisitorPort(tt.host, tt.tls); port != tt.port || ok != tt.ok {
++			t.Errorf("VisitorPort(%q, %v) = %q, %v; want %q, %v", tt.host, tt.tls, port, ok, tt.port, tt.ok)
++		}
++	}
++}
++
++func TestUpgradeIsWebSocket(t *testing.T) {
++	for _, up := range []string{"websocket", "WebSocket", "WEBSOCKET"} {
++		if !UpgradeIsWebSocket(http.Header{"Upgrade": {up}}) {
++			t.Errorf("%q is no websocket", up)
++		}
++	}
++	for _, up := range [][]string{
++		nil, {}, {""}, {"h2c"}, {"websocket/13"}, {"websockets"}, {"websocket, h2c"}, {"websocket", "h2c"}, {"websocket", "websocket"},
++		// Letters that Unicode folds to "s" and "k", and a Unicode space.
++		{"web\u017focket"}, {"websoc\u212aet"}, {"websocket\u00a0"}, {"websocke\xff"},
++	} {
++		if UpgradeIsWebSocket(http.Header{"Upgrade": up}) {
++			t.Errorf("%q is a websocket", up)
++		}
++	}
++}

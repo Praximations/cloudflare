@@ -262,7 +262,7 @@ the result.
 | # | Capability | Change |
 |---|---|---|
 | 2 | Load balancing | A direct origin may send at most 128 KiB of response headers (before: 10 MiB); more is 502 `origin_unreachable` |
-| 11 | Traffic monitoring | `edge_rejects_total` counts every refusal, also when the same config is refused again. Lines that Go's HTTP library writes itself are debug lines |
+| 11 | Traffic monitoring | `edge_rejects_total` counts every refusal, also when the same config is refused again. Lines that Go's HTTP client writes itself are debug lines |
 | 13 | Config sync | An edge with trusted keys checks what its control URL answers before it decodes it, takes at most 256 MiB for one answer, and asks again after a growing pause when it refused one. The form of the encoding is part of the contract with edges in use |
 
 Not changed: an edge without trusted keys decodes whatever it is sent;

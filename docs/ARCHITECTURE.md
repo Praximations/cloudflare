@@ -338,8 +338,8 @@ the second case, so a setting that no digest covers is a digest mismatch
 there, not dropped. It accepts one form of the encoding (below), and nothing
 after it but one newline. `Decode` alone, which reads config files, the
 last-known-good file, the in-process Hub's configs and the answers to an edge
-without trusted keys, accepts white space and any order of the members in the
-first case. It reads one JSON value and nothing after it: extra bytes after
+without trusted keys, accepts white space, and in the first case any order of
+the members. It reads one JSON value and nothing after it: extra bytes after
 the config, or after the gzip stream it came in, or a damaged end of that
 stream, do not matter to it if the config is whole. A config that is cut off
 is refused either way.
@@ -1274,7 +1274,8 @@ then the stable revision is decided from what the live edges report:
 
 **A store restored from a backup** (D59) counts again through numbers that
 edges know already, and an edge never fetches a number again that it runs,
-rejected or reverted. So the store skips them (`store.Tx.SkipTo`,
+that its watchdog reverted, or that did not load although it is signed as the
+edge requires. So the store skips them (`store.Tx.SkipTo`,
 `passNumbersInUse`): before anything is published if the state file names a
 revision (stable, proposed or halted) beyond the store's latest, otherwise
 once the edges' reports name one. After a start, that is before the stable
@@ -1500,8 +1501,9 @@ wire protocol lives in `configsync`, so edges never import `control` or
    whose config still has it.
    - Edges fetch it through `POST /edge/v1/feed`, using `Hub.NextFeed` or
      `HTTPSource.NextFeed`, outside the staged rollout. Feeds are not
-     signed. An edge starts its requests at least 1s apart, so a host that
-     has a new feed ready each time cannot keep it busy.
+     signed. After a new feed an edge starts its next request at the
+     earliest 1s after the last one, so a host that has a new feed ready each
+     time cannot keep it busy. Failures are retried with the backoff of §6g.
    - Grace periods: nothing at all is published during the first
      `LiveWindow` (90s) after the control plane starts, so edges keep their
      last feed (and its down list) rather than take a newer one from a
@@ -1588,17 +1590,20 @@ edges can watch a file).
     downloads and checks the config after every pause, every 16s on average
     at the longest, and logs, reports and counts each refusal.
 - **Refused, but known** (`loadKnown`). The edge needs nothing from a config
-  that names the revision it runs, one its watchdog reverted, or its last
-  good one (with the same digest, which brings the last good config back, as
-  in an aborted rollout). Such an answer is no rejection, also if it does not
-  decode, because the control plane would take one for a refusal of its own
-  config and halt its rollout. The edge logs WARN `config refused; the edge
-  needs none for this revision` with `epoch`, `rev` and `err`, waits as
-  above, and asks from that version on.
+  that names the revision it runs or one its watchdog reverted, whether it
+  decodes or not. Nor does it from one that names its last good revision and
+  has the same content (the digest is right, only the signatures are not):
+  that brings the last good config back, as in an aborted rollout. Such an
+  answer is no rejection, because the control plane would take one for a
+  refusal of its own config and halt its rollout. The edge logs WARN `config
+  refused; the edge needs none for this revision` with `epoch`, `rev` and
+  `err`, waits as above, and asks from that version on.
 - **Refused claims.** The version of a refused config is only what it claims
   to be. When the edge takes a config, it no longer reports a refusal of the
   same revision, or of a later one that was only such a claim
-  (`takenLocked`). A signed config that does not load stays reported.
+  (`takenLocked`). A signed config that does not load stays reported, and so
+  does the refusal of an earlier revision, which the control plane then
+  ignores.
 - Transport errors, HTTP errors, a content type that is not a config and
   bodies cut short are not rejections; they are retried (WARN `config source
   unavailable; serving the current config`). A body that was cut short, or
@@ -2682,14 +2687,14 @@ there. An edge without trusted keys has nothing to check with.
 
 Measured with real programs. Of 28 forms of hostile answers, sent for 12s
 each, the worst six took the edge to 3.1 to 4.1 GB when it decoded first, and
-now take it to at most 31 MB (idle: 20 to 25 MB). Large answers cost what
-they weigh: 163 to 185 MiB for 45 MiB, 617 MiB for 250 MiB, so up to about
-650 MiB at the limit (estimate). That is more than before for an answer that
-decompresses to little or nothing, because the edge keeps its bytes until it
-has checked them. The second pass makes a good config slower by 10 to 50 ms
-for 5 MB, and by at most 0.4s for 50 MB (1.8 to 2.2s until it is applied,
-with certificates; without them no clear difference). Peak memory for good
-configs is the same.
+now take it to at most 31 MB (idle: 20 to 25 MB). Large answers cost one and
+a half to four times their size: 163 to 185 MiB for 45 MiB, 410 to 617 MiB
+for 250 MiB, so up to about 650 MiB at the limit (estimate). That is more
+than before for an answer that decompresses to little or nothing, because the
+edge keeps its bytes until it has checked them. The second pass makes a good
+config slower by 10 to 50 ms for 5 MB, and by at most 0.4s for 50 MB (with
+certificates 2.2s until it is applied, before 1.8s; without them no clear
+difference). Peak memory for good configs is the same (§10).
 
 **Trusting and requiring** (D35, which supersedes D31's AND rule). An
 edge's trust policy (`edgeconfig.NewTrustPolicy(keys, required)`) has two
@@ -4422,7 +4427,7 @@ create/rotate responses — never in GET or list responses, and never in logs.
 | Encoded config | 512 MiB; published at most 256 MiB (`-max-config-bytes`) |
 | Answer to a config poll, edge with trusted keys (§6j) | 256 MiB as sent; head 4 KiB; signatures 8 and 1 MiB; form as in §4 |
 | Pause after a refused config, one cut short, or one the edge has (§6g) | up to 1s, doubling to at most 30s (at least a tenth of it); starts again only after a config that the edge takes for loading |
-| Control link (edge, §6g) | 64 KiB of response headers, HTTP/2 frames of 16 KiB, quoted texts 512 bytes, error texts 2 KiB; feed requests at least 1s apart |
+| Control link (edge, §6g) | 64 KiB of response headers, HTTP/2 frames of 16 KiB, quoted texts 512 bytes, error texts 2 KiB; the request after a new feed at least 1s after the one before it |
 | Response headers of an origin (§6c) | 128 KiB; behind a tunnel 1 MiB; 512 bytes of the error in the log |
 | TXT chunk | 255 bytes |
 | Record content | 4 KiB |
@@ -4455,7 +4460,7 @@ create/rotate responses — never in GET or list responses, and never in logs.
 | HSTS (§6c) | `max_age` 0 to 63,072,000 s (default 31,536,000; preload needs at least that); warnings name 5 subdomains |
 | Settings an edge does not know (§4) | 32 paths kept per config, a name in a path cut at 64 bytes; 8 entries of 256 bytes in `ignored_settings` and in `unmet_requirements` of a report; 32 entries in `ignored_settings` and in `dropped_settings` of `check-config` |
 | Config status lines about edges (§7) | 20 `edge_refuses_config` lines, then a count; 5 edges named in the others; 300 bytes of an edge's own text |
-| Reading a config at the edge (measured: time, and growth of the process at the peak) | 50 MB: 1.0 to 1.2 s and 380 to 410 MB; with settings the edge does not know 1.8 to 2.1 s and 460 MB, and about 50 MB (the size of the config) more for as long as it runs. 5 MB: about 0.1 s and 40 MB; with settings it does not know 0.2 s and 40 to 44 MB |
+| Reading a config at the edge (measured for decoding alone: time, and growth of the process at the peak) | 50 MB: 1.0 to 1.2 s and 380 to 410 MB; with settings the edge does not know 1.8 to 2.1 s and 460 MB, and about 50 MB (the size of the config) more for as long as it runs. 5 MB: about 0.1 s and 40 MB; with settings it does not know 0.2 s and 40 to 44 MB |
 | Tunnel authentication (§6k) | 8 keys per tunnel, PEM at most 8 KiB, extension body 64 KiB; hello 4 KiB (v1) or 8 KiB (v2); secret grace 0s or 1s to 168h (default 24h), one at a time, accepted 1 minute longer by the edge's clock; `Status.tunnel_auth` 128 KiB |
 | Platform secret rotation (§6l) | checked every 5s, and on edge reports (at most every 250ms) while the old key waits to retire; settle hold 90s; retire grace 37m; stalled after 1h; 5 edges named in a message; 8 earlier configs remembered per edge |
 | Crypto report (§6m) | format 1; computed per request; exit 1 with a `bad` item |
@@ -4466,7 +4471,7 @@ create/rotate responses — never in GET or list responses, and never in logs.
 | Key exchange (§6i) | `edge_tls_handshakes_total` 8 paths × 11 groups (88 series); 8 subscribers per monitor; 16 tunnels tracked for `tunnel_kex_classical`; self-test at most 5s (P-256: 3.2-3.4 ms first, 1.15-1.24 ms later; ML-DSA-65: 5.4-11.4 ms first, 1.8-2.0 ms later), 1 MiB in-memory pipe, its error kept up to 512 bytes; alarm IDs 128 bytes; at most 16 `https://` proxies per `RequireTransport` |
 | Enrollment (edge, §6h) | attempts every 1s to 30s (backoff), 30s each; one WARN line per failure class every 30s; `last_error` 512 bytes; status server drained for 1s at hand-over; 64 KiB of headers, 10s to read them |
 | Tunnel HTTP/2 (§6h) | connector: 250 concurrent streams per connection (more queue at the edge), PING after 45s silent, answered within 15s, 30s write-byte timeout, 10s for the client preface; edge: PING every 15s answered within 15s, 1 MiB response header list, 30s write-byte timeout, 5s drain, 100s response-header timeout |
-| Reading an answer at the edge with trusted keys (measured: from the answer to `config applied`, first config / next revision, median of 5) | 5 MB: 361 / 321 ms; 5 MB with certificates 213 / 231 ms; 50 MB: 3.4 / 3.5 s; 50 MB with certificates 2.2 / 2.0 s |
+| Taking a config at an edge with trusted keys, decoding included (measured: time from the answer to `config applied` and peak memory of the process, first config / next revision, median of 5; the peaks were the same before D61) | 5 MB: 361 / 321 ms, 80 / 164 MiB; 5 MB with certificates: 213 / 231 ms, 62 / 85 MiB; 50 MB: 3.4 / 3.5 s, 616 / 1,378 MiB; 50 MB with certificates: 2.2 / 2.0 s, 443 / 663 MiB |
 | Config signatures (§6j) | 8 signatures per config and 8 signing keys; reported strings 64 bytes; 8 config verdicts kept per edge for the `sig_alg_*` alarms; an ML-DSA-65 signature 3309 bytes (4412 base64 characters), public key 1952 bytes, +4467 bytes per dual-signed config |
 
 ---

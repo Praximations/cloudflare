@@ -1,0 +1,3037 @@
+diff --git a/cmd/platform/cmd_dev.go b/cmd/platform/cmd_dev.go
+index 7e572f3..94383a3 100644
+--- a/cmd/platform/cmd_dev.go
++++ b/cmd/platform/cmd_dev.go
+@@ -209,6 +209,8 @@ func devEdgeConfig(dir string, hub *configsync.Hub, key ed25519.PrivateKey, toke
+ 		TrustedKeys: edgeconfig.NewKeys(key.Public().(ed25519.PublicKey)),
+ 		AdminToken:  token,
+ 		Logger:      log,
++		// Every request, so that a request ID can be found in the output.
++		RequestLogSample: 1,
+ 		// Local origins: loopback and private addresses are fine here,
+ 		// never in production.
+ 		Origins: egress.Policy{AllowLoopback: true, AllowPrivate: true},
+diff --git a/cmd/platform/cmd_edge.go b/cmd/platform/cmd_edge.go
+index 9421394..044fd28 100644
+--- a/cmd/platform/cmd_edge.go
++++ b/cmd/platform/cmd_edge.go
+@@ -8,17 +8,21 @@ import (
+ 	"flag"
+ 	"fmt"
+ 	"io/fs"
++	"log/slog"
+ 	"maps"
+ 	"net"
+ 	"net/http"
+ 	"os"
++	"os/signal"
+ 	"path/filepath"
+ 	"strings"
++	"syscall"
+ 	"time"
+ 
+ 	"github.com/Praximations/cloudflare/internal/assemble"
+ 	"github.com/Praximations/cloudflare/internal/edge"
+ 	"github.com/Praximations/cloudflare/internal/edge/egress"
++	"github.com/Praximations/cloudflare/internal/edge/telemetry"
+ )
+ 
+ // edgeFlags are the flags of `platform edge`.
+@@ -49,6 +53,7 @@ type edgeFlags struct {
+ 	dnsCookies                             bool
+ 
+ 	maxConns, maxConnsPerIP           int
++	zoneInflightShare                 float64
+ 	connLimitExempt                   prefixList
+ 	writeIdleTimeout                  time.Duration
+ 	http2MaxStreams                   int
+@@ -56,6 +61,10 @@ type edgeFlags struct {
+ 	adminCert, adminKey               string
+ 	adminInsecurePlaintext            bool
+ 
++	requestLog, logClientIP string
++	requestLogSample        float64
++	requestLogRate          int
++
+ 	// Post-quantum key exchange (cmd_connector.go: kexMode).
+ 	controlKex, tunnelKex kexMode
+ }
+@@ -103,6 +112,7 @@ func (f *edgeFlags) define(fs *flag.FlagSet) {
+ 
+ 	fs.IntVar(&f.maxConns, "max-conns", edge.DefaultMaxConns, "open HTTP and HTTPS `connections` in all; at the cap new ones wait in the listen backlog, from 90% keep-alives are off (0: no cap)")
+ 	fs.IntVar(&f.maxConnsPerIP, "max-conns-per-ip", edge.DefaultMaxConnsPerIP, "open HTTP and HTTPS `connections` per client IPv4 address or IPv6 /64 (an IPv6 /48 gets 4 times it); more are reset (0: no cap)")
++	fs.Float64Var(&f.zoneInflightShare, "zone-inflight-share", edge.DefaultZoneInflightShare, fmt.Sprintf("`part` of -max-conns (of %d with -max-conns 0) that the requests in progress of one zone may take once 75%% of it is in use, WebSockets included; a zone over it is answered 503 zone_overloaded instead of being sent to its origins, while its cached pages and rules go on (0 to 1; 0: off)", edge.DefaultMaxConns))
+ 	fs.Var(&f.connLimitExempt, "conn-limit-exempt", fmt.Sprintf("client `CIDR` exempt from -max-conns-per-ip (and its /48 cap) and from -tunnel-preauth-per-ip, e.g. a CGNAT range, a load balancer or connectors behind one NAT (repeatable, at most %d)", edge.MaxConnLimitExempt))
+ 	fs.DurationVar(&f.writeIdleTimeout, "response-write-idle-timeout", edge.DefaultResponseWriteIdleTimeout, "fail a response whose write to the client stalls this `long` (slow read, HTTP/2 zero window); idle time between writes is not counted (0: off)")
+ 	fs.IntVar(&f.http2MaxStreams, "http2-max-streams", edge.DefaultHTTP2MaxStreams, fmt.Sprintf("concurrent `streams` per HTTP/2 connection (1 to %d)", edge.MaxHTTP2MaxStreams))
+@@ -111,6 +121,10 @@ func (f *edgeFlags) define(fs *flag.FlagSet) {
+ 	fs.StringVar(&f.adminCert, "admin-cert-file", "", "PEM certificate chain `file`: serve the admin listener over TLS (with -admin-key-file)")
+ 	fs.StringVar(&f.adminKey, "admin-key-file", "", "PEM private key `file` of the admin listener")
+ 	fs.BoolVar(&f.adminInsecurePlaintext, "admin-insecure-plaintext", false, "acknowledge a plain-HTTP admin listener on a non-loopback address (a TLS proxy in front): no admin_plaintext alarm")
++	fs.StringVar(&f.requestLog, "request-log", edge.RequestLogStderr, "where the request log goes: stderr, none, or a `FILE` with one JSON object per line (mode 0600; renamed to FILE.1 at 100 MiB; SIGHUP opens FILE again, for logrotate). It has every blocked, challenged or failed request and a sample of the others")
++	fs.Float64Var(&f.requestLogSample, "request-log-sample", telemetry.DefaultSampleRate, "`part` of the ordinary requests in the request log (0 to 1; 0: none, 1: all)")
++	fs.IntVar(&f.requestLogRate, "request-log-rate", edge.DefaultRequestLogRate, fmt.Sprintf("request log `records` per second at most, shared evenly between the zones that have some; one line per zone and minute counts what was left out (at most %d; 0: no limit)", edge.MaxRequestLogRate))
++	fs.StringVar(&f.logClientIP, "log-client-ip", telemetry.LogClientIPFull, "client addresses in the request log: `full`, prefix (/24 of IPv4, /48 of IPv6) or none")
+ 	fs.Var(&f.controlKex, "control-kex", "key exchange with the control plane: `prefer` (measured; a classical one raises control_link_classical) or require (TLS 1.3 with a post-quantum hybrid group only, needs an https:// -control: a refused handshake raises control_kex_refused and the edge keeps serving its last-known-good config)")
+ 	fs.Var(&f.tunnelKex, "tunnel-kex", "key exchange of the tunnel listener: `prefer` (measured; a classical connector raises tunnel_kex_classical:<tunnel>) or require (TLS 1.3 with a post-quantum hybrid group only: classical connectors fail the handshake)")
+ }
+@@ -147,6 +161,9 @@ func runEdge(ctx context.Context, e *env, f *edgeFlags) int {
+ 	if err := f.checkConnLimits(); err != nil {
+ 		return e.usageErr(cmd, "%v", err)
+ 	}
++	if err := f.checkRequestLog(); err != nil {
++		return e.usageErr(cmd, "%v", err)
++	}
+ 	if f.controlURL != "" {
+ 		if err := checkProxyEnv(os.Getenv); err != nil {
+ 			return e.usageErr(cmd, "%v", err)
+@@ -182,6 +199,7 @@ func runEdge(ctx context.Context, e *env, f *edgeFlags) int {
+ 		cfg.Labels = nil
+ 	}
+ 	f.applyConnLimits(&cfg)
++	f.applyRequestLog(&cfg)
+ 	cfg.ControlKexRequire, cfg.TunnelKexRequire, cfg.KexSelfTest = f.controlKex.require(), f.tunnelKex.require(), kexSelfTest
+ 	var err error
+ 	if cfg.TrustedKeys, err = loadTrustedKeys(f.trustedKeys); err != nil {
+@@ -249,6 +267,12 @@ func runEdge(ctx context.Context, e *env, f *edgeFlags) int {
+ 		}
+ 	}
+ 
++	var hup chan os.Signal // nil: SIGHUP ends the process, as without a request log file
++	if f.requestLog != edge.RequestLogStderr && f.requestLog != edge.RequestLogNone {
++		hup = make(chan os.Signal, 1)
++		signal.Notify(hup, syscall.SIGHUP)
++		defer signal.Stop(hup)
++	}
+ 	if cfg.Listeners, err = assemble.Listen(assemble.ListenAddrs{
+ 		HTTP: f.http, HTTPS: f.https, DNS: f.dns, Tunnel: tunnelAddr, Admin: f.admin,
+ 	}); err != nil {
+@@ -265,6 +289,9 @@ func runEdge(ctx context.Context, e *env, f *edgeFlags) int {
+ 		}
+ 		return e.fail(fmt.Errorf("edge: %w", err))
+ 	}
++	if hup != nil {
++		go reopenOnSignal(ctx, hup, ed.Edge, e.log)
++	}
+ 	e.log.Info("edge starting", "edge_id", ed.ID, "source", sourceName(f), "state_dir", absPath(f.stateDir),
+ 		"http", addrs.HTTP, "https", addrs.HTTPS, "dns", addrs.DNS, "tunnel", addrs.Tunnel, "admin", addrs.Admin)
+ 	if err := ed.Run(ctx); err != nil {
+@@ -365,6 +392,8 @@ func (f *edgeFlags) checkConnLimits() error {
+ 		return fmt.Errorf("-max-conns must be 0 (no cap) or more, got %d", f.maxConns)
+ 	case f.maxConnsPerIP < 0:
+ 		return fmt.Errorf("-max-conns-per-ip must be 0 (no cap) or more, got %d", f.maxConnsPerIP)
++	case !(f.zoneInflightShare >= 0 && f.zoneInflightShare <= 1): // NaN too
++		return fmt.Errorf("-zone-inflight-share must be 0 (off) to 1, got %v", f.zoneInflightShare)
+ 	case len(f.connLimitExempt) > edge.MaxConnLimitExempt:
+ 		return fmt.Errorf("at most %d -conn-limit-exempt prefixes, got %d", edge.MaxConnLimitExempt, len(f.connLimitExempt))
+ 	case f.writeIdleTimeout < 0:
+@@ -396,6 +425,10 @@ func (f *edgeFlags) applyConnLimits(cfg *assemble.EdgeConfig) {
+ 	}
+ 	cfg.MaxConns = off(f.maxConns)
+ 	cfg.MaxConnsPerIP = off(f.maxConnsPerIP)
++	cfg.ZoneInflightShare = f.zoneInflightShare
++	if f.zoneInflightShare == 0 {
++		cfg.ZoneInflightShare = -1
++	}
+ 	cfg.ConnLimitExempt = f.connLimitExempt
+ 	cfg.ResponseWriteIdleTimeout = f.writeIdleTimeout
+ 	if f.writeIdleTimeout == 0 {
+@@ -406,3 +439,50 @@ func (f *edgeFlags) applyConnLimits(cfg *assemble.EdgeConfig) {
+ 	cfg.TunnelPreAuthPerIP = f.tunnelPreAuthIP
+ 	cfg.AdminInsecurePlaintext = f.adminInsecurePlaintext
+ }
++
++// checkRequestLog validates the request log flags.
++func (f *edgeFlags) checkRequestLog() error {
++	switch {
++	case f.requestLog == "":
++		return errors.New("-request-log must be stderr, none or a file")
++	case !(f.requestLogSample >= 0 && f.requestLogSample <= 1): // NaN too
++		return fmt.Errorf("-request-log-sample must be 0 (none) to 1 (all), got %v", f.requestLogSample)
++	case f.requestLogRate < 0 || f.requestLogRate > edge.MaxRequestLogRate:
++		return fmt.Errorf("-request-log-rate must be 0 (no limit) to %d, got %d", edge.MaxRequestLogRate, f.requestLogRate)
++	}
++	switch f.logClientIP {
++	case telemetry.LogClientIPFull, telemetry.LogClientIPPrefix, telemetry.LogClientIPNone:
++		return nil
++	}
++	return fmt.Errorf("-log-client-ip must be full, prefix or none, got %q", f.logClientIP)
++}
++
++// applyRequestLog copies the request log flags (checked) into cfg. The edge
++// reads 0 as "default" and negative as "none" or "no limit".
++func (f *edgeFlags) applyRequestLog(cfg *assemble.EdgeConfig) {
++	cfg.RequestLog, cfg.LogClientIP = f.requestLog, f.logClientIP
++	cfg.RequestLogSample, cfg.RequestLogRate = f.requestLogSample, f.requestLogRate
++	if f.requestLogSample == 0 {
++		cfg.RequestLogSample = -1
++	}
++	if f.requestLogRate == 0 {
++		cfg.RequestLogRate = -1
++	}
++}
++
++// reopenOnSignal opens the request log's file again on every signal, until
++// ctx ends.
++func reopenOnSignal(ctx context.Context, hup <-chan os.Signal, ed *edge.Edge, log *slog.Logger) {
++	for {
++		select {
++		case <-ctx.Done():
++			return
++		case <-hup:
++			if err := ed.ReopenRequestLog(); err != nil {
++				log.Error("SIGHUP: cannot open the request log again; it goes on into the file that was open", "err", err)
++			} else {
++				log.Info("SIGHUP: the request log's file was opened again")
++			}
++		}
++	}
++}
+diff --git a/cmd/platform/edge_isolation_flags_test.go b/cmd/platform/edge_isolation_flags_test.go
+new file mode 100644
+index 0000000..84c0556
+--- /dev/null
++++ b/cmd/platform/edge_isolation_flags_test.go
+@@ -0,0 +1,146 @@
++package main
++
++import (
++	"encoding/json"
++	"flag"
++	"io"
++	"net/http"
++	"os"
++	"os/signal"
++	"path/filepath"
++	"regexp"
++	"strings"
++	"syscall"
++	"testing"
++	"time"
++
++	"github.com/Praximations/cloudflare/internal/assemble"
++)
++
++// TestEdgeIsolationFlags: the flags for the share of a zone and the request
++// log, their defaults, and the assemble.EdgeConfig fields they become (the
++// edge reads 0 as its default, so a flag's 0 is passed as -1).
++func TestEdgeIsolationFlags(t *testing.T) {
++	type opts struct {
++		share    float64
++		log      string
++		sample   float64
++		rate     int
++		clientIP string
++	}
++	for _, tc := range []struct {
++		name    string
++		args    []string
++		want    opts
++		wantErr string
++	}{
++		{name: "defaults", want: opts{0.25, "stderr", 0.01, 200, "full"}},
++		{name: "off", args: []string{"-zone-inflight-share", "0", "-request-log", "none", "-request-log-sample", "0", "-request-log-rate", "0", "-log-client-ip", "none"},
++			want: opts{-1, "none", -1, -1, "none"}},
++		{name: "most", args: []string{"-zone-inflight-share", "1", "-request-log", "/var/log/edge.log", "-request-log-sample", "1", "-request-log-rate", "10000", "-log-client-ip", "prefix"},
++			want: opts{1, "/var/log/edge.log", 1, 10000, "prefix"}},
++		{name: "negative share", args: []string{"-zone-inflight-share", "-0.1"}, wantErr: "-zone-inflight-share must be 0 (off) to 1, got -0.1"},
++		{name: "share above 1", args: []string{"-zone-inflight-share", "25"}, wantErr: "-zone-inflight-share must be 0 (off) to 1, got 25"},
++		{name: "share NaN", args: []string{"-zone-inflight-share", "NaN"}, wantErr: "-zone-inflight-share must be 0 (off) to 1, got NaN"},
++		{name: "no log", args: []string{"-request-log", ""}, wantErr: "-request-log must be stderr, none or a file"},
++		{name: "negative sample", args: []string{"-request-log-sample", "-1"}, wantErr: "-request-log-sample must be 0 (none) to 1 (all), got -1"},
++		{name: "sample above 1", args: []string{"-request-log-sample", "1.5"}, wantErr: "-request-log-sample must be 0 (none) to 1 (all), got 1.5"},
++		{name: "sample NaN", args: []string{"-request-log-sample", "NaN"}, wantErr: "-request-log-sample must be 0 (none) to 1 (all), got NaN"},
++		{name: "negative rate", args: []string{"-request-log-rate", "-1"}, wantErr: "-request-log-rate must be 0 (no limit) to 10000, got -1"},
++		{name: "rate above max", args: []string{"-request-log-rate", "10001"}, wantErr: "-request-log-rate must be 0 (no limit) to 10000, got 10001"},
++		{name: "client IP mode", args: []string{"-log-client-ip", "half"}, wantErr: `-log-client-ip must be full, prefix or none, got "half"`},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			fs := flag.NewFlagSet("edge", flag.ContinueOnError)
++			fs.SetOutput(io.Discard)
++			f := &edgeFlags{}
++			f.define(fs)
++			if err := fs.Parse(tc.args); err != nil {
++				t.Fatal(err)
++			}
++			if tc.wantErr != "" {
++				code, _, stderr := runCmd(append([]string{"edge", "-config-file", "x", "-http", "", "-https", "", "-dns", "", "-tunnel", "", "-admin", ""}, tc.args...)...)
++				if code != exitUsage || !strings.Contains(stderr, tc.wantErr+"\n") {
++					t.Fatalf("exit %d, want %d with %q:\n%s", code, exitUsage, tc.wantErr, stderr)
++				}
++				return
++			}
++			if err := f.checkConnLimits(); err != nil {
++				t.Fatal(err)
++			}
++			if err := f.checkRequestLog(); err != nil {
++				t.Fatal(err)
++			}
++			var cfg assemble.EdgeConfig
++			f.applyConnLimits(&cfg)
++			f.applyRequestLog(&cfg)
++			if got := (opts{cfg.ZoneInflightShare, cfg.RequestLog, cfg.RequestLogSample, cfg.RequestLogRate, cfg.LogClientIP}); got != tc.want {
++				t.Fatalf("got %+v, want %+v", got, tc.want)
++			}
++		})
++	}
++	// platform dev differs from these defaults in one value: it logs every
++	// request.
++	if cfg := devEdgeConfig("state", nil, make([]byte, 64), "tok", nil); cfg.RequestLogSample != 1 || cfg.RequestLog != "" || cfg.RequestLogRate != 0 || cfg.LogClientIP != "" || cfg.ZoneInflightShare != 0 {
++		t.Errorf("dev edge: %+v", cfg)
++	}
++}
++
++// TestRequestLogFileFlag: the request log of a running edge goes to the file
++// of -request-log, and SIGHUP opens it again after it was moved away.
++func TestRequestLogFileFlag(t *testing.T) {
++	own := make(chan os.Signal, 1) // so that the signal cannot end the test, whatever the edge does
++	signal.Notify(own, syscall.SIGHUP)
++	defer signal.Stop(own)
++
++	dir := t.TempDir()
++	path := filepath.Join(dir, "requests.log")
++	ed := start(t, "edge", "-config-file", publishedConfig(t, nil), "-state-dir", filepath.Join(dir, "state"), "-edge-id", "edge-log",
++		"-http", "127.0.0.1:0", "-https", "", "-dns", "", "-tunnel", "", "-admin", "", "-log-level", "info",
++		"-request-log", path, "-log-client-ip", "prefix")
++	addr := ed.waitFor(ed.err, regexp.MustCompile(`msg="edge serving" .* http=(\S+) `))[1]
++	client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
++	// request asks for a host the edge does not know, which is always logged,
++	// and waits for the record.
++	request := func(reqPath string) {
++		t.Helper()
++		resp, err := client.Get("http://" + addr + reqPath)
++		if err != nil {
++			t.Fatal(err)
++		}
++		resp.Body.Close()
++		for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
++			b, _ := os.ReadFile(path)
++			if strings.Contains(string(b), `"path":"`+reqPath+`"`) {
++				var r struct {
++					ClientIP string `json:"client_ip"`
++				}
++				if err := json.NewDecoder(strings.NewReader(string(b))).Decode(&r); err != nil || r.ClientIP != "127.0.0.0/24" {
++					t.Fatalf("client_ip %q, %v", r.ClientIP, err)
++				}
++				return
++			}
++			if time.Now().After(deadline) {
++				t.Fatalf("no record of %s in %q\n%s", reqPath, b, ed.err.String())
++			}
++		}
++	}
++	request("/one")
++	if err := os.Rename(path, path+".old"); err != nil {
++		t.Fatal(err)
++	}
++	if err := syscall.Kill(os.Getpid(), syscall.SIGHUP); err != nil {
++		t.Fatal(err)
++	}
++	ed.waitFor(ed.err, regexp.MustCompile(`SIGHUP: the request log's file was opened again`))
++	request("/two")
++	if b := mustRead(t, path); strings.Contains(b, "/one") {
++		t.Fatalf("the new file has an old record: %s", b)
++	}
++	if code := ed.stop(); code != exitOK {
++		t.Fatalf("exit %d", code)
++	}
++	if strings.Contains(ed.err.String(), "request_record") {
++		t.Fatalf("records in the edge's log as well:\n%s", ed.err.String())
++	}
++}
+diff --git a/internal/assemble/edge.go b/internal/assemble/edge.go
+index f17def2..5a25357 100644
+--- a/internal/assemble/edge.go
++++ b/internal/assemble/edge.go
+@@ -134,10 +134,17 @@ type EdgeConfig struct {
+ 	// Connection limits of the edge (see the edge.Options fields of the
+ 	// same names; zero values are the production defaults).
+ 	MaxConns, MaxConnsPerIP              int
++	ZoneInflightShare                    float64
+ 	ConnLimitExempt                      []netip.Prefix
+ 	ResponseWriteIdleTimeout             time.Duration
+ 	HTTP2MaxStreams                      int
+ 	TunnelPreAuthMax, TunnelPreAuthPerIP int
++	// Request log of the edge (see the edge.Options fields of the same names;
++	// zero values are the defaults).
++	RequestLog       string
++	RequestLogSample float64
++	RequestLogRate   int
++	LogClientIP      string
+ 	// AdminTLS serves the admin listener over TLS; AdminInsecurePlaintext
+ 	// acknowledges plain HTTP on a non-loopback address (edge.Options).
+ 	AdminTLS               *tls.Config
+@@ -316,11 +323,16 @@ func NewEdge(ctx context.Context, cfg EdgeConfig) (_ *Edge, err error) {
+ 
+ 		MaxConns:                 cfg.MaxConns,
+ 		MaxConnsPerIP:            cfg.MaxConnsPerIP,
++		ZoneInflightShare:        cfg.ZoneInflightShare,
+ 		ConnLimitExempt:          cfg.ConnLimitExempt,
+ 		ResponseWriteIdleTimeout: cfg.ResponseWriteIdleTimeout,
+ 		HTTP2MaxStreams:          cfg.HTTP2MaxStreams,
+ 		TunnelPreAuthMax:         cfg.TunnelPreAuthMax,
+ 		TunnelPreAuthPerIP:       cfg.TunnelPreAuthPerIP,
++		RequestLog:               cfg.RequestLog,
++		RequestLogSample:         cfg.RequestLogSample,
++		RequestLogRate:           cfg.RequestLogRate,
++		LogClientIP:              cfg.LogClientIP,
+ 		AdminTLS:                 cfg.AdminTLS,
+ 		AdminInsecurePlaintext:   cfg.AdminInsecurePlaintext,
+ 		WarnUnsignedConfig:       cfg.WarnUnsignedConfig,
+diff --git a/internal/edge/cache/stage.go b/internal/edge/cache/stage.go
+index 1ecb46a..da3afe3 100644
+--- a/internal/edge/cache/stage.go
++++ b/internal/edge/cache/stage.go
+@@ -149,7 +149,8 @@ func (v *View) serve(st *stageState, rw *respWriter, r *http.Request, next http.
+ 	}
+ 
+ 	var fl *flight
+-	if !rq.head && !rq.auth {
++	// A zone over its share of a busy edge gets no place to wait in either.
++	if !rq.head && !rq.auth && !rq.info.ZoneBusy {
+ 		var leader bool
+ 		fl, leader = rt.flights.join(rq.varKey, rq.now, rt.opts.CollapseTimeout)
+ 		if fl != nil && !leader {
+diff --git a/internal/edge/cache/zonebusy_test.go b/internal/edge/cache/zonebusy_test.go
+new file mode 100644
+index 0000000..349607c
+--- /dev/null
++++ b/internal/edge/cache/zonebusy_test.go
+@@ -0,0 +1,55 @@
++package cache
++
++import (
++	"net/http"
++	"testing"
++	"time"
++
++	"github.com/Praximations/cloudflare/internal/edge/reqctx"
++	"github.com/Praximations/cloudflare/internal/edgeconfig"
++)
++
++// A request of a zone over its share of a busy edge does not wait for another
++// one's fetch: it would hold a place all the while. It goes on to be refused,
++// and gets the stale copy instead if there is one.
++func TestBusyZoneDoesNotWait(t *testing.T) {
++	h := newHarness(t, &edgeconfig.Cache{StaleIfError: dur(time.Hour)})
++	busy := func(_ *http.Request, info *reqctx.Info) { info.ZoneBusy = true }
++	h.origin.set(respond(200, "good", "Cache-Control", "max-age=10"))
++	h.do("GET", "http://example.com/stale")
++	h.clock.Advance(20 * time.Second)
++
++	release := make(chan struct{})
++	h.origin.set(func(w http.ResponseWriter, r *http.Request) {
++		if reqctx.From(r.Context()).ZoneBusy { // what proxy.LimitZone does
++			reqctx.From(r.Context()).EdgeError = reqctx.ErrZoneOverloaded
++			respond(503, "overloaded", "Cache-Control", "no-store", "X-Edge-Error", reqctx.ErrZoneOverloaded)(w, r)
++			return
++		}
++		<-release // an origin that does not answer
++		respond(200, "late", "Cache-Control", "max-age=10")(w, r)
++	})
++	leaders := make(chan struct{})
++	for _, path := range []string{"/new", "/stale"} {
++		go func() { doReq(h.h, "GET", "http://example.com"+path); leaders <- struct{}{} }()
++	}
++	waitFor(t, "the leaders at the origin", func() bool { return h.origin.count() == 3 })
++
++	done := make(chan struct{})
++	go func() {
++		defer close(done)
++		if res := doReq(h.h, "GET", "http://example.com/new", busy); res.Code != 503 || res.Body.String() != "overloaded" {
++			t.Errorf("nothing stored: %d %q, want the 503", res.Code, res.Body)
++		}
++		expect(t, doReq(h.h, "GET", "http://example.com/stale", busy), 200, StatusStale, "good")
++	}()
++	select {
++	case <-done:
++	case <-time.After(5 * time.Second):
++		t.Error("a request of a busy zone waits for the leader")
++	}
++	close(release)
++	<-leaders
++	<-leaders
++	<-done
++}
+diff --git a/internal/edge/doc.go b/internal/edge/doc.go
+index a04b184..db8b3b8 100644
+--- a/internal/edge/doc.go
++++ b/internal/edge/doc.go
+@@ -12,8 +12,14 @@
+ // A generation is one loaded config with every module view built from it
+ // (proxy, security, cache, dns) and the HTTP handler composed once:
+ //
+-//	proxy.Ingress -> [Options.Chaos] -> security.Security -> proxy.Router
+-//	    -> security.CachePhase -> cache.Stage -> proxy.Forwarder
++//	proxy.Ingress -> [Options.Chaos] -> proxy.CountZone -> security.Security
++//	    -> proxy.Router -> security.CachePhase -> cache.Stage
++//	    -> proxy.LimitZone -> proxy.Forwarder
++//
++// proxy.CountZone and proxy.LimitZone keep one zone from taking the whole
++// edge (Options.ZoneInflightShare): the first counts the requests in progress,
++// the second refuses those of a zone over its share, after its rules and the
++// cache.
+ //
+ // security.Security serves the challenge verification endpoint
+ // (POST /.well-known/edge-challenge/verify) itself before any phase and
+diff --git a/internal/edge/edge.go b/internal/edge/edge.go
+index 5bd3dba..16cee10 100644
+--- a/internal/edge/edge.go
++++ b/internal/edge/edge.go
+@@ -190,6 +190,14 @@ type Options struct {
+ 	// DefaultMaxConns (32768); negative means no cap. A fixed number, not
+ 	// derived from RLIMIT_NOFILE (see package connguard).
+ 	MaxConns int
++	// ZoneInflightShare is the part of MaxConns (of DefaultMaxConns without a
++	// cap) that the requests in progress of one zone may take while the edge
++	// is busy: when more than 75% of MaxConns requests are in progress, a zone
++	// over its share is answered 503 zone_overloaded instead of being
++	// forwarded to its origins. What its rules and the cache answer keeps
++	// working. Default DefaultZoneInflightShare (0.25); negative turns it off;
++	// at most 1.
++	ZoneInflightShare float64
+ 	// MaxConnsPerIP caps the open connections of one client (an IPv4
+ 	// address, an IPv6 /64) on those listeners; one more is reset at once.
+ 	// The clients of one IPv6 /48 share 4 times it (one subscriber's
+@@ -250,6 +258,21 @@ type Options struct {
+ 	// ControlKex describes the link to the control plane for the
+ 	// key-exchange alarms (set by the composition root).
+ 	ControlKex ControlKexOptions
++	// RequestLog is where the request log goes: a sample of the requests and
++	// every blocked, challenged or failed one (telemetry.Record). "" or
++	// "stderr": one line each through Logger; "none": nowhere; anything else
++	// is the path of a file (telemetry.LogFile; ReopenRequestLog).
++	RequestLog string
++	// RequestLogSample is the part of the ordinary requests that is logged, at
++	// most 1. Default telemetry.DefaultSampleRate (0.01); negative means none.
++	RequestLogSample float64
++	// RequestLogRate bounds the records per second, shared fairly between the
++	// zones (telemetry.Options.LogRate), at most MaxRequestLogRate. Default
++	// DefaultRequestLogRate (200); negative means no limit.
++	RequestLogRate int
++	// LogClientIP is how much of the client address the request log has:
++	// "full" (default), "prefix" (/24, /48) or "none".
++	LogClientIP string
+ 	// AccessLog writes one log line per visitor request (the proxy's
+ 	// access log, with the tls_kex field). Default off.
+ 	AccessLog bool
+@@ -293,6 +316,13 @@ const (
+ 	// DefaultRequestBodyIdleTimeout: see Options.RequestBodyIdleTimeout.
+ 	DefaultRequestBodyIdleTimeout = 60 * time.Second
+ 
++	// DefaultZoneInflightShare: see Options.ZoneInflightShare.
++	DefaultZoneInflightShare = 0.25
++
++	// DefaultRequestLogRate and MaxRequestLogRate: see Options.RequestLogRate.
++	DefaultRequestLogRate = 200
++	MaxRequestLogRate     = telemetry.MaxLogRate
++
+ 	// lkgFile is the last-known-good file inside StateDir.
+ 	lkgFile = "lkg.json"
+ 	// maxSummaryBytes bounds the telemetry summary in a status report.
+@@ -340,6 +370,7 @@ type Edge struct {
+ 	outliers  *health.Outliers
+ 	tunnels   *tunnel.Registry
+ 	collector *telemetry.Collector
++	logFile   *telemetry.LogFile // nil: the request log does not go to a file
+ 	reg       *telemetry.Registry
+ 	dns       *dnsserver.Server
+ 	contact   configsync.ContactReporter // nil: always in contact
+@@ -393,8 +424,9 @@ type Edge struct {
+ 	// Counters and test knobs.
+ 	rejects, reverts, summaryDrops, reportErrors *telemetry.Counter
+ 	statusTruncations                            *telemetry.Counter
+-	maxSummary                                   int           // summary bound (tests lower it)
+-	wdInterval                                   time.Duration // watchdog check period
++	zoneOverloaded                               *telemetry.CounterVec // per zone name
++	maxSummary                                   int                   // summary bound (tests lower it)
++	wdInterval                                   time.Duration         // watchdog check period
+ 	backoffMin, backoffMax                       time.Duration
+ 	jitter                                       func(n int64) int64
+ 	shutdownTimeout                              time.Duration
+@@ -470,10 +502,20 @@ func New(o Options) (*Edge, error) {
+ 	if err := checkConnGuard(o); err != nil {
+ 		return nil, err
+ 	}
++	switch s := o.ZoneInflightShare; {
++	case s != s || s > 1: // NaN or above 1
++		return nil, errors.New("edge: ZoneInflightShare must be at most 1 (negative turns it off)")
++	case s == 0:
++		o.ZoneInflightShare = DefaultZoneInflightShare
++	}
+ 	trustPolicy, err := edgeconfig.NewTrustPolicy(o.TrustedKeys, o.RequiredSigAlgs) // trust_alarms.go
+ 	if err != nil {
+ 		return nil, fmt.Errorf("edge: %w", err)
+ 	}
++	logOpts, err := requestLogOptions(o) // request_log.go; it opens the file, so nothing after it may fail
++	if err != nil {
++		return nil, err
++	}
+ 	o.Watchdog = o.Watchdog.withDefaults()
+ 	o.Labels = maps.Clone(o.Labels)
+ 	o.TrustedKeys = maps.Clone(o.TrustedKeys)
+@@ -511,10 +553,15 @@ func New(o Options) (*Edge, error) {
+ 
+ 	e.reg = telemetry.NewRegistry()
+ 	e.kex = newKex(e)
+-	e.collector = telemetry.NewCollector(telemetry.Options{Registry: e.reg, Logger: o.Logger, Now: o.Now})
++	logOpts.Registry, logOpts.Logger, logOpts.Now = e.reg, o.Logger, o.Now
++	e.collector, e.logFile = telemetry.NewCollector(logOpts), logOpts.LogFile
+ 	e.checker = health.NewChecker(health.Options{Logger: o.Logger, RootCAs: o.OriginRootCAs, OriginGuard: guard, DialTimeout: 5 * time.Second, Jitter: true, TLSKex: e.kex.mon})
+ 	e.outliers = health.NewOutliers(o.Now)
+ 	e.cg = newConnGuard(e)
++	maxConns, _, _ := e.cg.limiter.Caps()
++	if maxConns <= 0 { // no cap
++		maxConns = DefaultMaxConns
++	}
+ 	e.tunnels = tunnel.NewRegistry(e.tunnelAuthOptions(e.kex.tunnelOptions(e.cg.tunnelOptions(tunnel.Options{Logger: o.Logger, TLSConfig: o.TunnelTLS, Now: o.Now}))))
+ 	e.rts = runtimes{
+ 		proxy: proxy.NewRuntime(proxy.Options{
+@@ -528,6 +575,8 @@ func New(o Options) (*Edge, error) {
+ 			OnComplete:    e.onComplete,
+ 			TLSKex:        e.kex.mon,
+ 			AccessLog:     o.AccessLog,
++			MaxInProgress: maxConns,
++			ZoneShare:     o.ZoneInflightShare,
+ 		}),
+ 		sec:   security.NewRuntime(security.Options{Logger: o.Logger, Now: o.Now, Country: o.Country}),
+ 		cache: cache.NewRuntime(cache.Options{Logger: o.Logger, Now: o.Now}),
+@@ -595,8 +644,11 @@ func (e *Edge) onComplete(info *reqctx.Info, status int, bytes int64, dur time.D
+ 		return
+ 	}
+ 	e.collector.Observe(info, status, bytes, dur)
+-	if info.EdgeError == reqctx.ErrInternal || info.EdgeError == reqctx.ErrPolicyUnavailable {
++	switch info.EdgeError {
++	case reqctx.ErrInternal, reqctx.ErrPolicyUnavailable:
+ 		poke(e.wdCh)
++	case reqctx.ErrZoneOverloaded:
++		e.zoneOverloaded.With(info.ZoneName).Inc()
+ 	}
+ }
+ 
+diff --git a/internal/edge/generation.go b/internal/edge/generation.go
+index 2f582d1..f3b1efc 100644
+--- a/internal/edge/generation.go
++++ b/internal/edge/generation.go
+@@ -109,7 +109,7 @@ func buildGeneration(rts runtimes, cfg *edgeconfig.Config, chaos func(*edgeconfi
+ 	}
+ 
+ 	// The chain order is fixed (see the package documentation).
+-	inner := g.sec.Security(g.proxy.Router(g.sec.CachePhase(g.cache.Stage(g.proxy.Forwarder()))))
++	inner := g.proxy.CountZone(g.sec.Security(g.proxy.Router(g.sec.CachePhase(g.cache.Stage(g.proxy.LimitZone(g.proxy.Forwarder()))))))
+ 	if chaos != nil {
+ 		if h := chaos(cfg, inner); h != nil {
+ 			inner = h
+diff --git a/internal/edge/isolation_test.go b/internal/edge/isolation_test.go
+new file mode 100644
+index 0000000..e31c4d5
+--- /dev/null
++++ b/internal/edge/isolation_test.go
+@@ -0,0 +1,360 @@
++package edge
++
++import (
++	"context"
++	"encoding/json"
++	"fmt"
++	"io"
++	"log/slog"
++	"math"
++	"net"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"slices"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/Praximations/cloudflare/internal/edgeconfig"
++)
++
++// hungOrigin accepts connections and never answers.
++func hungOrigin(t testing.TB) string {
++	t.Helper()
++	ln := listen(t)
++	var mu sync.Mutex
++	var conns []net.Conn
++	go func() {
++		for {
++			c, err := ln.Accept()
++			if err != nil {
++				return
++			}
++			mu.Lock()
++			conns = append(conns, c)
++			mu.Unlock()
++		}
++	}()
++	t.Cleanup(func() {
++		ln.Close()
++		mu.Lock()
++		defer mu.Unlock()
++		for _, c := range conns {
++			c.Close()
++		}
++	})
++	return "http://" + ln.Addr().String()
++}
++
++// twoZones is a config with the zones a.test (z1), whose origin hangs but for
++// /cached, and b.test (z2), whose origin answers. a.test has a cache.
++func twoZones(t testing.TB, hungURL, goodURL string) *edgeconfig.Config {
++	return testConfig(t, 1, hungURL, func(c *edgeconfig.Config) {
++		h, p := hostPort(t, goodURL)
++		c.Pools = append(c.Pools, testPool("good", h, p))
++		zone := func(id, name string, routes ...edgeconfig.Route) edgeconfig.Zone {
++			z := c.Zones[0]
++			z.ID, z.Name = id, name
++			z.Records = []string{soa(name), name + ". 3600 IN NS ns1." + name + "."}
++			z.Proxied = []edgeconfig.ProxiedName{{Name: "www." + name}}
++			z.Hosts = []edgeconfig.Host{{Name: "www." + name, Routes: routes}}
++			return z
++		}
++		a := zone("z1", "a.test", edgeconfig.Route{ID: "ra1", PathPrefix: "/cached", Pools: []string{"good"}}, edgeconfig.Route{ID: "ra2", PathPrefix: "/", Pools: []string{"p1"}})
++		a.Cache = &edgeconfig.Cache{MaxObjectSize: 1 << 20, QueryString: "include", StaleIfError: edgeconfig.Duration(time.Hour)}
++		c.Zones = []edgeconfig.Zone{a, zone("z2", "b.test", edgeconfig.Route{ID: "rb", PathPrefix: "/", Pools: []string{"good"}})}
++	})
++}
++
++func cachedOrigin(t testing.TB) *httptest.Server {
++	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
++		w.Header().Set("Cache-Control", "max-age=600")
++		_, _ = io.WriteString(w, "good")
++	}))
++	t.Cleanup(s.Close)
++	return s
++}
++
++// A zone whose origin does not answer must not take the edge down for the
++// others: 300 requests to it on an edge with 300 places.
++func TestHungOriginLeavesOtherZones(t *testing.T) {
++	for _, tc := range []struct {
++		name, path string
++		share      float64
++		isolated   bool
++	}{
++		{"requests to many URLs", "/hang?%d", 0, true},
++		{"requests to one URL", "/same", 0, true}, // they would wait for one another in the cache
++		{"share off", "/hang?%d", -1, false},      // as before there was a share
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			clk := newClock()
++			ln := listen(t)
++			e := newTestEdge(t, Options{Now: clk.Now, MaxConns: 300, MaxConnsPerIP: -1, ZoneInflightShare: tc.share, Listeners: Listeners{HTTP: ln}})
++			mustLoad(t, e, twoZones(t, hungOrigin(t), cachedOrigin(t).URL))
++			runEdge(t, e)
++			waitFor(t, 5*time.Second, "serving", e.serving.Load)
++			get := func(host, path string) (*http.Response, string, error) {
++				client := &http.Client{Timeout: time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
++				req, _ := http.NewRequest("GET", "http://"+ln.Addr().String()+path, nil)
++				req.Host = host
++				resp, err := client.Do(req)
++				if err != nil {
++					return nil, "", err
++				}
++				defer resp.Body.Close()
++				b, err := io.ReadAll(resp.Body)
++				return resp, string(b), err
++			}
++			if _, body, err := get("www.a.test", "/cached/1"); err != nil || body != "good" {
++				t.Fatal(body, err)
++			}
++
++			for i := range 300 {
++				c, err := net.Dial("tcp", ln.Addr().String())
++				if err != nil {
++					t.Fatal(err)
++				}
++				defer c.Close()
++				path := tc.path
++				if strings.Contains(path, "%d") {
++					path = fmt.Sprintf(path, i)
++				}
++				if _, err := fmt.Fprintf(c, "GET %s HTTP/1.1\r\nHost: www.a.test\r\nConnection: close\r\n\r\n", path); err != nil {
++					t.Fatal(err)
++				}
++			}
++			if !tc.isolated {
++				waitFor(t, 10*time.Second, "the edge to be full", func() bool { return e.rts.proxy.InProgress() == 300 })
++				if resp, _, err := get("www.b.test", "/"); err == nil {
++					t.Fatalf("a full edge answered %d", resp.StatusCode)
++				}
++				return
++			}
++			waitFor(t, 5*time.Second, "the zone to be refused", func() bool { return metric(t, e, `edge_zone_overloaded_total{zone="a.test"}`) == "75" })
++			if n := e.rts.proxy.InProgress(); n != 225 || metric(t, e, "edge_requests_in_progress") != "225" {
++				t.Errorf("%d requests in progress (metric %s), want 225", n, metric(t, e, "edge_requests_in_progress"))
++			}
++			for range 5 {
++				if _, body, err := get("www.b.test", "/"); err != nil || body != "good" {
++					t.Fatalf("the other zone: %q %v", body, err)
++				}
++			}
++			resp, _, err := get("www.a.test", "/new")
++			if err != nil || resp.StatusCode != 503 || resp.Header.Get("X-Edge-Error") != "zone_overloaded" || resp.Header.Get("Retry-After") != "5" || resp.Header.Get("Cache-Control") != "no-store" {
++				t.Fatalf("a new request to the hung zone: %+v %v", resp, err)
++			}
++			if resp, body, err := get("www.a.test", "/cached/1"); err != nil || body != "good" || resp.Header.Get("Edge-Cache-Status") != "HIT" {
++				t.Fatalf("a cached page of the hung zone: %+v %v", resp, err)
++			}
++			if a := overloadAlarms(e); len(a) != 0 {
++				t.Fatalf("alarms at once: %v", a)
++			}
++			clk.Advance(ZoneOverloadedAlarmAfter)
++			if a := overloadAlarms(e); !slices.Equal(a, []string{"zone_overloaded:z1"}) {
++				t.Fatalf("alarms after a minute: %v", a)
++			}
++		})
++	}
++}
++
++func overloadAlarms(e *Edge) []string {
++	return slices.DeleteFunc(e.Status().Alarms, func(a string) bool { return !strings.HasPrefix(a, AlarmZoneOverloadedPrefix) })
++}
++
++// hold keeps n requests to url in progress in e until free is called.
++func hold(t testing.TB, e *Edge, url string, n int) (free func()) {
++	t.Helper()
++	ctx, cancel := context.WithCancel(context.Background())
++	var wg sync.WaitGroup
++	want := e.rts.proxy.InProgress() + int64(n)
++	for i := range n {
++		wg.Go(func() {
++			e.Handler().ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", fmt.Sprint(url, "?", i), nil).WithContext(ctx))
++		})
++	}
++	free = sync.OnceFunc(func() { cancel(); wg.Wait() })
++	t.Cleanup(free)
++	waitFor(t, 10*time.Second, "the requests to be in progress", func() bool { return e.rts.proxy.InProgress() == want })
++	return free
++}
++
++// An overloaded zone's visitors get a stale copy where the zone's cache has
++// one and stale_if_error allows it.
++func TestOverloadedZoneServesStale(t *testing.T) {
++	clk := newClock()
++	e := newTestEdge(t, Options{Now: clk.Now, MaxConns: 40})
++	cfg := twoZones(t, hungOrigin(t), cachedOrigin(t).URL)
++	mustLoad(t, e, cfg)
++	get := func(path string) *httptest.ResponseRecorder { return do(e.Handler(), "GET", "http://www.a.test"+path) }
++	if r := get("/cached/1"); r.Code != 200 {
++		t.Fatal(r.Code)
++	}
++	clk.Advance(601 * time.Second) // it has expired
++	free := hold(t, e, "http://www.a.test/hang", 30)
++	if r := get("/cached/1"); r.Code != 200 || r.Body.String() != "good" || r.Header().Get("Edge-Cache-Status") != "STALE" {
++		t.Errorf("expired page of an overloaded zone: %d %q %v, want the stale copy", r.Code, r.Body, r.Header())
++	}
++	if r := get("/cached/2"); r.Code != 503 || r.Header().Get("X-Edge-Error") != "zone_overloaded" {
++		t.Errorf("page without a copy: %d %v", r.Code, r.Header())
++	}
++	if n := metric(t, e, `edge_zone_overloaded_total{zone="a.test"}`); n != "2" {
++		t.Errorf("edge_zone_overloaded_total = %s, want 2", n)
++	}
++	free()
++	if r := get("/cached/1"); r.Code != 200 || r.Header().Get("Edge-Cache-Status") == "STALE" {
++		t.Errorf("after the requests ended: %d %v", r.Code, r.Header())
++	}
++}
++
++// At most 16 zones are named, so the other alarms keep room.
++func TestZoneOverloadedAlarmsAreBounded(t *testing.T) {
++	clk := newClock()
++	e := newTestEdge(t, Options{Now: clk.Now, MaxConns: 100, ZoneInflightShare: 0.01})
++	mustLoad(t, e, testConfig(t, 1, hungOrigin(t), func(c *edgeconfig.Config) {
++		z := c.Zones[0]
++		c.Zones = nil
++		for i := range 20 {
++			z := z
++			z.ID, z.Name = fmt.Sprintf("z%02d", i), fmt.Sprintf("z%02d.test", i)
++			z.Records = []string{soa(z.Name), z.Name + ". 3600 IN NS ns1." + z.Name + "."}
++			z.Proxied = []edgeconfig.ProxiedName{{Name: "www." + z.Name}}
++			z.Hosts = []edgeconfig.Host{{Name: "www." + z.Name, Routes: z.Hosts[0].Routes}}
++			c.Zones = append(c.Zones, z)
++		}
++	}))
++	for i := range 20 {
++		hold(t, e, fmt.Sprintf("http://www.z%02d.test/", i), 3)
++	}
++	hold(t, e, "http://www.z00.test/", 15) // 75 of 100 in use
++	for i := range 20 {
++		if r := do(e.Handler(), "GET", fmt.Sprintf("http://www.z%02d.test/", i)); r.Code != 503 {
++			t.Fatalf("zone %d: status %d", i, r.Code)
++		}
++	}
++	clk.Advance(ZoneOverloadedAlarmAfter)
++	if a := overloadAlarms(e); len(a) != 16 || a[0] != "zone_overloaded:z00" || a[15] != "zone_overloaded:z15" {
++		t.Fatalf("alarms %v, want z00 to z15", a)
++	}
++}
++
++func TestIsolationOptionsChecked(t *testing.T) {
++	dir := t.TempDir()
++	for name, o := range map[string]Options{
++		"share above 1":       {ZoneInflightShare: 1.01},
++		"share NaN":           {ZoneInflightShare: math.NaN()},
++		"sample above 1":      {RequestLogSample: 1.01},
++		"sample NaN":          {RequestLogSample: math.NaN()},
++		"rate above max":      {RequestLogRate: MaxRequestLogRate + 1},
++		"client IP mode":      {LogClientIP: "some"},
++		"log in no directory": {RequestLog: filepath.Join(dir, "no", "req.log")},
++		"log is a directory":  {RequestLog: dir},
++	} {
++		o.EdgeID, o.Source, o.Logger = "edge-1", &fakeSource{}, quietLogger()
++		if e, err := New(o); err == nil {
++			_ = e.Close()
++			t.Errorf("%s: New accepted it", name)
++		}
++	}
++}
++
++func countRecords(log *lockedBuffer) int { return strings.Count(log.String(), "msg=request_record") }
++
++// Where the request log goes and what is in it. Each edge answers 20 ordinary
++// requests and 3 for an unknown host, which are always logged.
++func TestRequestLogOptions(t *testing.T) {
++	origin := newOrigin(t, "a")
++	path := filepath.Join(t.TempDir(), "req.log")
++	for _, tc := range []struct {
++		name        string
++		o           Options
++		log, file   int // records there
++		ip          string
++		rateLimited string
++	}{
++		{"default", Options{RequestLogSample: -1}, 3, 0, "", "0"},
++		{"stderr", Options{RequestLog: "stderr", RequestLogSample: 1}, 23, 0, "", "0"},
++		{"none", Options{RequestLog: "none", RequestLogSample: 1}, 0, 0, "", "0"},
++		{"file", Options{RequestLog: path, RequestLogSample: 1}, 0, 23, "198.51.100.7", "0"},
++		{"file, prefix", Options{RequestLog: path, RequestLogSample: 1, LogClientIP: "prefix"}, 0, 23, "198.51.100.0/24", "0"},
++		{"file, none", Options{RequestLog: path, RequestLogSample: 1, LogClientIP: "none"}, 0, 23, "", "0"},
++		{"no limit", Options{RequestLogSample: 1, RequestLogRate: -1}, 23, 0, "", "0"},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			_ = os.Remove(path)
++			log := &lockedBuffer{}
++			tc.o.Logger = slog.New(slog.NewTextHandler(log, nil))
++			e := newTestEdge(t, tc.o)
++			mustLoad(t, e, testConfig(t, 1, origin.URL))
++			for range 20 {
++				do(e.Handler(), "GET", "http://"+testHost+"/")
++			}
++			for range 3 {
++				do(e.Handler(), "GET", "http://unknown.test/")
++			}
++			if s := e.collector.Summary(); s.Requests != 23 {
++				t.Errorf("analytics count %d requests, want 23", s.Requests)
++			}
++			if err := e.Close(); err != nil {
++				t.Fatal(err)
++			}
++			if n := countRecords(log); n != tc.log {
++				t.Errorf("%d records in the edge's log, want %d", n, tc.log)
++			}
++			b, _ := os.ReadFile(path)
++			if n := strings.Count(string(b), "\n"); n != tc.file {
++				t.Fatalf("%d records in the file, want %d", n, tc.file)
++			}
++			if tc.file > 0 {
++				var r struct {
++					ClientIP string `json:"client_ip"`
++				}
++				if err := json.NewDecoder(strings.NewReader(string(b))).Decode(&r); err != nil || r.ClientIP != tc.ip {
++					t.Errorf("client_ip %q (%v), want %q", r.ClientIP, err, tc.ip)
++				}
++			}
++			if n := metric(t, e, `telemetry_dropped_total{reason="rate_limited"}`); n != tc.rateLimited {
++				t.Errorf("rate_limited %s, want %s", n, tc.rateLimited)
++			}
++		})
++	}
++}
++
++// By default 200 records a second are logged, however many requests are
++// blocked.
++func TestRequestLogDefaultRate(t *testing.T) {
++	log := &lockedBuffer{}
++	e := newTestEdge(t, Options{Logger: slog.New(slog.NewTextHandler(log, nil))})
++	mustLoad(t, e, testConfig(t, 1, newOrigin(t, "a").URL))
++	start := time.Now()
++	for range 2000 {
++		do(e.Handler(), "GET", "http://unknown.test/")
++	}
++	if err := e.Close(); err != nil {
++		t.Fatal(err)
++	}
++	most := DefaultRequestLogRate * (int(time.Since(start)/time.Second) + 1)
++	if n := countRecords(log); n < DefaultRequestLogRate || n > most {
++		t.Fatalf("%d records, want %d to %d", n, DefaultRequestLogRate, most)
++	}
++}
++
++func TestReopenRequestLog(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "req.log")
++	e := newTestEdge(t, Options{RequestLog: path})
++	if err := os.Rename(path, path+".old"); err != nil {
++		t.Fatal(err)
++	}
++	if err := e.ReopenRequestLog(); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := os.Stat(path); err != nil {
++		t.Fatal(err)
++	}
++	if err := newTestEdge(t, Options{}).ReopenRequestLog(); err != nil {
++		t.Fatalf("without a file: %v", err)
++	}
++}
+diff --git a/internal/edge/metrics.go b/internal/edge/metrics.go
+index dc4b6dc..d3ccbee 100644
+--- a/internal/edge/metrics.go
++++ b/internal/edge/metrics.go
+@@ -148,6 +148,10 @@ func (e *Edge) registerMetrics() {
+ 		}
+ 		return 0
+ 	})
++	r.GaugeFunc("edge_requests_in_progress", "Requests being answered now, from the zone's rules on; an open WebSocket is one.", func() float64 {
++		return float64(e.rts.proxy.InProgress())
++	})
++	e.zoneOverloaded = r.Counter("edge_zone_overloaded_total", "Requests not sent to an origin because their zone held more than its share (-zone-inflight-share) of a busy edge: answered 503 zone_overloaded, or with a stale copy from the cache.", "zone")
+ 	e.registerDNSDefenseMetrics()
+ 	e.registerConnGuardMetrics()
+ 	e.registerKexMetrics()
+diff --git a/internal/edge/proxy/runtime.go b/internal/edge/proxy/runtime.go
+index ee1719e..72509ab 100644
+--- a/internal/edge/proxy/runtime.go
++++ b/internal/edge/proxy/runtime.go
+@@ -82,6 +82,12 @@ type Options struct {
+ 	// HTTPS server, not here.
+ 	TLSKex *tlskex.Monitor
+ 
++	// MaxInProgress is the number of requests the edge can have in progress
++	// (its connection cap), and ZoneShare the part of it one zone may hold
++	// while the edge is busy (zonelimit.go). 0 in either: no such limit.
++	MaxInProgress int
++	ZoneShare     float64
++
+ 	// OnComplete, if set, is called exactly once for every request that
+ 	// entered Ingress: answered by an origin or by the edge (edge errors),
+ 	// after a recovered panic, and for hijacked (upgraded) connections, for
+@@ -144,6 +150,8 @@ type Runtime struct {
+ 
+ 	inflight sync.Map // origin key -> *atomic.Int64
+ 
++	zoneLimit zoneLimiter // requests in progress per zone (zonelimit.go)
++
+ 	bufPool bufferPool
+ 
+ 	stats counters // process-wide; each View has its own as well
+@@ -181,6 +189,7 @@ func NewRuntime(o Options) *Runtime {
+ 		o.MaxTotalHeaderBytes = DefaultMaxTotalHeaderBytes
+ 	}
+ 	rt := &Runtime{opts: o, log: o.Logger.With("component", "proxy")}
++	rt.zoneLimit.init(o.MaxInProgress, o.ZoneShare)
+ 	_, _ = rand.Read(rt.ticketSecret[:]) // never fails (Go >= 1.24 crashes instead)
+ 	return rt
+ }
+diff --git a/internal/edge/proxy/view.go b/internal/edge/proxy/view.go
+index bebad0e..12e3b44 100644
+--- a/internal/edge/proxy/view.go
++++ b/internal/edge/proxy/view.go
+@@ -109,6 +109,7 @@ type zoneView struct {
+ 	// hsts is the zone's Strict-Transport-Security value (hsts.go); ""
+ 	// means no policy: the header of its responses is left alone.
+ 	hsts string
++	load *zoneLoad // the zone's requests in progress (zonelimit.go)
+ 	// tooOld: the zone's HTTP(S) service needs something this build does not
+ 	// implement (edgeconfig.Unmet), so Ingress answers its requests 503
+ 	// edge_too_old.
+@@ -212,6 +213,7 @@ func (rt *Runtime) Build(cfg *edgeconfig.Config) (*View, error) {
+ 	v.fwd = newForwarder(v)
+ 	v.handler = v.Ingress(v.Router(v.fwd))
+ 	rt.pruneCounters(keep)
++	rt.zoneLimit.prune()
+ 	return v, nil
+ }
+ 
+@@ -260,7 +262,7 @@ func (v *View) buildZones(zones []edgeconfig.Zone) error {
+ 		default:
+ 			v.warnf("zone %s: unknown min_tls_version %q, using 1.2", name, z.Settings.MinTLSVersion)
+ 		}
+-		zv := &zoneView{id: z.ID, name: name, mode: mode, settings: z.Settings}
++		zv := &zoneView{id: z.ID, name: name, mode: mode, settings: z.Settings, load: v.rt.zoneLimit.load(z.ID)}
+ 		if needs, _ := edgeconfig.Unmet(z); len(needs) > 0 {
+ 			zv.tooOld = true
+ 			if tooOld++; tooOld <= maxTooOldWarnings {
+diff --git a/internal/edge/proxy/zonelimit.go b/internal/edge/proxy/zonelimit.go
+new file mode 100644
+index 0000000..6d6fda0
+--- /dev/null
++++ b/internal/edge/proxy/zonelimit.go
+@@ -0,0 +1,182 @@
++package proxy
++
++import (
++	"maps"
++	"net/http"
++	"slices"
++	"sync"
++	"sync/atomic"
++	"time"
++	"weak"
++
++	"github.com/Praximations/cloudflare/internal/edge/reqctx"
++)
++
++// The share of the edge one zone may hold. A request to an origin that
++// accepts and never answers keeps its place on the edge until the response
++// timeout, so the visitors of one zone could take every place and nobody
++// would get through to the others. While the edge is busy, a zone over its
++// share is refused new requests to its origins.
++
++const (
++	// busyShare is the part of Options.MaxInProgress that must be in use
++	// before any zone is refused: one busy zone notices nothing while the
++	// edge has room.
++	busyShare = 0.75
++	// calmShare is the part below which a zone that was refused no longer
++	// counts as overloaded (Runtime.OverloadedZones).
++	calmShare = 0.5
++	// overloadGap: a zone counts as overloaded for this long after its last
++	// refusal. It is longer than the 15 seconds between two status reports,
++	// which is how often OverloadedZones is called at least.
++	overloadGap = 30 * time.Second
++	// overloadRetryAfter is the Retry-After of a refusal, in seconds.
++	overloadRetryAfter = "5"
++)
++
++// zoneLimiter counts the requests in progress, in all and per zone, over
++// every View.
++type zoneLimiter struct {
++	// A zone is refused with more than busy requests in progress in all and
++	// more than share of its own; share 0: never.
++	busy, share int64
++	calm        int64 // calmShare
++	total       atomic.Int64
++
++	mu sync.Mutex
++	// zones holds each zone's count as long as a View uses it: a zone keeps
++	// its count over config changes, and a removed one is forgotten once its
++	// last request ended.
++	zones      map[string]weak.Pointer[zoneLoad]
++	overloaded map[string]*overload // by zone ID
++}
++
++// zoneLoad is what one zone holds of the edge.
++type zoneLoad struct {
++	id         string
++	inProgress atomic.Int64
++}
++
++// overload is a time in which a zone was refused requests, or held more than
++// its share after that.
++type overload struct {
++	zone        *zoneLoad
++	first, last time.Time
++}
++
++func (l *zoneLimiter) init(maxInProgress int, share float64) {
++	if maxInProgress > 0 && share > 0 {
++		l.busy = int64(float64(maxInProgress) * busyShare)
++		l.calm = int64(float64(maxInProgress) * calmShare)
++		l.share = max(int64(float64(maxInProgress)*share), 1)
++	}
++	l.zones, l.overloaded = map[string]weak.Pointer[zoneLoad]{}, map[string]*overload{}
++}
++
++// load returns the count of zone id. The caller keeps it in its View.
++func (l *zoneLimiter) load(id string) *zoneLoad {
++	l.mu.Lock()
++	defer l.mu.Unlock()
++	if z := l.zones[id].Value(); z != nil {
++		return z
++	}
++	z := &zoneLoad{id: id}
++	l.zones[id] = weak.Make(z)
++	return z
++}
++
++// prune forgets the zones no View uses.
++func (l *zoneLimiter) prune() {
++	l.mu.Lock()
++	defer l.mu.Unlock()
++	maps.DeleteFunc(l.zones, func(_ string, p weak.Pointer[zoneLoad]) bool { return p.Value() == nil })
++}
++
++// over reports whether z holds more than its share of a busy edge.
++func (l *zoneLimiter) over(z *zoneLoad) bool {
++	return l.share > 0 && l.total.Load() > l.busy && z.inProgress.Load() > l.share
++}
++
++// refuse records a refusal of z.
++func (l *zoneLimiter) refuse(z *zoneLoad, now time.Time) {
++	l.mu.Lock()
++	defer l.mu.Unlock()
++	o := l.overloaded[z.id]
++	if o == nil || now.Sub(o.last) > overloadGap {
++		l.overloaded[z.id] = &overload{zone: z, first: now, last: now}
++	} else if now.After(o.last) {
++		o.last = now
++	}
++}
++
++// CountZone counts each request of next as one in progress, in all and for
++// its zone, until next returns: for an upgraded connection, until that ends.
++// It belongs outside every stage that can take time.
++func (v *View) CountZone(next http.Handler) http.Handler {
++	l := &v.rt.zoneLimit
++	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		info := reqctx.From(r.Context())
++		hv := v.hostFor(r, info)
++		if hv == nil { // the router answers it
++			next.ServeHTTP(w, r)
++			return
++		}
++		z := hv.zone.load
++		l.total.Add(1)
++		z.inProgress.Add(1)
++		defer func() {
++			z.inProgress.Add(-1)
++			l.total.Add(-1)
++		}()
++		info.ZoneBusy = l.over(z)
++		next.ServeHTTP(w, r)
++	})
++}
++
++// LimitZone answers 503 zone_overloaded instead of calling next (the
++// forwarder) while more than 75% of Options.MaxInProgress requests are in
++// progress and more than the zone's share (Options.ZoneShare) are the zone's.
++// It belongs directly before the forwarder: what the zone's rules and the
++// cache answer keeps working, and the cache can serve a stale copy instead of
++// the 503 (stale-if-error).
++func (v *View) LimitZone(next http.Handler) http.Handler {
++	l := &v.rt.zoneLimit
++	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		info := reqctx.From(r.Context())
++		if hv := v.hostFor(r, info); hv != nil && l.over(hv.zone.load) {
++			l.refuse(hv.zone.load, v.rt.now())
++			w.Header().Set("Retry-After", overloadRetryAfter)
++			writeEdgeError(w, r, info, http.StatusServiceUnavailable, reqctx.ErrZoneOverloaded)
++			return
++		}
++		next.ServeHTTP(w, r)
++	})
++}
++
++// InProgress returns the number of requests CountZone counts now.
++func (rt *Runtime) InProgress() int64 { return rt.zoneLimit.total.Load() }
++
++// OverloadedZones returns the IDs of the zones that have been overloaded for
++// at least minFor, sorted. That begins with a refusal (LimitZone) and lasts
++// while the zone holds more than its share and half of the edge is in use, or
++// more refusals follow at most 30 seconds apart.
++func (rt *Runtime) OverloadedZones(minFor time.Duration) []string {
++	l, now := &rt.zoneLimit, rt.now()
++	l.mu.Lock()
++	defer l.mu.Unlock()
++	var ids []string
++	for id, o := range l.overloaded {
++		switch {
++		case l.total.Load() > l.calm && o.zone.inProgress.Load() > l.share:
++			o.last = now
++		case now.Sub(o.last) > overloadGap:
++			delete(l.overloaded, id)
++			continue
++		}
++		if now.Sub(o.first) >= minFor {
++			ids = append(ids, id)
++		}
++	}
++	slices.Sort(ids)
++	return ids
++}
+diff --git a/internal/edge/proxy/zonelimit_test.go b/internal/edge/proxy/zonelimit_test.go
+new file mode 100644
+index 0000000..766a230
+--- /dev/null
++++ b/internal/edge/proxy/zonelimit_test.go
+@@ -0,0 +1,380 @@
++package proxy
++
++import (
++	"bufio"
++	"context"
++	"io"
++	"net"
++	"net/http"
++	"net/http/httptest"
++	"runtime"
++	"slices"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/Praximations/cloudflare/internal/edge/reqctx"
++	"github.com/Praximations/cloudflare/internal/edgeconfig"
++)
++
++// zoneLimitConfig has the zones a.test and b.test (IDs za, zb), each with the
++// host www and one route to pool p1.
++func zoneLimitConfig(origin edgeconfig.Origin) *edgeconfig.Config {
++	return baseConfig([]edgeconfig.Zone{
++		zoneCfg("za", "a.test", "flexible", hostCfg("www.a.test", routeCfg("ra", "/", "p1"))),
++		zoneCfg("zb", "b.test", "flexible", hostCfg("www.b.test", routeCfg("rb", "/", "p1"))),
++	}, poolCfg("p1", "", origin))
++}
++
++// limitedChain is the edge's chain without its rules and cache, over next.
++func limitedChain(v *View, next http.Handler) http.Handler {
++	return v.Ingress(v.CountZone(v.Router(v.LimitZone(next))))
++}
++
++// parking is a forwarder whose requests to /park wait until free is called.
++type parking struct {
++	parked atomic.Int64
++	gate   chan struct{}
++	free   func()
++	wg     sync.WaitGroup
++}
++
++func newParking(t testing.TB) *parking {
++	p := &parking{gate: make(chan struct{})}
++	p.free = sync.OnceFunc(func() { close(p.gate); p.wg.Wait() })
++	t.Cleanup(p.free)
++	return p
++}
++
++func (p *parking) ServeHTTP(_ http.ResponseWriter, r *http.Request) {
++	if r.URL.Path == "/park" {
++		p.parked.Add(1)
++		<-p.gate
++	}
++}
++
++// park lets n requests to host wait in h.
++func (p *parking) park(t testing.TB, h http.Handler, host string, n int) {
++	t.Helper()
++	want := p.parked.Load() + int64(n)
++	for range n {
++		p.wg.Go(func() { h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "http://"+host+"/park", nil)) })
++	}
++	eventually(t, "the requests to wait", func() bool { return p.parked.Load() == want })
++}
++
++func eventually(t testing.TB, what string, cond func() bool) {
++	t.Helper()
++	for deadline := time.Now().Add(10 * time.Second); !cond(); time.Sleep(time.Millisecond) {
++		if time.Now().After(deadline) {
++			t.Fatalf("timed out waiting for %s", what)
++		}
++	}
++}
++
++func ask(h http.Handler, host string) *httptest.ResponseRecorder {
++	rec := httptest.NewRecorder()
++	h.ServeHTTP(rec, httptest.NewRequest("GET", "http://"+host+"/", nil))
++	return rec
++}
++
++// TestZoneShare: of an edge with 100 places a zone may take as many as it
++// likes up to 75 in use; above that a zone with more than its share of 25 is
++// answered 503 and the others go on.
++func TestZoneShare(t *testing.T) {
++	rt := newRT(Options{MaxInProgress: 100, ZoneShare: 0.25})
++	p := newParking(t)
++	h := limitedChain(mustBuild(t, rt, zoneLimitConfig(edgeconfig.Origin{Name: "o", Address: "192.0.2.1", Port: 80})), p)
++
++	p.park(t, h, "www.a.test", 74)
++	if rec := ask(h, "www.a.test"); rec.Code != 200 {
++		t.Fatalf("75 of 100 in progress, all of one zone: status %d, want 200 (the edge has room)", rec.Code)
++	}
++	p.park(t, h, "www.a.test", 1)
++	rec := ask(h, "www.a.test")
++	if rec.Code != 503 || rec.Header().Get("X-Edge-Error") != "zone_overloaded" || rec.Header().Get("Retry-After") != "5" || rec.Header().Get("Cache-Control") != "no-store" {
++		t.Fatalf("zone over its share of a busy edge: %d %v", rec.Code, rec.Header())
++	}
++
++	// The other zone gets its share.
++	p.park(t, h, "www.b.test", 24)
++	if rec := ask(h, "www.b.test"); rec.Code != 200 {
++		t.Fatalf("request 25 of the other zone: status %d, want 200", rec.Code)
++	}
++	p.park(t, h, "www.b.test", 1)
++	if rec := ask(h, "www.b.test"); rec.Code != 503 {
++		t.Fatalf("request 26 of the other zone: status %d, want 503", rec.Code)
++	}
++	if n := rt.InProgress(); n != 100 {
++		t.Fatalf("%d requests in progress, want 100: refused ones must not stay counted", n)
++	}
++
++	p.free()
++	if n := rt.InProgress(); n != 0 {
++		t.Fatalf("%d requests in progress after all ended", n)
++	}
++	if rec := ask(h, "www.a.test"); rec.Code != 200 {
++		t.Fatalf("after the requests ended: status %d, want 200", rec.Code)
++	}
++}
++
++// Below 75% in use no zone is refused, however small the share; without a
++// share or a cap nobody ever is.
++func TestZoneShareNeverRefuses(t *testing.T) {
++	for name, tc := range map[string]struct {
++		o    Options
++		park int
++	}{
++		"smallest share, room left": {Options{MaxInProgress: 100, ZoneShare: 1e-9}, 74},
++		"share off":                 {Options{MaxInProgress: 100}, 150},
++		"share negative":            {Options{MaxInProgress: 100, ZoneShare: -1}, 150},
++		"no cap":                    {Options{ZoneShare: 0.25}, 150},
++	} {
++		t.Run(name, func(t *testing.T) {
++			rt := newRT(tc.o)
++			p := newParking(t)
++			h := limitedChain(mustBuild(t, rt, zoneLimitConfig(edgeconfig.Origin{Name: "o", Address: "192.0.2.1", Port: 80})), p)
++			p.park(t, h, "www.a.test", tc.park)
++			for _, host := range []string{"www.a.test", "www.b.test"} {
++				if rec := ask(h, host); rec.Code != 200 {
++					t.Errorf("%s: status %d, want 200", host, rec.Code)
++				}
++			}
++			if ids := rt.OverloadedZones(0); len(ids) != 0 {
++				t.Errorf("overloaded: %v", ids)
++			}
++		})
++	}
++}
++
++// Info.ZoneBusy tells the stages before the forwarder that the zone was over
++// its share when the request began.
++func TestZoneBusy(t *testing.T) {
++	rt := newRT(Options{MaxInProgress: 100, ZoneShare: 0.25})
++	p := newParking(t)
++	v := mustBuild(t, rt, zoneLimitConfig(edgeconfig.Origin{Name: "o", Address: "192.0.2.1", Port: 80}))
++	h := limitedChain(v, p)
++	busy := func(host string) (busy bool) {
++		probe := http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { busy = reqctx.From(r.Context()).ZoneBusy })
++		ask(v.Ingress(v.CountZone(probe)), host)
++		return busy
++	}
++	p.park(t, h, "www.a.test", 74)
++	if busy("www.a.test") {
++		t.Error("busy while the edge has room")
++	}
++	p.park(t, h, "www.a.test", 1)
++	if !busy("www.a.test") || busy("www.b.test") {
++		t.Error("only the zone over its share is busy")
++	}
++}
++
++// The counts belong to the Runtime: a config change neither forgets requests
++// in progress nor counts them for ever, and a zone taken out of the config is
++// forgotten.
++func TestZoneCountsSurviveConfigs(t *testing.T) {
++	var now atomic.Int64
++	rt := newRT(Options{MaxInProgress: 100, ZoneShare: 0.25, Now: func() time.Time { return time.Unix(0, now.Load()) }})
++	p := newParking(t)
++	cfg := zoneLimitConfig(edgeconfig.Origin{Name: "o", Address: "192.0.2.1", Port: 80})
++	old := limitedChain(mustBuild(t, rt, cfg), p)
++	p.park(t, old, "www.a.test", 75)
++	h := limitedChain(mustBuild(t, rt, cfg), p)
++	if rec := ask(h, "www.a.test"); rec.Code != 503 {
++		t.Fatalf("after a config change: status %d, want 503 as before it", rec.Code)
++	}
++	p.free()
++	if n := rt.InProgress(); n != 0 {
++		t.Fatalf("%d in progress after all ended", n)
++	}
++	if rec := ask(h, "www.a.test"); rec.Code != 200 {
++		t.Fatalf("after the requests of the old config ended: status %d, want 200", rec.Code)
++	}
++
++	cfg.Zones = cfg.Zones[1:]
++	old, h = nil, limitedChain(mustBuild(t, rt, cfg), p) // the last users of the old config
++	forgotten := func() bool {
++		runtime.GC()
++		mustBuild(t, rt, cfg)
++		rt.zoneLimit.mu.Lock()
++		defer rt.zoneLimit.mu.Unlock()
++		_, a := rt.zoneLimit.zones["za"]
++		_, b := rt.zoneLimit.zones["zb"]
++		return !a && b
++	}
++	now.Add(int64(overloadGap + time.Second)) // za was refused above: OverloadedZones forgets that too
++	if ids := rt.OverloadedZones(0); len(ids) != 0 {
++		t.Fatalf("overloaded: %v", ids)
++	}
++	eventually(t, "the removed zone to be forgotten", forgotten)
++	if rec := ask(h, "www.b.test"); rec.Code != 200 {
++		t.Fatal(rec.Code)
++	}
++}
++
++// A request leaves the counts however it ends.
++func TestZoneCountsReturnToZero(t *testing.T) {
++	ln, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { ln.Close() })
++	go func() { // answers WebSockets, and nothing else
++		for {
++			conn, err := ln.Accept()
++			if err != nil {
++				return
++			}
++			go func() {
++				defer conn.Close()
++				br := bufio.NewReader(conn)
++				req, err := http.ReadRequest(br)
++				if err != nil {
++					return
++				}
++				if req.Header.Get("Upgrade") == "websocket" {
++					_, _ = io.WriteString(conn, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
++				}
++				_, _ = io.Copy(conn, br)
++			}()
++		}
++	}()
++	rt := newRT(Options{MaxInProgress: 100, ZoneShare: 0.25})
++	v := mustBuild(t, rt, zoneLimitConfig(originAt(t, "o", "http://"+ln.Addr().String())))
++	fwd := v.Forwarder()
++	srv := httptest.NewServer(limitedChain(v, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if r.URL.Path == "/panic" {
++			panic("test")
++		}
++		fwd.ServeHTTP(w, r)
++	})))
++	t.Cleanup(srv.Close)
++	load := v.hosts["www.a.test"].zone.load
++	counts := func(what string, want int64) {
++		t.Helper()
++		eventually(t, what, func() bool { return rt.InProgress() == want && load.inProgress.Load() == want })
++	}
++
++	// Clients that leave while the origin does not answer.
++	ctx, cancel := context.WithCancel(context.Background())
++	var wg sync.WaitGroup
++	for range 20 {
++		wg.Go(func() {
++			req, _ := http.NewRequestWithContext(ctx, "GET", srv.URL+"/hang", nil)
++			req.Host = "www.a.test"
++			if resp, err := plainClient.Do(req); err == nil {
++				resp.Body.Close()
++			}
++		})
++	}
++	counts("20 requests in progress", 20)
++	cancel()
++	wg.Wait()
++	counts("none after the clients left", 0)
++
++	// A panic.
++	if r := get(t, srv.URL, "www.a.test", "/panic"); r.header.Get("X-Edge-Error") != reqctx.ErrInternal {
++		t.Fatalf("panic: %d %v", r.status, r.header)
++	}
++	counts("none after a panic", 0)
++
++	// A WebSocket counts as long as it is open.
++	conn, err := net.Dial("tcp", srv.Listener.Addr().String())
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer conn.Close()
++	_, _ = io.WriteString(conn, "GET /chat HTTP/1.1\r\nHost: www.a.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"+
++		"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")
++	if resp, err := http.ReadResponse(bufio.NewReader(conn), nil); err != nil || resp.StatusCode != 101 {
++		t.Fatalf("upgrade: %v %v", resp, err)
++	}
++	counts("the open WebSocket", 1)
++	conn.Close()
++	counts("none after the WebSocket closed", 0)
++}
++
++// OverloadedZones: a zone is overloaded from its first refusal, as long as it
++// holds more than its share of a half-full edge or refusals go on.
++func TestOverloadedZones(t *testing.T) {
++	var now atomic.Int64
++	now.Store(time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC).UnixNano())
++	advance := func(d time.Duration) { now.Add(int64(d)) }
++	rt := newRT(Options{MaxInProgress: 100, ZoneShare: 0.25, Now: func() time.Time { return time.Unix(0, now.Load()) }})
++	h := mustBuild(t, rt, zoneLimitConfig(edgeconfig.Origin{Name: "o", Address: "192.0.2.1", Port: 80}))
++	want := func(what string, ids ...string) {
++		t.Helper()
++		if got := rt.OverloadedZones(time.Minute); !slices.Equal(got, ids) {
++			t.Fatalf("%s: %v, want %v", what, got, ids)
++		}
++	}
++	p := newParking(t)
++	c := limitedChain(h, p)
++	p.park(t, c, "www.a.test", 60)
++	advance(2 * time.Minute)
++	want("over the share, but nothing refused")
++	p.park(t, c, "www.a.test", 15)
++	if ask(c, "www.a.test").Code != 503 {
++		t.Fatal("not refused")
++	}
++	want("just refused")
++	// No more requests: it keeps its places, which is what the others miss.
++	for range 3 {
++		advance(15 * time.Second)
++		want("before a minute")
++	}
++	advance(15 * time.Second)
++	want("a minute after", "za")
++	p.free()
++	advance(overloadGap)
++	want("within the gap after the last look", "za")
++	advance(time.Second)
++	want("over")
++
++	// Refusals alone, without places held in between.
++	refuse := func() { rt.zoneLimit.refuse(h.hosts["www.b.test"].zone.load, rt.now()) }
++	refuse()
++	for range 3 {
++		advance(overloadGap)
++		refuse()
++	}
++	want("refused every 30 s", "zb")
++	advance(overloadGap + time.Second)
++	refuse()
++	want("a pause starts anew")
++}
++
++// The limit costs a request two counters and no memory.
++func TestZoneLimitAllocates(t *testing.T) {
++	h, r := zoneLimitBench(t)
++	if n := testing.AllocsPerRun(1000, func() { h.ServeHTTP(nil, r) }); n != 0 {
++		t.Fatalf("%v allocations per request, want 0", n)
++	}
++}
++
++func zoneLimitBench(t testing.TB) (http.Handler, *http.Request) {
++	v := mustBuild(t, newRT(Options{MaxInProgress: 32768, ZoneShare: 0.25}), zoneLimitConfig(edgeconfig.Origin{Name: "o", Address: "192.0.2.1", Port: 80}))
++	r := httptest.NewRequest("GET", "http://www.a.test/", nil)
++	var req *http.Request // as Ingress passes it on
++	v.Ingress(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { req = r })).ServeHTTP(httptest.NewRecorder(), r)
++	return v.CountZone(v.LimitZone(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))), req
++}
++
++func BenchmarkZoneLimit(b *testing.B) {
++	h, r := zoneLimitBench(b)
++	b.Run("one", func(b *testing.B) {
++		b.ReportAllocs()
++		for b.Loop() {
++			h.ServeHTTP(nil, r)
++		}
++	})
++	b.Run("parallel", func(b *testing.B) {
++		b.ReportAllocs()
++		b.RunParallel(func(pb *testing.PB) {
++			for pb.Next() {
++				h.ServeHTTP(nil, r)
++			}
++		})
++	})
++}
+diff --git a/internal/edge/report.go b/internal/edge/report.go
+index 9ecafe8..248e3d7 100644
+--- a/internal/edge/report.go
++++ b/internal/edge/report.go
+@@ -78,6 +78,15 @@ const (
+ 	// once the zone goes ThrottleStreakGap without a throttled phase. At
+ 	// most maxZoneThrottledAlarms zones are named (by zone ID, sorted).
+ 	AlarmZoneThrottledPrefix = "zone_throttled:"
++	// AlarmZoneOverloadedPrefix: for ZoneOverloadedAlarmAfter or longer the
++	// zone named has been holding more than its share of a busy edge, which
++	// refuses it new requests to its origins (503 zone_overloaded,
++	// Options.ZoneInflightShare). The usual cause is an origin that accepts
++	// requests and does not answer. It clears 30 seconds after the last
++	// refusal, once the zone is back in its share or less than half of the
++	// edge is in use (proxy.Runtime.OverloadedZones). At most
++	// maxZoneOverloadedAlarms zones are named (by zone ID, sorted).
++	AlarmZoneOverloadedPrefix = "zone_overloaded:"
+ )
+ 
+ // ZoneThrottledAlarmAfter is how long a zone must be throttled before
+@@ -91,6 +100,14 @@ const ZoneThrottledAlarmAfter = time.Minute
+ // alarms keep room.
+ const maxZoneThrottledAlarms = 16
+ 
++// ZoneOverloadedAlarmAfter is how long a zone must be overloaded before
++// AlarmZoneOverloadedPrefix names it, and maxZoneOverloadedAlarms bounds these
++// alarms: both as for the zone_throttled alarm.
++const (
++	ZoneOverloadedAlarmAfter = time.Minute
++	maxZoneOverloadedAlarms  = 16
++)
++
+ // Status returns what the edge would report now: identity, the applied and
+ // last rejected revisions, gate counters since the applied revision was
+ // installed, alarms, the last watchdog revert, connected tunnels, unhealthy
+@@ -260,6 +277,12 @@ func (e *Edge) alarmsLocked(now time.Time) []string {
+ 	if e.rts.sec != nil {
+ 		out = append(out, zoneThrottledAlarms(e.rts.sec.ThrottledZones(ZoneThrottledAlarmAfter), min(maxZoneThrottledAlarms, maxAlarms-len(out)))...)
+ 	}
++	for i, id := range e.rts.proxy.OverloadedZones(ZoneOverloadedAlarmAfter) {
++		if i == maxZoneOverloadedAlarms || len(out) >= maxAlarms {
++			break
++		}
++		out = append(out, AlarmZoneOverloadedPrefix+clip(id, maxAlarmIDLen))
++	}
+ 	if g != nil {
+ 		certs := certAlarms(g.certs, now, e.o.CertExpiryWarning, e.o.CertExpiryWarningFraction, e.o.CertExpiryWarningFractionMax)
+ 		out = append(out, certs[:min(len(certs), maxAlarms-len(out))]...)
+diff --git a/internal/edge/reqctx/reqctx.go b/internal/edge/reqctx/reqctx.go
+index 464468e..2f1d267 100644
+--- a/internal/edge/reqctx/reqctx.go
++++ b/internal/edge/reqctx/reqctx.go
+@@ -37,6 +37,7 @@ type Info struct {
+ 	ZoneID    string     // (ingress)
+ 	ZoneName  string     // (ingress)
+ 	HostMatch string     // matched host entry, exact or wildcard (ingress)
++	ZoneBusy  bool       // the zone held more than its share of a busy edge when the request began (proxy.CountZone)
+ 
+ 	RouteID string   // matched route (router)
+ 	Pools   []string // route's pools in failover order (router)
+@@ -197,8 +198,8 @@ const (
+ 	// ErrEdgeTooOld (503, ingress): the request's zone needs something this
+ 	// build does not implement (edgeconfig.Zone.Requires).
+ 	ErrEdgeTooOld = "edge_too_old"
+-	// ErrZoneOverloaded (503, forwarder): the zone has as many requests in
+-	// flight as one zone may have on this edge.
++	// ErrZoneOverloaded (503, before the forwarder): the edge is busy and the
++	// zone has more requests in progress than one zone may have then.
+ 	ErrZoneOverloaded = "zone_overloaded"
+ 	// ErrRuleAnswer: the answer is the one a rule of the zone asks for,
+ 	// whatever its status. It is not a fault of the edge or the origin.
+diff --git a/internal/edge/request_log.go b/internal/edge/request_log.go
+new file mode 100644
+index 0000000..e7d6cc5
+--- /dev/null
++++ b/internal/edge/request_log.go
+@@ -0,0 +1,56 @@
++package edge
++
++import (
++	"errors"
++	"fmt"
++
++	"github.com/Praximations/cloudflare/internal/edge/telemetry"
++)
++
++// Values of Options.RequestLog that are no file.
++const (
++	RequestLogStderr = "stderr"
++	RequestLogNone   = "none"
++)
++
++// requestLogOptions returns the collector options of the request log, with its
++// file open.
++func requestLogOptions(o Options) (telemetry.Options, error) {
++	t := telemetry.Options{SampleRate: o.RequestLogSample, LogOff: o.RequestLog == RequestLogNone, LogRate: o.RequestLogRate, LogClientIP: o.LogClientIP}
++	if s := o.RequestLogSample; s != s || s > 1 { // NaN or above 1
++		return t, errors.New("edge: RequestLogSample must be at most 1 (negative means none)")
++	}
++	switch {
++	case t.LogRate == 0:
++		t.LogRate = DefaultRequestLogRate
++	case t.LogRate < 0:
++		t.LogRate = 0 // no limit
++	case t.LogRate > MaxRequestLogRate:
++		return t, fmt.Errorf("edge: RequestLogRate must be at most %d (negative means no limit)", MaxRequestLogRate)
++	}
++	switch o.LogClientIP {
++	case "", telemetry.LogClientIPFull, telemetry.LogClientIPPrefix, telemetry.LogClientIPNone:
++	default:
++		return t, fmt.Errorf("edge: LogClientIP must be %s, %s or %s, got %q",
++			telemetry.LogClientIPFull, telemetry.LogClientIPPrefix, telemetry.LogClientIPNone, o.LogClientIP)
++	}
++	switch o.RequestLog {
++	case "", RequestLogStderr, RequestLogNone:
++		return t, nil
++	}
++	var err error
++	if t.LogFile, err = telemetry.OpenLogFile(o.RequestLog); err != nil {
++		return t, fmt.Errorf("edge: request log: %w", err)
++	}
++	return t, nil
++}
++
++// ReopenRequestLog opens the file of the request log again, after a tool such
++// as logrotate moved it away. It does nothing if the log does not go to a
++// file.
++func (e *Edge) ReopenRequestLog() error {
++	if e.logFile == nil {
++		return nil
++	}
++	return e.logFile.Reopen()
++}
+diff --git a/internal/edge/telemetry/collector.go b/internal/edge/telemetry/collector.go
+index 6130696..5d629dd 100644
+--- a/internal/edge/telemetry/collector.go
++++ b/internal/edge/telemetry/collector.go
+@@ -53,9 +53,21 @@ type Options struct {
+ 	// that are always logged still are); values above 1 mean 1.
+ 	SampleRate float64
+ 	// LogSink receives records on the collector's goroutine, one at a time.
+-	// nil = one slog line per record. A panicking sink is recovered and the
+-	// record counted as dropped.
++	// nil = LogFile, or one slog line per record without one. A panicking sink
++	// is recovered and the record counted as dropped.
+ 	LogSink func(Record)
++	// LogFile receives the records if LogSink is nil. The collector closes it.
++	LogFile *LogFile
++	// LogOff turns the request log off: no records.
++	LogOff bool
++	// LogRate bounds the records per second (at most MaxLogRate), shared
++	// fairly between the zones (logsink.go); records then reach the log up to
++	// a second later. 0 = no limit. The records it leaves out are counted as
++	// dropped, and one line per zone and minute tells how many.
++	LogRate int
++	// LogClientIP is how much of the client address a record has:
++	// LogClientIPFull (also for ""), LogClientIPPrefix or LogClientIPNone.
++	LogClientIP string
+ 	// QueueSize bounds the records waiting for LogSink (default 4096, max
+ 	// 65536). When the queue is full new records are dropped and counted.
+ 	QueueSize int
+@@ -69,7 +81,8 @@ type Options struct {
+ // Record is one request log entry (contract C5). SampleRate is the
+ // probability with which this record was kept: 1 for requests that are always
+ // logged, Options.SampleRate for sampled ones, so an aggregator estimates
+-// totals as the sum of 1/SampleRate.
++// totals as the sum of 1/SampleRate (too low if Options.LogRate left records
++// out).
+ type Record struct {
+ 	Time        time.Time         `json:"time"`
+ 	RequestID   string            `json:"request_id"`
+@@ -93,14 +106,16 @@ type Record struct {
+ 
+ // Drop reasons (telemetry_dropped_total{reason}).
+ const (
+-	dropQueueFull = iota // the record queue was full
+-	dropClosed           // the collector was closed
+-	dropSinkPanic        // the log sink panicked on the record
+-	dropInternal         // a telemetry fault was recovered
++	dropQueueFull   = iota // the record queue was full
++	dropClosed             // the collector was closed
++	dropSinkPanic          // the log sink panicked on the record
++	dropInternal           // a telemetry fault was recovered
++	dropRateLimited        // left out by Options.LogRate
++	dropWriteFailed        // the log could not be written
+ 	nDropReasons
+ )
+ 
+-var dropReasonNames = [nDropReasons]string{"queue_full", "closed", "sink_panic", "internal_error"}
++var dropReasonNames = [nDropReasons]string{"queue_full", "closed", "sink_panic", "internal_error", "rate_limited", "write_failed"}
+ 
+ // Record reasons (telemetry_records_total{reason}).
+ const (
+@@ -129,12 +144,21 @@ var (
+ // summaries and sampled records. All methods are safe for concurrent use and
+ // never block on the log sink; methods on a nil *Collector are no-ops.
+ type Collector struct {
+-	reg  *Registry
+-	log  *slog.Logger
+-	rate float64
+-	now  func() time.Time
+-	rnd  func() float64
+-	sink func(Record)
++	reg    *Registry
++	log    *slog.Logger
++	rate   float64
++	now    func() time.Time
++	rnd    func() float64
++	sink   func(Record) error // nil: no request log
++	ipMode string             // Options.LogClientIP
++	limit  *logLimiter        // nil: no limit
++	file   *LogFile           // nil: the log does not go to a file
++
++	// Used by run's goroutine only (logsink.go).
++	seconds    int
++	failed     uint64 // records not written since failures were logged last, at failLogged
++	failErr    error
++	failLogged time.Time
+ 
+ 	cur atomic.Pointer[interval]
+ 
+@@ -193,14 +217,23 @@ func NewCollector(o Options) *Collector {
+ 		now:    o.Now,
+ 		rnd:    o.Rand,
+ 		boot:   newBootID(),
+-		sink:   o.LogSink,
++		ipMode: o.LogClientIP,
+ 		queue:  make(chan Record, o.QueueSize),
+ 		done:   make(chan struct{}),
+ 		exited: make(chan struct{}),
+ 	}
+-	if c.sink == nil {
++	switch {
++	case o.LogOff:
++	case o.LogSink != nil:
++		c.sink = func(r Record) error { o.LogSink(r); return nil }
++	case o.LogFile != nil:
++		c.sink, c.file = o.LogFile.write, o.LogFile
++	default:
+ 		c.sink = c.logRecord
+ 	}
++	if o.LogRate > 0 {
++		c.limit = newLogLimiter(min(o.LogRate, MaxLogRate))
++	}
+ 	r := c.reg
+ 	c.requests = r.Counter("edge_requests_total", "HTTP requests served by the edge.", "zone", "status_class", "cache")
+ 	c.duration = r.Histogram("edge_request_duration_seconds", "HTTP request duration at the edge in seconds.", durationBuckets).With()
+@@ -217,7 +250,13 @@ func NewCollector(o Options) *Collector {
+ 	for i := range c.records {
+ 		c.records[i] = records.With(recordReasonNames[i])
+ 	}
+-	r.GaugeFunc("telemetry_queue_length", "Records waiting for the log sink.", func() float64 { return float64(len(c.queue)) })
++	r.GaugeFunc("telemetry_queue_length", "Records waiting for the log sink.", func() float64 {
++		n := len(c.queue)
++		if c.limit != nil {
++			n += c.limit.waiting()
++		}
++		return float64(n)
++	})
+ 
+ 	c.cur.Store(newInterval(c.now()))
+ 	go c.run()
+@@ -321,6 +360,9 @@ func (c *Collector) ObserveRequest(r *http.Request, info *reqctx.Info, status in
+ 	}
+ 	c.observeHTTP(info, class, cache, uint64(bytes), decisions, path)
+ 
++	if c.sink == nil {
++		return
++	}
+ 	reason := c.recordReason(info, decisions)
+ 	if reason < 0 {
+ 		return
+@@ -346,7 +388,7 @@ func (c *Collector) ObserveRequest(r *http.Request, info *reqctx.Info, status in
+ 		Status:      status,
+ 		Bytes:       bytes,
+ 		Duration:    dur,
+-		ClientIP:    ipString(info.ClientIP),
++		ClientIP:    logIP(info.ClientIP, c.ipMode),
+ 		ConfigRev:   info.ConfigRev,
+ 		Route:       truncateUTF8(info.RouteID, maxRecordFieldLen),
+ 		Pool:        truncateUTF8(info.PoolID, maxRecordFieldLen),
+@@ -355,7 +397,7 @@ func (c *Collector) ObserveRequest(r *http.Request, info *reqctx.Info, status in
+ 		EdgeError:   truncateUTF8(info.EdgeError, maxRecordFieldLen),
+ 		Decisions:   decisions,
+ 		SampleRate:  rate,
+-	}, reason)
++	}, reason, info.ZoneName)
+ }
+ 
+ // recordReason decides whether a request is logged: always for terminating
+@@ -531,25 +573,34 @@ func (c *Collector) Close() {
+ 
+ // ---- record queue -------------------------------------------------------------
+ 
+-func (c *Collector) enqueue(rec Record, reason int) {
++func (c *Collector) enqueue(rec Record, reason int, zoneName string) {
++	if dropped := c.offer(rec, reason, zoneName); dropped >= 0 {
++		c.drop(dropped)
++	}
++}
++
++// offer queues rec for the sink, or with a limit lets it wait for the end of
++// the second (logLimiter). It returns the drop reason of the record this cost,
++// or -1.
++func (c *Collector) offer(rec Record, reason int, zoneName string) int {
+ 	c.qmu.RLock()
++	defer c.qmu.RUnlock()
+ 	if c.closed {
+-		c.qmu.RUnlock()
+-		c.drop(dropClosed)
+-		return
++		return dropClosed
++	}
++	if c.limit != nil {
++		if !c.limit.add(rec, reason, zoneName) {
++			return dropRateLimited
++		}
++		return -1
+ 	}
+-	queued := false
+ 	select {
+ 	case c.queue <- rec:
+-		queued = true
+ 	default:
+-	}
+-	c.qmu.RUnlock()
+-	if !queued {
+-		c.drop(dropQueueFull)
+-		return
++		return dropQueueFull
+ 	}
+ 	c.records[reason].Inc()
++	return -1
+ }
+ 
+ func (c *Collector) drop(reason int) {
+@@ -564,19 +615,20 @@ func (c *Collector) drop(reason int) {
+ 
+ func (c *Collector) run() {
+ 	defer close(c.exited)
++	second := time.NewTicker(time.Second)
++	defer second.Stop()
+ 	for {
+ 		select {
+ 		case rec := <-c.queue:
+ 			c.deliver(rec)
++		case <-second.C:
++			c.eachSecond()
+ 		case <-c.done:
+-			for { // enqueue stops before done closes: drain what is left
+-				select {
+-				case rec := <-c.queue:
+-					c.deliver(rec)
+-				default:
+-					return
+-				}
++			for len(c.queue) > 0 { // enqueue stops before done closes: drain what is left
++				c.deliver(<-c.queue)
+ 			}
++			c.endLog()
++			return
+ 		}
+ 	}
+ }
+@@ -588,11 +640,20 @@ func (c *Collector) deliver(rec Record) {
+ 			c.fault("log_sink", p)
+ 		}
+ 	}()
+-	c.sink(rec)
++	if err := c.sink(rec); err != nil {
++		c.drop(dropWriteFailed)
++		c.failed++
++		c.failErr = err
++		c.logFailures(false)
++	}
+ }
+ 
+ // logRecord is the default sink: one structured slog line per record.
+-func (c *Collector) logRecord(r Record) {
++func (c *Collector) logRecord(r Record) error {
++	h := c.log.Handler()
++	if !h.Enabled(context.Background(), slog.LevelInfo) {
++		return nil
++	}
+ 	attrs := make([]slog.Attr, 0, 20)
+ 	attrs = append(attrs,
+ 		slog.String("request_id", r.RequestID),
+@@ -619,7 +680,10 @@ func (c *Collector) logRecord(r Record) {
+ 	if len(r.Decisions) > 0 {
+ 		attrs = append(attrs, slog.Any("decisions", r.Decisions))
+ 	}
+-	c.log.LogAttrs(context.Background(), slog.LevelInfo, "request_record", attrs...)
++	// Its time is the end of the request: the record may have waited since.
++	line := slog.NewRecord(r.Time.Add(r.Duration), slog.LevelInfo, "request_record", 0)
++	line.AddAttrs(attrs...)
++	return h.Handle(context.Background(), line) // unlike a Logger's methods, it returns the error
+ }
+ 
+ // ---- faults -------------------------------------------------------------------
+diff --git a/internal/edge/telemetry/doc.go b/internal/edge/telemetry/doc.go
+index b979b39..93ef998 100644
+--- a/internal/edge/telemetry/doc.go
++++ b/internal/edge/telemetry/doc.go
+@@ -19,7 +19,9 @@
+ //     the edge status report, and — for a sample of requests plus every
+ //     request with a terminating policy decision or an edge error — a
+ //     Record handed to a LogSink through a bounded queue. A full queue drops
+-//     the record and counts it; it never waits.
++//     the record and counts it; it never waits. Options.LogRate limits the
++//     records per second and shares them between the zones, so a flood on one
++//     zone neither fills the disk nor costs another zone its records.
+ //
+ // The data plane never calls anything remote from here: a LogSink that ships
+ // records elsewhere runs on the collector's own goroutine, decoupled from
+diff --git a/internal/edge/telemetry/logsink.go b/internal/edge/telemetry/logsink.go
+new file mode 100644
+index 0000000..2c97067
+--- /dev/null
++++ b/internal/edge/telemetry/logsink.go
+@@ -0,0 +1,334 @@
++package telemetry
++
++import (
++	"cmp"
++	"encoding/json"
++	"errors"
++	"io"
++	"io/fs"
++	"maps"
++	"net/netip"
++	"os"
++	"slices"
++	"sync"
++	"syscall"
++	"time"
++)
++
++// MaxLogRate bounds Options.LogRate: that many records can wait in memory.
++const MaxLogRate = 10_000
++
++// Values of Options.LogClientIP.
++const (
++	LogClientIPFull   = "full"   // the whole address
++	LogClientIPPrefix = "prefix" // its /24 (IPv4) or /48 (IPv6)
++	LogClientIPNone   = "none"   // left empty
++)
++
++// logIP returns the client_ip of a record.
++func logIP(a netip.Addr, mode string) string {
++	switch mode {
++	case LogClientIPNone:
++		return ""
++	case LogClientIPPrefix:
++		if !a.IsValid() {
++			return ""
++		}
++		a = a.Unmap()
++		bits := 48
++		if a.Is4() {
++			bits = 24
++		}
++		p, _ := a.Prefix(bits) // both lengths fit their addresses
++		return p.String()
++	}
++	return ipString(a)
++}
++
++// ---- limit --------------------------------------------------------------------
++
++// logLimiter lets at most rate records a second into the request log and
++// shares them between the zones that have some: each gets an equal part, and
++// what one does not use goes to the others. Requests without a zone count as
++// one.
++//
++// Which zones have records is known only when the second is over, so the
++// records wait until then, at most rate of them: when there is no more room,
++// the zone with the most gives way.
++type logLimiter struct {
++	rate int
++
++	mu    sync.Mutex
++	n     int // records waiting
++	seq   uint64
++	zones map[string]*zoneRecords // with records waiting, by zone ID
++	top   *zoneRecords            // the one with the most
++	left  map[string]*leftOut     // since the last takeLeft, by zone ID
++}
++
++// zoneRecords are the waiting records of one zone.
++type zoneRecords struct {
++	id, name string
++	recs     []heldRecord
++}
++
++type heldRecord struct {
++	rec    Record
++	reason int
++	seq    uint64
++}
++
++// leftOut counts the records of a zone that the limit kept out of the log.
++type leftOut struct {
++	id, name string
++	n        uint64
++}
++
++func newLogLimiter(rate int) *logLimiter {
++	return &logLimiter{rate: rate, zones: map[string]*zoneRecords{}, left: map[string]*leftOut{}}
++}
++
++// add lets a record of the zone named zoneName wait for next. It returns
++// false if that cost a record: this one, or the last one of the zone with the
++// most.
++func (l *logLimiter) add(rec Record, reason int, zoneName string) bool {
++	l.mu.Lock()
++	defer l.mu.Unlock()
++	z := l.zones[rec.ZoneID]
++	if z == nil {
++		z = &zoneRecords{id: rec.ZoneID, name: zoneName}
++	}
++	full := l.n == l.rate
++	if full {
++		if len(z.recs)+1 >= len(l.top.recs) {
++			l.leaveOut(z)
++			return false
++		}
++		l.leaveOut(l.top)
++		l.top.recs = l.top.recs[:len(l.top.recs)-1]
++		l.n--
++		for _, o := range l.zones {
++			if len(o.recs) > len(l.top.recs) {
++				l.top = o
++			}
++		}
++	}
++	l.seq++
++	l.n++
++	z.recs = append(z.recs, heldRecord{rec: rec, reason: reason, seq: l.seq})
++	l.zones[z.id] = z
++	if l.top == nil || len(z.recs) > len(l.top.recs) {
++		l.top = z
++	}
++	return !full
++}
++
++func (l *logLimiter) leaveOut(z *zoneRecords) {
++	o := l.left[z.id]
++	if o == nil {
++		o = &leftOut{id: z.id, name: z.name}
++		l.left[z.id] = o
++	}
++	o.n++
++}
++
++// next ends a second: it returns the records that waited, in the order they
++// came.
++func (l *logLimiter) next() []heldRecord {
++	l.mu.Lock()
++	defer l.mu.Unlock()
++	out := make([]heldRecord, 0, l.n)
++	for _, z := range l.zones {
++		out = append(out, z.recs...)
++	}
++	l.n, l.top = 0, nil
++	clear(l.zones)
++	slices.SortFunc(out, func(a, b heldRecord) int { return cmp.Compare(a.seq, b.seq) })
++	return out
++}
++
++func (l *logLimiter) waiting() int {
++	l.mu.Lock()
++	defer l.mu.Unlock()
++	return l.n
++}
++
++// takeLeft returns how many records were left out per zone since the last
++// call, the most first.
++func (l *logLimiter) takeLeft() []*leftOut {
++	l.mu.Lock()
++	defer l.mu.Unlock()
++	out := slices.SortedFunc(maps.Values(l.left), func(a, b *leftOut) int {
++		return cmp.Or(cmp.Compare(b.n, a.n), cmp.Compare(a.id, b.id))
++	})
++	clear(l.left)
++	return out
++}
++
++// ---- file ---------------------------------------------------------------------
++
++// logFileMax is the size at which a LogFile starts a new file.
++const logFileMax = 100 << 20
++
++// LogFile writes records to a file, one JSON object per line. At 100 MiB the
++// file is renamed to its name with ".1" added, replacing an older one, and a
++// new one begins. New files have mode 0600.
++type LogFile struct {
++	path string
++	max  int64
++
++	mu      sync.Mutex
++	f       logFD // nil: the last attempt to open the path failed
++	size    int64
++	regular bool // not a device or a pipe: it can be renamed and truncated
++}
++
++// logFD is the part of *os.File a LogFile uses.
++type logFD interface {
++	io.WriteCloser
++	Truncate(size int64) error
++}
++
++// OpenLogFile opens path for appending, creating it if needed. A full disk is
++// no error, so it does not keep an edge from starting: each record tries to
++// open the file again.
++func OpenLogFile(path string) (*LogFile, error) {
++	l := &LogFile{path: path, max: logFileMax}
++	if err := l.open(); err != nil && !errors.Is(err, syscall.ENOSPC) && !errors.Is(err, syscall.EDQUOT) {
++		return nil, err
++	}
++	return l, nil
++}
++
++// open opens the path and switches to it. l.mu held.
++func (l *LogFile) open() error {
++	f, err := os.OpenFile(l.path, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
++	if err != nil {
++		return err
++	}
++	st, err := f.Stat()
++	if err != nil {
++		_ = f.Close()
++		return err
++	}
++	if l.f != nil {
++		_ = l.f.Close()
++	}
++	l.f, l.size, l.regular = f, st.Size(), st.Mode().IsRegular()
++	return nil
++}
++
++// Reopen opens the path again, for a tool that moved the file away (SIGHUP).
++// If that fails, records go on into the file moved away.
++func (l *LogFile) Reopen() error {
++	l.mu.Lock()
++	defer l.mu.Unlock()
++	return l.open()
++}
++
++func (l *LogFile) close() error {
++	l.mu.Lock()
++	defer l.mu.Unlock()
++	if l.f == nil {
++		return nil
++	}
++	err := l.f.Close()
++	l.f = nil
++	return err
++}
++
++// write appends rec, or nothing if it returns an error.
++func (l *LogFile) write(rec Record) error {
++	b, err := json.Marshal(rec)
++	if err != nil {
++		return err
++	}
++	b = append(b, '\n')
++	l.mu.Lock()
++	defer l.mu.Unlock()
++	if l.f == nil {
++		if err := l.open(); err != nil {
++			return err
++		}
++	}
++	if l.regular && l.size > 0 && l.size+int64(len(b)) > l.max {
++		if err := os.Rename(l.path, l.path+".1"); err != nil && !errors.Is(err, fs.ErrNotExist) {
++			return err // without room for one more file, nothing may be added
++		}
++		_ = l.f.Close()
++		l.f = nil
++		if err := l.open(); err != nil {
++			return err
++		}
++	}
++	n, err := l.f.Write(b)
++	if err != nil && n > 0 && l.regular && l.f.Truncate(l.size) == nil {
++		n = 0 // no half line, which would spoil the next one too
++	}
++	l.size += int64(n)
++	return err
++}
++
++// ---- the collector's side -----------------------------------------------------
++
++// maxLeftOutLines bounds the zones named per minute by logLeftOut.
++const maxLeftOutLines = 100
++
++// eachSecond writes the records that waited for the end of the second and, once
++// a minute, what was left out or not written.
++func (c *Collector) eachSecond() {
++	defer c.recoverFault("request_log")
++	if c.limit != nil {
++		for _, h := range c.limit.next() {
++			c.records[h.reason].Inc()
++			c.deliver(h.rec)
++		}
++		if c.seconds++; c.seconds%60 == 0 {
++			c.logLeftOut()
++		}
++	}
++	c.logFailures(false)
++}
++
++// endLog finishes the log when the collector closes.
++func (c *Collector) endLog() {
++	defer c.recoverFault("request_log")
++	c.eachSecond()
++	if c.limit != nil {
++		c.logLeftOut()
++	}
++	c.logFailures(true)
++	if c.file != nil {
++		_ = c.file.close()
++	}
++}
++
++// logLeftOut writes one line per zone with records left out by the limit since
++// the last call; zones beyond maxLeftOutLines share one.
++func (c *Collector) logLeftOut() {
++	const msg = "requests left out of the request log: there were more than -request-log-rate allows, which the zones share evenly; metrics and analytics count them all"
++	zones := c.limit.takeLeft()
++	rest := zones[min(len(zones), maxLeftOutLines):]
++	for _, z := range zones[:len(zones)-len(rest)] {
++		c.log.Info(msg, "zone", cmp.Or(z.name, "(none)"), "zone_id", z.id, "left_out", z.n, "rate", c.limit.rate)
++	}
++	if len(rest) > 0 {
++		var n uint64
++		for _, z := range rest {
++			n += z.n
++		}
++		c.log.Info(msg, "more_zones", len(rest), "left_out", n, "rate", c.limit.rate)
++	}
++}
++
++// logFailures reports records that could not be written, at most once a
++// minute unless last.
++func (c *Collector) logFailures(last bool) {
++	now := c.now()
++	if c.failed == 0 || !last && !c.failLogged.IsZero() && now.Sub(c.failLogged) < time.Minute {
++		return
++	}
++	c.log.Error("the request log cannot be written: its records are dropped, requests are served as before; free space on its disk or check the file",
++		"err", c.failErr, "dropped", c.failed)
++	c.failed, c.failLogged = 0, now
++}
+diff --git a/internal/edge/telemetry/logsink_test.go b/internal/edge/telemetry/logsink_test.go
+new file mode 100644
+index 0000000..d5d7cff
+--- /dev/null
++++ b/internal/edge/telemetry/logsink_test.go
+@@ -0,0 +1,635 @@
++package telemetry
++
++import (
++	"bytes"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io"
++	"log/slog"
++	"maps"
++	"net/netip"
++	"os"
++	"path/filepath"
++	"reflect"
++	"strings"
++	"testing"
++	"time"
++)
++
++// ---- limit --------------------------------------------------------------------
++
++// The rate is shared evenly between the zones that have records, and what one
++// does not use goes to the others, in whatever order the records come.
++func TestLogLimiterShares(t *testing.T) {
++	many := func(n int) map[string]int {
++		m := map[string]int{}
++		for i := range n {
++			m[fmt.Sprintf("z%03d", i)] = 1
++		}
++		return m
++	}
++	for name, tc := range map[string]struct {
++		rate       int
++		have, want map[string]int
++	}{
++		"room for all":            {200, map[string]int{"a": 150, "b": 50}, map[string]int{"a": 150, "b": 50}},
++		"one flood":               {200, map[string]int{"a": 20000}, map[string]int{"a": 200}},
++		"flood and quiet zones":   {200, map[string]int{"a": 20000, "b": 5, "": 3}, map[string]int{"a": 192, "b": 5, "": 3}},
++		"two floods":              {200, map[string]int{"a": 5000, "b": 20000, "c": 40}, map[string]int{"a": 80, "b": 80, "c": 40}},
++		"flood without a zone":    {200, map[string]int{"": 20000, "b": 100}, map[string]int{"": 100, "b": 100}},
++		"rate 1":                  {1, map[string]int{"a": 10}, map[string]int{"a": 1}},
++		"as many zones as places": {200, many(200), many(200)},
++	} {
++		for _, order := range []string{"most first", "most last", "mixed"} {
++			t.Run(name+", "+order, func(t *testing.T) {
++				var ids []string // one per record
++				rest, total := maps.Clone(tc.have), 0
++				for _, n := range rest {
++					total += n
++				}
++				for step := 0; len(ids) < total; step++ {
++					pick := ""
++					best := -1
++					for id, n := range rest {
++						if n == 0 {
++							continue
++						}
++						switch v := tc.have[id]; {
++						case best < 0, order == "most first" && v > tc.have[pick], order == "most last" && v < tc.have[pick]:
++							pick, best = id, n
++						}
++					}
++					rest[pick]--
++					ids = append(ids, pick)
++				}
++				l := newLogLimiter(tc.rate)
++				lost := 0
++				for i, id := range ids {
++					if !l.add(Record{ZoneID: id, Status: i}, 0, id+".test") {
++						lost++
++					}
++				}
++				if l.waiting() > tc.rate {
++					t.Fatalf("%d records wait, more than the rate", l.waiting())
++				}
++				got, last := map[string]int{}, -1
++				for _, h := range l.next() {
++					got[h.rec.ZoneID]++
++					if h.rec.Status <= last {
++						t.Fatal("the records are not in the order they came")
++					}
++					last = h.rec.Status
++				}
++				for id, n := range tc.want {
++					// The last place can go to either of two equal zones.
++					if d := got[id] - n; d < -1 || d > 1 || n == tc.have[id] && d != 0 {
++						t.Errorf("zone %q: %d records, want %d", id, got[id], n)
++					}
++				}
++				left := 0
++				for _, o := range l.takeLeft() {
++					left += int(o.n)
++					if want := tc.have[o.id] - got[o.id]; int(o.n) != want || o.name != o.id+".test" {
++						t.Errorf("left out: %+v, want %d", *o, want)
++					}
++				}
++				logged := 0
++				for _, n := range got {
++					logged += n
++				}
++				if left != lost || left+logged != total {
++					t.Errorf("%d records left out, %d counted, %d of %d logged", left, lost, logged, total)
++				}
++				if len(l.takeLeft()) != 0 || len(l.next()) != 0 {
++					t.Error("the next second begins with something of the last")
++				}
++			})
++		}
++	}
++}
++
++// A flood of 20,000 blocked requests writes at most the rate per second and
++// one line that counts the rest; a quiet zone's records are all there; the
++// metrics and the analytics are the same as without the limit.
++func TestLogRateFlood(t *testing.T) {
++	const rate = 200
++	run := func(rate int) (lines map[string]int, info string, seconds int, c *Collector) {
++		logs := &syncBuffer{}
++		clk := newClock()
++		c = NewCollector(Options{SampleRate: -1, LogRate: rate, QueueSize: 65536, Logger: slog.New(slog.NewTextHandler(logs, nil)), Now: clk.Now})
++		start := time.Now()
++		for i := range 20_000 {
++			c.Observe(withDecision(req("za", "a.test", "www.a.test"), "firewall", "block", false), 403, 53, time.Millisecond)
++			if i%4000 == 0 {
++				c.Observe(withDecision(req("zb", "b.test", "www.b.test"), "firewall", "block", false), 403, 53, time.Millisecond)
++			}
++		}
++		c.Close()
++		seconds = int(time.Since(start)/time.Second) + 1
++		lines = map[string]int{}
++		for _, l := range strings.Split(logs.String(), "\n") {
++			if !strings.Contains(l, "msg=request_record") {
++				info += l
++				continue
++			}
++			for _, z := range []string{"za", "zb"} {
++				if strings.Contains(l, "zone_id="+z+" ") {
++					lines[z]++
++				}
++			}
++		}
++		return lines, info, seconds, c
++	}
++	got, info, seconds, c := run(rate)
++	if n := got["za"] + got["zb"]; n > rate*seconds || got["za"] < rate/2 {
++		t.Errorf("%d lines in %d s, want at most %d per second", n, seconds, rate)
++	}
++	if got["zb"] != 5 {
++		t.Errorf("%d of the quiet zone's 5 records", got["zb"])
++	}
++	left := 20_000 - got["za"]
++	if want := fmt.Sprintf(`zone=a.test zone_id=za left_out=%d rate=200`, left); strings.Count(info, "left_out=") != 1 || !strings.Contains(info, want) {
++		t.Errorf("log %q, want one line with %q", info, want)
++	}
++	same := []string{
++		`edge_requests_total{zone="a.test",status_class="4xx",cache="none"} 20000`,
++		`edge_requests_total{zone="b.test",status_class="4xx",cache="none"} 5`,
++		`edge_policy_decisions_total{zone="a.test",phase="firewall",action="block",simulated="false"} 20000`,
++	}
++	wantLines(t, scrape(t, c), append(same,
++		fmt.Sprintf(`telemetry_dropped_total{reason="rate_limited"} %d`, left),
++		fmt.Sprintf(`telemetry_records_total{reason="decision"} %d`, got["za"]+got["zb"]),
++		`telemetry_queue_length 0`)...)
++
++	all, info, _, c0 := run(0)
++	if all["za"] != 20_000 || all["zb"] != 5 || info != "" {
++		t.Errorf("without a limit: %v lines, %q", all, info)
++	}
++	wantLines(t, scrape(t, c0), append(same, `telemetry_dropped_total{reason="rate_limited"} 0`)...)
++	a, b := c.Summary(), c0.Summary()
++	if a.Dropped != uint64(left) || b.Dropped != 0 {
++		t.Errorf("Summary.Dropped = %d and %d, want %d and 0", a.Dropped, b.Dropped, left)
++	}
++	a.Dropped = 0
++	if !reflect.DeepEqual(a, b) {
++		t.Errorf("analytics with the limit\n%+v\nwithout\n%+v", a, b)
++	}
++}
++
++// Without a flood the limit changes nothing but the moment a line is written:
++// the lines, their order and their times are the same.
++func TestLogRateOrdinaryTraffic(t *testing.T) {
++	run := func(rate int) string {
++		logs := &syncBuffer{}
++		c := NewCollector(Options{SampleRate: 1, LogRate: rate, Logger: slog.New(slog.NewTextHandler(logs, nil)), Now: newClock().Now})
++		for i := range 100 {
++			info := req(fmt.Sprint("z", i%7), "a.test", "www.a.test")
++			info.ID = fmt.Sprint("r", i)
++			c.Observe(info, 200, 5, time.Duration(i)*time.Millisecond)
++		}
++		c.Close()
++		return logs.String()
++	}
++	with, without := run(200), run(0)
++	if with != without || strings.Count(with, "\n") != 100 {
++		t.Errorf("with the limit\n%s\nwithout\n%s", with, without)
++	}
++	if !strings.HasPrefix(with, "time=2026-12-03T10:00:00.000Z level=INFO msg=request_record component=telemetry request_id=r0 ") ||
++		!strings.Contains(with, "time=2026-12-03T10:00:00.099Z level=INFO msg=request_record component=telemetry request_id=r99 ") {
++		t.Errorf("a line's time is the end of its request:\n%s", with)
++	}
++}
++
++// The records left out are logged once a minute, a line per zone.
++func TestLogLeftOutLines(t *testing.T) {
++	logs := &syncBuffer{}
++	c := NewCollector(Options{LogRate: 1, LogSink: func(Record) {}, Logger: slog.New(slog.NewTextHandler(logs, nil))})
++	c.Close() // its goroutine is gone: the seconds are the test's
++	left := func(zones, each int) {
++		for z := range zones {
++			for range each {
++				c.limit.leaveOut(&zoneRecords{id: fmt.Sprintf("z%03d", z), name: fmt.Sprintf("z%03d.test", z)})
++			}
++		}
++	}
++	lines := func() []string {
++		s := strings.TrimSpace(logs.String())
++		logs.mu.Lock()
++		logs.b.Reset()
++		logs.mu.Unlock()
++		if s == "" {
++			return nil
++		}
++		return strings.Split(s, "\n")
++	}
++	c.seconds = 0
++	left(1, 3)
++	for range 59 {
++		c.eachSecond()
++	}
++	if l := lines(); l != nil {
++		t.Fatalf("before a minute: %q", l)
++	}
++	left(2, 1)
++	c.eachSecond()
++	if l := lines(); len(l) != 2 || !strings.HasSuffix(l[0], "zone=z000.test zone_id=z000 left_out=4 rate=1") || !strings.HasSuffix(l[1], "zone=z001.test zone_id=z001 left_out=1 rate=1") {
++		t.Fatalf("after a minute: %q", l)
++	}
++	for range 60 {
++		c.eachSecond()
++	}
++	if l := lines(); l != nil {
++		t.Fatalf("a minute without any: %q", l)
++	}
++	c.limit.leaveOut(&zoneRecords{})
++	c.logLeftOut()
++	if l := lines(); len(l) != 1 || !strings.HasSuffix(l[0], `zone=(none) zone_id="" left_out=1 rate=1`) {
++		t.Fatalf("requests without a zone: %q", l)
++	}
++	left(maxLeftOutLines+20, 2)
++	c.logLeftOut()
++	if l := lines(); len(l) != maxLeftOutLines+1 || !strings.HasSuffix(l[maxLeftOutLines], "more_zones=20 left_out=40 rate=1") {
++		t.Fatalf("many zones: %d lines, last %q", len(l), l[len(l)-1])
++	}
++}
++
++// A sink that hangs costs records, never a request.
++func TestLogRateSlowSinkNeverBlocks(t *testing.T) {
++	entered, release := make(chan struct{}), make(chan struct{})
++	first := true
++	c, _ := newTestCollector(t, Options{LogRate: 10, LogSink: func(Record) {
++		if first {
++			first = false
++			close(entered)
++			<-release
++		}
++	}})
++	block := func() {
++		c.Observe(withDecision(req("z", "a.test", "a.test"), "firewall", "block", false), 403, 0, 0)
++	}
++	block()
++	<-entered
++	done := make(chan struct{})
++	go func() {
++		defer close(done)
++		for range 1000 {
++			block()
++		}
++	}()
++	select {
++	case <-done:
++	case <-time.After(10 * time.Second):
++		t.Fatal("Observe blocked on a stuck sink")
++	}
++	wantLines(t, scrape(t, c), `telemetry_dropped_total{reason="rate_limited"} 990`, `telemetry_queue_length 10`)
++	close(release)
++	c.Close()
++	wantLines(t, scrape(t, c), `telemetry_records_total{reason="decision"} 11`)
++}
++
++func TestLogOff(t *testing.T) {
++	logs := &syncBuffer{}
++	c := NewCollector(Options{SampleRate: 1, LogOff: true, LogRate: 1, Logger: slog.New(slog.NewTextHandler(logs, nil)), Now: newClock().Now})
++	for range 10 {
++		c.Observe(withDecision(req("z", "a.test", "a.test"), "firewall", "block", false), 403, 0, 0)
++	}
++	c.Close()
++	if s := logs.String(); s != "" {
++		t.Errorf("log %q, want nothing", s)
++	}
++	if s := c.Summary(); s.Requests != 10 || s.Dropped != 0 {
++		t.Errorf("summary %+v, want 10 requests, none dropped", s)
++	}
++	wantLines(t, scrape(t, c), `edge_policy_decisions_total{zone="a.test",phase="firewall",action="block",simulated="false"} 10`)
++}
++
++func TestLogClientIP(t *testing.T) {
++	for _, tc := range []struct{ ip, mode, want string }{
++		{"192.0.2.77", "", "192.0.2.77"},
++		{"192.0.2.77", "full", "192.0.2.77"},
++		{"192.0.2.77", "prefix", "192.0.2.0/24"},
++		{"::ffff:192.0.2.77", "prefix", "192.0.2.0/24"},
++		{"2001:db8:1:2:3:4:5:6", "full", "2001:db8:1:2:3:4:5:6"},
++		{"2001:db8:1:2:3:4:5:6", "prefix", "2001:db8:1::/48"},
++		{"fe80::1%eth0", "prefix", "fe80::/48"},
++		{"192.0.2.77", "none", ""},
++		{"2001:db8::1", "none", ""},
++		{"", "full", ""},
++		{"", "prefix", ""},
++	} {
++		c, s := newTestCollector(t, Options{SampleRate: 1, LogClientIP: tc.mode})
++		info := req("z", "a.test", "a.test")
++		info.ClientIP, _ = netip.ParseAddr(tc.ip)
++		c.Observe(info, 200, 0, 0)
++		c.Close()
++		if r := s.records(); len(r) != 1 || r[0].ClientIP != tc.want {
++			t.Errorf("%s %q: %+v, want client_ip %q", tc.mode, tc.ip, r, tc.want)
++		}
++		// Only the log: analytics count visitors by their address.
++		if sum := c.Summary(); tc.ip != "" && (len(sum.TopClientIPs) != 1 || strings.Contains(sum.TopClientIPs[0].Key, "/")) {
++			t.Errorf("%s %q: top client IPs %+v", tc.mode, tc.ip, sum.TopClientIPs)
++		}
++	}
++}
++
++// ---- file ---------------------------------------------------------------------
++
++func rec(i int) Record {
++	return Record{Time: t0, RequestID: fmt.Sprintf("r%04d", i), ZoneID: "z", Host: "a.test", Status: 403}
++}
++
++// readLog returns the request IDs in a log file; every line must be a record.
++func readLog(t *testing.T, path string) (ids []string) {
++	t.Helper()
++	b, err := os.ReadFile(path)
++	if errors.Is(err, os.ErrNotExist) {
++		return nil
++	}
++	if err != nil {
++		t.Fatal(err)
++	}
++	if len(b) > 0 && b[len(b)-1] != '\n' {
++		t.Errorf("%s does not end with a whole line", path)
++	}
++	for l := range bytes.Lines(b) {
++		var r Record
++		if err := json.Unmarshal(l, &r); err != nil {
++			t.Fatalf("%s: %q: %v", path, l, err)
++		}
++		ids = append(ids, r.RequestID)
++	}
++	return ids
++}
++
++func openLog(t *testing.T, path string) *LogFile {
++	t.Helper()
++	l, err := OpenLogFile(path)
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = l.close() })
++	return l
++}
++
++func TestLogFile(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "req.log")
++	logs := &syncBuffer{}
++	c := NewCollector(Options{SampleRate: 1, LogRate: 200, LogFile: openLog(t, path), Logger: slog.New(slog.NewTextHandler(logs, nil)), Now: newClock().Now})
++	info := withDecision(req("z9", "example.com", "www.example.com"), "firewall", "block", false)
++	info.EdgeError = "blocked"
++	c.Observe(info, 403, 5, time.Millisecond)
++	c.Observe(req("z9", "example.com", "www.example.com"), 200, 5, time.Millisecond)
++	c.Close()
++	if st, err := os.Stat(path); err != nil || st.Mode().Perm() != 0o600 {
++		t.Fatalf("%v %v, want mode 0600", st, err)
++	}
++	b, _ := os.ReadFile(path)
++	lines := strings.Split(strings.TrimSpace(string(b)), "\n")
++	if len(lines) != 2 || logs.String() != "" {
++		t.Fatalf("file %q, log %q: want two lines in the file only", b, logs.String())
++	}
++	var got map[string]any
++	if err := json.Unmarshal([]byte(lines[0]), &got); err != nil {
++		t.Fatal(err)
++	}
++	for k, want := range map[string]any{"time": "2026-12-03T10:00:00Z", "request_id": "req-www.example.com", "zone_id": "z9", "client_ip": "192.0.2.10", "status": 403.0, "edge_error": "blocked", "sample_rate": 1.0} {
++		if got[k] != want {
++			t.Errorf("%s = %v, want %v", k, got[k], want)
++		}
++	}
++	// An edge started again goes on in the same file, whose mode it keeps.
++	if err := os.Chmod(path, 0o640); err != nil {
++		t.Fatal(err)
++	}
++	if err := openLog(t, path).write(rec(1)); err != nil {
++		t.Fatal(err)
++	}
++	if ids := readLog(t, path); len(ids) != 3 || ids[2] != "r0001" {
++		t.Errorf("records %v", ids)
++	}
++	if st, _ := os.Stat(path); st.Mode().Perm() != 0o640 {
++		t.Errorf("mode %v, want it unchanged", st.Mode())
++	}
++}
++
++func TestOpenLogFileErrors(t *testing.T) {
++	dir := t.TempDir()
++	for _, path := range []string{dir, filepath.Join(dir, "no", "req.log")} {
++		if _, err := OpenLogFile(path); err == nil {
++			t.Errorf("%s: opened", path)
++		}
++	}
++}
++
++// The file never grows beyond its size, and there are never more than two.
++func TestLogFileRotates(t *testing.T) {
++	dir := t.TempDir()
++	path := filepath.Join(dir, "req.log")
++	l := openLog(t, path)
++	line, _ := json.Marshal(rec(0))
++	l.max = int64(10 * (len(line) + 1))
++	for i := range 35 {
++		if err := l.write(rec(i)); err != nil {
++			t.Fatal(err)
++		}
++		for _, p := range []string{path, path + ".1"} {
++			if st, err := os.Stat(p); err == nil && (st.Size() > l.max || st.Mode().Perm() != 0o600) {
++				t.Fatalf("%s: %d bytes, mode %v", p, st.Size(), st.Mode())
++			}
++		}
++	}
++	if es, _ := os.ReadDir(dir); len(es) != 2 {
++		t.Fatalf("files: %v, want two", es)
++	}
++	if a, b := readLog(t, path+".1"), readLog(t, path); len(a) != 10 || a[0] != "r0020" || len(b) != 5 || b[0] != "r0030" || b[4] != "r0034" {
++		t.Fatalf("records %v and %v, want 20 to 29 and 30 to 34", a, b)
++	}
++
++	// The size counts what an earlier process wrote.
++	l2 := openLog(t, path)
++	l2.max = l.max
++	for i := range 6 {
++		if err := l2.write(rec(100 + i)); err != nil {
++			t.Fatal(err)
++		}
++	}
++	if a, b := readLog(t, path+".1"), readLog(t, path); len(a) != 10 || len(b) != 1 || b[0] != "r0105" {
++		t.Fatalf("after opening it again: %v and %v", a, b)
++	}
++
++	// If the old file cannot be moved away, the full one does not grow.
++	if err := os.Remove(path + ".1"); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.MkdirAll(filepath.Join(path+".1", "in the way"), 0o700); err != nil {
++		t.Fatal(err)
++	}
++	var err error
++	for i := range 20 {
++		err = l2.write(rec(200 + i))
++	}
++	if ids := readLog(t, path); err == nil || len(ids) != 10 {
++		t.Fatalf("err %v, %d records: want an error and 10", err, len(ids))
++	}
++	if err := os.RemoveAll(path + ".1"); err != nil {
++		t.Fatal(err)
++	}
++	if err := l2.write(rec(300)); err != nil || len(readLog(t, path)) != 1 {
++		t.Fatalf("once it can be moved: %v, records %v", err, readLog(t, path))
++	}
++}
++
++// Reopen follows a tool that moved the file away; until then, and if it fails,
++// the records go on into the file moved away.
++func TestLogFileReopen(t *testing.T) {
++	dir := t.TempDir()
++	sub := filepath.Join(dir, "log")
++	if err := os.Mkdir(sub, 0o700); err != nil {
++		t.Fatal(err)
++	}
++	path := filepath.Join(sub, "req.log")
++	l := openLog(t, path)
++	write := func(i int) {
++		t.Helper()
++		if err := l.write(rec(i)); err != nil {
++			t.Fatal(err)
++		}
++	}
++	write(1)
++	if err := os.Rename(sub, filepath.Join(dir, "moved")); err != nil {
++		t.Fatal(err)
++	}
++	write(2)
++	if err := l.Reopen(); err == nil {
++		t.Fatal("reopened in a directory that is gone")
++	}
++	write(3)
++	if err := os.Mkdir(sub, 0o700); err != nil {
++		t.Fatal(err)
++	}
++	if err := l.Reopen(); err != nil {
++		t.Fatal(err)
++	}
++	write(4)
++	if a, b := readLog(t, filepath.Join(dir, "moved", "req.log")), readLog(t, path); fmt.Sprint(a, b) != "[r0001 r0002 r0003] [r0004]" {
++		t.Fatalf("records %v and %v", a, b)
++	}
++}
++
++func eventually(t *testing.T, cond func() bool) {
++	t.Helper()
++	for deadline := time.Now().Add(10 * time.Second); !cond(); time.Sleep(time.Millisecond) {
++		if time.Now().After(deadline) {
++			t.Fatal("timed out")
++		}
++	}
++}
++
++// failingFD writes to f until it has room for no more: like a full disk, it
++// takes a part of the last record.
++type failingFD struct {
++	*os.File
++	room *int
++}
++
++var errFull = errors.New("no space left on device")
++
++func (f failingFD) Write(b []byte) (int, error) {
++	n := min(len(b), *f.room)
++	*f.room -= n
++	if _, err := f.File.Write(b[:n]); err != nil {
++		return 0, err
++	}
++	if n < len(b) {
++		return n, errFull
++	}
++	return n, nil
++}
++
++// A full disk: records are dropped and counted, one line a minute says so, and
++// no half line stays in the file.
++func TestLogWriteFails(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "req.log")
++	l := openLog(t, path)
++	line, _ := json.Marshal(rec(0))
++	room := 2*(len(line)+1) + 10
++	l.f = failingFD{l.f.(*os.File), &room}
++	logs, clk := &syncBuffer{}, newClock()
++	c := NewCollector(Options{LogFile: l, Logger: slog.New(slog.NewTextHandler(logs, nil)), Now: clk.Now})
++	taken := func() uint64 { // records written or dropped
++		l.mu.Lock()
++		defer l.mu.Unlock()
++		return uint64(len(readLog(t, path))) + c.Dropped()
++	}
++	put := func(from, to int) {
++		t.Helper()
++		want := taken() + uint64(to-from)
++		for i := from; i < to; i++ {
++			c.enqueue(rec(i), recordSampled, "a.test")
++		}
++		eventually(t, func() bool { return taken() == want })
++	}
++	errorLines := func() int { return strings.Count(logs.String(), "level=ERROR") }
++
++	put(0, 2)
++	if errorLines() != 0 || c.Dropped() != 0 {
++		t.Fatalf("%d dropped, log %s", c.Dropped(), logs)
++	}
++	put(2, 7)
++	if errorLines() != 1 || c.Dropped() != 5 || !strings.Contains(logs.String(), `err="no space left on device" dropped=1`) {
++		t.Fatalf("%d dropped, want 5 and one line; log %s", c.Dropped(), logs)
++	}
++	clk.Advance(59 * time.Second)
++	put(7, 8)
++	if errorLines() != 1 {
++		t.Fatalf("a second line within a minute: %s", logs)
++	}
++	clk.Advance(2 * time.Second)
++	put(8, 9)
++	eventually(t, func() bool { return errorLines() == 2 && strings.Contains(logs.String(), "dropped=6") })
++
++	// Space again: the log goes on after the last whole line.
++	room = 1 << 20
++	put(9, 11)
++	c.Close()
++	if ids := readLog(t, path); fmt.Sprint(ids) != "[r0000 r0001 r0009 r0010]" {
++		t.Fatalf("records %v", ids)
++	}
++	wantLines(t, scrape(t, c), `telemetry_dropped_total{reason="write_failed"} 7`)
++	if errorLines() != 2 {
++		t.Fatalf("log %s", logs)
++	}
++}
++
++// The default log can fail as well: it is counted, not lost silently.
++func TestLogStderrFails(t *testing.T) {
++	c := NewCollector(Options{SampleRate: 1, Logger: slog.New(slog.NewTextHandler(brokenWriter{}, nil)), Now: newClock().Now})
++	for range 3 {
++		c.Observe(req("z", "a.test", "a.test"), 200, 0, 0)
++	}
++	c.Close()
++	wantLines(t, scrape(t, c), `telemetry_dropped_total{reason="write_failed"} 3`)
++}
++
++type brokenWriter struct{}
++
++func (brokenWriter) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
++
++// BenchmarkLogRateFlood is the cost of a blocked request while a flood is far
++// over the limit.
++func BenchmarkLogRateFlood(b *testing.B) {
++	for _, rate := range []int{0, 200, MaxLogRate} {
++		b.Run(fmt.Sprint("rate=", rate), func(b *testing.B) {
++			c := NewCollector(Options{SampleRate: -1, LogRate: rate, LogSink: func(Record) {}})
++			defer c.Close()
++			b.ReportAllocs()
++			b.RunParallel(func(pb *testing.PB) {
++				info := withDecision(req("z1", "example.com", "www.example.com"), "firewall", "block", false)
++				for pb.Next() {
++					c.Observe(info, 403, 53, time.Millisecond)
++				}
++			})
++		})
++	}
++}

@@ -1,6 +1,928 @@
+diff --git a/internal/api/analytics.go b/internal/api/analytics.go
+index e7b6995..796c270 100644
+--- a/internal/api/analytics.go
++++ b/internal/api/analytics.go
+@@ -3,6 +3,7 @@ package api
+ import (
+ 	"errors"
+ 	"net/http"
++	"net/url"
+ 
+ 	"github.com/Praximations/cloudflare/internal/control"
+ 	"github.com/Praximations/cloudflare/internal/model"
+@@ -14,13 +15,17 @@ import (
+ //	GET /api/v1/analytics?since=15m&until=0m&step=1m        platform totals, series, top zones/hosts/paths/IPs, ingestion counters
+ //	GET /api/v1/zones/{zone_id}/analytics?since=15m&step=1m  one zone: totals, series, its top hosts and paths
+ //
++// A token limited to zones gets a zone's analytics without the members that
++// cover the whole platform (control.PlatformFigures).
++//
+ // since (default 15m) and until (default 0m) are durations in whole minutes
+ // before now; since is at most the window (control Options.AnalyticsWindow,
+ // default 60m) and until is less than since. step (default 1m) is 1m, 5m or
+-// 15m and must divide since minus until. An invalid parameter answers 400
+-// with a field error; an unknown zone 404. Results carry "window",
+-// "partial" (a summary in range was truncated, a minute is still open, or
+-// ingestion dropped data) and "edges_reporting". While the control plane's
++// 15m and must divide since minus until. An invalid or unknown parameter
++// answers 400 with a field error; an unknown zone 404. Results carry "window",
++// "partial" (a summary in range was truncated, a minute is still open,
++// ingestion dropped data, or, for a zone, an edge that serves many zones may
++// have left it out of a summary) and "edges_reporting". While the control plane's
+ // analytics collector is disabled (a negative -analytics-interval) nothing
+ // is collected: both endpoints answer 404 not_configured, as for any
+ // feature that is not set up, instead of a window of zeros that would read
+@@ -57,14 +62,27 @@ func (s *server) zoneAnalytics(w http.ResponseWriter, r *http.Request) {
+ 	s.analyticsFail(w, r, err)
+ }
+ 
+-// analyticsQuery parses the since, until and step query parameters.
++// analyticsQuery parses the since, until and step query parameters. Any
++// other one is an error, and so is one that is empty or given twice: the
++// answer would cover another range than the caller asked for.
+ func analyticsQuery(r *http.Request) (control.AnalyticsQuery, error) {
+-	v := r.URL.Query()
++	v, err := url.ParseQuery(r.URL.RawQuery)
++	if err != nil {
++		return control.AnalyticsQuery{}, badRequest("the query string is not valid")
++	}
++	if name := unknownParam(v, "since", "until", "step"); name != "" {
++		return control.AnalyticsQuery{}, &control.AnalyticsParamError{Field: name, Message: "unknown parameter (the parameters are since, until and step)"}
++	}
++	for _, name := range []string{"since", "until", "step"} {
++		if v.Has(name) && (len(v[name]) != 1 || v[name][0] == "") {
++			return control.AnalyticsQuery{}, &control.AnalyticsParamError{Field: name, Message: "must be given once, with a value"}
++		}
++	}
+ 	return control.ParseAnalyticsQuery(v.Get("since"), v.Get("until"), v.Get("step"))
+ }
+ 
+-// analyticsFail answers an invalid parameter with 400 and its field error,
+-// analytics that is not collected (the collector is disabled:
++// analyticsFail answers an invalid or unknown parameter with 400 and its
++// field error, analytics that is not collected (the collector is disabled:
+ // control.ErrNotConfigured) with 404 not_configured, anything else as fail
+ // does.
+ func (s *server) analyticsFail(w http.ResponseWriter, r *http.Request, err error) {
+diff --git a/internal/api/analytics_test.go b/internal/api/analytics_test.go
+index 826fd7e..8d4be9e 100644
+--- a/internal/api/analytics_test.go
++++ b/internal/api/analytics_test.go
+@@ -111,6 +111,12 @@ func TestAnalyticsParams(t *testing.T) {
+ 		{"step=2m", "step"},
+ 		{"step=1h", "step"},
+ 		{"since=14m&step=5m", "step"},
++		{"window=15m&foo=bar", "foo"},
++		{"since=5m&sicne=10m", "sicne"},
++		{"Since=5m", "Since"},
++		{"since=", "since"},
++		{"since=5m&until", "until"},
++		{"since=5m&since=9m", "since"},
+ 	}
+ 	for _, path := range []string{"/api/v1/analytics", "/api/v1/zones/" + z.ID + "/analytics"} {
+ 		for _, c := range cases {
+@@ -129,6 +135,20 @@ func TestAnalyticsParams(t *testing.T) {
+ 	}
+ }
+ 
++// An unknown parameter is an error that names it, not the default range.
++func TestAnalyticsUnknownParam(t *testing.T) {
++	e := newAPI(t)
++	z := e.createZone(t, "a.test")
++	for _, path := range []string{"/api/v1/analytics", "/api/v1/zones/" + z.ID + "/analytics"} {
++		r := e.do(t, "GET", path+"?since=5m&window=15m", nil).want(t, http.StatusBadRequest)
++		if eb := errorBodyOf(t, r); eb.Message != "window: unknown parameter (the parameters are since, until and step)" {
++			t.Errorf("%s: %+v", path, eb)
++		}
++		e.do(t, "GET", path+"?since=5m;step=5m", nil).want(t, http.StatusBadRequest)
++		e.do(t, "GET", path+"?since=5m&until=0m&step=5m", nil).want(t, http.StatusOK)
++	}
++}
++
+ func TestAnalyticsNotFoundAuthAndMethods(t *testing.T) {
+ 	e := newAPI(t)
+ 	if code := e.do(t, "GET", "/api/v1/zones/nope/analytics", nil).want(t, http.StatusNotFound).errCode(t); code != "not_found" {
+diff --git a/internal/api/api.go b/internal/api/api.go
+index b61390d..622a932 100644
+--- a/internal/api/api.go
++++ b/internal/api/api.go
+@@ -311,6 +311,8 @@ type statusRecorder struct {
+ 	status int
+ 	bytes  int64
+ 	wrote  bool
++	// candidate is the revision a rollout call was about (noteCandidate).
++	candidate uint64
+ }
+ 
+ func (r *statusRecorder) WriteHeader(code int) {
+diff --git a/internal/api/audit.go b/internal/api/audit.go
+index 520fff8..e71163f 100644
+--- a/internal/api/audit.go
++++ b/internal/api/audit.go
+@@ -16,6 +16,7 @@ import (
+ 	"net/http"
+ 	"os"
+ 	"path/filepath"
++	"strconv"
+ 	"strings"
+ 	"sync"
+ 	"time"
+@@ -36,10 +37,10 @@ import (
+ // and at close).
+ //
+ // What is written:
+-//   - intent before, and outcome (with the status) after, every request
+-//     that needs a permission other than read and whose method is not GET
+-//     (fleet reads are reads); no intent, no change (503
+-//     audit_unavailable);
++//   - intent before, and outcome (with the status, the revision and the ID
++//     of what it created) after, every request that needs a permission
++//     other than read and whose method is not GET (fleet reads are reads);
++//     no intent, no change (503 audit_unavailable);
+ //   - auth_failure for a 401 or 403 of the API and a refused enrollment or
+ //     rotation, at most 10 per second (burst 20); the failures beyond are
+ //     counted in the next entry's "dropped";
+@@ -135,6 +136,13 @@ type AuditEntry struct {
+ 	// RequestID is also the X-Request-ID response header.
+ 	RequestID string `json:"request_id,omitempty"`
+ 	Status    int    `json:"status,omitempty"`
++	// Rev is the revision an outcome's change was committed at, or the
++	// candidate that a rollout approve or abort was about. None for a call
++	// that failed or changed nothing. Logs written before Rev and ObjectID
++	// existed have neither.
++	Rev uint64 `json:"rev,omitempty"`
++	// ObjectID is the ID of the object an outcome's POST created.
++	ObjectID string `json:"object_id,omitempty"`
+ 	// Dropped counts the authentication failures not recorded (rate
+ 	// limit) since the last entry written.
+ 	Dropped uint64 `json:"dropped,omitempty"`
+@@ -504,12 +512,12 @@ var failureCaps = struct{ principal, role, path, remote, requestID, node, reason
+ // (failureCaps for an auth_failure, which anyone can cause; maxAuditField
+ // otherwise), makes them valid UTF-8, so that an entry's JSON reads back
+ // to the same bytes, and maps a method that is not a standard one to
+-// "OTHER". An auth_failure carries no counts.
++// "OTHER". An auth_failure carries no counts, revision or object.
+ func sanitizeAuditEntry(e *AuditEntry) {
+ 	e.Method = auditMethod(e.Method)
+ 	if e.Kind == AuditAuthFailure {
+ 		c := failureCaps
+-		e.Counts = nil
++		e.Counts, e.Rev, e.ObjectID = nil, 0, ""
+ 		for _, f := range []struct {
+ 			p   *string
+ 			max int
+@@ -521,7 +529,7 @@ func sanitizeAuditEntry(e *AuditEntry) {
+ 		}
+ 		return
+ 	}
+-	for _, p := range []*string{&e.Principal, &e.Role, &e.Path, &e.Remote, &e.RequestID, &e.Node, &e.Reason} {
++	for _, p := range []*string{&e.Principal, &e.Role, &e.Path, &e.Remote, &e.RequestID, &e.ObjectID, &e.Node, &e.Reason} {
+ 		*p = capJSON(*p, maxAuditField)
+ 	}
+ }
+@@ -797,6 +805,7 @@ func (s *server) audited(w http.ResponseWriter, r *http.Request, p Principal, h
+ 		return
+ 	}
+ 	rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
++	before := s.svc.StoreRev()
+ 	defer func() {
+ 		v := recover()
+ 		out := base
+@@ -804,6 +813,10 @@ func (s *server) audited(w http.ResponseWriter, r *http.Request, p Principal, h
+ 		if v != nil {
+ 			out.Status = http.StatusInternalServerError
+ 		}
++		if out.Status < 300 {
++			out.Rev, out.ObjectID = changeResult(r, w.Header(), before)
++			out.Rev = max(out.Rev, rec.candidate)
++		}
+ 		if err := s.audit.write(out); err != nil {
+ 			s.log.Error("audit log: the outcome of a change could not be written", "err", err,
+ 				"method", r.Method, "path", r.URL.Path, "status", out.Status, "request_id", id)
+@@ -815,6 +828,23 @@ func (s *server) audited(w http.ResponseWriter, r *http.Request, p Principal, h
+ 	h(rec, r)
+ }
+ 
++// changeResult returns the revision and the ID of the created object that h,
++// the header of the successful answer to r, names (setRevision, created).
++// before is the store's revision before the call. A call that changed
++// nothing answers with the current revision, which is another call's: its
++// revision is 0 here, unless another change was committed while it ran.
++func changeResult(r *http.Request, h http.Header, before model.Rev) (rev uint64, id string) {
++	if dry, _ := dryRun(r); dry {
++		return 0, ""
++	}
++	rev, _ = strconv.ParseUint(h.Get("X-Config-Revision"), 10, 64) // 0 without the header
++	if rev <= uint64(before) {
++		rev = 0
++	}
++	loc := h.Get("Location")
++	return rev, loc[strings.LastIndexByte(loc, '/')+1:]
++}
++
+ // auditAuthFailure writes a rate-limited auth_failure entry for a refused
+ // request (status 401 or 403) and sets its X-Request-ID.
+ func (s *server) auditAuthFailure(w http.ResponseWriter, r *http.Request, p Principal, status int, reason string) {
+diff --git a/internal/api/audit_bounds_test.go b/internal/api/audit_bounds_test.go
+index 215fc92..2651bb1 100644
+--- a/internal/api/audit_bounds_test.go
++++ b/internal/api/audit_bounds_test.go
+@@ -92,7 +92,7 @@ func TestAuditFailureEntryBound(t *testing.T) {
+ 		big := strings.Repeat(fill, 5000)
+ 		ok, err := a.authFailure(AuditEntry{
+ 			Kind: AuditAuthFailure, Principal: big, Role: big, Method: big, Path: big, Remote: big, RequestID: big,
+-			Status: 999, Node: big, Reason: big, Counts: map[string]int{big: math.MaxInt},
++			Status: 999, Rev: math.MaxUint64, ObjectID: big, Node: big, Reason: big, Counts: map[string]int{big: math.MaxInt},
+ 		})
+ 		if !ok || err != nil {
+ 			t.Fatalf("%q: written %v, %v", fill, ok, err)
+@@ -109,7 +109,7 @@ func TestAuditFailureEntryBound(t *testing.T) {
+ 		if err != nil {
+ 			t.Fatalf("line %d: %v", i+1, err)
+ 		}
+-		if x.Method != "OTHER" || x.Counts != nil || x.Seq != math.MaxUint64 || x.Dropped != math.MaxUint64 {
++		if x.Method != "OTHER" || x.Counts != nil || x.Rev != 0 || x.ObjectID != "" || x.Seq != math.MaxUint64 || x.Dropped != math.MaxUint64 {
+ 			t.Errorf("line %d: %+v", i+1, x)
+ 		}
+ 	}
+@@ -168,14 +168,14 @@ func TestAuditChangePathBounded(t *testing.T) {
+ 	e := newAPI(t)
+ 	path := filepath.Join(t.TempDir(), "audit.jsonl")
+ 	a := e.withOptions(t, Options{Tokens: []string{testToken}, Audit: openTestAudit(t, path, AuditOptions{})})
+-	a.do(t, "POST", "/api/v1/zones?q="+strings.Repeat("&", 3000), map[string]any{"name": "a.test", "settings": map[string]any{"auto_certificates": false}}).write(t, http.StatusCreated)
++	a.do(t, "POST", "/api/v1/zones?dry_run=false"+strings.Repeat("&", 3000), map[string]any{"name": "a.test", "settings": map[string]any{"auto_certificates": false}}).write(t, http.StatusCreated)
+ 	entries := readAudit(t, path)
+ 	if len(entries) != 2 {
+ 		t.Fatalf("%d entries", len(entries))
+ 	}
+ 	for i, x := range entries {
+ 		p, _ := json.Marshal(x.Path)
+-		if len(p)-2 > maxAuditField || !strings.HasPrefix(x.Path, "/api/v1/zones?q=&&&") || !strings.HasSuffix(x.Path, auditTruncated) || x.Method != "POST" {
++		if len(p)-2 > maxAuditField || !strings.HasPrefix(x.Path, "/api/v1/zones?dry_run=false&&&") || !strings.HasSuffix(x.Path, auditTruncated) || x.Method != "POST" {
+ 			t.Errorf("entry %d: path written in %d bytes: %.80q", i, len(p)-2, x.Path)
+ 		}
+ 	}
+diff --git a/internal/api/audit_result_test.go b/internal/api/audit_result_test.go
+new file mode 100644
+index 0000000..ffc2b84
+--- /dev/null
++++ b/internal/api/audit_result_test.go
+@@ -0,0 +1,164 @@
++package api
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"fmt"
++	"net/http"
++	"os"
++	"path/filepath"
++	"strconv"
++	"testing"
++
++	"github.com/Praximations/cloudflare/internal/control"
++	"github.com/Praximations/cloudflare/internal/model"
++	"github.com/Praximations/cloudflare/internal/rollout"
++)
++
++// auditObjects verifies the audit log at path and returns its entries as
++// written.
++func auditObjects(t *testing.T, path string) []map[string]any {
++	t.Helper()
++	readAudit(t, path)
++	raw, err := os.ReadFile(path)
++	if err != nil {
++		t.Fatal(err)
++	}
++	var out []map[string]any
++	for _, l := range bytes.Split(bytes.TrimSpace(raw), []byte("\n")) {
++		var m map[string]any
++		dec := json.NewDecoder(bytes.NewReader(l))
++		dec.UseNumber()
++		if err := dec.Decode(&m); err != nil {
++			t.Fatal(err)
++		}
++		out = append(out, m)
++	}
++	return out
++}
++
++// TestAuditOutcomeNamesResult: the outcome of a change holds the revision
++// the answer reported and, for a create, the ID of the new object, so that
++// a call can be followed to its result. Failed calls, dry runs, calls that
++// changed nothing and intents hold neither.
++func TestAuditOutcomeNamesResult(t *testing.T) {
++	fe := newFleetAPI(t)
++	path := filepath.Join(t.TempDir(), "audit.jsonl")
++	a := fe.withOptions(t, Options{Tokens: []string{testToken}, Audit: openTestAudit(t, path, AuditOptions{})})
++	check := func(what string, r *response, id string) {
++		t.Helper()
++		all := auditObjects(t, path)
++		in, out := all[len(all)-2], all[len(all)-1]
++		if in["kind"] != AuditIntent || out["kind"] != AuditOutcome || out["request_id"] != r.header.Get("X-Request-ID") {
++			t.Fatalf("%s: last entries %v, %v", what, in, out)
++		}
++		var rev, obj any
++		if r.status < 300 && id != "nothing" {
++			h := r.header.Get("X-Config-Revision")
++			if n, err := strconv.ParseUint(h, 10, 64); err != nil || n == 0 {
++				t.Fatalf("%s: X-Config-Revision %q", what, h)
++			}
++			rev = json.Number(h)
++			if id != "" {
++				obj = id
++			}
++		}
++		if out["rev"] != rev || out["object_id"] != obj || in["rev"] != nil || in["object_id"] != nil {
++			t.Errorf("%s: outcome rev %v, object_id %v; want %v, %v (intent %v)", what, out["rev"], out["object_id"], rev, obj, in)
++		}
++	}
++	noCert := map[string]any{"name": "a.test", "settings": map[string]any{"auto_certificates": false}}
++	var z model.Zone
++	r := a.do(t, "POST", "/api/v1/zones", noCert).write(t, http.StatusCreated)
++	r.decode(t, &z)
++	check("create a zone", r, z.ID)
++	var rec model.Record
++	records := "/api/v1/zones/" + z.ID + "/dns_records"
++	r = a.do(t, "POST", records, map[string]any{"name": "www", "type": "A", "content": "192.0.2.1"}).write(t, http.StatusCreated)
++	r.decode(t, &rec)
++	check("create a record", r, rec.ID)
++	check("change it", a.do(t, "PATCH", records+"/"+rec.ID, map[string]any{"ttl": 300}).write(t, http.StatusOK), "")
++	check("refused", a.do(t, "POST", records, map[string]any{"name": "www", "type": "BOGUS"}).want(t, http.StatusUnprocessableEntity), "")
++	check("delete it", a.do(t, "DELETE", records+"/"+rec.ID, nil).write(t, http.StatusNoContent), "")
++	list := map[string]any{"name": "office", "kind": model.ListKindIP, "items": []string{"192.0.2.0/24"}}
++	check("rehearse a list", a.do(t, "POST", "/api/v1/lists?dry_run=true", list).want(t, http.StatusOK), "nothing")
++	// The answer to a call that changed nothing holds the current revision,
++	// which another call made.
++	rules := map[string]any{"rules": []map[string]any{{"id": "r1", "expression": `http.host == "x"`, "action": "block"}}}
++	firewall := "/api/v1/zones/" + z.ID + "/rulesets/firewall"
++	check("put rules", a.do(t, "PUT", firewall, rules).write(t, http.StatusCreated), "")
++	r = a.do(t, "POST", "/api/v1/lists", list).write(t, http.StatusCreated)
++	var l model.List
++	r.decode(t, &l)
++	check("create a list", r, l.ID)
++	check("put the same rules", a.do(t, "PUT", firewall, rules).want(t, http.StatusOK), "nothing")
++	check("share the list with no zone again", a.do(t, "PATCH", "/api/v1/lists/"+l.ID, map[string]any{"zones": []string{}}).want(t, http.StatusOK), "nothing")
++	var jt struct {
++		JoinToken *model.JoinToken `json:"join_token"`
++	}
++	r = a.do(t, "POST", "/api/v1/join_tokens", map[string]any{}).write(t, http.StatusCreated)
++	r.decode(t, &jt)
++	check("create a join token", r, jt.JoinToken.ID)
++}
++
++// TestAuditResultAfterOldLog: a log written before outcomes held rev and
++// object_id still verifies, and so does the file with entries of both kinds.
++func TestAuditResultAfterOldLog(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "audit.jsonl")
++	if err := os.WriteFile(path, []byte(auditLogBefore), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	if n := len(auditObjects(t, path)); n != 4 {
++		t.Fatalf("%d old entries", n)
++	}
++	a := newAPI(t).withOptions(t, Options{Tokens: []string{testToken}, Audit: openTestAudit(t, path, AuditOptions{})})
++	r := a.do(t, "POST", "/api/v1/zones", map[string]any{"name": "a.test"}).write(t, http.StatusCreated)
++	var z model.Zone
++	r.decode(t, &z)
++	all := auditObjects(t, path)
++	if len(all) != 6 || all[1]["rev"] != nil || all[1]["object_id"] != nil ||
++		all[5]["rev"] != json.Number(r.header.Get("X-Config-Revision")) || all[5]["object_id"] != z.ID {
++		t.Fatalf("%d entries, old outcome %v, new outcome %v", len(all), all[1], all[len(all)-1])
++	}
++}
++
++// TestAuditRolloutNamesCandidate: approving or aborting a rollout commits
++// nothing; the outcome names the candidate it was about.
++func TestAuditRolloutNamesCandidate(t *testing.T) {
++	var z *model.Zone
++	e := newRolloutAPI(t, func(svc *control.Service) {
++		set := model.DefaultZoneSettings()
++		set.AutoCertificates = false
++		for i := range 12 {
++			var err error
++			if z, _, err = svc.CreateZone(context.Background(), fmt.Sprintf("z%d.test", i), &set); err != nil {
++				t.Fatal(err)
++			}
++		}
++	})
++	e.waitRollout(t, "the first revision", func(s rolloutBody) bool { return s.Phase == rollout.PhaseComplete })
++	path := filepath.Join(t.TempDir(), "audit.jsonl")
++	a := e.withOptions(t, Options{Tokens: []string{testToken}, Audit: openTestAudit(t, path, AuditOptions{})})
++	a.do(t, "DELETE", "/api/v1/zones/"+z.ID, nil).write(t, http.StatusNoContent) // more than MaxShrinkPercent: held
++	latest := uint64(e.store.Rev())
++	e.waitRollout(t, "the held candidate", func(s rolloutBody) bool { return s.Phase == rollout.PhaseHeld && s.Candidate == latest })
++	approve, abort := "/api/v1/config/rollout/approve", "/api/v1/config/rollout/abort"
++	for _, c := range []struct {
++		path   string
++		body   any
++		status int
++		rev    any
++	}{
++		{approve, map[string]uint64{"rev": latest - 1}, http.StatusConflict, nil},
++		{approve, map[string]uint64{"rev": latest}, http.StatusOK, json.Number(fmt.Sprint(latest))},
++		{abort, nil, http.StatusOK, json.Number(fmt.Sprint(latest))},
++		{abort, nil, http.StatusConflict, nil},
++	} {
++		a.do(t, "POST", c.path, c.body).want(t, c.status)
++		all := auditObjects(t, path)
++		if out := all[len(all)-1]; out["kind"] != AuditOutcome || out["path"] != c.path || out["rev"] != c.rev {
++			t.Errorf("%s %d: %v, want rev %v", c.path, c.status, out, c.rev)
++		}
++	}
++}
+diff --git a/internal/api/audit_test.go b/internal/api/audit_test.go
+index 06ea1be..5bcb6ae 100644
+--- a/internal/api/audit_test.go
++++ b/internal/api/audit_test.go
+@@ -119,7 +119,7 @@ func TestAuditMutationIntentOutcome(t *testing.T) {
+ 	path := filepath.Join(t.TempDir(), "audit.jsonl")
+ 	a := e.withOptions(t, Options{Tokens: []string{testToken}, Audit: openTestAudit(t, path, AuditOptions{})})
+ 
+-	r := a.do(t, "POST", "/api/v1/zones?note=1", map[string]any{"name": "a.test", "settings": map[string]any{"auto_certificates": false}}).write(t, http.StatusCreated)
++	r := a.do(t, "POST", "/api/v1/zones?dry_run=false", map[string]any{"name": "a.test", "settings": map[string]any{"auto_certificates": false}}).write(t, http.StatusCreated)
+ 	var z model.Zone
+ 	r.decode(t, &z)
+ 	id := r.header.Get("X-Request-ID")
+@@ -140,7 +140,7 @@ func TestAuditMutationIntentOutcome(t *testing.T) {
+ 	}
+ 	in, out := entries[0], entries[1]
+ 	if in.Kind != AuditIntent || in.Status != 0 || in.Principal != "token:0" || in.Role != "admin" || in.Method != "POST" ||
+-		in.Path != "/api/v1/zones?note=1" || in.Remote != "127.0.0.1" || in.RequestID != id || in.Seq != 1 || in.Prev != strings.Repeat("0", 64) {
++		in.Path != "/api/v1/zones?dry_run=false" || in.Remote != "127.0.0.1" || in.RequestID != id || in.Seq != 1 || in.Prev != strings.Repeat("0", 64) {
+ 		t.Errorf("intent %+v", in)
+ 	}
+ 	if out.Kind != AuditOutcome || out.Status != http.StatusCreated || out.RequestID != id || out.Seq != 2 || out.Prev != in.Hash {
+diff --git a/internal/api/auth.go b/internal/api/auth.go
+index cdd31d5..9a6c261 100644
+--- a/internal/api/auth.go
++++ b/internal/api/auth.go
+@@ -2,6 +2,7 @@ package api
+ 
+ import (
+ 	"context"
++	"fmt"
+ 	"net/http"
+ 	"slices"
+ 
+@@ -43,6 +44,10 @@ type routeRule struct {
+ 	// zoneList: zone-scoped tokens may call this global route; its
+ 	// handler shows them their zones only (GET /api/v1/zones).
+ 	zoneList bool
++	// dryRun: the handler implements ?dry_run=true (dryRun in features.go).
++	// guard refuses the parameter for every other call that changes
++	// something, so that a rehearsal is never carried out.
++	dryRun bool
+ }
+ 
+ // permUnmapped is what a route missing from the table needs: only the
+@@ -94,7 +99,7 @@ var routePermissions = map[string]routeRule{
+ 	"POST /api/v1/zones/{zone_id}/certificates/{cert_id}/renew": zoneWrite,
+ 	"GET /api/v1/zones/{zone_id}/rulesets":                      zoneRead,
+ 	"GET /api/v1/zones/{zone_id}/rulesets/{phase}":              zoneRead,
+-	"PUT /api/v1/zones/{zone_id}/rulesets/{phase}":              zoneWrite,
++	"PUT /api/v1/zones/{zone_id}/rulesets/{phase}":              {perm: PermZoneWrite, zoneParam: "zone_id", dryRun: true},
+ 	"DELETE /api/v1/zones/{zone_id}/rulesets/{phase}":           zoneWrite,
+ 	// POST .../rulesets/{phase} only serves POST .../rulesets/test, which
+ 	// evaluates rules against a sample request and changes nothing.
+@@ -119,9 +124,9 @@ var routePermissions = map[string]routeRule{
+ 	"DELETE /api/v1/pools/{pool_id}":                 globalWrite,
+ 	"GET /api/v1/pools/{pool_id}/health":             globalRead,
+ 	"GET /api/v1/lists":                              globalRead,
+-	"POST /api/v1/lists":                             globalWrite,
++	"POST /api/v1/lists":                             {perm: PermGlobalWrite, dryRun: true},
+ 	"GET /api/v1/lists/{list_id}":                    globalRead,
+-	"PUT /api/v1/lists/{list_id}":                    globalWrite,
++	"PUT /api/v1/lists/{list_id}":                    {perm: PermGlobalWrite, dryRun: true},
+ 	"PATCH /api/v1/lists/{list_id}":                  globalWrite, // sharing
+ 	"DELETE /api/v1/lists/{list_id}":                 globalWrite,
+ 	"POST /api/v1/lists/{list_id}/items":             globalWrite,
+@@ -197,11 +202,14 @@ func (p Principal) allows(rule routeRule, r *http.Request) bool {
+ // calls of zone-scoped tokens run with control.WithZoneScope (lists and
+ // pools shared with the zone only). Calls that change something are
+ // audited: an intent entry before h runs (none written: 503, h does not
+-// run) and an outcome entry after. A call changes
+-// something when its permission is not read and its method is not GET (nor
+-// HEAD, served by GET): the fleet reads (GET nodes, join_tokens, fleet/feed,
+-// fleet/plan) need the fleet permission but are reads, so they are not
+-// audited and keep working when the audit log cannot be written.
++// run) and an outcome entry after. One with ?dry_run=true is refused before
++// that unless its route implements it, and one with any other query
++// parameter always: it can be a misspelled dry_run, and no route that
++// changes something has another. A call changes something when its
++// permission is not read and its method is not GET (nor HEAD, served by
++// GET): the fleet reads (GET nodes, join_tokens, fleet/feed, fleet/plan)
++// need the fleet permission but are reads, so they are not audited and keep
++// working when the audit log cannot be written.
+ func (s *server) guard(method, pattern string, h http.HandlerFunc) http.HandlerFunc {
+ 	key := method + " " + pattern
+ 	s.registered = append(s.registered, key)
+@@ -225,6 +233,16 @@ func (s *server) guard(method, pattern string, h http.HandlerFunc) http.HandlerF
+ 			h(w, r)
+ 			return
+ 		}
++		if !rule.dryRun {
++			if dry, err := dryRun(r); dry || err != nil {
++				writeError(w, http.StatusBadRequest, "dry_run_not_supported", "this call cannot be rehearsed with dry_run; nothing was changed", nil)
++				return
++			}
++		}
++		if name := unknownParam(r.URL.Query(), "dry_run"); name != "" {
++			writeError(w, http.StatusBadRequest, "bad_request", fmt.Sprintf("unknown query parameter %q: a call that changes something takes only dry_run; nothing was changed", name), nil)
++			return
++		}
+ 		s.audited(w, r, p, h)
+ 	}
+ }
+diff --git a/internal/api/dry_run_test.go b/internal/api/dry_run_test.go
+new file mode 100644
+index 0000000..3f78405
+--- /dev/null
++++ b/internal/api/dry_run_test.go
+@@ -0,0 +1,59 @@
++package api
++
++import (
++	"regexp"
++	"strings"
++	"testing"
++
++	"github.com/Praximations/cloudflare/internal/model"
++)
++
++// Calls that cannot be rehearsed refuse dry_run instead of carrying the
++// change out.
++func TestDryRunNotSupported(t *testing.T) {
++	e := newAPI(t)
++	z := e.createZone(t, "example.com")
++	for _, q := range []string{"dry_run=true", "dry_run=1", "dry_run", "dry_run=", "dry_run=yes", "x=1&dry_run=true"} {
++		r := e.do(t, "DELETE", "/api/v1/zones/"+z.ID+"?"+q, nil).want(t, 400)
++		if eb := errorBodyOf(t, r); eb.Code != "dry_run_not_supported" || !strings.Contains(eb.Message, "nothing was changed") {
++			t.Errorf("%s: %+v", q, eb)
++		}
++	}
++	e.do(t, "DELETE", "/api/v1/zones/"+z.ID+"?dry_run=true;x", nil).want(t, 400)
++	// Nor does a misspelled one carry it out, whether the call has dry_run
++	// or not.
++	for q, name := range map[string]string{"dryrun=true": "dryrun", "Dry_Run=true": "Dry_Run", "dry_run=false&dry-run=1": "dry-run"} {
++		for _, c := range []struct{ method, path string }{{"DELETE", "/api/v1/zones/" + z.ID}, {"POST", "/api/v1/lists"}} {
++			r := e.do(t, c.method, c.path+"?"+q, map[string]any{"name": "office", "kind": string(model.ListKindIP)}).want(t, 400)
++			if eb := errorBodyOf(t, r); eb.Code != "bad_request" || !strings.Contains(eb.Message, `"`+name+`"`) || !strings.Contains(eb.Message, "nothing was changed") {
++				t.Errorf("%s %s?%s: %+v", c.method, c.path, q, eb)
++			}
++		}
++	}
++	e.do(t, "GET", "/api/v1/zones/"+z.ID, nil).want(t, 200)
++
++	// Every route that changes something and is not marked refuses it before
++	// its handler looks at the call.
++	param := regexp.MustCompile(`\{[a-z_]+\}`)
++	for key, rule := range routePermissions {
++		method, pattern, _ := strings.Cut(key, " ")
++		if method == "GET" || rule.perm == PermRead {
++			if rule.dryRun {
++				t.Errorf("%s changes nothing and is marked dryRun", key)
++			}
++			continue
++		}
++		path := param.ReplaceAllString(strings.ReplaceAll(pattern, "{zone_id}", z.ID), "none")
++		r := e.do(t, method, path+"?dry_run=true", map[string]any{"bogus": 1})
++		refused := strings.Contains(string(r.body), "dry_run_not_supported")
++		if refused == rule.dryRun {
++			t.Errorf("%s: refused %v, marked dryRun %v: %d %s", key, refused, rule.dryRun, r.status, r.body)
++		}
++	}
++	e.do(t, "GET", "/api/v1/zones/"+z.ID, nil).want(t, 200)
++
++	// Where it is supported, a parameter without a value is an error, not a
++	// write.
++	e.do(t, "POST", "/api/v1/lists?dry_run", map[string]any{"name": "office", "kind": string(model.ListKindIP)}).want(t, 400)
++	e.do(t, "DELETE", "/api/v1/zones/"+z.ID+"?dry_run=false", nil).want(t, 204)
++}
+diff --git a/internal/api/features.go b/internal/api/features.go
+index e3ef414..4b634c2 100644
+--- a/internal/api/features.go
++++ b/internal/api/features.go
+@@ -3,7 +3,10 @@ package api
+ import (
+ 	"errors"
+ 	"io"
++	"maps"
+ 	"net/http"
++	"net/url"
++	"slices"
+ 	"strconv"
+ )
+ 
+@@ -58,14 +61,30 @@ func decodeJSONLimit(w http.ResponseWriter, r *http.Request, limit int64, v any)
+ 	return decodeStrict(b, v)
+ }
+ 
++// unknownParam returns the first name in q, in alphabetical order, that is
++// not one of known; "" if there is none.
++func unknownParam(q url.Values, known ...string) string {
++	for _, name := range slices.Sorted(maps.Keys(q)) {
++		if !slices.Contains(known, name) {
++			return name
++		}
++	}
++	return ""
++}
++
+ // dryRun parses the dry_run query parameter (C12 automation semantics:
+-// validate and compile, commit nothing).
++// validate and compile, commit nothing). Present without a value it is an
++// error: the caller most likely meant true. Routes that call it are marked
++// dryRun in routePermissions.
+ func dryRun(r *http.Request) (bool, error) {
+-	v := r.URL.Query().Get("dry_run")
+-	if v == "" {
++	q, err := url.ParseQuery(r.URL.RawQuery)
++	if err != nil {
++		return false, badRequest("the query string is not valid")
++	}
++	if !q.Has("dry_run") {
+ 		return false, nil
+ 	}
+-	b, err := strconv.ParseBool(v)
++	b, err := strconv.ParseBool(q.Get("dry_run"))
+ 	if err != nil {
+ 		return false, badRequest("dry_run must be true or false")
+ 	}
+diff --git a/internal/api/rollout.go b/internal/api/rollout.go
+index f218148..ad77a01 100644
+--- a/internal/api/rollout.go
++++ b/internal/api/rollout.go
+@@ -52,6 +52,14 @@ func (s *server) rolloutFail(w http.ResponseWriter, r *http.Request, err error)
+ 	s.fail(w, r, err)
+ }
+ 
++// noteCandidate records, for the call's audit outcome, the candidate it
++// approved or aborted: such a call commits no revision of its own.
++func noteCandidate(w http.ResponseWriter, rev uint64) {
++	if rec, ok := w.(*statusRecorder); ok {
++		rec.candidate = rev
++	}
++}
++
+ func (s *server) rolloutStatus(w http.ResponseWriter, r *http.Request) {
+ 	st, err := s.svc.RolloutStatus(r.Context())
+ 	if err != nil {
+@@ -76,6 +84,7 @@ func (s *server) approveRollout(w http.ResponseWriter, r *http.Request) {
+ 		s.rolloutFail(w, r, err)
+ 		return
+ 	}
++	noteCandidate(w, req.Rev)
+ 	writeJSON(w, http.StatusOK, st)
+ }
+ 
+@@ -97,6 +106,7 @@ func (s *server) abortRollout(w http.ResponseWriter, r *http.Request) {
+ 		s.rolloutFail(w, r, err)
+ 		return
+ 	}
++	noteCandidate(w, st.Candidate)
+ 	writeJSON(w, http.StatusOK, st)
+ }
+ 
+diff --git a/internal/api/zone_token_answers_test.go b/internal/api/zone_token_answers_test.go
+new file mode 100644
+index 0000000..4e1a4a3
+--- /dev/null
++++ b/internal/api/zone_token_answers_test.go
+@@ -0,0 +1,200 @@
++package api
++
++import (
++	"context"
++	"encoding/json"
++	"maps"
++	"net/http"
++	"slices"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/Praximations/cloudflare/internal/configsync"
++	"github.com/Praximations/cloudflare/internal/control"
++	"github.com/Praximations/cloudflare/internal/model"
++)
++
++// otherVisitor is a visitor of zone B only.
++const otherVisitor = "203.0.113.77"
++
++// reportOtherTraffic makes an edge report three requests of otherVisitor to
++// zone B, and collects them.
++func (e *authEnv) reportOtherTraffic(t *testing.T) {
++	t.Helper()
++	end := time.Now().UTC()
++	raw, err := json.Marshal(map[string]any{
++		"schema": 1, "start": end.Add(-15 * time.Second), "end": end, "requests": 3, "bytes": 30,
++		"zones":     []map[string]any{{"id": e.b.ID, "name": "b.test", "requests": 3, "bytes": 30}},
++		"top_hosts": []map[string]any{{"key": "www.b.test", "count": 3}}, "top_paths": []map[string]any{{"key": "www.b.test/x", "count": 3}},
++		"top_client_ips": []map[string]any{{"key": otherVisitor, "count": 3}}, "unique_visitors": 1, "zones_omitted": 4,
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := e.hub.Report(context.Background(), configsync.Status{EdgeID: "edge-1", Reported: end, Summary: raw}); err != nil {
++		t.Fatal(err)
++	}
++	e.svc.CollectAnalytics()
++}
++
++// TestZoneTokenAnalyticsWithoutPlatformFigures: a token limited to zone A
++// gets no member of A's analytics that is computed over every zone; other
++// tokens get them all. The members are listed one by one: a new one must be
++// put on the right side here.
++func TestZoneTokenAnalyticsWithoutPlatformFigures(t *testing.T) {
++	e := newAuthEnv(t)
++	e.reportOtherTraffic(t)
++	zoneMembers := []string{"edges_reporting", "name", "partial", "series", "since", "step", "top_hosts", "top_paths", "totals", "until", "window", "zone_id"}
++	platformMembers := []string{"top_client_ips", "top_client_ips_scope", "unique_visitors", "zones_folded", "zones_omitted"}
++	all := slices.Sorted(slices.Values(slices.Concat(zoneMembers, platformMembers)))
++	path := "/api/v1/zones/" + e.a.ID + "/analytics?since=5m"
++	for _, c := range []struct {
++		secret string
++		want   []string
++	}{{sScoped, zoneMembers}, {sEditor, zoneMembers}, {sViewer, all}, {sOper, all}, {testToken, all}} {
++		r := e.as(t, c.secret, "GET", path, nil).want(t, http.StatusOK)
++		var got map[string]json.RawMessage
++		r.decode(t, &got)
++		if keys := slices.Sorted(maps.Keys(got)); !slices.Equal(keys, c.want) {
++			t.Errorf("%s: members %v\nwant %v", c.secret, keys, c.want)
++		}
++		limited := len(c.want) == len(zoneMembers)
++		if strings.Contains(string(r.body), otherVisitor) == limited {
++			t.Errorf("%s: %s", c.secret, r.body)
++		}
++		if limited {
++			continue
++		}
++		var zr control.ZoneAnalytics
++		r.decode(t, &zr)
++		if len(zr.TopClientIPs) != 1 || zr.TopClientIPs[0] != (control.TopItem{Key: otherVisitor, Count: 3}) ||
++			zr.TopClientIPsScope != "platform" || zr.UniqueVisitors.Estimate != 1 || zr.ZonesOmitted != 4 {
++			t.Errorf("%s: %s", c.secret, r.body)
++		}
++	}
++}
++
++// TestZoneTokenReadsNameNoOtherZone: no answer that a token limited to zone
++// A can read holds zone B's ID, names, records or visitors. It takes the
++// routes from the permission table, so a new one is checked too.
++func TestZoneTokenReadsNameNoOtherZone(t *testing.T) {
++	e := newAuthEnv(t)
++	a, b := "/api/v1/zones/"+e.a.ID, "/api/v1/zones/"+e.b.ID
++	rules := map[string]any{"rules": []map[string]any{{"expression": `http.host == "x"`, "action": "block"}}}
++	access := map[string]any{"jwt": []map[string]any{{"name": "sso", "issuer": "https://idp.example.com", "audiences": []string{"app"}, "jwks": okpJWKS("k1")}}}
++	for _, z := range []string{a, b} {
++		e.do(t, "POST", z+"/dns_records", map[string]any{"name": "www", "type": "A", "content": "192.0.2.1", "proxied": true}).write(t, http.StatusCreated)
++		e.do(t, "PUT", z+"/rulesets/firewall", rules).write(t, http.StatusCreated)
++		e.do(t, "PUT", z+"/access", access).write(t, http.StatusCreated)
++	}
++	e.do(t, "POST", b+"/dns_records", map[string]any{"name": "@", "type": "TXT", "content": "marker-of-b"}).write(t, http.StatusCreated)
++	e.reportOtherTraffic(t)
++	checked := 0
++	for key, rule := range routePermissions {
++		method, path, _ := strings.Cut(key, " ")
++		if method != "GET" || rule.zoneParam == "" && !rule.zoneList {
++			continue
++		}
++		path = strings.NewReplacer("{zone_id}", e.a.ID, "{phase}", "firewall").Replace(path)
++		if strings.Contains(path, "{") {
++			continue // one object of a list that is checked
++		}
++		checked++
++		for _, secret := range []string{sScoped, sEditor} {
++			r := e.as(t, secret, "GET", path, nil).want(t, http.StatusOK)
++			for _, s := range []string{e.b.ID, "b.test", "marker-of-b", otherVisitor} {
++				if strings.Contains(string(r.body), s) {
++					t.Errorf("GET %s shows %q to a token of zone A: %s", path, s, r.body)
++				}
++			}
++		}
++	}
++	if checked < 9 {
++		t.Fatalf("only %d routes checked", checked)
++	}
++}
++
++// TestZoneTokenCNAMENotIntoOtherZone: a proxied CNAME to a proxied name on
++// the platform is served from that name's origin. A token of zone A cannot
++// use it to reach zone B's hidden origin past B's rules, neither directly
++// nor through other records; an unlimited token can.
++func TestZoneTokenCNAMENotIntoOtherZone(t *testing.T) {
++	e := newAuthEnv(t)
++	a, b := "/api/v1/zones/"+e.a.ID+"/dns_records", "/api/v1/zones/"+e.b.ID+"/dns_records"
++	rec := func(name, typ, content string, proxied bool) map[string]any {
++		return map[string]any{"name": name, "type": typ, "content": content, "proxied": proxied}
++	}
++	add := func(secret, path string, body map[string]any) string {
++		t.Helper()
++		var r model.Record
++		e.as(t, secret, "POST", path, body).write(t, http.StatusCreated).decode(t, &r)
++		return path + "/" + r.ID
++	}
++	refused := func(what string, r *response) {
++		t.Helper()
++		if r.status != http.StatusUnprocessableEntity || !strings.Contains(string(r.body), "a proxied name of another zone") {
++			t.Errorf("%s: %d %s", what, r.status, r.body)
++		}
++	}
++	add(testToken, b, rec("app", "A", "192.0.2.66", true))
++	add(testToken, b, rec("alias", "CNAME", "app.b.test.", false))
++	add(testToken, b, rec("open", "A", "192.0.2.67", false))
++	refused("direct", e.as(t, sEditor, "POST", a, rec("steal", "CNAME", "app.b.test.", true)))
++	refused("through a record of zone B", e.as(t, sEditor, "POST", a, rec("steal", "CNAME", "alias.b.test.", true)))
++	add(sEditor, a, rec("steal", "CNAME", "mid.a.test.", true))
++	mid := add(sEditor, a, rec("mid", "A", "192.0.2.1", false))
++	refused("through a record of zone A", e.as(t, sEditor, "PUT", mid, rec("mid", "CNAME", "app.b.test.", false)))
++	// Names that are public anyway, and own ones, stay allowed.
++	add(sEditor, a, rec("t1", "CNAME", "open.b.test.", true))
++	add(sEditor, a, rec("t2", "CNAME", "steal.a.test.", true))
++	add(sEditor, a, rec("t3", "CNAME", "nothing.b.test.", true))
++
++	// One an operator made stays, and does not block the zone's writes.
++	shop := add(testToken, a, rec("shop", "CNAME", "app.b.test.", true))
++	e.as(t, sEditor, "PATCH", shop, map[string]any{"ttl": 300}).write(t, http.StatusOK)
++	add(sEditor, a, rec("t4", "A", "192.0.2.4", true))
++	refused("another record through it", e.as(t, sEditor, "POST", a, rec("t5", "CNAME", "alias.b.test.", true)))
++	off := add(testToken, a, rec("off", "CNAME", "app.b.test.", false))
++	refused("turning proxied on", e.as(t, sEditor, "PATCH", off, map[string]any{"proxied": true}))
++}
++
++// TestZoneTokenRecordErrorNamesNoOtherZone: a record write that breaks a
++// proxied CNAME leading through zone B tells a token of zone A so without
++// B's name, ID and records; an unlimited token gets the compiler's text.
++func TestZoneTokenRecordErrorNamesNoOtherZone(t *testing.T) {
++	e := newAuthEnv(t)
++	a, b := "/api/v1/zones/"+e.a.ID+"/dns_records", "/api/v1/zones/"+e.b.ID+"/dns_records"
++	cname := func(name, target string, proxied bool) map[string]any {
++		return map[string]any{"name": name, "type": "CNAME", "content": target, "proxied": proxied}
++	}
++	// x.a.test -> plain.b.test closes a loop. If x is not proxied, only
++	// compiling zone B finds it; if it is, zone A's own compilation does.
++	e.do(t, "POST", b, cname("hidden", "x.a.test.", true)).write(t, http.StatusCreated)
++	e.do(t, "POST", b, cname("plain", "x.a.test.", false)).write(t, http.StatusCreated)
++	for _, c := range []struct {
++		body map[string]any
++		full string // in the unlimited answer
++	}{
++		{cname("x", "plain.b.test.", false), "zone b.test (" + e.b.ID + "): proxied CNAME loop at hidden.b.test"},
++		{cname("x", "plain.b.test.", true), "x.a.test -> plain.b.test"},
++	} {
++		if r := e.do(t, "POST", a, c.body).want(t, http.StatusUnprocessableEntity); !strings.Contains(string(r.body), strings.ReplaceAll(c.full, ">", `\u003e`)) {
++			t.Errorf("unlimited token: %s\nwant %q", r.body, c.full)
++		}
++		r := e.as(t, sEditor, "POST", a, c.body).want(t, http.StatusUnprocessableEntity)
++		if code := r.errCode(t); code != "validation_failed" || !strings.Contains(string(r.body), "a proxied CNAME that leads through this zone and another one would loop") {
++			t.Errorf("zone token: %s", r.body)
++		}
++		for _, s := range []string{"b.test", e.b.ID, "hidden", "plain"} {
++			if strings.Contains(string(r.body), s) {
++				t.Errorf("the answer to a token of zone A shows %q: %s", s, r.body)
++			}
++		}
++	}
++	// A loop within the zone still says where it is.
++	e.as(t, sEditor, "POST", a, cname("p", "q.a.test.", true)).write(t, http.StatusCreated)
++	if r := e.as(t, sEditor, "POST", a, cname("q", "p.a.test.", false)).want(t, http.StatusUnprocessableEntity); !strings.Contains(string(r.body), "proxied CNAME loop at p.a.test") {
++		t.Errorf("a loop within zone A: %s", r.body)
++	}
++}
+diff --git a/internal/compile/proxied.go b/internal/compile/proxied.go
+index 6f2115d..8c2d9f7 100644
+--- a/internal/compile/proxied.go
++++ b/internal/compile/proxied.go
+@@ -73,6 +73,24 @@ func (ix addrIndex) follow(start, target string) ([]string, error) {
+ 	}
+ }
+ 
++// LeadsToOtherZone returns the first of cnames whose target is, or leads
++// through the CNAMEs in all to, a proxied name of another zone; nil if none
++// does. follow gives a proxied CNAME that name's origin addresses, which only
++// the other zone's visitors are meant to reach, under that zone's rules.
++func LeadsToOtherZone(cnames, all []*model.Record) *model.Record {
++	ix := newAddrIndex(all)
++	for _, r := range cnames {
++		name := canonName(r.Content)
++		for i := 0; name != "" && i <= maxCNAMEChase; i++ {
++			if slices.ContainsFunc(ix[name], func(t *model.Record) bool { return t.Proxied && t.ZoneID != r.ZoneID }) {
++				return r
++			}
++			_, name = ix.lookup(name)
++		}
++	}
++	return nil
++}
++
+ // lookup returns the IPs at name, or, if there are none, the CNAME target
+ // at name ("" if none). With several CNAMEs (invalid DNS) the smallest
+ // target is used, so the result is deterministic and chains stay linear.
 diff --git a/internal/conformance/request_guard_test.go b/internal/conformance/request_guard_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..493b466c4bbf9218c2279f5cb13479accd0397c3
+index 0000000..493b466
 --- /dev/null
 +++ b/internal/conformance/request_guard_test.go
 @@ -0,0 +1,478 @@
@@ -482,8 +1404,680 @@ index 0000000000000000000000000000000000000000..493b466c4bbf9218c2279f5cb13479ac
 +		}
 +	}
 +}
+diff --git a/internal/control/analytics.go b/internal/control/analytics.go
+index 836e178..037e1e0 100644
+--- a/internal/control/analytics.go
++++ b/internal/control/analytics.go
+@@ -413,6 +413,7 @@ type anBucket struct {
+ 	total          counters
+ 	recordsDropped uint64 // telemetry records the edges dropped (not traffic)
+ 	zonesOmitted   uint64 // zones the edges folded into "__other__"
++	short          uint32 // summaries that left zones out that way
+ 	zonesFolded    uint64 // zones this bucket folded into "__other__"
+ 	errors         map[string]uint64
+ 	dnsQueries     uint64
+@@ -435,6 +436,7 @@ type anBucket struct {
+ type zoneAgg struct {
+ 	counters
+ 	name  string
++	short uint32   // the bucket's short summaries that list this zone
+ 	edges []uint16 // sorted edge indices
+ }
+ 
+@@ -1171,6 +1173,14 @@ func (a *analytics) mergeLocked(b *anBucket, idx uint16, sd *summaryData) {
+ 	for i := range sd.zones {
+ 		a.mergeZoneLocked(b, idx, &sd.zones[i])
+ 	}
++	if sd.zonesOmitted > 0 {
++		b.short++
++		for i := range sd.zones {
++			if za := b.zones[sd.zones[i].id]; za != nil {
++				za.short++
++			}
++		}
++	}
+ 	b.hosts = addTop(b.hosts, sd.hosts)
+ 	b.paths = addTop(b.paths, sd.paths)
+ 	b.ips = addTop(b.ips, sd.ips)
+diff --git a/internal/control/analytics_query.go b/internal/control/analytics_query.go
+index 039d185..ea0b90b 100644
+--- a/internal/control/analytics_query.go
++++ b/internal/control/analytics_query.go
+@@ -3,6 +3,7 @@ package control
+ import (
+ 	"context"
+ 	"fmt"
++	"slices"
+ 	"strconv"
+ 	"strings"
+ 	"time"
+@@ -141,7 +142,9 @@ type AnalyticsPoint struct {
+ 	// a zone: that reported traffic of the zone).
+ 	EdgesReporting int `json:"edges_reporting"`
+ 	// Partial: a summary in this step was truncated by its edge, a minute
+-	// of it is still open, or ingestion dropped or folded data of it.
++	// of it is still open, or ingestion dropped or folded data of it. For a
++	// zone also: a summary that leaves zones out does not list this one, so
++	// traffic of it can be missing here.
+ 	Partial bool `json:"partial"`
+ }
+ 
+@@ -175,11 +178,15 @@ type AnalyticsRange struct {
+ 	// EdgesReporting is the number of distinct edges whose summaries count
+ 	// in the range (for a zone: that reported traffic of the zone).
+ 	EdgesReporting int `json:"edges_reporting"`
+-	// ZonesOmitted counts zone entries edges folded into "__other__" (an
+-	// edge lists at most 100 zones per summary) and ZonesFolded those the
+-	// control plane folded (at most 10,000 zones per minute, at most 512 of
+-	// them added by any one edge). While either is not 0, per-zone figures
+-	// may be lower than the zone's traffic.
++}
++
++// ZonesUnlisted says how many zone entries were summed without their zone's
++// name. ZonesOmitted counts those the edges folded into "__other__" (an edge
++// lists at most 100 zones per summary) and ZonesFolded those the control
++// plane folded (at most 10,000 zones per minute, at most 512 of them added
++// by any one edge). While either is not 0, per-zone figures may be lower
++// than the zone's traffic.
++type ZonesUnlisted struct {
+ 	ZonesOmitted uint64 `json:"zones_omitted"`
+ 	ZonesFolded  uint64 `json:"zones_folded"`
+ }
+@@ -207,6 +214,7 @@ type PlatformTotals struct {
+ // PlatformAnalytics is the result of Service.Analytics.
+ type PlatformAnalytics struct {
+ 	AnalyticsRange
++	ZonesUnlisted
+ 	Totals       PlatformTotals   `json:"totals"`
+ 	Series       []AnalyticsPoint `json:"series"`
+ 	TopZones     []ZoneTraffic    `json:"top_zones"`
+@@ -233,12 +241,20 @@ type ZoneAnalytics struct {
+ 	// of more specific zones).
+ 	TopHosts []TopItem `json:"top_hosts"`
+ 	TopPaths []TopItem `json:"top_paths"`
+-	// TopClientIPs and UniqueVisitors cover the whole platform
+-	// (TopClientIPsScope, UniqueVisitors.Scope): edge summaries do not
+-	// attribute client IPs to zones.
++	// PlatformFigures is nil, and its members are not in the answer, for a
++	// token limited to zones (WithZoneScope).
++	*PlatformFigures
++}
++
++// PlatformFigures are the members of a zone's analytics that cover the
++// whole platform (TopClientIPsScope, UniqueVisitors.Scope): edge summaries
++// do not attribute client IPs to zones. They show other customers' visitors
++// and how many zones there are.
++type PlatformFigures struct {
+ 	TopClientIPs      []TopItem       `json:"top_client_ips"`
+ 	TopClientIPsScope string          `json:"top_client_ips_scope"`
+ 	UniqueVisitors    VisitorEstimate `json:"unique_visitors"`
++	ZonesUnlisted
+ }
+ 
+ // ---- service ------------------------------------------------------------------------
+@@ -259,7 +275,8 @@ func (s *Service) Analytics(ctx context.Context, q AnalyticsQuery) (*PlatformAna
+ // range q selects: store.ErrNotFound for an unknown zone,
+ // *AnalyticsParamError for invalid parameters, and, like Analytics, an
+ // error wrapping ErrNotConfigured while the collector is disabled and
+-// nothing was collected.
++// nothing was collected. A zone-scoped call (WithZoneScope) gets no
++// PlatformFigures.
+ func (s *Service) ZoneAnalytics(ctx context.Context, zoneID string, q AnalyticsQuery) (*ZoneAnalytics, error) {
+ 	now := s.now()
+ 	if _, err := s.analytics.resolve(q, now); err != nil {
+@@ -279,7 +296,14 @@ func (s *Service) ZoneAnalytics(ctx context.Context, zoneID string, q AnalyticsQ
+ 			inner = append(inner, o.Name)
+ 		}
+ 	}
+-	return s.analytics.zone(z.ID, z.Name, inner, q, now)
++	out, err := s.analytics.zone(z.ID, z.Name, inner, q, now)
++	if err != nil {
++		return nil, err
++	}
++	if zoneScoped(ctx) {
++		out.PlatformFigures = nil
++	}
++	return out, nil
+ }
+ 
+ // ---- evaluation -------------------------------------------------------------------
+@@ -469,7 +493,10 @@ func (a *analytics) platform(q AnalyticsQuery, now time.Time) (*PlatformAnalytic
+ }
+ 
+ // zone evaluates a query for zone id named name; inner are the names of
+-// more specific zones under it.
++// more specific zones under it. Hosts and paths are not attributed to zones,
++// so a minute's are taken only if the zone had traffic in it, and without
++// those of the minute's other zones named like it or under it: such a zone
++// can be another customer's, and deleted since.
+ func (a *analytics) zone(id, name string, inner []string, q AnalyticsQuery, now time.Time) (*ZoneAnalytics, error) {
+ 	rg, err := a.resolve(q, now)
+ 	if err != nil {
+@@ -480,22 +507,8 @@ func (a *analytics) zone(id, name string, inner []string, q AnalyticsQuery, now
+ 	if err := a.notCollectedLocked(); err != nil {
+ 		return nil, err
+ 	}
+-	out := &ZoneAnalytics{ZoneID: id, Name: name, AnalyticsRange: a.rangeInfo(rg), TopClientIPsScope: ScopePlatform}
+-	inZone := func(host string) bool {
+-		if !underName(host, name) {
+-			return false
+-		}
+-		for _, n := range inner {
+-			if underName(host, n) {
+-				return false
+-			}
+-		}
+-		return true
+-	}
+-	pathInZone := func(key string) bool {
+-		host, _, _ := strings.Cut(key, "/")
+-		return inZone(host)
+-	}
++	out := &ZoneAnalytics{ZoneID: id, Name: name, AnalyticsRange: a.rangeInfo(rg),
++		PlatformFigures: &PlatformFigures{TopClientIPsScope: ScopePlatform}}
+ 	var (
+ 		total       counters
+ 		allEdges    []uint64
+@@ -511,13 +524,33 @@ func (a *analytics) zone(id, name string, inner []string, q AnalyticsQuery, now
+ 			allVisitors.addBucket(b)
+ 			out.ZonesOmitted = satAdd(out.ZonesOmitted, b.zonesOmitted)
+ 			out.ZonesFolded = satAdd(out.ZonesFolded, b.zonesFolded)
+-			hosts.addAll(b.hosts, inZone)
+-			paths.addAll(b.paths, pathInZone)
+ 			ips.addAll(b.ips, nil)
+ 			za := b.zones[id]
+ 			if za == nil {
++				partial = partial || b.short > 0
+ 				continue
+ 			}
++			partial = partial || za.short < b.short
++			// others are the zones whose hosts are not this one's. They are
++			// collected at the first host under name: b can hold 10,000 zones.
++			var others []string
++			inZone := func(key string) bool { // key: a host, or host/path
++				host, _, _ := strings.Cut(key, "/")
++				if !underName(host, name) {
++					return false
++				}
++				if others == nil {
++					others = append(make([]string, 0, len(inner)+1), inner...)
++					for oid, o := range b.zones {
++						if oid != id && underName(o.name, name) {
++							others = append(others, o.name)
++						}
++					}
++				}
++				return !slices.ContainsFunc(others, func(n string) bool { return underName(host, n) })
++			}
++			hosts.addAll(b.hosts, inZone)
++			paths.addAll(b.paths, inZone)
+ 			c.add(&za.counters)
+ 			for _, e := range za.edges {
+ 				edges = setBit(edges, e)
+diff --git a/internal/control/analytics_test.go b/internal/control/analytics_test.go
+index a88ea74..1e29ff9 100644
+--- a/internal/control/analytics_test.go
++++ b/internal/control/analytics_test.go
+@@ -274,7 +274,7 @@ func TestAnalyticsTopKMerge(t *testing.T) {
+ 		hostsA = append(hostsA, wireItem{Key: fmt.Sprintf("h%02d.a.test", i), Count: uint64(100 - i)})
+ 		hostsB = append(hostsB, wireItem{Key: fmt.Sprintf("h%02d.a.test", i+10), Count: uint64(50 + i)})
+ 	}
+-	sA := sum(base, base.Add(10*time.Second))
++	sA := sum(base, base.Add(10*time.Second), wireZone{ID: "za", Name: "a.test", Requests: 1})
+ 	sA.TopHosts = hostsA
+ 	sA.TopPaths = []wireItem{{Key: "www.a.test/x", Count: 3}, {Key: "www.b.test/y", Count: 9}}
+ 	sA.TopClientIPs = []wireItem{{Key: "192.0.2.1", Count: 4}}
+diff --git a/internal/control/dryrun.go b/internal/control/dryrun.go
+index 8bc7145..90a6a28 100644
+--- a/internal/control/dryrun.go
++++ b/internal/control/dryrun.go
+@@ -1,6 +1,7 @@
+ package control
+ 
+ import (
++	"context"
+ 	"errors"
+ 	"maps"
+ 	"slices"
+@@ -23,19 +24,38 @@ func (s *Service) dryRunZone(tx store.Tx, z *model.Zone) error {
+ 	return s.compileZone(tx, z, recs)
+ }
+ 
+-// dryRunRecords is the dry run after a write to an A, AAAA or CNAME record
+-// of zone z. Such a write can change, lengthen or loop the proxied CNAME
+-// chains of any zone, so it compiles z against every zone's records, and
+-// then every other zone that holds proxied CNAMEs (without its routes, which
+-// the write cannot affect). This is what keeps a cross-zone CNAME loop from
+-// ever reaching the publisher.
+-func (s *Service) dryRunRecords(tx store.Tx, z *model.Zone) error {
++// dryRunRecords is the dry run after a write to A, AAAA or CNAME records of
++// zone z; before are the zone's records before it. Such a write can change,
++// lengthen or loop the proxied CNAME chains of any zone, so it compiles z
++// against every zone's records, and then every other zone that holds proxied
++// CNAMEs (without its routes, which the write cannot affect). This is what
++// keeps a cross-zone CNAME loop from ever reaching the publisher. The
++// compiler's error names the zones and records of a chain, so a zone-scoped
++// call (WithZoneScope) gets it only if z's own records cause it, and
++// otherZoneError otherwise.
++//
++// A zone-scoped call cannot point a CNAME at a proxied name of another zone:
++// it would reach that zone's hidden origin, past that zone's rules. A CNAME
++// that was there before, such as one an operator made, stays allowed.
++func (s *Service) dryRunRecords(ctx context.Context, tx store.Tx, z *model.Zone, before []*model.Record) error {
+ 	all, err := store.List[*model.Record](tx, model.KindRecord, "")
+ 	if err != nil {
+ 		return err
+ 	}
++	if zoneScoped(ctx) {
++		if r := compile.LeadsToOtherZone(newTargets(z, before, all), all); r != nil {
++			return model.Invalid("content", "%s is, or leads to, a proxied name of another zone, whose origin is not shared with this zone; "+
++				"use the address of your own origin, or ask the platform's operator", r.Content)
++		}
++	}
+ 	if err := s.compileZone(tx, z, all); err != nil {
+-		return err
++		if !zoneScoped(ctx) {
++			return err
++		}
++		if err := s.dryRunZone(tx, z); err != nil {
++			return err
++		}
++		return otherZoneError()
+ 	}
+ 	chained := make(map[string]bool)
+ 	for _, r := range all {
+@@ -52,12 +72,41 @@ func (s *Service) dryRunRecords(tx store.Tx, z *model.Zone) error {
+ 			return err
+ 		}
+ 		if _, _, err := compile.CompileZone(s.platform, other, all, nil, nil, nil, s.now()); err != nil {
++			if zoneScoped(ctx) {
++				return otherZoneError()
++			}
+ 			return compileError(err)
+ 		}
+ 	}
+ 	return nil
+ }
+ 
++// newTargets returns the CNAME records of zone z in now that before does not
++// hold with the same target and the same Proxied.
++func newTargets(z *model.Zone, before, now []*model.Record) []*model.Record {
++	was := make(map[string]*model.Record, len(before))
++	for _, r := range before {
++		was[r.ID] = r
++	}
++	var out []*model.Record
++	for _, r := range now {
++		if r.ZoneID != z.ID || r.Type != model.TypeCNAME {
++			continue
++		}
++		if o := was[r.ID]; o == nil || o.Type != r.Type || o.Content != r.Content || o.Proxied != r.Proxied {
++			out = append(out, r)
++		}
++	}
++	return out
++}
++
++// otherZoneError reports a failed dry run that another zone's records take
++// part in, without that zone's name and records.
++func otherZoneError() error {
++	return model.Invalid("", "the configuration would not compile: with this change a proxied CNAME that leads through this zone and "+
++		"another one would loop, be too long or reach too many addresses")
++}
++
+ // compileZone runs compile.CompileZoneWith for z with recs and the zone's
+ // routes, pools, challenges and feature objects (rulesets, access, service
+ // tokens, purges, list kinds, tunnels) as seen by tx.
+diff --git a/internal/control/publisher.go b/internal/control/publisher.go
+index 2fbff62..958d235 100644
+--- a/internal/control/publisher.go
++++ b/internal/control/publisher.go
+@@ -177,6 +177,9 @@ func (s *Service) setPublishErr(err error) {
+ 	s.publishErr = msg
+ }
+ 
++// StoreRev returns the latest committed revision.
++func (s *Service) StoreRev() model.Rev { return s.store.Rev() }
++
+ // ConfigStatus reports the store and published revisions and the state of
+ // every edge known to the Hub.
+ func (s *Service) ConfigStatus(ctx context.Context) (ConfigStatus, error) {
+@@ -215,6 +218,7 @@ func (s *Service) ConfigStatus(ctx context.Context) (ConfigStatus, error) {
+ 	st.Warnings = append(st.Warnings, s.platformPendingWarnings()...)               // platform_pending.go
+ 	st.Warnings = append(st.Warnings, s.secretWarnings(ctx)...)                     // secret_rotation.go, secret_acme.go
+ 	st.Warnings = append(st.Warnings, s.tunnelKeyWarnings(ctx)...)                  // tunnel_signing_key.go
++	st.Warnings = append(st.Warnings, s.addedWarnings()...)                         // status_warnings.go
+ 	ro := s.rolloutState()
+ 	st.Rollout = &ro
+ 	return st, nil
+diff --git a/internal/control/records.go b/internal/control/records.go
+index 1b0d3c1..b70d14d 100644
+--- a/internal/control/records.go
++++ b/internal/control/records.go
+@@ -45,7 +45,7 @@ func (s *Service) CreateRecord(ctx context.Context, zoneID string, r *model.Reco
+ 		if err := store.Create(tx, model.KindRecord, &rec); err != nil {
+ 			return err
+ 		}
+-		if err := s.dryRunRecordWrite(tx, z, &rec, nil); err != nil {
++		if err := s.dryRunRecordWrite(ctx, tx, z, &rec, nil, others); err != nil {
+ 			return err
+ 		}
+ 		out = &rec
+@@ -128,7 +128,7 @@ func (s *Service) UpdateRecord(ctx context.Context, zoneID string, r *model.Reco
+ 		if err := store.Update(tx, model.KindRecord, &rec); err != nil {
+ 			return err
+ 		}
+-		if err := s.dryRunRecordWrite(tx, z, &rec, cur); err != nil {
++		if err := s.dryRunRecordWrite(ctx, tx, z, &rec, cur, others); err != nil {
+ 			return err
+ 		}
+ 		out = &rec
+@@ -177,11 +177,12 @@ func getRecord(tx store.Tx, zoneID, id string) (*model.Record, error) {
+ }
+ 
+ // dryRunRecordWrite dry-runs the zone after rec was written (replacing old,
+-// if non-nil). Only A, AAAA and CNAME records take part in proxied CNAME
+-// chains, so only they need the cross-zone check.
+-func (s *Service) dryRunRecordWrite(tx store.Tx, z *model.Zone, rec, old *model.Record) error {
++// if non-nil); before are the zone's records before that. Only A, AAAA and
++// CNAME records take part in proxied CNAME chains, so only they need the
++// cross-zone check.
++func (s *Service) dryRunRecordWrite(ctx context.Context, tx store.Tx, z *model.Zone, rec, old *model.Record, before []*model.Record) error {
+ 	if rec.Type.Proxiable() || (old != nil && old.Type.Proxiable()) {
+-		return s.dryRunRecords(tx, z)
++		return s.dryRunRecords(ctx, tx, z, before)
+ 	}
+ 	return s.dryRunZone(tx, z)
+ }
+diff --git a/internal/control/secret_rotation.go b/internal/control/secret_rotation.go
+index 5138029..7e11520 100644
+--- a/internal/control/secret_rotation.go
++++ b/internal/control/secret_rotation.go
+@@ -733,7 +733,7 @@ func (s *Service) RotatePlatformSecret(ctx context.Context) (PlatformSecretStatu
+ 		return PlatformSecretStatus{}, 0, err
+ 	}
+ 	s.log.Info("platform secret rotation started", "id", id, "rev", uint64(rev))
+-	st, err := s.PlatformSecretStatus(ctx)
++	st, err := s.PlatformSecretStatus(context.WithoutCancel(ctx)) // committed: a client that left did not undo it
+ 	return st, rev, err
+ }
+ 
+@@ -774,7 +774,7 @@ func (s *Service) AbortPlatformSecretRotation(ctx context.Context) (PlatformSecr
+ 		return PlatformSecretStatus{}, 0, err
+ 	}
+ 	s.log.Info("platform secret rotation aborted in phase accept; edges keep the current key", "id", id, "rev", uint64(rev))
+-	st, err := s.PlatformSecretStatus(ctx)
++	st, err := s.PlatformSecretStatus(context.WithoutCancel(ctx)) // committed, as above
+ 	return st, rev, err
+ }
+ 
+diff --git a/internal/control/service.go b/internal/control/service.go
+index 7203454..536bcc8 100644
+--- a/internal/control/service.go
++++ b/internal/control/service.go
+@@ -300,6 +300,8 @@ type Service struct {
+ 	crypto *cryptoState // Options.Crypto and the crypto report's cache (cryptoreport.go)
+ 
+ 	secrets *secretState // platform secret rotation loop state (secret_rotation.go)
++
++	statusSources []statusSource // AddStatusWarnings, guarded by mu
+ }
+ 
+ // New validates o and returns a Service.
+diff --git a/internal/control/solvers.go b/internal/control/solvers.go
+index 8f51488..29c58b2 100644
+--- a/internal/control/solvers.go
++++ b/internal/control/solvers.go
+@@ -8,6 +8,7 @@ import (
+ 	"time"
+ 
+ 	"github.com/Praximations/cloudflare/internal/certs"
++	"github.com/Praximations/cloudflare/internal/configsync"
+ 	"github.com/Praximations/cloudflare/internal/model"
+ 	"github.com/Praximations/cloudflare/internal/store"
+ )
+@@ -117,6 +118,12 @@ func (v *solver) PresentAll(ctx context.Context, chs []certs.Challenge) error {
+ 		return fmt.Errorf("control: present %s: %w", what, err)
+ 	}
+ 	if err := v.s.WaitApplied(ctx, uint64(rev)); err != nil {
++		var rej *configsync.RejectedError
++		if errors.As(err, &rej) {
++			// The certificate's last_error shows this to the zone's tokens.
++			// The edge's reason can name other customers' zones and rules.
++			err = fmt.Errorf("edge %q rejected config revision %d (the platform's config status says why)", rej.EdgeID, rej.Version.Rev)
++		}
+ 		return fmt.Errorf("control: waiting for edges to apply %s: %w", what, err)
+ 	}
+ 	return nil
+diff --git a/internal/control/status_warnings.go b/internal/control/status_warnings.go
+new file mode 100644
+index 0000000..746b35a
+--- /dev/null
++++ b/internal/control/status_warnings.go
+@@ -0,0 +1,42 @@
++package control
++
++import (
++	"fmt"
++	"slices"
++)
++
++// statusSource is one source of ConfigStatus.Warnings outside this package.
++type statusSource struct {
++	name string
++	f    func() []string
++}
++
++// AddStatusWarnings adds the lines that f returns to every ConfigStatus,
++// after its own warnings, in the order in which sources were added. f is
++// called for each status and must be quick and safe for concurrent use. name
++// says in the status which source failed, should f panic.
++func (s *Service) AddStatusWarnings(name string, f func() []string) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	s.statusSources = append(s.statusSources, statusSource{name, f})
++}
++
++func (s *Service) addedWarnings() []string {
++	s.mu.Lock()
++	sources := slices.Clone(s.statusSources)
++	s.mu.Unlock()
++	var out []string
++	for _, src := range sources {
++		out = append(out, src.warnings()...)
++	}
++	return out
++}
++
++func (s statusSource) warnings() (out []string) {
++	defer func() {
++		if r := recover(); r != nil {
++			out = []string{truncate(fmt.Sprintf("status of %s unavailable: %v", s.name, r), maxLastErrorLen)}
++		}
++	}()
++	return s.f()
++}
+diff --git a/internal/control/status_warnings_test.go b/internal/control/status_warnings_test.go
+new file mode 100644
+index 0000000..99edf67
+--- /dev/null
++++ b/internal/control/status_warnings_test.go
+@@ -0,0 +1,23 @@
++package control
++
++import (
++	"context"
++	"slices"
++	"testing"
++)
++
++func TestAddStatusWarnings(t *testing.T) {
++	e := newEnv(t)
++	e.svc.AddStatusWarnings("first", func() []string { return []string{"one", "two"} })
++	e.svc.AddStatusWarnings("broken", func() []string { panic("no file") })
++	e.svc.AddStatusWarnings("quiet", func() []string { return nil })
++	e.svc.AddStatusWarnings("last", func() []string { return []string{"three"} })
++	st, err := e.svc.ConfigStatus(context.Background())
++	if err != nil {
++		t.Fatal(err)
++	}
++	want := []string{"one", "two", "status of broken unavailable: no file", "three"}
++	if n := len(st.Warnings) - len(want); n < 0 || !slices.Equal(st.Warnings[n:], want) {
++		t.Errorf("warnings = %q, want them to end with %q", st.Warnings, want)
++	}
++}
+diff --git a/internal/control/zone_scope_answers_test.go b/internal/control/zone_scope_answers_test.go
+new file mode 100644
+index 0000000..928081c
+--- /dev/null
++++ b/internal/control/zone_scope_answers_test.go
+@@ -0,0 +1,144 @@
++package control
++
++import (
++	"context"
++	"errors"
++	"slices"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/Praximations/cloudflare/internal/certs"
++	"github.com/Praximations/cloudflare/internal/configsync"
++	"github.com/Praximations/cloudflare/internal/model"
++)
++
++// TestZoneAnalyticsPartialWhenLeftOut: an edge lists at most 100 zones per
++// summary. A zone's minute is partial if a summary of it left zones out and
++// does not list this one: its figures can be too low. It is not partial if
++// every such summary lists the zone.
++func TestZoneAnalyticsPartialWhenLeftOut(t *testing.T) {
++	a := newTestAnalytics(t, 0)
++	at := func(sec int) time.Time { return base.Add(time.Duration(sec) * time.Second) }
++	sumOf := func(from, to int, omitted int64, zones ...wireZone) []byte {
++		s := sum(at(from), at(to), zones...)
++		s.ZonesOmitted = omitted
++		return encode(t, s)
++	}
++	z1, z2 := zn("z1", map[string]uint64{"2xx": 4}), zn("z2", map[string]uint64{"2xx": 1})
++	a.collect(bg, []configsync.EdgeState{
++		edge("e1", at(50), sumOf(0, 15, 7, z1, z2)), // minute 0: both listed
++		edge("e2", at(50), sumOf(0, 15, 0, z1)),     // names every zone: z2 had no traffic
++		edge("e3", at(50), sumOf(60, 75, 7, z1, z2)),
++		edge("e4", at(50), sumOf(60, 75, 3, z1)), // minute 1: z2 is not listed by e4
++	}, at(80))
++	now := at(600)
++	a.collect(bg, nil, now) // every minute is closed
++	q := AnalyticsQuery{Since: 11 * time.Minute, Until: 8 * time.Minute}
++	for id, want := range map[string][]bool{"z1": {false, false, false}, "z2": {false, true, false}, "z3": {true, true, false}} {
++		res := mustZone(t, a, id, q, now)
++		got := []bool{}
++		for _, p := range res.Series {
++			got = append(got, p.Partial)
++		}
++		if !slices.Equal(got, want) || res.Partial != slices.Contains(want, true) || res.ZonesOmitted != 17 {
++			t.Errorf("%s: partial %v, steps %v, want %v; omitted %d", id, res.Partial, got, want, res.ZonesOmitted)
++		}
++	}
++	if res := mustPlatform(t, a, q, now); res.Partial {
++		t.Errorf("platform: partial %+v", res.Series)
++	}
++}
++
++// TestZoneAnalyticsWithoutDeletedZonesHosts: the edges' top lists name hosts,
++// not zones. A zone does not get those of a deleted zone that had its name
++// before or lay under it: it can have been another customer's.
++func TestZoneAnalyticsWithoutDeletedZonesHosts(t *testing.T) {
++	a := newTestAnalytics(t, 0)
++	now := base.Add(150 * time.Second)
++	hosts := func(from int, items []wireItem, zones ...wireZone) []byte {
++		s := sum(base.Add(time.Duration(from)*time.Second), base.Add(time.Duration(from+15)*time.Second), zones...)
++		s.TopHosts, s.TopPaths = items, items
++		return encode(t, s)
++	}
++	old, z := wireZone{ID: "zold", Name: "a.test", Requests: 3}, wireZone{ID: "a", Name: "a.test", Requests: 5}
++	oldSub := wireZone{ID: "zsub", Name: "shop.a.test", Requests: 2}
++	was, sub, own := wireItem{Key: "was.a.test", Count: 3}, wireItem{Key: "www.shop.a.test", Count: 2}, wireItem{Key: "www.a.test", Count: 5}
++	a.collect(bg, []configsync.EdgeState{
++		edge("e1", now, hosts(0, []wireItem{was}, old)),                       // before: the old zone alone
++		edge("e2", now, hosts(60, []wireItem{was, own}, old, z)),              // the minute of the change: hosts of both
++		edge("e3", now, hosts(120, []wireItem{own, sub}, z, oldSub)),          // after, with a zone below it that is gone now
++		edge("e4", now, hosts(0, []wireItem{{Key: "left.a.test", Count: 1}})), // a summary that does not list the zone
++	}, now)
++	res := mustZone(t, a, "a", AnalyticsQuery{Since: 4 * time.Minute}, now)
++	want := []TopItem{{Key: "www.a.test", Count: 5}}
++	if res.Totals.Requests != 10 || !slices.Equal(res.TopHosts, want) || !slices.Equal(res.TopPaths, want) {
++		t.Errorf("requests %d, hosts %v, paths %v; want %v", res.Totals.Requests, res.TopHosts, res.TopPaths, want)
++	}
++}
++
++// TestPlatformSecretChangeOfGoneClient: a rotation or abort that committed is
++// reported as done, revision included, although its caller went away.
++func TestPlatformSecretChangeOfGoneClient(t *testing.T) {
++	var hs *commitHookStore
++	e := newFleetEnv(t, newFakeClock(), func(o *Options) { hs = &commitHookStore{Store: o.Store}; o.Store = hs })
++	if _, err := e.svc.platformSecret(bg); err != nil {
++		t.Fatal(err)
++	}
++	for _, c := range []struct {
++		what string
++		do   func(context.Context) (PlatformSecretStatus, model.Rev, error)
++	}{{"rotate", e.svc.RotatePlatformSecret}, {"abort", e.svc.AbortPlatformSecretRotation}} {
++		ctx, cancel := context.WithCancel(bg)
++		leave := func() { cancel() }
++		hs.hook.Store(&leave)
++		st, rev, err := c.do(ctx)
++		if ctx.Err() == nil || err != nil || rev != hs.Rev() || st.SecretSince == nil {
++			t.Errorf("%s: rev %d (store %d), status %+v, %v", c.what, rev, hs.Rev(), st, err)
++		}
++	}
++}
++
++// TestSolverErrorWithoutEdgeReason: when an edge rejects the config that
++// carries a challenge, the solver's error, which the certificate's
++// last_error shows to the zone's tokens, leaves out the edge's reason: it
++// can name another customer's zone.
++func TestSolverErrorWithoutEdgeReason(t *testing.T) {
++	e := newEnv(t)
++	e.run(t)
++	e.zone(t, "a.test")
++	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
++	defer cancel()
++	report := func(rejected *configsync.Version) error {
++		st := configsync.Status{EdgeID: "edge-1", Applied: configsync.Version{Epoch: e.store.Epoch()}, Rejected: rejected}
++		if rejected != nil {
++			st.Error = "policy: zone other.test: rule r1 does not compile"
++		}
++		return e.hub.Report(ctx, st)
++	}
++	if err := report(nil); err != nil { // live before the wait
++		t.Fatal(err)
++	}
++	done := make(chan struct{})
++	go func() {
++		defer close(done)
++		have := configsync.Version{Epoch: e.store.Epoch()}
++		for {
++			cfg, err := e.hub.Next(ctx, have)
++			if err != nil {
++				return
++			}
++			have = configsync.Of(cfg)
++			_ = report(&have)
++		}
++	}()
++	err := solverOf(t, e.svc, "http-01").Present(ctx, certs.Challenge{Type: "http-01", Domain: "a.test", Token: "t", Value: "v"})
++	cancel()
++	<-done
++	if err == nil || errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), `edge "edge-1" rejected config`) {
++		t.Fatalf("Present: %v", err)
++	}
++	if strings.Contains(err.Error(), "other.test") || !strings.Contains(err.Error(), "config status says why") {
++		t.Errorf("Present: %v", err)
++	}
++}
 diff --git a/internal/edge/cache/cache.go b/internal/edge/cache/cache.go
-index bae98e8962f8da7cef967b98b5873e0d3ec0c8c7..45f7778af853e98d9645de35bfd8ed3d43e4a1f5 100644
+index bae98e8..45f7778 100644
 --- a/internal/edge/cache/cache.go
 +++ b/internal/edge/cache/cache.go
 @@ -28,22 +28,33 @@
@@ -525,7 +2119,7 @@ index bae98e8962f8da7cef967b98b5873e0d3ec0c8c7..45f7778af853e98d9645de35bfd8ed3d
  //     treated as "purge everything" at their time: over-invalidation is safe,
  //     serving purged content is not.
 diff --git a/internal/edge/cache/directives.go b/internal/edge/cache/directives.go
-index 99abe3a613f3640ce2751128e7f1489f2bc61883..45b6c8c9b24d00254ec0b52f0d518f4aab58aaaa 100644
+index 99abe3a..45b6c8c 100644
 --- a/internal/edge/cache/directives.go
 +++ b/internal/edge/cache/directives.go
 @@ -3,6 +3,7 @@ package cache
@@ -599,7 +2193,7 @@ index 99abe3a613f3640ce2751128e7f1489f2bc61883..45b6c8c9b24d00254ec0b52f0d518f4a
  // requests waiting on its flight. Origin errors are failures; a 304 answers a
  // visitor's own validator; reasons tied to this request or to the edge's
 diff --git a/internal/edge/cache/directives_test.go b/internal/edge/cache/directives_test.go
-index 3fe5178082755c39ee8d90d3041d46a28b706498..f094d7cbdb101cb44a5840cbc0a110c48de6e44a 100644
+index 3fe5178..f094d7c 100644
 --- a/internal/edge/cache/directives_test.go
 +++ b/internal/edge/cache/directives_test.go
 @@ -89,10 +89,14 @@ func TestPlan(t *testing.T) {
@@ -721,7 +2315,7 @@ index 3fe5178082755c39ee8d90d3041d46a28b706498..f094d7cbdb101cb44a5840cbc0a110c4
  		{503, reasonStatus, outcomeFailed},
  		{502, reasonEdgeError, outcomeFailed},
 diff --git a/internal/edge/cache/e2e_test.go b/internal/edge/cache/e2e_test.go
-index 3a71da8e0fd74e212e8f3ea1048e494ede676027..6ebb404d5e39f6edf487ec073b802182710e0d73 100644
+index 3a71da8..6ebb404 100644
 --- a/internal/edge/cache/e2e_test.go
 +++ b/internal/edge/cache/e2e_test.go
 @@ -8,7 +8,9 @@ import (
@@ -848,7 +2442,7 @@ index 3a71da8e0fd74e212e8f3ea1048e494ede676027..6ebb404d5e39f6edf487ec073b802182
 +	check("waiter", <-waiter, StatusHit, 0)
 +}
 diff --git a/internal/edge/cache/key.go b/internal/edge/cache/key.go
-index d8f8410482ff9389af4594871a1cfadc29692439..5582e38ed1b67154757b49026230d930c3f5be74 100644
+index d8f8410..5582e38 100644
 --- a/internal/edge/cache/key.go
 +++ b/internal/edge/cache/key.go
 @@ -1,6 +1,7 @@
@@ -925,7 +2519,7 @@ index d8f8410482ff9389af4594871a1cfadc29692439..5582e38ed1b67154757b49026230d930
  	rq.varKey = rq.base + "ae=" + rq.bucket
  	return rq, ""
 diff --git a/internal/edge/cache/key_test.go b/internal/edge/cache/key_test.go
-index 7a7debcb801cedbfda582831cc3b481d9c965b8c..d8f4fbe7477124d844c792214db5f5f63c891bbd 100644
+index 7a7debc..d8f4fbe 100644
 --- a/internal/edge/cache/key_test.go
 +++ b/internal/edge/cache/key_test.go
 @@ -142,6 +142,36 @@ func TestNewRequestKeys(t *testing.T) {
@@ -981,7 +2575,7 @@ index 7a7debcb801cedbfda582831cc3b481d9c965b8c..d8f4fbe7477124d844c792214db5f5f6
  	if _, reason := newRequest(&zoneCache{id: "z1", query: queryIgnore}, &reqctx.Info{}, httptest.NewRequest("GET", long, nil), time.Time{}); reason != "" {
  		t.Errorf("ignored long query rejected: %s", reason)
 diff --git a/internal/edge/cache/stage.go b/internal/edge/cache/stage.go
-index c442d0638f5ccd15a65e684f0b211ce7d47cde46..1ecb46a4b66a116907b55e36b7416fa3b1804505 100644
+index c442d06..1ecb46a 100644
 --- a/internal/edge/cache/stage.go
 +++ b/internal/edge/cache/stage.go
 @@ -3,6 +3,7 @@ package cache
@@ -1110,7 +2704,7 @@ index c442d0638f5ccd15a65e684f0b211ce7d47cde46..1ecb46a4b66a116907b55e36b7416fa3
  }
  
 diff --git a/internal/edge/cache/stage_test.go b/internal/edge/cache/stage_test.go
-index 3d1872cb4184791b4b163d9d89bcc78970b6f53b..8dbd9c6f8d4c7df7a6bb4093f0de1d360afd26b0 100644
+index 3d1872c..8dbd9c6 100644
 --- a/internal/edge/cache/stage_test.go
 +++ b/internal/edge/cache/stage_test.go
 @@ -545,6 +545,111 @@ func TestUpgradePassesThrough(t *testing.T) {
@@ -1226,7 +2820,7 @@ index 3d1872cb4184791b4b163d9d89bcc78970b6f53b..8dbd9c6f8d4c7df7a6bb4093f0de1d36
  	type tc struct {
  		name   string
 diff --git a/internal/edge/cache/stale_test.go b/internal/edge/cache/stale_test.go
-index 6275d04ac65a26af9a25fbfba896263206e3bdcc..7799b3aa86a5fd562ea336847494867159cc832a 100644
+index 6275d04..7799b3a 100644
 --- a/internal/edge/cache/stale_test.go
 +++ b/internal/edge/cache/stale_test.go
 @@ -116,6 +116,23 @@ func TestStaleWhileRevalidateFromHeadUsesGet(t *testing.T) {
@@ -1254,7 +2848,7 @@ index 6275d04ac65a26af9a25fbfba896263206e3bdcc..7799b3aa86a5fd562ea3368474948671
  	h := newHarness(t, &edgeconfig.Cache{StaleWhileRevalidate: dur(time.Hour), StaleIfError: dur(time.Hour)})
  	h.origin.set(respond(200, "v1", "Cache-Control", "max-age=10, must-revalidate"))
 diff --git a/internal/edge/metrics.go b/internal/edge/metrics.go
-index 41089fa17e7a86b7668eb8e358f7e1969322bb19..dc4b6dc67ef307a8f6566d321f2f6e9204d1abe7 100644
+index 41089fa..dc4b6dc 100644
 --- a/internal/edge/metrics.go
 +++ b/internal/edge/metrics.go
 @@ -93,6 +93,7 @@ func (e *Edge) registerMetrics() {
@@ -1266,7 +2860,7 @@ index 41089fa17e7a86b7668eb8e358f7e1969322bb19..dc4b6dc67ef307a8f6566d321f2f6e92
  		{"edge_security_evaluations_total", "Rule expressions evaluated.", sec(func(s security.Stats) uint64 { return s.Evaluations })},
  		{"edge_security_matches_total", "Rule expressions that matched.", sec(func(s security.Stats) uint64 { return s.Matches })},
 diff --git a/internal/edge/proxy/forward.go b/internal/edge/proxy/forward.go
-index 418289908a1ab8f8def16e244c82a558cb745396..30bd91fe2be770569cc10eca49babfdc435c1d5b 100644
+index 4c019b0..482ffb5 100644
 --- a/internal/edge/proxy/forward.go
 +++ b/internal/edge/proxy/forward.go
 @@ -53,6 +53,7 @@ type attempt struct {
@@ -1370,7 +2964,7 @@ index 418289908a1ab8f8def16e244c82a558cb745396..30bd91fe2be770569cc10eca49babfdc
  func (f *forwarder) errorHandler(w http.ResponseWriter, r *http.Request, err error) {
  	st := r.Context().Value(attemptKey{}).(*attempt)
  	if r.Context().Err() != nil || st.bodyFailed.Load() {
-@@ -529,35 +565,55 @@ const (
+@@ -532,35 +568,55 @@ const (
  	headerTrueClientIP = "True-Client-Ip"
  )
  
@@ -1448,7 +3042,7 @@ index 418289908a1ab8f8def16e244c82a558cb745396..30bd91fe2be770569cc10eca49babfdc
  		if len(k) == len(name) && foldDashPrefix(k, name) {
  			return true
  		}
-@@ -566,7 +622,8 @@ func edgeHeaderAlias(k string) bool {
+@@ -569,7 +625,8 @@ func edgeHeaderAlias(k string) bool {
  }
  
  // foldDashPrefix reports whether k starts with lower (lowercase ASCII),
@@ -1458,7 +3052,7 @@ index 418289908a1ab8f8def16e244c82a558cb745396..30bd91fe2be770569cc10eca49babfdc
  func foldDashPrefix(k, lower string) bool {
  	if len(k) < len(lower) {
  		return false
-@@ -574,10 +631,10 @@ func foldDashPrefix(k, lower string) bool {
+@@ -577,10 +634,10 @@ func foldDashPrefix(k, lower string) bool {
  	for i := 0; i < len(lower); i++ {
  		c := k[i]
  		switch {
@@ -1472,7 +3066,7 @@ index 418289908a1ab8f8def16e244c82a558cb745396..30bd91fe2be770569cc10eca49babfdc
  		if c != lower[i] {
  			return false
 diff --git a/internal/edge/proxy/forward_test.go b/internal/edge/proxy/forward_test.go
-index 62c0fc8ae2199cb6fee7843fdcc95158d9a2f090..65cc3f1b35f7130bd28dc63defbcdd6cad4b44c0 100644
+index 62c0fc8..65cc3f1 100644
 --- a/internal/edge/proxy/forward_test.go
 +++ b/internal/edge/proxy/forward_test.go
 @@ -94,6 +94,97 @@ func TestForwardHeaders(t *testing.T) {
@@ -1574,7 +3168,7 @@ index 62c0fc8ae2199cb6fee7843fdcc95158d9a2f090..65cc3f1b35f7130bd28dc63defbcdd6c
  	originCA := newTestCA(t, "origin ca")
  	otherCA := newTestCA(t, "other ca")
 diff --git a/internal/edge/proxy/ingress.go b/internal/edge/proxy/ingress.go
-index d72a0cefb931d9bcd1708636741ea2e62b1771f5..a24f6f51aa644d7b853b3838472f65c2bafd1487 100644
+index d72a0ce..a24f6f5 100644
 --- a/internal/edge/proxy/ingress.go
 +++ b/internal/edge/proxy/ingress.go
 @@ -17,6 +17,8 @@ import (
@@ -1690,7 +3284,7 @@ index d72a0cefb931d9bcd1708636741ea2e62b1771f5..a24f6f51aa644d7b853b3838472f65c2
  		w.applySTS() // before every status line, 1xx included
  		if code >= 200 {
 diff --git a/internal/edge/proxy/ingress_test.go b/internal/edge/proxy/ingress_test.go
-index 18ec92cbc3f3cbc5b686bd0a3ea996c41fc975fb..ea2a37a3bba1083dcc5c302e9a2f26b1277d662a 100644
+index 18ec92c..ea2a37a 100644
 --- a/internal/edge/proxy/ingress_test.go
 +++ b/internal/edge/proxy/ingress_test.go
 @@ -7,6 +7,7 @@ import (
@@ -1764,7 +3358,7 @@ index 18ec92cbc3f3cbc5b686bd0a3ea996c41fc975fb..ea2a37a3bba1083dcc5c302e9a2f26b1
  
 diff --git a/internal/edge/proxy/request_guard_test.go b/internal/edge/proxy/request_guard_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..9533f4cb480fd85476ff8d9ffebfa5e9cac88a85
+index 0000000..9533f4c
 --- /dev/null
 +++ b/internal/edge/proxy/request_guard_test.go
 @@ -0,0 +1,189 @@
@@ -1958,7 +3552,7 @@ index 0000000000000000000000000000000000000000..9533f4cb480fd85476ff8d9ffebfa5e9
 +	}
 +}
 diff --git a/internal/edge/proxy/stats.go b/internal/edge/proxy/stats.go
-index feb12ef0d8c601602fae02073a8d19ad22c69f8e..f343e2af7125a9a3d2218718f923803e70eb0027 100644
+index feb12ef..f343e2a 100644
 --- a/internal/edge/proxy/stats.go
 +++ b/internal/edge/proxy/stats.go
 @@ -54,6 +54,10 @@ type Stats struct {
@@ -2005,10 +3599,10 @@ index feb12ef0d8c601602fae02073a8d19ad22c69f8e..f343e2af7125a9a3d2218718f923803e
  // Panics are logged at power-of-two counts so a hook that always panics
  // cannot flood the log.
 diff --git a/internal/edge/reqctx/reqctx.go b/internal/edge/reqctx/reqctx.go
-index 665a19857bfea35a6382240b32c1cd0d277bd656..464468e04c92f3e1e94e9fc3373b12658a110ae3 100644
+index e39b801..464468e 100644
 --- a/internal/edge/reqctx/reqctx.go
 +++ b/internal/edge/reqctx/reqctx.go
-@@ -191,6 +191,9 @@ const (
+@@ -191,7 +191,16 @@ const (
  	// ("." or "..", also percent-encoded), an encoded slash or backslash
  	// (%2F, %5C), a raw backslash, or a ';' (path parameters).
  	ErrAmbiguousPath = "ambiguous_path"
@@ -2018,9 +3612,16 @@ index 665a19857bfea35a6382240b32c1cd0d277bd656..464468e04c92f3e1e94e9fc3373b1265
  	// ErrEdgeTooOld (503, ingress): the request's zone needs something this
  	// build does not implement (edgeconfig.Zone.Requires).
  	ErrEdgeTooOld = "edge_too_old"
++	// ErrZoneOverloaded (503, forwarder): the zone has as many requests in
++	// flight as one zone may have on this edge.
++	ErrZoneOverloaded = "zone_overloaded"
++	// ErrRuleAnswer: the answer is the one a rule of the zone asks for,
++	// whatever its status. It is not a fault of the edge or the origin.
++	ErrRuleAnswer = "rule_answer"
+ )
 diff --git a/internal/edge/reqctx/visitor.go b/internal/edge/reqctx/visitor.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..a262702483f6844304f124376688a6166a365510
+index 0000000..a262702
 --- /dev/null
 +++ b/internal/edge/reqctx/visitor.go
 @@ -0,0 +1,50 @@
@@ -2076,7 +3677,7 @@ index 0000000000000000000000000000000000000000..a262702483f6844304f124376688a616
 +}
 diff --git a/internal/edge/reqctx/visitor_test.go b/internal/edge/reqctx/visitor_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..18ea5c44d94e6a106e8259cc0019c67b9897735d
+index 0000000..18ea5c4
 --- /dev/null
 +++ b/internal/edge/reqctx/visitor_test.go
 @@ -0,0 +1,78 @@

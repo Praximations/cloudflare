@@ -2277,7 +2277,7 @@ to 4.1 GB. Three more things came to light:
   miss the genuine config of that number;
 - net/http accepts 10 MiB of response headers and quotes parts of them in
   errors. With 40 requests at once, a direct origin with such headers took an
-  edge to 5 GB;
+  edge over the 5 GB that it was allowed in the test;
 - Go's HTTP client logs some of what a peer sends by itself, one line for
   each HTTP/2 frame it does not know: hundreds of MB of log in seconds.
 
@@ -2298,14 +2298,14 @@ to 4.1 GB. Three more things came to light:
    for next.** The edge reports the refusal at once and asks for the same
    config again after a pause, which grows from 1s to 30s and starts again
    only after a config that the edge takes for loading. If such an answer
-   names a revision that the edge runs, has reverted or keeps as its last
-   good one, it is not reported as a refusal. If it only claimed to be a
-   later revision, the report is dropped when the edge takes its next genuine
-   config.
+   names a revision that the edge runs or has reverted, or has the content of
+   its last good one, it is not reported as a refusal. If it only claimed to
+   be a later revision, the report is dropped when the edge takes its next
+   genuine config.
 5. **Limits for what a peer can send around it:** 64 KiB of response headers
    and HTTP/2 frames of 16 KiB on the control link, 128 KiB of response
-   headers from direct origins, short error texts in log lines, and lines of
-   Go's HTTP library at debug level only.
+   headers from direct origins, short error texts in log lines, and lines
+   that Go's HTTP client writes itself at debug level only.
 
 Nothing changes on the wire or in the control plane, so there is no new
 upgrade order: an upgraded edge is protected with every control plane in use.
@@ -2343,24 +2343,24 @@ upgrade order: an upgraded edge is protected with every control plane in use.
   that.
 
 **Consequences.** The six worst answers cost 24 to 31 MB instead of 3.1 to
-4.1 GB, about what an idle edge uses. Large answers cost what they weigh, and
-some more than before: 250 MB of compressed blocks that hold nothing took 23
-MB and now take 441 MB, because the edge keeps the bytes until it has checked
-them. A good config takes 10 to 50 ms longer for 5 MB, and at most 0.4s
-longer for 50 MB; the peak memory is the same. An edge whose keys do not fit
-the control plane's downloads the config again after each pause, and
-`edge_rejects_total` grows; in return it takes the config by itself once that
-is signed with a key it trusts. A mirror or proxy must pass the config on
-byte for byte (compressed or not).
+4.1 GB, about what an idle edge uses. Large answers cost one and a half to
+four times their size, and some more than before: 250 MiB of compressed
+blocks that hold nothing took 23 MiB and now take 441 MiB, because the edge
+keeps the bytes until it has checked them. A good config takes 10 to 50 ms
+longer for 5 MB, and at most 0.4s longer for 50 MB; the peak memory is the
+same. An edge whose keys do not fit the control plane's downloads the config
+again after each pause, and `edge_rejects_total` grows; in return it takes
+the config by itself once that is signed with a key it trusts. A mirror or
+proxy must pass the config on byte for byte (compressed or not).
 
 Limits:
 - An edge without trusted keys decodes whatever its control URL answers.
 - Config files are decoded first (`-config-file`, `check-config`, the
   last-known-good file). A small file from an untrusted place can take
   gigabytes.
-- An answer still costs its own size in memory, up to about 650 MiB for a
-  moment (estimate), and CPU time: up to 45s of one CPU for one answer, about
-  70 % of one CPU over time (estimate).
+- An answer still costs up to four times its size in memory, at most about
+  650 MiB for a moment (estimate), and CPU time: up to 45s of one CPU for one
+  answer, about 70 % of one CPU over time (estimate).
 - With a raised `-max-config-bytes`, a config with very many certificates can
   be larger than 256 MiB as sent. Edges with trusted keys refuse it, and the
   control plane does not warn.
@@ -2371,7 +2371,7 @@ Limits:
 - A host in the control plane's place can withhold configs, and replay
   genuine ones. The health feed is not signed.
 - An origin that needs more than 128 KiB of response headers gets a 502.
-- At debug level nothing bounds the lines of Go's HTTP library.
+- At debug level nothing bounds the lines that Go's HTTP client writes.
 
 Revisit if configs come near 256 MiB as sent, if unsigned claims halt
 rollouts in practice (the control plane could ignore a refusal that is older

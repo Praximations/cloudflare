@@ -1,0 +1,2826 @@
+diff --git a/internal/compile/access.go b/internal/compile/access.go
+index e15a6a5..90c43f6 100644
+--- a/internal/compile/access.go
++++ b/internal/compile/access.go
+@@ -126,7 +126,7 @@ func AccessFindings(z *edgeconfig.Zone, lists map[string]string) []policy.Findin
+ 
+ // accessRefs reports whether rule r reads auth.* and tls.client.* fields.
+ func accessRefs(r *edgeconfig.Rule, lists map[string]string) (auth, cert bool) {
+-	note := func(field string) {
++	for _, field := range ruleFields(r, lists) {
+ 		switch {
+ 		case strings.HasPrefix(field, "auth."):
+ 			auth = true
+@@ -134,17 +134,62 @@ func accessRefs(r *edgeconfig.Rule, lists map[string]string) (auth, cert bool) {
+ 			cert = true
+ 		}
+ 	}
++	return auth, cert
++}
++
++// ruleFields returns the names of the fields that rule r reads, in its
++// expression or as a rate-limit characteristic. An expression that does not
++// compile has none.
++func ruleFields(r *edgeconfig.Rule, lists map[string]string) []string {
++	var out []string
+ 	if prog, err := policy.Compile(r.Expression, policy.Options{Lists: lists, Stored: true}); err == nil {
+-		for _, f := range prog.Fields() {
+-			note(f)
+-		}
++		out = prog.Fields()
+ 	}
+ 	if r.Params != nil && r.Params.RateLimit != nil {
+ 		for _, c := range r.Params.RateLimit.Characteristics {
+ 			if ref, err := policy.ParseFieldRef(c); err == nil {
+-				note(ref.Name)
++				out = append(out, ref.Name)
+ 			}
+ 		}
+ 	}
+-	return auth, cert
++	return out
++}
++
++// FindingUnfilledField: a rule reads a field that no edge fills.
++const FindingUnfilledField = "unfilled_field"
++
++// unfilledFields are the fields that the language has and no edge of this
++// build fills, with what that does to a rule.
++var unfilledFields = map[string]string{
++	"ip.src.country": "the rule reads ip.src.country, which no edge fills in this version: the country of a visitor is always unknown. " +
++		"A comparison with it is never true, also not after \"not\", so the rule matches only if the rest of its expression is enough",
++	"bot.verified": "the rule reads bot.verified, which no edge fills in this version: it is always false. " +
++		"\"bot.verified\" is never true and \"not bot.verified\" always is",
++}
++
++// UnfilledFieldFindings reports the enabled rules of compiled zone z, without
++// the platform's own, that read a field no edge fills: one finding per rule
++// and field, in phase and rule order. lists maps list names to kinds, as for
++// ValidateRules.
++func UnfilledFieldFindings(z *edgeconfig.Zone, lists map[string]string) []policy.Finding {
++	if z == nil || z.Policy == nil {
++		return nil
++	}
++	var out []policy.Finding
++	for _, ph := range z.Policy.Phases {
++		for i := range ph.Rules {
++			r := &ph.Rules[i]
++			if strings.HasPrefix(r.ID, model.ReservedRulePrefix) {
++				continue
++			}
++			fields := ruleFields(r, lists)
++			slices.Sort(fields)
++			for _, f := range slices.Compact(fields) {
++				if why := unfilledFields[f]; why != "" {
++					out = append(out, policy.Finding{Kind: FindingUnfilledField, Phase: ph.Name, RuleID: r.ID, Message: why})
++				}
++			}
++		}
++	}
++	return out
+ }
+diff --git a/internal/compile/answers.go b/internal/compile/answers.go
+new file mode 100644
+index 0000000..e624db0
+--- /dev/null
++++ b/internal/compile/answers.go
+@@ -0,0 +1,154 @@
++package compile
++
++import (
++	"errors"
++	"fmt"
++	"net/url"
++	"slices"
++	"strconv"
++	"strings"
++
++	"github.com/Praximations/cloudflare/internal/edgeconfig"
++	"github.com/Praximations/cloudflare/internal/model"
++	"github.com/Praximations/cloudflare/internal/policy"
++)
++
++// Rules of the respond phase, which answer a request at the edge.
++
++// Limits and defaults of redirect and respond rules.
++const (
++	MaxRedirectLocation   = 2048
++	DefaultRedirectStatus = 302
++	MaxRetryAfter         = 86400 // seconds
++)
++
++var (
++	redirectStatuses = []int{301, 302, 303, 307, 308}
++	respondStatuses  = []int{200, 204, 400, 401, 403, 404, 410, 418, 429, 451, 500, 503}
++)
++
++// answerTypes maps the content types a respond rule can have to the header
++// value the edge sends: a body is always UTF-8, which JSON says by itself.
++var answerTypes = map[string]string{
++	"text/plain":       "text/plain; charset=utf-8",
++	"text/html":        "text/html; charset=utf-8",
++	"application/json": "application/json",
++}
++
++func checkRedirect(p *model.RedirectParams) error {
++	ve := &model.ValidationError{}
++	if p.Status != 0 && !slices.Contains(redirectStatuses, p.Status) {
++		ve.Add("status", "must be one of %s (default %d)", intList(redirectStatuses), DefaultRedirectStatus)
++	}
++	if _, err := redirectLocation(p.Location); err != nil {
++		ve.Add("location", "%s", err.Error())
++	}
++	return ve.Err()
++}
++
++// redirectLocation checks the location of a redirect rule and returns it in
++// its canonical form.
++func redirectLocation(s string) (string, error) {
++	switch {
++	case s == "":
++		return "", errors.New(`required, e.g. "https://example.com"`)
++	case len(s) > MaxRedirectLocation:
++		return "", fmt.Errorf("longer than %d bytes", MaxRedirectLocation)
++	case strings.ContainsAny(s, "?#"):
++		return "", errors.New("must not have a query or a fragment (preserve_query appends the visitor's query)")
++	}
++	u, err := url.Parse(s)
++	if err != nil {
++		if ue := (*url.Error)(nil); errors.As(err, &ue) {
++			err = ue.Err // without the address, which the caller knows
++		}
++		return "", fmt.Errorf("is not a URL: %w", err)
++	}
++	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
++		return "", errors.New(`must start with "https://" or "http://" and a host name`)
++	}
++	if u.User != nil {
++		return "", errors.New("must not have a user name")
++	}
++	host, err := model.NormalizeName(u.Hostname(), model.NameOptions{})
++	if err != nil {
++		return "", fmt.Errorf("host: %w", err)
++	}
++	if port := u.Port(); port != "" {
++		if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
++			return "", errors.New("port must be between 1 and 65535")
++		}
++		host += ":" + port
++	}
++	return u.Scheme + "://" + host + u.EscapedPath(), nil
++}
++
++func checkRespond(p *model.RespondParams) error {
++	ve := &model.ValidationError{}
++	if !slices.Contains(respondStatuses, p.Status) {
++		ve.Add("status", "must be one of %s", intList(respondStatuses))
++	}
++	if _, ok := answerTypes[p.ContentType]; !ok && p.ContentType != "" {
++		ve.Add("content_type", `must be "text/plain" (default), "text/html" or "application/json"`)
++	}
++	if p.Status == 204 && p.Body != "" {
++		ve.Add("body", "an answer with status 204 has no body")
++	}
++	if p.RetryAfter < 0 || p.RetryAfter > MaxRetryAfter {
++		ve.Add("retry_after", "must be between 0 and %d seconds", MaxRetryAfter)
++	}
++	return ve.Err()
++}
++
++func intList(l []int) string {
++	out := make([]string, len(l))
++	for i, n := range l {
++		out[i] = strconv.Itoa(n)
++	}
++	return strings.Join(out, ", ")
++}
++
++// compileAnswer converts the validated parameters of a redirect or respond
++// rule to the contract.
++func compileAnswer(p *model.RuleParams) *edgeconfig.ActionParams {
++	switch {
++	case p.Redirect != nil:
++		location, _ := redirectLocation(p.Redirect.Location) // checkRedirect accepted it
++		status := p.Redirect.Status
++		if status == 0 {
++			status = DefaultRedirectStatus
++		}
++		return &edgeconfig.ActionParams{Redirect: &edgeconfig.Redirect{
++			Status:        status,
++			Location:      location,
++			PreservePath:  p.Redirect.PreservePath,
++			PreserveQuery: p.Redirect.PreserveQuery,
++		}}
++	case p.Respond != nil:
++		out := &edgeconfig.Respond{Status: p.Respond.Status, Body: p.Respond.Body, RetryAfter: p.Respond.RetryAfter}
++		if out.Status != 204 {
++			typ := p.Respond.ContentType
++			if typ == "" {
++				typ = "text/plain"
++			}
++			out.ContentType = answerTypes[typ]
++		}
++		return &edgeconfig.ActionParams{Respond: out}
++	}
++	return nil
++}
++
++// RefusesRequests reports whether r is a respond rule whose status is 400 or
++// above: an edge must not serve the zone without it. A simulated rule only
++// records.
++func RefusesRequests(r *edgeconfig.Rule) bool {
++	return r.Action == policy.ActionRespond && !r.Simulate && r.Params != nil && r.Params.Respond != nil && r.Params.Respond.Status >= 400
++}
++
++// needsAnswerRules reports whether a zone with policy p needs an edge that
++// implements edgeconfig.RequiresAnswerRules.
++func needsAnswerRules(p *edgeconfig.Policy) bool {
++	return p != nil && slices.ContainsFunc(p.Phases, func(ph edgeconfig.Phase) bool {
++		return slices.ContainsFunc(ph.Rules, func(r edgeconfig.Rule) bool { return RefusesRequests(&r) })
++	})
++}
+diff --git a/internal/compile/answers_test.go b/internal/compile/answers_test.go
+new file mode 100644
+index 0000000..ba84917
+--- /dev/null
++++ b/internal/compile/answers_test.go
+@@ -0,0 +1,177 @@
++package compile
++
++import (
++	"slices"
++	"strings"
++	"testing"
++
++	"github.com/Praximations/cloudflare/internal/edgeconfig"
++	"github.com/Praximations/cloudflare/internal/model"
++	"github.com/Praximations/cloudflare/internal/policy"
++)
++
++// The location of a redirect is fixed text: nothing of the request can be
++// named in it, and only http and https addresses with a host name are taken.
++func TestRedirectLocation(t *testing.T) {
++	for in, want := range map[string]string{
++		"https://shop.test":                           "https://shop.test",
++		"https://shop.test/":                          "https://shop.test/",
++		"HTTPS://Shop.Test.:8443/A b":                 "https://shop.test:8443/A%20b",
++		"http://xn--bcher-kva.test/b%C3%BCcher":       "http://xn--bcher-kva.test/b%C3%BCcher",
++		"https://shop.test/büro":                      "https://shop.test/b%C3%BCro",
++		"https://shop.test/" + strings.Repeat("a", 5): "https://shop.test/aaaaa",
++	} {
++		got, err := redirectLocation(in)
++		if err != nil || got != want {
++			t.Errorf("%s: %q, %v, want %q", in, got, err, want)
++			continue
++		}
++		if err := (&edgeconfig.Redirect{Status: 302, Location: got}).Check(); err != nil {
++			t.Errorf("%s: the edge refuses it: %v", in, err)
++		}
++	}
++	for in, want := range map[string]string{
++		"":                            "required",
++		"shop.test":                   "must start with",
++		"/a":                          "must start with",
++		"//shop.test/a":               "must start with",
++		"ftp://shop.test":             "must start with",
++		"javascript:alert(1)":         "must start with",
++		"https://":                    "must start with",
++		"https:///a":                  "must start with",
++		"https://user@shop.test":      "user name",
++		"https://user:pw@shop.test":   "user name",
++		"https://shop.test?x=1":       "query or a fragment",
++		"https://shop.test/a?":        "query or a fragment",
++		"https://shop.test/#x":        "query or a fragment",
++		"https://shop.test\r\nX: y":   "is not a URL",
++		"https://shop.test/a\r\nX: y": "is not a URL",
++		"https://shop.test/%zz":       "is not a URL",
++		"https://shop_x.test":         "host: ",
++		"https://{http.host}/a":       "is not a URL",
++		"https://$host/a":             "host: ",
++		"https://${http.host}/a":      "is not a URL",
++		"https://*.shop.test":         "host: ",
++		"https://bücher.test":         "host: ",
++		"https://[2001:db8::1]/":      "host: ",
++		"https://shop.test:0/":        "port",
++		"https://shop.test:65536/":    "port",
++		"https://shop.test:x/":        "is not a URL",
++		"https://a.test/" + strings.Repeat("a", MaxRedirectLocation): "longer than 2048 bytes",
++	} {
++		if got, err := redirectLocation(in); err == nil || !strings.Contains(err.Error(), want) {
++			t.Errorf("%.60s: %q, %v, want an error with %q", in, got, err, want)
++		}
++	}
++}
++
++func respondZone(t *testing.T, rules ...model.Rule) (*edgeconfig.Config, edgeconfig.Zone) {
++	t.Helper()
++	in := featuresPolicyInput(t)
++	if len(rules) > 0 {
++		in.Rulesets = append(in.Rulesets, ruleset("rs_a", "zn_sec", "respond", rules...))
++	}
++	cfg, err := Compile(in)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return cfg, findZone(t, cfg, "example.net")
++}
++
++func TestCompileAnswers(t *testing.T) {
++	_, z := respondZone(t,
++		redirect("a", model.RedirectParams{Location: "https://Example.net", PreservePath: true, PreserveQuery: true}),
++		respond("b", model.RespondParams{Status: 200, Body: "hi"}),
++		respond("c", model.RespondParams{Status: 204, ContentType: "text/html"}),
++		simulated(respond("d", model.RespondParams{Status: 403})),
++		disabled(respond("e", model.RespondParams{Status: 403})),
++		respond("f", model.RespondParams{Status: 200, ContentType: "application/json", Body: "{}", RetryAfter: 60}),
++	)
++	i := slices.IndexFunc(z.Policy.Phases, func(p edgeconfig.Phase) bool { return p.Name == "respond" })
++	if i < 1 || z.Policy.Phases[i-1].Name != "ratelimit" || z.Policy.Phases[i+1].Name != "cache" {
++		t.Fatalf("phases = %+v", z.Policy.Phases)
++	}
++	want := `{"name":"respond","rules":[` +
++		`{"id":"a","expression":"true","action":"redirect","params":{"redirect":{"status":302,"location":"https://example.net","preserve_path":true,"preserve_query":true}}},` +
++		`{"id":"b","expression":"true","action":"respond","params":{"respond":{"status":200,"content_type":"text/plain; charset=utf-8","body":"hi"}}},` +
++		`{"id":"c","expression":"true","action":"respond","params":{"respond":{"status":204}}},` +
++		`{"id":"d","expression":"true","action":"respond","params":{"respond":{"status":403,"content_type":"text/plain; charset=utf-8"}},"simulate":true},` +
++		`{"id":"f","expression":"true","action":"respond","params":{"respond":{"status":200,"content_type":"application/json","body":"{}","retry_after":60}}}]}`
++	if got := mustJSON(t, z.Policy.Phases[i]); got != want {
++		t.Errorf("phase\n%s\nwant\n%s", got, want)
++	}
++	if len(z.Requires) != 0 {
++		t.Errorf("requires = %v without a rule that refuses requests", z.Requires)
++	}
++}
++
++// Only a zone with a rule that refuses requests needs an edge that knows it.
++func TestAnswerRulesRequirement(t *testing.T) {
++	for _, status := range respondStatuses {
++		cfg, z := respondZone(t, respond("a", model.RespondParams{Status: status}))
++		if got := slices.Contains(z.Requires, edgeconfig.RequiresAnswerRules); got != (status >= 400) {
++			t.Errorf("status %d: requires %v", status, z.Requires)
++		}
++		for _, other := range cfg.Zones {
++			if other.ID != z.ID && len(other.Requires) != 0 {
++				t.Errorf("status %d: zone %s requires %v", status, other.Name, other.Requires)
++			}
++		}
++	}
++}
++
++// The golden files, older than the phase, pin the configs of zones without
++// it. A ruleset without an enabled rule changes nothing either.
++func TestNoAnswersChangeNothing(t *testing.T) {
++	before, _ := respondZone(t)
++	after, _ := respondZone(t, disabled(respond("a", model.RespondParams{Status: 503})))
++	if before.Digest != after.Digest {
++		t.Errorf("digest %s, want %s", after.Digest, before.Digest)
++	}
++	if n, err := ReservedPhaseCost(policy.PhaseRespond); n != 0 || err != nil {
++		t.Errorf("reserved cost %d, %v: the platform adds no rule to the respond phase", n, err)
++	}
++}
++
++func TestUnfilledFieldFindings(t *testing.T) {
++	in := featuresPolicyInput(t)
++	in.Rulesets = []*model.Ruleset{
++		ruleset("rs_f", "zn_sec", "firewall",
++			rule("geo", `not (ip.src.country in {"DE"})`, "block"),
++			rule("bots", `bot.verified`, "allow"),
++			rule("both", `ip.src.country == "DE" or not bot.verified`, "log"),
++			rule("fine", `bot.score < 5 and http.host == "ip.src.country"`, "block"),
++			disabled(rule("off", `bot.verified`, "allow")),
++		),
++		ruleset("rs_r", "zn_sec", "ratelimit", withParams(rule("rate", "true", "rate_limit"), rateLimit("ip.src.country"))),
++	}
++	cfg, err := Compile(in)
++	if err != nil {
++		t.Fatal(err)
++	}
++	z := findZone(t, cfg, "example.net")
++	if !strings.Contains(z.Policy.Phases[0].Rules[len(z.Policy.Phases[0].Rules)-1].Expression, "bot.verified") {
++		t.Fatal("the platform's bot rule no longer reads bot.verified: this test proves less")
++	}
++	var got []string
++	for _, f := range UnfilledFieldFindings(&z, nil) {
++		field, _, _ := strings.Cut(strings.TrimPrefix(f.Message, "the rule reads "), ",")
++		got = append(got, f.Kind+" "+f.Phase+" "+f.RuleID+" "+field)
++		if !strings.Contains(f.Message, "no edge fills in this version") {
++			t.Errorf("message %q", f.Message)
++		}
++	}
++	want := []string{
++		"unfilled_field firewall geo ip.src.country",
++		"unfilled_field firewall bots bot.verified",
++		"unfilled_field firewall both bot.verified",
++		"unfilled_field firewall both ip.src.country",
++		"unfilled_field ratelimit rate ip.src.country",
++	}
++	if !slices.Equal(got, want) {
++		t.Errorf("findings\n%q\nwant\n%q", got, want)
++	}
++	if UnfilledFieldFindings(nil, nil) != nil || UnfilledFieldFindings(&edgeconfig.Zone{}, nil) != nil {
++		t.Error("findings without a policy")
++	}
++}
+diff --git a/internal/compile/policy.go b/internal/compile/policy.go
+index 98046b9..5546b93 100644
+--- a/internal/compile/policy.go
++++ b/internal/compile/policy.go
+@@ -283,8 +283,10 @@ func checkParams(phase string, r model.Rule) error {
+ 			"phases":     len(p.Phases) > 0,
+ 			"rate_limit": p.RateLimit != nil,
+ 			"cache":      p.Cache != nil,
++			"redirect":   p.Redirect != nil,
++			"respond":    p.Respond != nil,
+ 		}
+-		for _, name := range []string{"cache", "phases", "rate_limit", "status"} {
++		for _, name := range []string{"cache", "phases", "rate_limit", "redirect", "respond", "status"} {
+ 			if set[name] && name != allowed {
+ 				ve.Add(name, "action %q does not take %s", r.Action, name)
+ 			}
+@@ -315,6 +317,20 @@ func checkParams(phase string, r model.Rule) error {
+ 		} else {
+ 			ve.Merge("cache", checkCacheParams(p.Cache))
+ 		}
++	case policy.ActionRedirect:
++		only("redirect")
++		if p.Redirect == nil {
++			ve.Add("redirect", "required for action redirect")
++		} else {
++			ve.Merge("redirect", checkRedirect(p.Redirect))
++		}
++	case policy.ActionRespond:
++		only("respond")
++		if p.Respond == nil {
++			ve.Add("respond", "required for action respond")
++		} else {
++			ve.Merge("respond", checkRespond(p.Respond))
++		}
+ 	default:
+ 		only("")
+ 	}
+@@ -424,6 +440,8 @@ func compileRuleParams(r model.Rule) *edgeconfig.ActionParams {
+ 			BrowserTTL:  edgeconfig.Duration(c.BrowserTTL),
+ 			IgnoreQuery: c.IgnoreQuery,
+ 		}}
++	case policy.ActionRedirect, policy.ActionRespond:
++		return compileAnswer(p) // answers.go
+ 	}
+ 	return nil
+ }
+@@ -654,6 +672,9 @@ func (zc *zoneCompiler) compileFeatures(out *edgeconfig.Zone, pools map[string]e
+ 	if out.Policy, err = zc.compilePolicy(settings); err != nil {
+ 		return err
+ 	}
++	if needsAnswerRules(out.Policy) { // answers.go
++		out.Requires = append(out.Requires, edgeconfig.RequiresAnswerRules)
++	}
+ 	if out.Cache, err = zc.compileCache(settings); err != nil {
+ 		return err
+ 	}
+diff --git a/internal/compile/policy_test.go b/internal/compile/policy_test.go
+index b73d413..800dfd0 100644
+--- a/internal/compile/policy_test.go
++++ b/internal/compile/policy_test.go
+@@ -49,6 +49,14 @@ func rule(id, expr, action string) model.Rule {
+ 
+ func withParams(r model.Rule, p *model.RuleParams) model.Rule { r.Params = p; return r }
+ 
++func redirect(id string, p model.RedirectParams) model.Rule {
++	return withParams(rule(id, "true", "redirect"), &model.RuleParams{Redirect: &p})
++}
++
++func respond(id string, p model.RespondParams) model.Rule {
++	return withParams(rule(id, "true", "respond"), &model.RuleParams{Respond: &p})
++}
++
+ func rateLimit(chars ...string) *model.RuleParams {
+ 	return &model.RuleParams{RateLimit: &model.RateLimitParams{
+ 		Characteristics: chars, Period: dur(time.Minute), Requests: 100, Mitigation: "block",
+@@ -119,6 +127,32 @@ func TestValidateRules(t *testing.T) {
+ 		{"cache ttl too long", "cache", []model.Rule{withParams(rule("a", "true", "cache"), &model.RuleParams{Cache: &model.CacheParams{
+ 			EdgeTTL: dur(MaxCacheTTL + time.Hour), BrowserTTL: dur(-time.Second),
+ 		}})}, []string{"rules[0].params.cache.edge_ttl", "rules[0].params.cache.browser_ttl"}, ""},
++		{"valid respond", "respond", []model.Rule{
++			redirect("a", model.RedirectParams{Location: "https://shop.test", PreservePath: true, PreserveQuery: true}),
++			redirect("b", model.RedirectParams{Status: 308, Location: "HTTP://Shop.Test:8080/a%20b"}),
++			respond("c", model.RespondParams{Status: 503, ContentType: "text/html", Body: "<p>back soon</p>", RetryAfter: MaxRetryAfter}),
++			respond("d", model.RespondParams{Status: 204}),
++			rule("e", "true", "log"),
++		}, nil, ""},
++		{"redirect and respond only in phase respond", "firewall", []model.Rule{redirect("a", model.RedirectParams{Location: "https://a.test"}), respond("b", model.RespondParams{Status: 404})},
++			[]string{"rules[0].action", "rules[1].action"}, "not allowed in phase"},
++		{"block not in phase respond", "respond", []model.Rule{rule("a", "true", "block")}, []string{"rules[0].action"}, "not allowed in phase"},
++		{"skip of respond", "firewall", []model.Rule{withParams(rule("a", "true", "skip"), &model.RuleParams{Phases: []string{"respond"}})},
++			[]string{"rules[0].params.phases"}, "phase respond cannot be skipped"},
++		{"redirect without params", "respond", []model.Rule{rule("a", "true", "redirect")}, []string{"rules[0].params.redirect"}, "required for action redirect"},
++		{"respond without params", "respond", []model.Rule{rule("a", "true", "respond")}, []string{"rules[0].params.respond"}, "required for action respond"},
++		{"redirect with respond", "respond", []model.Rule{withParams(rule("a", "true", "redirect"), &model.RuleParams{
++			Redirect: &model.RedirectParams{Location: "https://a.test"}, Respond: &model.RespondParams{Status: 200}})}, []string{"rules[0].params.respond"}, "does not take"},
++		{"block with redirect", "firewall", []model.Rule{withParams(rule("a", "true", "block"), &model.RuleParams{Redirect: &model.RedirectParams{Location: "https://a.test"}})},
++			[]string{"rules[0].params.redirect"}, "does not take"},
++		{"redirect status", "respond", []model.Rule{redirect("a", model.RedirectParams{Status: 304})},
++			[]string{"rules[0].params.redirect.status", "rules[0].params.redirect.location"}, "must be one of 301, 302, 303, 307, 308 (default 302)"},
++		{"respond values", "respond", []model.Rule{respond("a", model.RespondParams{Status: 302, ContentType: "text/css", RetryAfter: MaxRetryAfter + 1})},
++			[]string{"rules[0].params.respond.status", "rules[0].params.respond.content_type", "rules[0].params.respond.retry_after"},
++			"must be one of 200, 204, 400, 401, 403, 404, 410, 418, 429, 451, 500, 503"},
++		{"respond without a status", "respond", []model.Rule{respond("a", model.RespondParams{Body: "x", RetryAfter: -1})},
++			[]string{"rules[0].params.respond.status", "rules[0].params.respond.retry_after"}, ""},
++		{"204 with a body", "respond", []model.Rule{respond("a", model.RespondParams{Status: 204, Body: "x"})}, []string{"rules[0].params.respond.body"}, "has no body"},
+ 		{"several rules report each", "firewall", []model.Rule{rule("a", "(", "block"), rule("b", "true", "cache"), rule("c", "true", "block")},
+ 			[]string{"rules[0].expression", "rules[1].action"}, ""},
+ 	}
+diff --git a/internal/configsync/hub.go b/internal/configsync/hub.go
+index e29a74d..bae99a9 100644
+--- a/internal/configsync/hub.go
++++ b/internal/configsync/hub.go
+@@ -53,6 +53,8 @@ const (
+ 	// Status.UnmetRequirements; longer lists, and entries longer than
+ 	// MaxStatusEntryLen, are truncated.
+ 	MaxListedSettings = 8
++	// MaxImplements bounds Status.Implements in the same way.
++	MaxImplements = 64
+ 	// MaxSummaryBytes bounds Status.Summary (the telemetry summary), in
+ 	// bytes; it must be valid JSON.
+ 	MaxSummaryBytes = 64 << 10
+@@ -612,17 +614,18 @@ func sanitizeStatus(st Status) Status {
+ 	if len(st.Unhealthy) > maxUnhealthy {
+ 		st.Unhealthy = st.Unhealthy[:maxUnhealthy:maxUnhealthy]
+ 	}
+-	st.IgnoredSettings = clipList(st.IgnoredSettings)
+-	st.UnmetRequirements = clipList(st.UnmetRequirements)
++	st.Implements = clipList(st.Implements, MaxImplements)
++	st.IgnoredSettings = clipList(st.IgnoredSettings, MaxListedSettings)
++	st.UnmetRequirements = clipList(st.UnmetRequirements, MaxListedSettings)
+ 	slices.SortFunc(st.TunnelAuth, compareTunnelAuth) // for TunnelEdges
+ 	return st
+ }
+ 
+-// clipList truncates l to MaxListedSettings entries of at most
+-// MaxStatusEntryLen bytes, in place.
+-func clipList(l []string) []string {
+-	if len(l) > MaxListedSettings {
+-		l = l[:MaxListedSettings:MaxListedSettings]
++// clipList truncates l to n entries of at most MaxStatusEntryLen bytes, in
++// place.
++func clipList(l []string, n int) []string {
++	if len(l) > n {
++		l = l[:n:n]
+ 	}
+ 	for i := range l {
+ 		l[i] = clipText(l[i], MaxStatusEntryLen)
+@@ -648,6 +651,7 @@ func cloneStatus(st Status) Status {
+ 	st.Unhealthy = slices.Clone(st.Unhealthy)
+ 	st.Labels = maps.Clone(st.Labels)
+ 	st.Alarms = slices.Clone(st.Alarms)
++	st.Implements = slices.Clone(st.Implements)
+ 	st.IgnoredSettings = slices.Clone(st.IgnoredSettings)
+ 	st.UnmetRequirements = slices.Clone(st.UnmetRequirements)
+ 	if st.Reverted != nil {
+diff --git a/internal/configsync/newer_config_test.go b/internal/configsync/newer_config_test.go
+index 5aa8d50..cb40d01 100644
+--- a/internal/configsync/newer_config_test.go
++++ b/internal/configsync/newer_config_test.go
+@@ -185,6 +185,25 @@ func TestReportedSettingsAreCut(t *testing.T) {
+ 	}
+ }
+ 
++// What an edge says it implements is cut in the same way, and not shared.
++func TestReportedImplementsIsCut(t *testing.T) {
++	h, _ := startHub(t, HubOptions{}, nil)
++	names := slices.Repeat([]string{strings.Repeat("x", MaxStatusEntryLen+1)}, MaxImplements+1)
++	names[0] = edgeconfig.RequiresAnswerRules
++	if err := h.Report(t.Context(), Status{EdgeID: "edge-1", Implements: names}); err != nil {
++		t.Fatal(err)
++	}
++	names[0] = "changed"
++	got := h.EdgesWithoutSummary()[0].Implements
++	if len(got) != MaxImplements || got[0] != edgeconfig.RequiresAnswerRules || len(got[1]) != MaxStatusEntryLen {
++		t.Fatalf("%d names, the first %q, the second of %d bytes", len(got), got[0], len(got[1]))
++	}
++	got[0] = "changed"
++	if again := h.EdgesWithoutSummary()[0].Implements; again[0] != edgeconfig.RequiresAnswerRules {
++		t.Fatal("the Hub shares its list")
++	}
++}
++
+ // A control plane takes the status of an edge that reports members it does
+ // not know, and reads one without the newer members.
+ func TestStatusOfAnotherBuild(t *testing.T) {
+diff --git a/internal/configsync/source.go b/internal/configsync/source.go
+index 14f5dcb..503a30d 100644
+--- a/internal/configsync/source.go
++++ b/internal/configsync/source.go
+@@ -59,6 +59,11 @@ type Status struct {
+ 	// that omits it is of an earlier build and refuses such a config as a
+ 	// whole (edgeconfig.Config.IgnoredSettings).
+ 	MaxSchema int `json:"max_schema,omitempty"`
++	// Implements are the edgeconfig.Zone.Requires names that this edge
++	// implements (edgeconfig.Implements), so that the control plane can say
++	// what an older edge will do with a setting before it publishes it. At
++	// most MaxImplements.
++	Implements []string `json:"implements,omitempty"`
+ 	// IgnoredSettings are settings of the Applied config that this edge
+ 	// does not know and ignores, as paths ("zones[].settings.early_hints"):
+ 	// the first MaxListedSettings of them.
+diff --git a/internal/conformance/edge_answers_test.go b/internal/conformance/edge_answers_test.go
+new file mode 100644
+index 0000000..31034b3
+--- /dev/null
++++ b/internal/conformance/edge_answers_test.go
+@@ -0,0 +1,322 @@
++package conformance
++
++import (
++	"bytes"
++	"context"
++	"crypto/sha256"
++	"encoding/hex"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"net/url"
++	"slices"
++	"strconv"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/miekg/dns"
++
++	"github.com/Praximations/cloudflare/internal/certs"
++	"github.com/Praximations/cloudflare/internal/control"
++	"github.com/Praximations/cloudflare/internal/edge"
++	"github.com/Praximations/cloudflare/internal/edge/egress"
++	"github.com/Praximations/cloudflare/internal/edgeconfig"
++	"github.com/Praximations/cloudflare/internal/model"
++	"github.com/Praximations/cloudflare/internal/testenv"
++)
++
++// The respond phase, from the API to the visitor.
++
++func redirectTo(id, expr string, p model.RedirectParams) model.Rule {
++	return model.Rule{ID: id, Expression: expr, Action: "redirect", Params: &model.RuleParams{Redirect: &p}}
++}
++
++func respondWith(id, expr string, p model.RespondParams) model.Rule {
++	return model.Rule{ID: id, Expression: expr, Action: "respond", Params: &model.RuleParams{Respond: &p}}
++}
++
++// answerEnv is one edge with zone shop.test: www, old and shop.test itself
++// are proxied, and only shop.test has a route.
++func answerEnv(t *testing.T, settings map[string]any) (*testenv.Env, *model.Zone) {
++	t.Helper()
++	env := testenv.Start(t, testenv.Options{Control: func(c *control.Options) { c.Platform.ZoneHSTS = true }})
++	origin := env.Origin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		_, _ = io.WriteString(w, "origin "+r.Host+r.URL.RequestURI())
++	}))
++	s := map[string]any{"ssl_mode": "flexible"}
++	for k, v := range settings {
++		s[k] = v
++	}
++	zone, _ := env.CreateZone("shop.test", s)
++	pool, _ := env.CreatePool(model.Pool{Name: "app", Origins: []model.Origin{origin.PoolOrigin("o")}})
++	for _, name := range []string{"@", "www", "old"} {
++		env.CreateRecord(zone.ID, model.Record{Name: name, Type: "A", Content: "192.0.2.10", Proxied: true})
++	}
++	_, rev := env.CreateRoute(zone.ID, model.Route{Host: "shop.test", Pools: []string{pool.ID}})
++	env.WaitApplied(rev)
++	env.WaitCertificate(zone.ID, "www.shop.test")
++	env.WaitCertificate(zone.ID, "shop.test")
++	return env, zone
++}
++
++func putRules(env *testenv.Env, zone *model.Zone, phase string, rules ...model.Rule) *testenv.Response {
++	return env.Do("PUT", "/api/v1/zones/"+zone.ID+"/rulesets/"+phase, map[string]any{"rules": rules})
++}
++
++func mustPutRules(t *testing.T, env *testenv.Env, zone *model.Zone, phase string, rules ...model.Rule) {
++	t.Helper()
++	r := putRules(env, zone, phase, rules...)
++	if r.Status != http.StatusOK && r.Status != http.StatusCreated {
++		t.Fatalf("PUT %s: %d %s", phase, r.Status, r.Body)
++	}
++	env.WaitApplied(r.Rev)
++}
++
++type visit struct {
++	*http.Response
++	body string
++}
++
++func visitWith(t *testing.T, c *http.Client, method, url string) visit {
++	t.Helper()
++	req, err := http.NewRequest(method, url, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	resp, err := c.Do(req)
++	if err != nil {
++		t.Fatalf("%s %s: %v", method, url, err)
++	}
++	defer resp.Body.Close()
++	b, err := io.ReadAll(resp.Body)
++	if err != nil {
++		t.Fatalf("%s %s: %v", method, url, err)
++	}
++	return visit{resp, string(b)}
++}
++
++func TestEdgeAnswers(t *testing.T) {
++	env, zone := answerEnv(t, map[string]any{"hsts": map[string]any{"enabled": true, "max_age": 300}})
++	mustPutRules(t, env, zone, "firewall", model.Rule{ID: "admin", Expression: `http.path starts_with "/admin"`, Action: "block"},
++		model.Rule{ID: "office", Expression: `http.path starts_with "/office"`, Action: "allow"})
++	const page = "<h1>Back at noon</h1>"
++	mustPutRules(t, env, zone, "respond",
++		redirectTo("www", `http.host == "www.shop.test"`, model.RedirectParams{Status: 301, Location: "https://shop.test", PreservePath: true, PreserveQuery: true}),
++		respondWith("maintenance", `http.host == "old.shop.test"`, model.RespondParams{Status: 503, ContentType: "text/html", Body: page, RetryAfter: 3600}),
++		respondWith("robots", `http.path == "/robots.txt"`, model.RespondParams{Status: 200, Body: "User-agent: *\n"}))
++
++	// www needs a proxied record, and neither a route nor a pool.
++	if m := env.DNS(0).Query("www.shop.test", dns.TypeA); len(m.Answer) != 1 || !strings.HasSuffix(m.Answer[0].String(), testenv.EdgeIPv4) {
++		t.Fatalf("DNS answer for www.shop.test:\n%s", m)
++	}
++
++	h1 := env.HTTPClient(0)
++	tr := h1.Transport.(*http.Transport).Clone()
++	tr.ForceAttemptHTTP2 = true
++	h2 := &http.Client{Transport: tr, CheckRedirect: h1.CheckRedirect, Timeout: h1.Timeout}
++	for name, c := range map[string]*http.Client{"HTTP/1.1": h1, "HTTP/2.0": h2} {
++		for _, scheme := range []string{"https", "http"} {
++			proto := name
++			if scheme == "http" {
++				proto = "HTTP/1.1"
++			}
++			// Whatever the path and the query are, the redirect leads to
++			// https://shop.test.
++			for _, uri := range []string{"/a/b?x=1", "/", "/a%20b/%C3%A9%2C+?q=%2F&r=%0d%0aX:%20y", "//evil.test/x", "/@evil.test/", "/%0d%0aSet-Cookie:%20a=b", "/a?", "/office/1"} {
++				for _, method := range []string{"GET", "HEAD", "POST"} {
++					v := visitWith(t, c, method, scheme+"://www.shop.test"+uri)
++					h, body := v.Header, "301 Moved Permanently\n"
++					if method == "HEAD" {
++						body = ""
++					}
++					if v.StatusCode != 301 || h.Get("Location") != "https://shop.test"+strings.TrimSuffix(uri, "?") || v.Proto != proto || v.body != body ||
++						h.Get("Cache-Control") != "no-store" || h.Get("X-Content-Type-Options") != "nosniff" || h.Get("X-Edge-Request-ID") == "" ||
++						h.Get("Edge-Rule-ID") != "www" || h.Get("X-Edge-Error") != "" || h.Get("Set-Cookie") != "" || (h.Get("Strict-Transport-Security") != "") != (scheme == "https") {
++						t.Fatalf("%s %s %s://www.shop.test%s: %s %d %v %q", name, method, scheme, uri, v.Proto, v.StatusCode, h, v.body)
++					}
++				}
++			}
++			v := visitWith(t, c, "GET", scheme+"://old.shop.test/x")
++			if v.StatusCode != 503 || v.body != page || v.Header.Get("Retry-After") != "3600" || v.Header.Get("Content-Type") != "text/html; charset=utf-8" ||
++				v.Header.Get("X-Edge-Error") != "rule_answer" || v.Header.Get("Edge-Rule-ID") != "maintenance" || v.Header.Get("Cache-Control") != "no-store" {
++				t.Fatalf("%s maintenance over %s: %d %v %q", name, scheme, v.StatusCode, v.Header, v.body)
++			}
++			if v := visitWith(t, c, "HEAD", scheme+"://old.shop.test/x"); v.StatusCode != 503 || v.ContentLength != int64(len(page)) || v.body != "" {
++				t.Fatalf("%s HEAD of the maintenance page over %s: %d, length %d, %q", name, scheme, v.StatusCode, v.ContentLength, v.body)
++			}
++			// A blocked visitor gets the block and not the redirect.
++			if v := visitWith(t, c, "GET", scheme+"://www.shop.test/admin"); v.StatusCode != 403 || v.Header.Get("X-Edge-Error") != "blocked" || v.Header.Get("Location") != "" {
++				t.Fatalf("%s blocked visitor over %s: %d %v", name, scheme, v.StatusCode, v.Header)
++			}
++			if v := visitWith(t, c, "GET", scheme+"://shop.test/robots.txt"); v.StatusCode != 200 || v.body != "User-agent: *\n" || v.Header.Get("X-Edge-Error") != "" {
++				t.Fatalf("%s robots.txt over %s: %d %v %q", name, scheme, v.StatusCode, v.Header, v.body)
++			}
++			if v := visitWith(t, c, "GET", scheme+"://shop.test/a?b"); v.StatusCode != 200 || v.body != "origin shop.test/a?b" {
++				t.Fatalf("%s a request that no rule answers over %s: %d %q", name, scheme, v.StatusCode, v.body)
++			}
++		}
++	}
++	tr.CloseIdleConnections()
++
++	// The rule test says the same as the edge.
++	var res control.RuleTestResult
++	env.Call("POST", "/api/v1/zones/"+zone.ID+"/rulesets/test", map[string]any{"url": "https://www.shop.test/a/b?x=1"}, &res)
++	if want := (control.TerminatingRule{Phase: "respond", RuleID: "www", Action: "redirect", Status: 301, Location: "https://shop.test/a/b?x=1"}); res.FirstTerminating == nil || *res.FirstTerminating != want {
++		t.Errorf("rule test: %+v, want %+v", res.FirstTerminating, want)
++	}
++}
++
++// An address that would be longer than a visitor's software takes is not
++// sent, and nothing over the limits is stored.
++func TestEdgeAnswerLimits(t *testing.T) {
++	env, zone := answerEnv(t, nil)
++	mustPutRules(t, env, zone, "respond",
++		redirectTo("www", `http.host == "www.shop.test"`, model.RedirectParams{Location: "https://shop.test/" + strings.Repeat("a", 1300), PreservePath: true}),
++		respondWith("big", `http.host == "old.shop.test"`, model.RespondParams{Status: 200, Body: strings.Repeat("é", model.MaxAnswerBody/2)}))
++	c := env.HTTPClient(0)
++	if v := visitWith(t, c, "GET", "http://www.shop.test/"+strings.Repeat("b", 6500)); v.StatusCode != 302 || len(v.Header.Get("Location")) > edgeconfig.MaxRedirectTarget {
++		t.Errorf("a long address: %d %v", v.StatusCode, v.Header)
++	}
++	if v := visitWith(t, c, "GET", "http://www.shop.test/"+strings.Repeat("b", 7500)); v.StatusCode != 414 || v.Header.Get("X-Edge-Error") != "rule_answer" || v.Header.Get("Location") != "" {
++		t.Errorf("an address over the limit: %d %v", v.StatusCode, v.Header)
++	}
++	if v := visitWith(t, c, "GET", "http://old.shop.test/"); v.StatusCode != 200 || len(v.body) != model.MaxAnswerBody {
++		t.Errorf("the longest body: %d, %d bytes", v.StatusCode, len(v.body))
++	}
++	many := make([]model.Rule, 9)
++	for i := range many {
++		many[i] = respondWith("", "true", model.RespondParams{Status: 200, Body: strings.Repeat("a", model.MaxAnswerBodies/8)})
++	}
++	for name, tc := range map[string]struct {
++		phase string
++		rules []model.Rule
++		want  string
++	}{
++		"location with a query":       {"respond", []model.Rule{redirectTo("r", "true", model.RedirectParams{Location: "https://shop.test/?a"})}, "rules[0].params.redirect.location"},
++		"location of the request":     {"respond", []model.Rule{redirectTo("r", "true", model.RedirectParams{Location: "https://{http.host}/"})}, "rules[0].params.redirect.location"},
++		"location with a line break":  {"respond", []model.Rule{redirectTo("r", "true", model.RedirectParams{Location: "https://shop.test/\r\nSet-Cookie: a=b"})}, "rules[0].params.redirect.location"},
++		"body over the limit":         {"respond", []model.Rule{respondWith("r", "true", model.RespondParams{Status: 200, Body: strings.Repeat("a", model.MaxAnswerBody+1)})}, "rules[0].params.respond.body"},
++		"bodies over the zone's":      {"respond", many, "the limit is 262144 per zone"},
++		"a skip rule names the phase": {"firewall", []model.Rule{{ID: "s", Expression: "true", Action: "skip", Params: &model.RuleParams{Phases: []string{"respond"}}}}, "phase respond cannot be skipped"},
++	} {
++		if r := putRules(env, zone, tc.phase, tc.rules...); r.Status != http.StatusUnprocessableEntity && r.Status != http.StatusBadRequest || !strings.Contains(string(r.Body), tc.want) {
++			t.Errorf("%s: %d %.300s", name, r.Status, r.Body)
++		}
++	}
++}
++
++// What the edge answers before it reads rules stays: the ACME http-01
++// challenge, also under a redirect of every request, and the redirect to
++// HTTPS.
++func TestEdgeAnswersComeAfterACMEAndHTTPS(t *testing.T) {
++	env, zone := answerEnv(t, map[string]any{"always_use_https": true})
++	mustPutRules(t, env, zone, "respond", redirectTo("all", "true", model.RedirectParams{Status: 308, Location: "https://new.test", PreservePath: true}))
++	solvers := env.Control.Service.Solvers()
++	solver := solvers[slices.IndexFunc(solvers, func(s certs.Solver) bool { return s.Type() == "http-01" })]
++	ch := certs.Challenge{Type: "http-01", Domain: "www.shop.test", Token: "token-1", Value: "token-1.thumbprint"}
++	ctx, cancel := context.WithTimeout(t.Context(), testenv.WaitTimeout)
++	defer cancel()
++	if err := solver.Present(ctx, ch); err != nil {
++		t.Fatal(err)
++	}
++	c := env.HTTPClient(0)
++	if v := visitWith(t, c, "GET", "http://www.shop.test/.well-known/acme-challenge/token-1"); v.StatusCode != 200 || v.body != ch.Value {
++		t.Errorf("the challenge: %d %v %q", v.StatusCode, v.Header, v.body)
++	}
++	if v := visitWith(t, c, "GET", "http://www.shop.test/a"); v.StatusCode != 301 || v.Header.Get("Location") != "https://www.shop.test/a" || v.Header.Get("X-Edge-Error") != "https_redirect" {
++		t.Errorf("over HTTP: %d %v", v.StatusCode, v.Header)
++	}
++	if v := visitWith(t, c, "GET", "https://www.shop.test/a"); v.StatusCode != 308 || v.Header.Get("Location") != "https://new.test/a" {
++		t.Errorf("over HTTPS: %d %v", v.StatusCode, v.Header)
++	}
++}
++
++// olderEdge returns the config as this build reads it when it does not know
++// the phase, its parameters and answer_rules: an older edge reads the real one
++// in the same way.
++func olderEdge(t *testing.T, c *edgeconfig.Config) *edgeconfig.Config {
++	t.Helper()
++	encode := func(c edgeconfig.Config) []byte {
++		var b bytes.Buffer
++		if err := edgeconfig.Encode(&b, &c); err != nil {
++			t.Fatal(err)
++		}
++		return []byte(strings.NewReplacer(`{"name":"respond",`, `{"name":"x_test_respond",`, `"params":{"redirect":{`, `"params":{"x_test_redirect":{`,
++			`"params":{"respond":{`, `"params":{"x_test_respond":{`, `"requires":["answer_rules"]`, `"requires":["x_test_answers"]`).Replace(strings.TrimSuffix(b.String(), "\n")))
++	}
++	bare := *c
++	bare.Rev, bare.Digest, bare.Generated, bare.Signatures = 0, "", time.Time{}, nil
++	sum := sha256.Sum256(encode(bare))
++	full := *c
++	full.Digest = hex.EncodeToString(sum[:])
++	out, err := edgeconfig.Decode(bytes.NewReader(encode(full)))
++	if err != nil {
++		t.Fatal(err)
++	}
++	return out
++}
++
++// An older edge serves a zone with a redirect as if it had no such rule. It
++// refuses the requests of a zone with a rule that refuses some, for it cannot
++// tell which. Other zones are not affected.
++func TestAnswersAtAnOlderEdge(t *testing.T) {
++	c := newCP(t)
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, "origin") }))
++	t.Cleanup(srv.Close)
++	u, err := url.Parse(srv.URL)
++	if err != nil {
++		t.Fatal(err)
++	}
++	port, err := strconv.ParseUint(u.Port(), 10, 16)
++	if err != nil {
++		t.Fatal(err)
++	}
++	st := model.DefaultZoneSettings()
++	st.SSLMode, st.AutoCertificates = model.SSLFlexible, false
++	pool, _, err := c.svc.CreatePool(t.Context(), &model.Pool{Name: "app", Origins: []model.Origin{{Name: "o", Address: u.Hostname(), Port: uint16(port)}}})
++	if err != nil {
++		t.Fatal(err)
++	}
++	moved := redirectTo("all", "true", model.RedirectParams{Location: "https://new.test"})
++	for name, rules := range map[string][]model.Rule{
++		"none.test": nil, "redirect.test": {moved}, "closed.test": {respondWith("secret", `http.path == "/secret"`, model.RespondParams{Status: 403}), moved},
++	} {
++		z := c.zone(t, name, &st)
++		if _, _, err := c.svc.CreateRoute(t.Context(), z.ID, &model.Route{Host: name, Pools: []string{pool.ID}}); err != nil {
++			t.Fatal(err)
++		}
++		if rules != nil {
++			if _, err := c.svc.PutRuleset(t.Context(), z.ID, "respond", rules, 0, false); err != nil {
++				t.Fatal(err)
++			}
++		}
++	}
++	cfg := c.published(t)
++	for build, tc := range map[string]struct {
++		cfg  *edgeconfig.Config
++		want map[string]string
++	}{
++		"this build": {cfg, map[string]string{"none.test/": "200", "redirect.test/": "302", "closed.test/": "302", "closed.test/secret": "403 rule_answer"}},
++		"older":      {olderEdge(t, cfg), map[string]string{"none.test/": "200", "redirect.test/": "200", "closed.test/": "503 edge_too_old", "closed.test/secret": "503 edge_too_old"}},
++	} {
++		e, err := edge.New(edge.Options{EdgeID: "edge-1", Source: c.hub, Logger: quietLogger(), Now: c.clock.Now, Origins: egress.Policy{AllowLoopback: true}})
++		if err != nil {
++			t.Fatal(err)
++		}
++		defer e.Close()
++		if err := e.Load(tc.cfg); err != nil {
++			t.Fatalf("%s: %v", build, err)
++		}
++		for target, want := range tc.want {
++			rec := httptest.NewRecorder()
++			e.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "http://"+target, nil))
++			if got := strings.TrimSpace(rec.Result().Status[:3] + " " + rec.Header().Get("X-Edge-Error")); got != want {
++				t.Errorf("%s, %s: %s, want %s", build, target, got, want)
++			}
++		}
++		if st := e.Status(); build == "older" && (!slices.Equal(st.UnmetRequirements, []string{"x_test_answers"}) || len(st.IgnoredSettings) == 0) {
++			t.Errorf("the older edge reports unmet %q and ignored %q", st.UnmetRequirements, st.IgnoredSettings)
++		}
++	}
++}
+diff --git a/internal/conformance/testdata/vocabulary.txt b/internal/conformance/testdata/vocabulary.txt
+index 4de4a6f..05910ee 100644
+--- a/internal/conformance/testdata/vocabulary.txt
++++ b/internal/conformance/testdata/vocabulary.txt
+@@ -39,6 +39,7 @@ zones[].policy.phases[].name cache
+ zones[].policy.phases[].name firewall
+ zones[].policy.phases[].name firewall_managed
+ zones[].policy.phases[].name ratelimit
++zones[].policy.phases[].name respond = ignore: an older edge leaves the phase out and serves the requests as before; Zone.Requires stops it if a rule of the phase refuses requests
+ zones[].policy.phases[].rules[].action access/allow
+ zones[].policy.phases[].rules[].action access/block
+ zones[].policy.phases[].rules[].action access/challenge
+@@ -56,6 +57,10 @@ zones[].policy.phases[].rules[].action firewall_managed/log
+ zones[].policy.phases[].rules[].action firewall_managed/skip
+ zones[].policy.phases[].rules[].action ratelimit/log
+ zones[].policy.phases[].rules[].action ratelimit/rate_limit
++zones[].policy.phases[].rules[].action respond/log = ignore: an older edge leaves the respond phase out: it does not record the match
++zones[].policy.phases[].rules[].action respond/redirect = ignore: an older edge leaves the respond phase out and serves the request as before the rule
++# Zone.Requires has answer_rules only if the status of a rule is 400 or above.
++zones[].policy.phases[].rules[].action respond/respond = requires: answer_rules
+ zones[].policy.phases[].rules[].expression:field auth.claims map of String
+ zones[].policy.phases[].rules[].expression:field auth.method String
+ zones[].policy.phases[].rules[].expression:field auth.subject String
+diff --git a/internal/control/analytics_test.go b/internal/control/analytics_test.go
+index 1e29ff9..eec050c 100644
+--- a/internal/control/analytics_test.go
++++ b/internal/control/analytics_test.go
+@@ -101,7 +101,7 @@ func TestAnalyticsMergeTwoEdges(t *testing.T) {
+ 
+ 	za := zn("z1", map[string]uint64{"2xx": 8, "5xx": 2})
+ 	za.Cache = map[string]uint64{"hit": 6, "miss": 2, "none": 2}
+-	za.Decisions = map[string]uint64{"block": 1, "mystery": 1}
++	za.Decisions = map[string]uint64{"block": 1, "redirect": 3, "respond": 2, "mystery": 1}
+ 	za.Simulated = map[string]uint64{"challenge": 3}
+ 	sA := sum(base, base.Add(15*time.Second), za, zn("z2", map[string]uint64{"4xx": 5}))
+ 	sA.Errors = map[string]uint64{"origin_timeout": 2}
+@@ -132,7 +132,7 @@ func TestAnalyticsMergeTwoEdges(t *testing.T) {
+ 	}
+ 	wantCounts(t, "status", tot.Status, map[string]uint64{"2xx": 12, "3xx": 1, "4xx": 5, "5xx": 2})
+ 	wantCounts(t, "cache", tot.Cache, map[string]uint64{"hit": 7, "miss": 2, "stale": 1, "expired": 2, "none": 2})
+-	wantCounts(t, "decisions", tot.Decisions, map[string]uint64{"block": 1, "other": 1})
++	wantCounts(t, "decisions", tot.Decisions, map[string]uint64{"block": 1, "redirect": 3, "respond": 2, "other": 1})
+ 	wantCounts(t, "simulated", tot.Simulated, map[string]uint64{"challenge": 3})
+ 	wantCounts(t, "errors", tot.Errors, map[string]uint64{"origin_timeout": 2})
+ 	wantCounts(t, "rcodes", tot.DNS.RCodes, map[string]uint64{"NOERROR": 8, "NXDOMAIN": 1, "other": 1})
+diff --git a/internal/control/analytics_wire.go b/internal/control/analytics_wire.go
+index c6ccdf9..67f4f21 100644
+--- a/internal/control/analytics_wire.go
++++ b/internal/control/analytics_wire.go
+@@ -76,7 +76,7 @@ const (
+ var (
+ 	statusClassNames = [...]string{"1xx", "2xx", "3xx", "4xx", "5xx", "other"}
+ 	cacheStatusNames = [...]string{"hit", "miss", "expired", "stale", "revalidated", "bypass", "none", "other"}
+-	actionNames      = [...]string{"allow", "block", "challenge", "log", "skip", "rate_limit", "execute", "cache", "other"}
++	actionNames      = [...]string{"allow", "block", "challenge", "log", "skip", "rate_limit", "execute", "cache", "redirect", "respond", "other"}
+ 	rcodeNames       = [...]string{
+ 		"NOERROR", "FORMERR", "SERVFAIL", "NXDOMAIN", "NOTIMP", "REFUSED",
+ 		"YXDOMAIN", "YXRRSET", "NXRRSET", "NOTAUTH", "NOTZONE", "BADVERS", "other",
+diff --git a/internal/control/rulesets.go b/internal/control/rulesets.go
+index 06dfa78..9428712 100644
+--- a/internal/control/rulesets.go
++++ b/internal/control/rulesets.go
+@@ -22,13 +22,18 @@ var errDryRun = errors.New("control: dry run")
+ // RuleWarning is a static-analysis finding about a zone's compiled rules:
+ // a rule duplicating an earlier one or a rule no request can reach
+ // (policy.Analyze), a rule reading access signals the zone cannot
+-// produce, which therefore fails closed (compile.AccessFindings), or a
+-// rule or phase stored over the tenant cost or regex size limits
+-// (compile.FindingOverBudget). Warnings never block a write.
++// produce, which therefore fails closed (compile.AccessFindings), a rule
++// reading a field no edge fills (compile.UnfilledFieldFindings), a rule or
++// phase stored over the tenant cost or regex size limits
++// (compile.FindingOverBudget), or a rule that connected edges do not know
++// (olderEdgeWarnings). Warnings never block a write.
+ type RuleWarning struct {
+ 	// Kind is "duplicate", "shadowed", "no_access" (reads auth.* without
+ 	// an access configuration or unexpired service token),
+-	// "no_client_cas" (reads tls.client.* without client CAs) or
++	// "no_client_cas" (reads tls.client.* without client CAs),
++	// "unfilled_field" (reads a field that no edge fills in this version),
++	// "older_edge" (connected edges are too old for the zone's respond
++	// phase; the rule is the first that they do not know) or
+ 	// "over_budget" (rules stored before the tenant limits: a rule
+ 	// costing more than the per-rule limit or with a regex over the size
+ 	// limit, or a phase costing more than the phase limit; the warning
+@@ -48,7 +53,8 @@ type RulesetResult struct {
+ 	Ruleset *model.Ruleset
+ 	Created bool // no ruleset existed for the phase
+ 	// Warnings are the analyzer findings over the zone's whole compiled
+-	// policy (all phases, including the rules the settings add).
++	// policy (all phases, including the rules the settings add), and what
++	// connected edges are too old for.
+ 	Warnings []RuleWarning
+ 	// PhaseCost is the static cost of the phase's enabled rules as
+ 	// compiled, the implicit rule the zone settings add included (the cost
+@@ -90,6 +96,7 @@ func (s *Service) DescribeRuleset(ctx context.Context, zoneID, phase string) (*R
+ 		return nil, err
+ 	}
+ 	var res *RulesetResult
++	var cz edgeconfig.Zone
+ 	err := s.store.View(ctx, func(tx store.Tx) error {
+ 		z, err := getZone(tx, zoneID)
+ 		if err != nil {
+@@ -102,8 +109,8 @@ func (s *Service) DescribeRuleset(ctx context.Context, zoneID, phase string) (*R
+ 		if rs == nil {
+ 			return fmt.Errorf("%w: zone %s has no %s ruleset", store.ErrNotFound, z.ID, phase)
+ 		}
+-		cz, zf, err := s.compileZoneWith(tx, z, nil)
+-		if err != nil {
++		var zf compile.ZoneFeatures
++		if cz, zf, err = s.compileZoneWith(tx, z, nil); err != nil {
+ 			return err
+ 		}
+ 		res = &RulesetResult{Ruleset: rs}
+@@ -113,6 +120,7 @@ func (s *Service) DescribeRuleset(ctx context.Context, zoneID, phase string) (*R
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	res.Warnings = append(res.Warnings, s.olderEdgeWarnings(ctx, &cz)...)
+ 	res.Rev = s.store.Rev()
+ 	return res, nil
+ }
+@@ -171,6 +179,7 @@ func (s *Service) PutRuleset(ctx context.Context, zoneID, phase string, rules []
+ 	}
+ 	newID := model.NewID(model.PrefixRuleset)
+ 	var res *RulesetResult
++	var cz edgeconfig.Zone
+ 	rev, err := s.store.Update(ctx, func(tx store.Tx) error {
+ 		z, err := getZone(tx, zoneID)
+ 		if err != nil {
+@@ -212,8 +221,8 @@ func (s *Service) PutRuleset(ctx context.Context, zoneID, phase string, rules []
+ 		if err != nil {
+ 			return err
+ 		}
+-		cz, zf, err := s.compileZoneWith(tx, z, nil)
+-		if err != nil {
++		var zf compile.ZoneFeatures
++		if cz, zf, err = s.compileZoneWith(tx, z, nil); err != nil {
+ 			return err
+ 		}
+ 		res.Ruleset = rs
+@@ -231,11 +240,12 @@ func (s *Service) PutRuleset(ctx context.Context, zoneID, phase string, rules []
+ 	switch {
+ 	case errors.Is(err, errDryRun):
+ 		res.DryRun, res.Rev = true, s.store.Rev()
+-		return res, nil
+ 	case err != nil:
+ 		return nil, err
++	default:
++		res.Rev = rev
+ 	}
+-	res.Rev = rev
++	res.Warnings = append(res.Warnings, s.olderEdgeWarnings(ctx, &cz)...)
+ 	return res, nil
+ }
+ 
+@@ -317,17 +327,71 @@ func checkRuleIDsInZone(tx store.Tx, zoneID string, rs *model.Ruleset) error {
+ }
+ 
+ // analyzeZone runs the static analyzer over a compiled zone's policy and
+-// returns its findings (with the access findings) and the static cost of
+-// phase.
++// returns its findings (with those of the access signals and of the fields no
++// edge fills) and the static cost of phase.
+ func analyzeZone(cz edgeconfig.Zone, zf compile.ZoneFeatures, phase string) ([]RuleWarning, int, error) {
+ 	findings, costs, err := compile.AnalyzePolicy(cz.Policy, zf.ListKinds)
+ 	if err != nil {
+ 		return nil, 0, compileError(err)
+ 	}
+ 	findings = append(findings, compile.AccessFindings(&cz, zf.ListKinds)...)
++	findings = append(findings, compile.UnfilledFieldFindings(&cz, zf.ListKinds)...)
+ 	return ruleWarnings(findings), costs[phase], nil
+ }
+ 
++// olderEdgeWarnings says which connected edges do not know the redirect and
++// respond rules of compiled zone z, and what they do instead. A zone-scoped
++// caller gets their number only: edges are not the tenant's.
++func (s *Service) olderEdgeWarnings(ctx context.Context, z *edgeconfig.Zone) []RuleWarning {
++	var rule string // the first such rule, or the first that refuses requests
++	refuses := false
++	if z.Policy != nil {
++		for _, ph := range z.Policy.Phases {
++			for _, r := range ph.Rules {
++				if r.Params == nil || r.Params.Redirect == nil && r.Params.Respond == nil {
++					continue
++				}
++				if first := !refuses && compile.RefusesRequests(&r); first || rule == "" {
++					rule, refuses = r.ID, first
++				}
++			}
++		}
++	}
++	if rule == "" {
++		return nil
++	}
++	var older, earlier edgeNames
++	for _, e := range s.hub.EdgesWithoutSummary() {
++		switch {
++		case !e.Live || slices.Contains(e.Implements, edgeconfig.RequiresAnswerRules):
++		case e.MaxSchema == 0:
++			earlier.add(e.EdgeID, "")
++		default:
++			older.add(e.EdgeID, "")
++		}
++	}
++	var out []RuleWarning
++	warn := func(edges edgeNames, what string) {
++		if edges.n == 0 {
++			return
++		}
++		who := fmt.Sprintf("%d connected edge(s) are older", edges.n)
++		if !zoneScoped(ctx) {
++			who += " (" + edges.String() + ")"
++		}
++		out = append(out, RuleWarning{Kind: "older_edge", Phase: policy.PhaseRespond, RuleID: rule, Message: who + ": " + what})
++	}
++	if refuses {
++		warn(older, "they will answer 503 (edge_too_old) for this zone, to every request, until they are upgraded. "+
++			"They do not know rules that answer with a status of 400 or above, and must not serve the zone without them")
++	} else {
++		warn(older, "they will not redirect or answer as the respond rules of this zone say until they are upgraded. "+
++			"They serve the zone as if it had no such rule")
++	}
++	warn(earlier, "they refuse every config with a redirect or respond rule, for all zones, and keep the one they run until they are upgraded")
++	return out
++}
++
+ // ruleWarnings converts analyzer findings (never nil, so the API shows
+ // an empty list).
+ func ruleWarnings(findings []policy.Finding) []RuleWarning {
+@@ -368,6 +432,14 @@ func cloneRules(rules []model.Rule) []model.Rule {
+ 				c := *p.Cache
+ 				p.Cache = &c
+ 			}
++			if p.Redirect != nil {
++				d := *p.Redirect
++				p.Redirect = &d
++			}
++			if p.Respond != nil {
++				a := *p.Respond
++				p.Respond = &a
++			}
+ 			r.Params = &p
+ 		}
+ 		out[i] = r
+diff --git a/internal/control/rulesets_answers_test.go b/internal/control/rulesets_answers_test.go
+new file mode 100644
+index 0000000..db37b5c
+--- /dev/null
++++ b/internal/control/rulesets_answers_test.go
+@@ -0,0 +1,164 @@
++package control
++
++import (
++	"context"
++	"slices"
++	"strings"
++	"testing"
++
++	"github.com/Praximations/cloudflare/internal/configsync"
++	"github.com/Praximations/cloudflare/internal/edgeconfig"
++	"github.com/Praximations/cloudflare/internal/model"
++)
++
++func redirectRule(id, expr string, p model.RedirectParams) model.Rule {
++	return model.Rule{ID: id, Expression: expr, Action: "redirect", Params: &model.RuleParams{Redirect: &p}}
++}
++
++func respondRule(id, expr string, p model.RespondParams) model.Rule {
++	return model.Rule{ID: id, Expression: expr, Action: "respond", Params: &model.RuleParams{Respond: &p}}
++}
++
++// warningsOf returns the warnings of kind as "<phase>/<rule>: <message>".
++func warningsOf(ws []RuleWarning, kind string) []string {
++	var out []string
++	for _, w := range ws {
++		if w.Kind == kind {
++			out = append(out, w.Phase+"/"+w.RuleID+": "+w.Message)
++		}
++	}
++	return out
++}
++
++// Rules on fields that no edge fills are taken, with a warning, on the write
++// and on every read.
++func TestUnfilledFieldWarnings(t *testing.T) {
++	e := newEnv(t)
++	z := e.zone(t, "example.com")
++	want := func(ws []RuleWarning) {
++		t.Helper()
++		got := warningsOf(ws, "unfilled_field")
++		if len(got) != 2 || !strings.HasPrefix(got[0], "firewall/geo: the rule reads ip.src.country, which no edge fills in this version") ||
++			!strings.HasPrefix(got[1], "firewall/bots: the rule reads bot.verified, which no edge fills in this version") {
++			t.Errorf("warnings = %q", got)
++		}
++	}
++	want(e.putRules(t, z.ID, "firewall", fwRule("geo", `not (ip.src.country in {"DE"})`, "block"), fwRule("bots", "bot.verified", "allow")).Warnings)
++	res, err := e.svc.DescribeRuleset(t.Context(), z.ID, "firewall")
++	if err != nil {
++		t.Fatal(err)
++	}
++	want(res.Warnings)
++	if got := e.putRules(t, z.ID, "firewall", fwRule("host", `http.host == "a"`, "block")).Warnings; len(got) != 0 {
++		t.Errorf("warnings = %v", got)
++	}
++}
++
++// A write says which connected edges do not know a redirect or respond rule,
++// and what they do instead.
++func TestOlderEdgeWarnings(t *testing.T) {
++	ctx := t.Context()
++	e := newRolloutEnv(t, nil)
++	z := e.zone(t, "example.com")
++	report := func(st configsync.Status) {
++		t.Helper()
++		if err := e.hub.Report(ctx, st); err != nil {
++			t.Fatal(err)
++		}
++	}
++	redirect := redirectRule("move", "ssl", model.RedirectParams{Location: "https://example.net"})
++	closed := respondRule("closed", `http.path == "/x"`, model.RespondParams{Status: 403})
++	put := func(ctx context.Context, dry bool, rules ...model.Rule) []string {
++		t.Helper()
++		res, err := e.svc.PutRuleset(ctx, z.ID, "respond", rules, 0, dry)
++		if err != nil {
++			t.Fatal(err)
++		}
++		return warningsOf(res.Warnings, "older_edge")
++	}
++	want := func(got []string, want ...string) {
++		t.Helper()
++		if !slices.Equal(got, want) {
++			t.Errorf("warnings\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
++		}
++	}
++
++	report(configsync.Status{EdgeID: "edge-new", MaxSchema: edgeconfig.SchemaVersion, Implements: edgeconfig.Implements()})
++	want(put(ctx, false, redirect, closed))
++
++	report(configsync.Status{EdgeID: "edge-old", MaxSchema: edgeconfig.SchemaVersion})
++	want(put(ctx, false, fwRule("l", "ssl", "log")))
++	want(put(ctx, false, redirect), "respond/move: 1 connected edge(s) are older (edge-old): they will not redirect or answer as the respond rules of this zone say "+
++		"until they are upgraded. They serve the zone as if it had no such rule")
++	refuses := "1 connected edge(s) are older (edge-old): they will answer 503 (edge_too_old) for this zone, to every request, until they are upgraded. " +
++		"They do not know rules that answer with a status of 400 or above, and must not serve the zone without them"
++	want(put(ctx, true, redirect, closed), "respond/closed: "+refuses)
++	want(put(ctx, false, redirect, closed), "respond/closed: "+refuses)
++	res, err := e.svc.DescribeRuleset(ctx, z.ID, "respond")
++	if err != nil {
++		t.Fatal(err)
++	}
++	want(warningsOf(res.Warnings, "older_edge"), "respond/closed: "+refuses)
++
++	// An editor of the zone does not learn the names of the edges.
++	want(put(WithZoneScope(ctx), false, redirect, closed), "respond/closed: "+strings.Replace(refuses, " (edge-old)", "", 1))
++
++	report(configsync.Status{EdgeID: "edge-ancient"})
++	got := put(ctx, false, redirect)
++	if len(got) != 2 || got[1] != "respond/move: 1 connected edge(s) are older (edge-ancient): they refuse every config with a redirect or respond rule, "+
++		"for all zones, and keep the one they run until they are upgraded" {
++		t.Errorf("warnings\n%s", strings.Join(got, "\n"))
++	}
++}
++
++// The rule test shows what a redirect or respond rule answers.
++func TestTestRulesAnswers(t *testing.T) {
++	e := newEnv(t)
++	z := e.zone(t, "shop.test")
++	e.putRules(t, z.ID, "access", fwRule("all", "true", "allow"))
++	e.putRules(t, z.ID, "firewall", model.Rule{ID: "cache", Expression: "true", Action: "skip", Params: &model.RuleParams{Phases: []string{"cache"}}})
++	sim := redirectRule("sim", "true", model.RedirectParams{Location: "https://sim.test"})
++	sim.Simulate = true
++	e.putRules(t, z.ID, "respond", sim,
++		redirectRule("www", `http.host == "www.shop.test"`, model.RedirectParams{Status: 301, Location: "https://shop.test", PreservePath: true, PreserveQuery: true}),
++		respondRule("down", `http.host == "old.shop.test"`, model.RespondParams{Status: 503, Body: "back soon", RetryAfter: 60}),
++	)
++	run := func(url string) *TerminatingRule {
++		t.Helper()
++		res, err := e.svc.TestRules(t.Context(), z.ID, RuleTestRequest{URL: url})
++		if err != nil {
++			t.Fatal(err)
++		}
++		return res.FirstTerminating
++	}
++	for url, want := range map[string]TerminatingRule{
++		"https://www.shop.test/a/b?x=1":                         {Status: 301, Location: "https://shop.test/a/b?x=1", RuleID: "www", Action: "redirect"},
++		"https://www.shop.test":                                 {Status: 301, Location: "https://shop.test/", RuleID: "www", Action: "redirect"},
++		"https://www.shop.test//evil.test/%C3%A9":               {Status: 301, Location: "https://shop.test//evil.test/%C3%A9", RuleID: "www", Action: "redirect"},
++		"https://www.shop.test/" + strings.Repeat("a", 8191-22): {Status: 301, Location: "https://shop.test/" + strings.Repeat("a", 8191-22), RuleID: "www", Action: "redirect"},
++		"https://old.shop.test/":                                {Status: 503, RuleID: "down", Action: "respond"},
++	} {
++		want.Phase = "respond"
++		if got := run(url); got == nil || *got != want {
++			t.Errorf("%.60s: %+v, want %+v", url, got, want)
++		}
++	}
++	if got := run("https://shop.test/a"); got != nil {
++		t.Errorf("no rule matches, got %+v", got)
++	}
++
++	e.putRules(t, z.ID, "respond", redirectRule("long", "true", model.RedirectParams{Location: "https://shop.test/" + strings.Repeat("b", 2000), PreservePath: true}))
++	if got := run("https://shop.test/" + strings.Repeat("a", 7000)); got == nil || got.Status != 414 || got.Location != "" || got.Action != "redirect" {
++		t.Errorf("a Location over the limit: %+v", got)
++	}
++}
++
++// The stored params are the caller's no longer.
++func TestCloneRulesCopiesAnswers(t *testing.T) {
++	in := []model.Rule{redirectRule("a", "true", model.RedirectParams{Location: "a"}), respondRule("b", "true", model.RespondParams{Body: "b"})}
++	out := cloneRules(in)
++	in[0].Params.Redirect.Location, in[1].Params.Respond.Body = "x", "x"
++	if out[0].Params.Redirect.Location != "a" || out[1].Params.Respond.Body != "b" {
++		t.Errorf("clone shares params: %+v %+v", out[0].Params.Redirect, out[1].Params.Respond)
++	}
++}
+diff --git a/internal/control/rulesets_eval.go b/internal/control/rulesets_eval.go
+index 3b11ee8..479d18a 100644
+--- a/internal/control/rulesets_eval.go
++++ b/internal/control/rulesets_eval.go
+@@ -71,7 +71,7 @@ type RuleTestResult struct {
+ 	Phases []PhaseTestResult `json:"phases"`
+ 	// FirstTerminating is the first rule that would end the request with
+ 	// an edge response (block, challenge without clearance, a blocking
+-	// managed rule); nil when the request passes.
++	// managed rule, redirect, respond); nil when the request passes.
+ 	FirstTerminating *TerminatingRule `json:"first_terminating"`
+ 	// Fields are the derived field values (rendered), for inspection.
+ 	Fields map[string]string `json:"fields"`
+@@ -108,6 +108,11 @@ type TerminatingRule struct {
+ 	RuleID        string `json:"rule_id"`
+ 	ManagedRuleID string `json:"managed_rule_id,omitempty"`
+ 	Action        string `json:"action"`
++	// Status and Location are the answer of a redirect or respond rule.
++	// The status is 414, without a Location, if the Location would be longer
++	// than edgeconfig.MaxRedirectTarget.
++	Status   int    `json:"status,omitempty"`
++	Location string `json:"location,omitempty"`
+ }
+ 
+ // TestRules evaluates req against the compiled rules of zone zoneID. It is
+@@ -153,7 +158,7 @@ func (s *Service) TestRules(ctx context.Context, zoneID string, req RuleTestRequ
+ 	if pol == nil {
+ 		return res, nil
+ 	}
+-	ev := &testEvaluator{env: env, kinds: kinds, sets: sets, skipped: map[string]bool{}}
++	ev := &testEvaluator{env: env, kinds: kinds, sets: sets, skipped: map[string]bool{}, uri: fields["http.uri"]}
+ 	for _, ph := range pol.Phases {
+ 		res.Phases = append(res.Phases, ev.phase(ph))
+ 	}
+@@ -169,6 +174,7 @@ type testEvaluator struct {
+ 	skipped     map[string]bool // phases skipped by allow or skip
+ 	stopped     bool            // a terminating rule fired
+ 	terminating *TerminatingRule
++	uri         string // the request's path and query as written
+ }
+ 
+ func (ev *testEvaluator) phase(ph edgeconfig.Phase) PhaseTestResult {
+@@ -193,6 +199,9 @@ func (ev *testEvaluator) phase(ph edgeconfig.Phase) PhaseTestResult {
+ 				if !ev.cleared() {
+ 					ev.stop(ph.Name, r.ID, "", r.Action)
+ 				}
++			case policy.ActionRedirect, policy.ActionRespond:
++				ev.stop(ph.Name, r.ID, "", r.Action)
++				ev.terminating.Status, ev.terminating.Location = ev.answer(r.Params)
+ 			case policy.ActionAllow:
+ 				phaseOver = true
+ 				if policy.IsSecurityPhase(ph.Name) {
+@@ -255,6 +264,26 @@ func (ev *testEvaluator) stop(phase, ruleID, managedID, action string) {
+ 	ev.terminating = &TerminatingRule{Phase: phase, RuleID: ruleID, ManagedRuleID: managedID, Action: action}
+ }
+ 
++// answer returns the status and the Location that a redirect or respond rule
++// with parameters p answers the request with, as the edge computes them.
++func (ev *testEvaluator) answer(p *edgeconfig.ActionParams) (int, string) {
++	switch {
++	case p == nil:
++	case p.Respond != nil:
++		return p.Respond.Status, ""
++	case p.Redirect != nil:
++		u, err := url.ParseRequestURI(ev.uri)
++		if err != nil { // the edge answers 400 before it reads a rule
++			return http.StatusBadRequest, ""
++		}
++		if to, ok := p.Redirect.Target(u); ok {
++			return p.Redirect.Status, to
++		}
++		return http.StatusRequestURITooLong, ""
++	}
++	return 0, ""
++}
++
+ // cleared reports whether the visitor holds a challenge clearance
+ // (bot.cleared known true).
+ func (ev *testEvaluator) cleared() bool {
+diff --git a/internal/edge/newer_config_test.go b/internal/edge/newer_config_test.go
+index 2290e54..227e39d 100644
+--- a/internal/edge/newer_config_test.go
++++ b/internal/edge/newer_config_test.go
+@@ -96,6 +96,9 @@ func TestStatusOfNewerConfig(t *testing.T) {
+ 		}
+ 	}
+ 	check("before the first load", nil, nil)
++	if got := e.Status().Implements; !slices.Equal(got, edgeconfig.Implements()) {
++		t.Fatalf("implements %q, want %q", got, edgeconfig.Implements())
++	}
+ 	mustLoad(t, e, newerConfig(t, testConfig(t, 1, origin.URL), laterSettings))
+ 	check("settings of a later build", laterPaths, nil)
+ 	if st := e.Status(); len(st.Alarms) != 0 {
+diff --git a/internal/edge/report.go b/internal/edge/report.go
+index 9ecafe8..42fb510 100644
+--- a/internal/edge/report.go
++++ b/internal/edge/report.go
+@@ -129,7 +129,8 @@ func (e *Edge) baseStatusLocked(now time.Time) configsync.Status {
+ 		Cohort:   e.o.Cohort,
+ 		Labels:   maps.Clone(e.o.Labels),
+ 
+-		MaxSchema: edgeconfig.SchemaVersion,
++		MaxSchema:  edgeconfig.SchemaVersion,
++		Implements: edgeconfig.Implements(),
+ 	}
+ 	if e.cur != nil {
+ 		st.Applied, st.AppliedDigest = e.cur.gen.ver, e.cur.gen.cfg.Digest
+diff --git a/internal/edge/security/answer.go b/internal/edge/security/answer.go
+new file mode 100644
+index 0000000..8eb581d
+--- /dev/null
++++ b/internal/edge/security/answer.go
+@@ -0,0 +1,116 @@
++package security
++
++import (
++	"errors"
++	"fmt"
++	"net/http"
++	"slices"
++	"strconv"
++
++	"github.com/Praximations/cloudflare/internal/edge/reqctx"
++	"github.com/Praximations/cloudflare/internal/edgeconfig"
++	"github.com/Praximations/cloudflare/internal/policy"
++)
++
++// The respond phase: rules that answer a request at the edge, with a redirect
++// or a fixed response. It is not a security phase: a rule that allows or skips
++// does not switch it off, and a request that a security phase answered does not
++// reach it.
++
++// answer is what a redirect or respond rule sends.
++type answer struct {
++	status      int
++	redirect    *edgeconfig.Redirect // nil for respond
++	contentType string
++	body        []byte
++	retryAfter  string // Retry-After; "" = none
++}
++
++// newAnswer returns the answer of a rule with parameters p.
++func newAnswer(action string, p *edgeconfig.ActionParams) (*answer, error) {
++	if action == policy.ActionRedirect {
++		if p.Redirect == nil {
++			return nil, errors.New("redirect action without redirect parameters")
++		}
++		if err := p.Redirect.Check(); err != nil {
++			return nil, err
++		}
++		status := p.Redirect.Status
++		return &answer{status: status, redirect: p.Redirect, contentType: "text/plain; charset=utf-8",
++			body: fmt.Appendf(nil, "%d %s\n", status, http.StatusText(status))}, nil
++	}
++	if p.Respond == nil {
++		return nil, errors.New("respond action without respond parameters")
++	}
++	a := &answer{status: p.Respond.Status, contentType: p.Respond.ContentType, body: []byte(p.Respond.Body)}
++	if a.status < 200 || a.status > 599 {
++		return nil, fmt.Errorf("respond status %d", a.status)
++	}
++	if p.Respond.RetryAfter > 0 {
++		a.retryAfter = strconv.Itoa(p.Respond.RetryAfter)
++	}
++	return a, nil
++}
++
++// refusesRequest reports whether a rule of the respond phase answers with a
++// status of 400 or above, or may do so (status 0: unknown).
++func refusesRequest(action string, status int, simulate bool) bool {
++	return action == policy.ActionRespond && !simulate && (status == 0 || status >= 400)
++}
++
++// refusesRequests reports whether one of rules, as received, refuses requests.
++func refusesRequests(rules []edgeconfig.Rule) bool {
++	return slices.ContainsFunc(rules, func(r edgeconfig.Rule) bool { return refusesRequest(r.Action, respondStatus(&r), r.Simulate) })
++}
++
++// respondStatus is the status that r answers with; 0 if it does not say.
++func respondStatus(r *edgeconfig.Rule) int {
++	if r.Params == nil || r.Params.Respond == nil {
++		return 0
++	}
++	return r.Params.Respond.Status
++}
++
++// brokenRule stands for rule r of the respond phase, which cannot be
++// evaluated because of err.
++func brokenRule(r *edgeconfig.Rule, err error) *ruleView {
++	return &ruleView{id: r.ID, action: r.Action, simulate: r.Simulate, status: respondStatus(r), broken: "broken: " + err.Error()}
++}
++
++// brokenEffect says what happens to the requests that reach a broken rule.
++func (rv *ruleView) brokenEffect() string {
++	if rv.canMitigate() {
++		return "requests that reach it are answered 503 " + reqctx.ErrPolicyUnavailable
++	}
++	return "it is skipped"
++}
++
++// writeAnswer answers the request as rule rv says. Every such answer has the
++// error code rule_answer for the edge's own records; the visitor sees it only
++// with a status of 400 and above.
++func (v *View) writeAnswer(st *reqState, w http.ResponseWriter, r *http.Request, rv *ruleView) {
++	a := rv.answer
++	location := ""
++	if a.redirect != nil {
++		var ok bool
++		if location, ok = a.redirect.Target(r.URL); !ok {
++			v.writeEdgeError(st, w, r, http.StatusRequestURITooLong, reqctx.ErrRuleAnswer, rv.id)
++			return
++		}
++	}
++	v.writeResponse(st, w, r, a.status, reqctx.ErrRuleAnswer, rv.id, a.contentType, a.body, func(h http.Header) {
++		if a.status < 400 {
++			h.Del(headerEdgeError)
++		}
++		if a.status == http.StatusNoContent {
++			h.Del("Content-Type")
++			h.Del("Content-Length")
++		}
++		if location != "" {
++			h.Set("Location", location)
++		}
++		if a.retryAfter != "" {
++			h.Set("Retry-After", a.retryAfter)
++		}
++	})
++}
+diff --git a/internal/edge/security/answer_test.go b/internal/edge/security/answer_test.go
+new file mode 100644
+index 0000000..820dc7f
+--- /dev/null
++++ b/internal/edge/security/answer_test.go
+@@ -0,0 +1,238 @@
++package security
++
++import (
++	"net/http"
++	"net/netip"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/Praximations/cloudflare/internal/edge/reqctx"
++	"github.com/Praximations/cloudflare/internal/edgeconfig"
++)
++
++func redirect(id, expr string, p edgeconfig.Redirect) edgeconfig.Rule {
++	return withParams(rule(id, expr, "redirect"), edgeconfig.ActionParams{Redirect: &p})
++}
++
++func respond(id, expr string, p edgeconfig.Respond) edgeconfig.Rule {
++	return withParams(rule(id, expr, "respond"), edgeconfig.ActionParams{Respond: &p})
++}
++
++func TestAnswers(t *testing.T) {
++	te := newTestEnv(t, Options{}, config(pol(phase("respond",
++		rule("seen", "true", "log"),
++		simulated(respond("trial", "true", edgeconfig.Respond{Status: 403})),
++		redirect("move", `http.path starts_with "/move"`, edgeconfig.Redirect{Status: 308, Location: "https://shop.test/new", PreservePath: true, PreserveQuery: true}),
++		respond("down", `http.path == "/down"`, edgeconfig.Respond{Status: 503, ContentType: "text/html; charset=utf-8", Body: "<p>back soon</p>", RetryAfter: 120}),
++		respond("ok", `http.path == "/ok"`, edgeconfig.Respond{Status: 200, ContentType: "application/json", Body: "{}"}),
++		respond("none", `http.path == "/none"`, edgeconfig.Respond{Status: 204}),
++		respond("second", `http.path == "/ok"`, edgeconfig.Respond{Status: 404}),
++	))))
++	for _, tc := range []struct {
++		path, rule string
++		status     int
++		body       string
++		header     map[string]string // "" = absent
++	}{
++		{"/move/a%20b?x=1&y=%2F", "move", 308, "308 Permanent Redirect\n", map[string]string{
++			"Location": "https://shop.test/new/move/a%20b?x=1&y=%2F", "Content-Type": "text/plain; charset=utf-8", "X-Edge-Error": "", "Retry-After": ""}},
++		{"/down", "down", 503, "<p>back soon</p>", map[string]string{
++			"Content-Type": "text/html; charset=utf-8", "Retry-After": "120", "X-Edge-Error": "rule_answer", "Location": "", "Content-Length": "16"}},
++		{"/ok", "ok", 200, "{}", map[string]string{"Content-Type": "application/json", "X-Edge-Error": "", "Retry-After": ""}},
++		{"/none", "none", 204, "", map[string]string{"Content-Type": "", "Content-Length": "", "X-Edge-Error": ""}},
++	} {
++		for _, method := range []string{"GET", "HEAD", "POST"} {
++			rec, info := te.do(req(method, tc.path, ""))
++			body := tc.body
++			if method == "HEAD" {
++				body = ""
++			}
++			h := rec.Header()
++			if rec.Code != tc.status || rec.Body.String() != body || h.Get("Edge-Rule-ID") != tc.rule || h.Get("Cache-Control") != "no-store" ||
++				h.Get("X-Content-Type-Options") != "nosniff" || h.Get("X-Edge-Request-ID") != "req-1" {
++				t.Errorf("%s %s: %d %q %v", method, tc.path, rec.Code, rec.Body.String(), h)
++			}
++			for k, v := range tc.header {
++				if h.Get(k) != v {
++					t.Errorf("%s %s: %s is %q, want %q", method, tc.path, k, h.Get(k), v)
++				}
++			}
++			ds := decisions(info)
++			if info.EdgeError != reqctx.ErrRuleAnswer || len(ds) != 3 || ds[0].RuleID != "seen" || !ds[1].Simulated || ds[1].Action != "respond" ||
++				ds[2].RuleID != tc.rule || ds[2].Phase != "respond" || ds[2].Simulated {
++				t.Errorf("%s %s: edge error %q, decisions %+v", method, tc.path, info.EdgeError, ds)
++			}
++		}
++	}
++	if n := te.origin.count(); n != 0 {
++		t.Errorf("%d answered requests reached the origin", n)
++	}
++	if rec, info := te.do(req("GET", "/other", "")); rec.Code != 200 || info.EdgeError != "" || te.origin.count() != 1 {
++		t.Errorf("a request no rule answers: %d %q", rec.Code, info.EdgeError)
++	}
++	if s := te.rt.Stats(); s.PhaseFailures != 0 || s.FailClosed != 0 || s.Blocks != 0 {
++		t.Errorf("stats %+v: an answer is no failure and no block", s)
++	}
++}
++
++// Security phases come first: what they answer does not reach the respond
++// phase. What they let pass does, also after allow and skip.
++func TestAnswersComeAfterSecurity(t *testing.T) {
++	everywhere := phase("respond", redirect("move", "true", edgeconfig.Redirect{Status: 302, Location: "https://shop.test"}))
++	te := newTestEnv(t, Options{}, config(pol(
++		phase("access", rule("in", `http.path == "/in"`, "allow")),
++		phase("firewall",
++			rule("bad", `http.path == "/bad"`, "block"),
++			rule("bot", `http.path == "/bot"`, "challenge"),
++			withParams(rule("some", `http.path == "/some"`, "skip"), edgeconfig.ActionParams{Phases: []string{"firewall_managed", "ratelimit", "cache"}})),
++		everywhere,
++	)))
++	for path, want := range map[string]string{
++		"/":     "302 move",
++		"/in":   "302 move",
++		"/some": "302 move",
++		"/bad":  "403 bad",
++		"/bot":  "403 bot",
++	} {
++		rec, _ := te.do(req("GET", path, ""))
++		status, id, _ := strings.Cut(want, " ")
++		if rec.Result().Status[:3] != status || rec.Header().Get("Edge-Rule-ID") != id || (id != "move") != (rec.Header().Get("Location") == "") {
++			t.Errorf("%s: %d %v, want %s", path, rec.Code, rec.Header(), want)
++		}
++	}
++}
++
++func TestRedirectTooLong(t *testing.T) {
++	te := newTestEnv(t, Options{}, config(pol(phase("respond",
++		redirect("move", "true", edgeconfig.Redirect{Status: 301, Location: "https://shop.test", PreservePath: true})))))
++	n := edgeconfig.MaxRedirectTarget - len("https://shop.test")
++	if rec, _ := te.do(req("GET", "/"+strings.Repeat("a", n-1), "")); rec.Code != 301 || len(rec.Header().Get("Location")) != edgeconfig.MaxRedirectTarget {
++		t.Errorf("at the limit: %d, %d bytes", rec.Code, len(rec.Header().Get("Location")))
++	}
++	rec, info := te.do(req("GET", "/"+strings.Repeat("a", n), ""))
++	if rec.Code != http.StatusRequestURITooLong || rec.Header().Get("X-Edge-Error") != "rule_answer" || rec.Header().Get("Location") != "" ||
++		rec.Header().Get("Edge-Rule-ID") != "move" || info.EdgeError != reqctx.ErrRuleAnswer {
++		t.Errorf("over the limit: %d %v", rec.Code, rec.Header())
++	}
++}
++
++// A rule that cannot be evaluated is skipped, except one that refuses
++// requests: that one fails closed. The zone's FailMode changes neither.
++func TestAnswerFailures(t *testing.T) {
++	const bad = `http.hots == "x"`
++	costly := `http.user_agent contains "x" or http.path contains "y"`
++	moved := edgeconfig.Redirect{Status: 302, Location: "https://shop.test"}
++	hi := edgeconfig.Respond{Status: 200, ContentType: "text/plain; charset=utf-8", Body: "hi"}
++	no := edgeconfig.Respond{Status: 403, ContentType: "text/plain; charset=utf-8"}
++	last := respond("last", "true", edgeconfig.Respond{Status: 200})
++	noCountry := Options{Country: func(netip.Addr) string { panic("geo database corrupt") }}
++	tests := map[string]struct {
++		phases []edgeconfig.Phase
++		opts   Options
++		want   string // "" = the origin; else the rule, with a status of 503 and this error after a space
++		faults uint64
++		warn   string
++	}{
++		"broken redirect":             {phases: []edgeconfig.Phase{phase("respond", redirect("a", bad, moved), last)}, want: "last", faults: 1, warn: `rule "a" broken (it is skipped)`},
++		"broken answer below 400":     {phases: []edgeconfig.Phase{phase("respond", respond("a", bad, hi), last)}, want: "last", faults: 1, warn: "it is skipped"},
++		"broken log":                  {phases: []edgeconfig.Phase{phase("respond", rule("a", bad, "log"), last)}, want: "last", faults: 1},
++		"broken refusal":              {phases: []edgeconfig.Phase{phase("respond", respond("a", bad, no), last)}, want: "a policy_unavailable", faults: 1, warn: "requests that reach it are answered 503 policy_unavailable"},
++		"broken simulated refusal":    {phases: []edgeconfig.Phase{phase("respond", simulated(respond("a", bad, no)), last)}, want: "last", faults: 1},
++		"a rule before a broken one":  {phases: []edgeconfig.Phase{phase("respond", last, respond("a", bad, no))}, want: "last"},
++		"redirect without parameters": {phases: []edgeconfig.Phase{phase("respond", rule("a", "true", "redirect"))}, faults: 1, warn: "without redirect parameters"},
++		"redirect to nowhere":         {phases: []edgeconfig.Phase{phase("respond", redirect("a", "true", edgeconfig.Redirect{Status: 302, Location: "/x"}))}, faults: 1, warn: "redirect location"},
++		"respond without parameters":  {phases: []edgeconfig.Phase{phase("respond", rule("a", "true", "respond"))}, want: "a policy_unavailable", faults: 1},
++		"respond with a wrong status": {phases: []edgeconfig.Phase{phase("respond", respond("a", "true", edgeconfig.Respond{Status: 700}))}, want: "a policy_unavailable", faults: 1},
++		"an action of another phase":  {phases: []edgeconfig.Phase{phase("respond", rule("a", "true", "allow"), last)}, want: "last", faults: 1, warn: "not allowed in phase"},
++		"a block":                     {phases: []edgeconfig.Phase{phase("respond", rule("a", "true", "block"), last)}, want: "a policy_unavailable", faults: 1, warn: "not allowed in phase"},
++		"costly redirect":             {phases: []edgeconfig.Phase{phase("respond", redirect("a", costly, moved))}, opts: Options{PhaseBudget: 3}},
++		"costly refusal":              {phases: []edgeconfig.Phase{phase("respond", respond("a", costly, no))}, opts: Options{PhaseBudget: 3}, want: "a policy_limited"},
++		"phase twice, redirects":      {phases: []edgeconfig.Phase{phase("respond", redirect("a", "true", moved)), phase("respond", redirect("b", "true", moved))}, faults: 1, warn: "phase broken (open fails)"},
++		"phase twice, a refusal":      {phases: []edgeconfig.Phase{phase("respond", redirect("a", "true", moved)), phase("respond", respond("b", "false", no))}, want: " policy_unavailable", faults: 1, warn: "phase broken (closed fails)"},
++		"failed field of a redirect":  {phases: []edgeconfig.Phase{phase("respond", redirect("a", `ip.src.country == "DE"`, moved), respond("b", "false", no))}, opts: noCountry, faults: 1},
++		"failed field of a refusal":   {phases: []edgeconfig.Phase{phase("respond", respond("a", `ip.src.country == "DE"`, no))}, opts: noCountry, want: "a policy_unavailable", faults: 1},
++	}
++	for name, tc := range tests {
++		for _, mode := range []string{"open", "closed"} {
++			t.Run(name+", fail_mode "+mode, func(t *testing.T) {
++				p := pol(tc.phases...)
++				p.FailMode = mode
++				te := newTestEnv(t, tc.opts, config(p))
++				rec, info := te.do(req("GET", "/x", ""))
++				id, code, closed := strings.Cut(tc.want, " ")
++				status := 200
++				if closed {
++					status = 503
++				}
++				if rec.Code != status || rec.Header().Get("Edge-Rule-ID") != id || rec.Header().Get("X-Edge-Error") != code || (te.origin.count() == 1) != (tc.want == "") {
++					t.Errorf("%d %v (origin %d), want %q", rec.Code, rec.Header(), te.origin.count(), tc.want)
++				}
++				if closed && info.EdgeError != code {
++					t.Errorf("edge error %q", info.EdgeError)
++				}
++				s := te.rt.Stats()
++				if s.PhaseFailures != tc.faults || (s.FailClosed == 1) != (code == reqctx.ErrPolicyUnavailable) {
++					t.Errorf("stats %+v, want %d failures", s, tc.faults)
++				}
++				if ws := strings.Join(te.view.Warnings(), "\n"); !strings.Contains(ws, tc.warn) {
++					t.Errorf("warnings %q, want %q", ws, tc.warn)
++				}
++			})
++		}
++	}
++}
++
++// A panic fails the phase, not a rule: closed if a rule of it refuses requests.
++func TestAnswerPanics(t *testing.T) {
++	for status, want := range map[int]int{0: 200, 403: 503} {
++		p := pol(phase("respond", redirect("a", "true", edgeconfig.Redirect{Status: 302, Location: "https://shop.test"})))
++		if status != 0 {
++			p.Phases[0].Rules = append(p.Phases[0].Rules, respond("b", "false", edgeconfig.Respond{Status: status}))
++		}
++		te := newTestEnv(t, Options{}, config(p))
++		te.view.zones[testZoneID].phases[phRespond].rules[0] = nil
++		if rec, _ := te.do(req("GET", "/", "")); rec.Code != want || te.rt.Stats().Panics != 1 {
++			t.Errorf("%d: %d, want %d; %+v", status, rec.Code, want, te.rt.Stats())
++		}
++	}
++}
++
++// A zone over its CPU share does not lose its refusals, and does lose its
++// redirects.
++func TestAnswersOfAThrottledZone(t *testing.T) {
++	for status, want := range map[int]string{0: "200 ", 403: "503 policy_limited"} {
++		r := redirect("a", `http.path == "/x"`, edgeconfig.Redirect{Status: 302, Location: "https://shop.test"})
++		if status != 0 {
++			r = respond("a", `http.path == "/x"`, edgeconfig.Respond{Status: status})
++		}
++		clk := newClock()
++		te := newTestEnv(t, Options{Now: clk.Now, ZoneCPUShare: 0.5, ZoneCPUBurst: 100 * time.Millisecond}, config(pol(phase("respond", r))))
++		overShare(te.rt, te.view.zones[testZoneID].cpu)
++		rec, _ := te.do(req("GET", "/x", ""))
++		if got := rec.Result().Status[:4] + rec.Header().Get("X-Edge-Error"); got != want {
++			t.Errorf("%d: %q, want %q", status, got, want)
++		}
++	}
++}
++
++// Rules on access signals that cannot be verified are broken one by one.
++func TestAnswersWithBrokenAccess(t *testing.T) {
++	build := func(rules ...edgeconfig.Rule) *testEnv {
++		cfg := config(pol(phase("respond", rules...)))
++		cfg.Zones[0].Access = &edgeconfig.Access{ClientCAs: "not a certificate"}
++		te := newTestEnv(t, Options{}, cfg)
++		if !te.view.zones[testZoneID].authBroken {
++			t.Fatal("test bug: the access section is usable")
++		}
++		return te
++	}
++	login := redirect("login", "not auth.valid", edgeconfig.Redirect{Status: 302, Location: "https://login.test"})
++	last := respond("last", "true", edgeconfig.Respond{Status: 200})
++	if rec, _ := build(login, last).do(req("GET", "/", "")); rec.Header().Get("Edge-Rule-ID") != "last" {
++		t.Errorf("redirect: %d %v", rec.Code, rec.Header())
++	}
++	if rec, _ := build(respond("no", "not auth.valid", edgeconfig.Respond{Status: 401}), last).do(req("GET", "/", "")); rec.Code != 503 || rec.Header().Get("X-Edge-Error") != "policy_unavailable" {
++		t.Errorf("refusal: %d %v", rec.Code, rec.Header())
++	}
++}
+diff --git a/internal/edge/security/respond.go b/internal/edge/security/respond.go
+index cd861a7..93350f4 100644
+--- a/internal/edge/security/respond.go
++++ b/internal/edge/security/respond.go
+@@ -20,7 +20,7 @@ import (
+ // Response headers.
+ const (
+ 	// HeaderRuleID names the rule responsible for an edge-generated block,
+-	// challenge or rate-limit response.
++	// challenge or rate-limit response, redirect or fixed answer.
+ 	HeaderRuleID       = "Edge-Rule-ID"
+ 	headerEdgeError    = "X-Edge-Error"
+ 	headerEdgeReqID    = "X-Edge-Request-ID"
+diff --git a/internal/edge/security/runtime.go b/internal/edge/security/runtime.go
+index d90c50e..d3c3d54 100644
+--- a/internal/edge/security/runtime.go
++++ b/internal/edge/security/runtime.go
+@@ -11,9 +11,10 @@
+ //	h := ingress(view.Security(router(view.CachePhase(cache(dispatch)))))
+ //
+ // Security runs the security phases access, firewall, firewall_managed and
+-// ratelimit, in that order; CachePhase runs the cache phase and hands its
+-// outcome to the cache stage in reqctx.Info.Cache. Both stages share one
+-// per-request evaluation state (the Env, its memoised fields and signals,
++// ratelimit, in that order, and then the respond phase, whose rules answer
++// with a redirect or a fixed response; CachePhase runs the cache phase and
++// hands its outcome to the cache stage in reqctx.Info.Cache. Both stages share
++// one per-request evaluation state (the Env, its memoised fields and signals,
+ // and the phases skipped by skip rules) through reqctx.Info.
+ //
+ // # Signals
+@@ -34,7 +35,9 @@
+ // access verification is fail-closed). Whether a rule reads them is
+ // decided from its source, so a rule that does not compile, the managed
+ // rules a phase executes and a phase defined twice count too. A failed
+-// cache phase makes the request bypass the cache.
++// cache phase makes the request bypass the cache. In the respond phase a rule
++// that cannot be evaluated fails alone, whatever the FailMode: it is answered
++// 503 if it answers with a status of 400 or above, else it is skipped.
+ //
+ // A phase fails for one of two kinds of reasons, told apart in the
+ // counters and the answer. A fault (a broken phase, an evaluation error,
+diff --git a/internal/edge/security/stage.go b/internal/edge/security/stage.go
+index fe880e7..0b4c811 100644
+--- a/internal/edge/security/stage.go
++++ b/internal/edge/security/stage.go
+@@ -64,11 +64,12 @@ func (st *reqState) trace(format string, args ...any) {
+ }
+ 
+ // Security returns the security stage: it serves the challenge verification
+-// endpoint, then evaluates the phases access, firewall, firewall_managed
+-// and ratelimit of the request's zone (reqctx.Info.ZoneID), in that order,
+-// and calls next unless a rule (or a fail-closed phase) answered the
+-// request. Requests of zones without rules pass through. Whatever the zone,
+-// the request handed to next carries no edge-consumed credential (see
++// endpoint, then evaluates the phases access, firewall, firewall_managed,
++// ratelimit and respond of the request's zone (reqctx.Info.ZoneID), in that
++// order, and calls next unless a rule (or a fail-closed phase) answered the
++// request. An allow action ends the security phases, not the respond phase.
++// Requests of zones without rules pass through. Whatever the zone, the
++// request handed to next carries no edge-consumed credential (see
+ // stripCredentials).
+ func (v *View) Security(next http.Handler) http.Handler {
+ 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+@@ -84,12 +85,12 @@ func (v *View) Security(next http.Handler) http.Handler {
+ 		}
+ 		st := v.state(z, info, r)
+ 		allowed := false
+-		for idx := phAccess; idx <= phRateLimit; idx++ {
++		for idx := phAccess; idx <= phRespond; idx++ {
+ 			pv := z.phases[idx]
+ 			if pv == nil {
+ 				continue
+ 			}
+-			if allowed || st.skip[idx] {
++			if allowed && idx != phRespond || st.skip[idx] {
+ 				st.trace("phase %s skipped", pv.name)
+ 				continue
+ 			}
+@@ -371,13 +372,20 @@ func (ev *evaluator) eval(id string, prog *policy.Program, ruleBudget int, pool
+ // not matched) and the phase goes on with the budget left, so that one
+ // expensive rule does not switch off the rules after it. A zone (or
+ // phase) that fails closed fails closed on any limit, and the cache phase
+-// bypasses the cache. It reports whether the phase stops, and the failure.
++// bypasses the cache. In the respond phase every rule stands for itself,
++// whatever the error and the FailMode: one that refuses requests fails the
++// phase closed, another is skipped. It reports whether the phase stops, and
++// the failure.
+ func (ev *evaluator) stopped(id string, mitigates bool, err error) (phaseFailure, bool) {
+ 	f := phaseFailure{rule: id, reason: err.Error(), limit: limitOf(err)}
++	respond := ev.pv.idx == phRespond
++	if respond && !mitigates && f.limit == limitNone {
++		ev.v.countPhaseFailure()
++	}
+ 	// The cache phase stops too (the request then bypasses the cache):
+ 	// skipping a cache rule would let a later one decide, and the first
+ 	// match may be the one that keeps a response out of the cache.
+-	if f.limit == limitNone || ev.pv.idx == phCache || failModeName(ev.st.zone, ev.pv) == "closed" {
++	if !respond && (f.limit == limitNone || ev.pv.idx == phCache || failModeName(ev.st.zone, ev.pv) == "closed") {
+ 		return f, true
+ 	}
+ 	if mitigates {
+@@ -392,7 +400,13 @@ func (ev *evaluator) stopped(id string, mitigates bool, err error) (phaseFailure
+ func (ev *evaluator) run(w http.ResponseWriter, r *http.Request) (phaseResult, phaseFailure) {
+ 	st, pv, c := ev.st, ev.pv, &ev.v.rt.stats
+ 	for _, rv := range pv.rules {
+-		matched, err := ev.eval(rv.id, rv.prog, rv.budget, &ev.left)
++		var matched bool
++		var err error
++		if rv.broken != "" {
++			ev.current, err = rv.id, errors.New(rv.broken)
++		} else {
++			matched, err = ev.eval(rv.id, rv.prog, rv.budget, &ev.left)
++		}
+ 		if err != nil {
+ 			// A cleared visitor passes challenge rules: not evaluating
+ 			// one changes nothing for it.
+@@ -453,6 +467,9 @@ func (ev *evaluator) run(w http.ResponseWriter, r *http.Request) (phaseResult, p
+ 			d := *rv.cache
+ 			st.info.Cache = &d
+ 			return resContinue, phaseFailure{}
++		case policy.ActionRedirect, policy.ActionRespond:
++			ev.v.writeAnswer(st, w, r, rv) // answer.go
++			return resDone, phaseFailure{}
+ 		case policy.ActionLog:
+ 		}
+ 	}
+diff --git a/internal/edge/security/view.go b/internal/edge/security/view.go
+index 53f11f2..00e8289 100644
+--- a/internal/edge/security/view.go
++++ b/internal/edge/security/view.go
+@@ -40,11 +40,12 @@ const (
+ 	phFirewall
+ 	phFirewallManaged
+ 	phRateLimit
++	phRespond
+ 	phCache
+ 	nPhases
+ )
+ 
+-var phaseNames = [nPhases]string{policy.PhaseAccess, policy.PhaseFirewall, policy.PhaseFirewallManaged, policy.PhaseRateLimit, policy.PhaseCache}
++var phaseNames = [nPhases]string{policy.PhaseAccess, policy.PhaseFirewall, policy.PhaseFirewallManaged, policy.PhaseRateLimit, policy.PhaseRespond, policy.PhaseCache}
+ 
+ // View is the immutable security state of one config snapshot.
+ type View struct {
+@@ -104,11 +105,16 @@ type ruleView struct {
+ 	prog     *policy.Program
+ 	budget   int // per-rule step budget
+ 	// mitigates: the rule can act against a request (block, challenge,
+-	// rate_limit, or execute managed block rules in block mode) and is not
+-	// simulated. A limit that stops it fails its phase closed.
++	// rate_limit, execute managed block rules in block mode, or respond with
++	// a status of 400 or above) and is not simulated. A limit that stops it
++	// fails its phase closed.
+ 	mitigates bool
++	// broken is why a rule of the respond phase cannot be evaluated; ""
++	// if it can. A broken rule of another phase breaks its phase.
++	broken string
+ 
+-	status int           // block
++	status int           // block, respond (0: a broken rule without one)
++	answer *answer       // redirect, respond
+ 	skip   [nPhases]bool // skip
+ 	rl     *rateLimitRule
+ 	cache  *reqctx.CacheDirective // cache (template; copied per request)
+@@ -366,6 +372,7 @@ func (b *builder) buildZone(z *edgeconfig.Zone) *zoneView {
+ 			// access signals, the broken phase fails closed.
+ 			prev.broken, prev.brokenRule, prev.rules = "phase defined twice", "", nil
+ 			prev.usesAuth = prev.usesAuth || b.rulesRefs(ph.Rules).access()
++			prev.mitigates = prev.mitigates || idx == phRespond && refusesRequests(ph.Rules)
+ 			v.warnf("zone %s: phase %s defined twice; phase broken (%s fails)", zv.name, ph.Name, failModeName(zv, prev))
+ 			continue
+ 		}
+@@ -386,12 +393,17 @@ func (b *builder) buildZone(z *edgeconfig.Zone) *zoneView {
+ }
+ 
+ // failModeName is the failure mode of a phase: the cache phase bypasses
+-// the cache; the access phase and phases reading access signals fail
+-// closed; other phases follow the zone's FailMode.
++// the cache; the respond phase fails closed if one of its rules refuses
++// requests, whatever the zone's FailMode; the access phase and phases reading
++// access signals fail closed; other phases follow the zone's FailMode.
+ func failModeName(zv *zoneView, pv *phaseView) string {
+ 	switch {
+ 	case pv.idx == phCache:
+ 		return "cache bypassed"
++	case pv.idx == phRespond && !pv.mitigates:
++		return "open"
++	case pv.idx == phRespond:
++		return "closed"
+ 	case pv.idx == phAccess || pv.usesAuth || zv.failClosed:
+ 		return "closed"
+ 	}
+@@ -467,7 +479,8 @@ func (b *builder) fallbackKey(zoneID string) []byte {
+ }
+ 
+ // buildPhase compiles one phase. A rule that cannot be compiled breaks the
+-// phase (the remaining rules are still compiled, for the warnings). The
++// phase (the remaining rules are still compiled, for the warnings), except in
++// the respond phase, where it breaks only itself (ruleView.broken). The
+ // zone's rules and the managed rules its execute rules run are accounted
+ // apart, as the control plane accounts them: the zone's rules get the
+ // phase budget (Options.PhaseBudget, policy.MaxPhaseCost by default: what
+@@ -487,6 +500,7 @@ func (b *builder) buildPhase(zv *zoneView, idx int, rules []edgeconfig.Rule) (pv
+ 	refs := b.rulesRefs(rules)
+ 	pv.usesAuth = refs.access()
+ 	b.warnAccessRefs(zv, pv.name, refs)
++	pv.mitigates = idx == phRespond && refusesRequests(rules)
+ 	if len(rules) > maxRulesPerPhase {
+ 		breakPhase("", fmt.Sprintf("%d rules exceed the limit of %d", len(rules), maxRulesPerPhase))
+ 		return pv, false
+@@ -495,10 +509,20 @@ func (b *builder) buildPhase(zv *zoneView, idx int, rules []edgeconfig.Rule) (pv
+ 	var progs, managed []*policy.Program
+ 	for i := range rules {
+ 		r := &rules[i]
+-		if zv.authBroken && b.ruleRefs(r).access() {
++		noAuth := zv.authBroken && b.ruleRefs(r).access()
++		if noAuth && idx != phRespond {
+ 			breakPhase(r.ID, fmt.Sprintf("rule %q uses access signals but access verification is unusable", r.ID))
+ 		}
+ 		rv, err := b.buildRule(zv, idx, r)
++		if noAuth && err == nil && idx == phRespond {
++			err = errors.New("it uses access signals but access verification is unusable")
++		}
++		if err != nil && idx == phRespond {
++			rv = brokenRule(r, err)
++			b.v.warnf("zone %s: phase %s: rule %q broken (%s): %v", zv.name, pv.name, r.ID, rv.brokenEffect(), err)
++			pv.rules = append(pv.rules, rv)
++			continue
++		}
+ 		if err != nil {
+ 			breakPhase(r.ID, fmt.Sprintf("rule %q: %v", r.ID, err))
+ 			continue
+@@ -556,8 +580,8 @@ func (b *builder) buildPhase(zv *zoneView, idx int, rules []edgeconfig.Rule) (pv
+ }
+ 
+ // canMitigate reports whether the rule can act against a request: block,
+-// challenge or rate_limit, or execute in block mode with a managed block
+-// rule. A simulated rule only records.
++// challenge or rate_limit, execute in block mode with a managed block rule,
++// or respond with a status of 400 or above. A simulated rule only records.
+ func (rv *ruleView) canMitigate() bool {
+ 	if rv.simulate {
+ 		return false
+@@ -574,6 +598,8 @@ func (rv *ruleView) canMitigate() bool {
+ 				return true
+ 			}
+ 		}
++	case policy.ActionRespond:
++		return refusesRequest(rv.action, rv.status, rv.simulate)
+ 	}
+ 	return false
+ }
+@@ -740,6 +766,11 @@ func (b *builder) buildRule(zv *zoneView, idx int, r *edgeconfig.Rule) (*ruleVie
+ 			}
+ 		}
+ 		rv.cache = &reqctx.CacheDirective{RuleID: r.ID, Bypass: c.Bypass, EdgeTTL: c.EdgeTTL.D(), BrowserTTL: c.BrowserTTL.D(), IgnoreQuery: c.IgnoreQuery}
++	case policy.ActionRedirect, policy.ActionRespond:
++		if rv.answer, err = newAnswer(r.Action, p); err != nil { // answer.go
++			return nil, err
++		}
++		rv.status = rv.answer.status
+ 	}
+ 	return rv, nil
+ }
+diff --git a/internal/edge/telemetry/collector.go b/internal/edge/telemetry/collector.go
+index 6130696..b71d58f 100644
+--- a/internal/edge/telemetry/collector.go
++++ b/internal/edge/telemetry/collector.go
+@@ -118,7 +118,7 @@ var terminatingActions = map[string]bool{"block": true, "challenge": true, "rate
+ 
+ // routineEdgeErrors are edge-generated responses that are not failures; they
+ // are sampled like ordinary requests instead of always logged.
+-var routineEdgeErrors = map[string]bool{"https_redirect": true, "client_closed": true}
++var routineEdgeErrors = map[string]bool{"https_redirect": true, "client_closed": true, "rule_answer": true}
+ 
+ var (
+ 	durationBuckets = []float64{.001, .0025, .005, .01, .025, .05, .1, .25, .5, 1, 2.5, 5, 10, 30, 60}
+@@ -703,12 +703,12 @@ func cacheIndex(s string) int {
+ }
+ 
+ const (
+-	nActions    = 9
+-	actionOther = 8
++	nActions    = 11
++	actionOther = 10
+ )
+ 
+ // actionNames are the policy actions (internal/policy catalog) plus "other".
+-var actionNames = [nActions]string{"allow", "block", "challenge", "log", "skip", "rate_limit", "execute", "cache", "other"}
++var actionNames = [nActions]string{"allow", "block", "challenge", "log", "skip", "rate_limit", "execute", "cache", "redirect", "respond", "other"}
+ 
+ func actionIndex(a string) int {
+ 	for i := 0; i < actionOther; i++ {
+diff --git a/internal/edge/telemetry/collector_test.go b/internal/edge/telemetry/collector_test.go
+index 0b1bdeb..009327a 100644
+--- a/internal/edge/telemetry/collector_test.go
++++ b/internal/edge/telemetry/collector_test.go
+@@ -266,6 +266,16 @@ func TestCollectorAlwaysLogs(t *testing.T) {
+ 		{"edge error", func() *reqctx.Info { i := req("z", "a.test", "a.test"); i.EdgeError = "origin_timeout"; return i }, 504, true},
+ 		{"policy fail-closed", func() *reqctx.Info { i := req("z", "a.test", "a.test"); i.EdgeError = "policy_error"; return i }, 503, true},
+ 		{"https redirect is routine", func() *reqctx.Info { i := req("z", "a.test", "a.test"); i.EdgeError = "https_redirect"; return i }, 301, false},
++		{"redirect rule is routine", func() *reqctx.Info {
++			i := withDecision(req("z", "a.test", "a.test"), "respond", "redirect", false)
++			i.EdgeError = "rule_answer"
++			return i
++		}, 301, false},
++		{"respond rule is routine", func() *reqctx.Info {
++			i := withDecision(req("z", "a.test", "a.test"), "respond", "respond", false)
++			i.EdgeError = "rule_answer"
++			return i
++		}, 503, false},
+ 		{"client closed is routine", func() *reqctx.Info { i := req("z", "a.test", "a.test"); i.EdgeError = "client_closed"; return i }, 499, false},
+ 		{"plain", func() *reqctx.Info { return req("z", "a.test", "a.test") }, 200, false},
+ 	}
+@@ -571,7 +581,7 @@ func TestLabelHelpers(t *testing.T) {
+ 			t.Errorf("cache %q = %s, want %s", s, got, want)
+ 		}
+ 	}
+-	for a, want := range map[string]string{"block": "block", "rate_limit": "rate_limit", "cache": "cache", "": "other", "BLOCK": "other"} {
++	for a, want := range map[string]string{"block": "block", "rate_limit": "rate_limit", "cache": "cache", "redirect": "redirect", "respond": "respond", "": "other", "BLOCK": "other"} {
+ 		if got := actionNames[actionIndex(a)]; got != want {
+ 			t.Errorf("action %q = %s, want %s", a, got, want)
+ 		}
+diff --git a/internal/edgeconfig/answers.go b/internal/edgeconfig/answers.go
+new file mode 100644
+index 0000000..c9624d5
+--- /dev/null
++++ b/internal/edgeconfig/answers.go
+@@ -0,0 +1,85 @@
++package edgeconfig
++
++import (
++	"fmt"
++	"net/url"
++	"strings"
++)
++
++// Rules of the respond phase answer a request at the edge: with a redirect to
++// a fixed address, or with a fixed status and body. An edge that does not know
++// the phase leaves it out and serves the zone as before.
++
++// RequiresAnswerRules is in Zone.Requires of a zone with a respond rule whose
++// status is 400 or above: leaving out a 403 could open what it closes.
++const RequiresAnswerRules = "answer_rules"
++
++// MaxRedirectTarget bounds what Redirect.Target returns, in bytes.
++const MaxRedirectTarget = 8 << 10
++
++// Redirect answers with a redirect. Its scheme and host are always those of
++// Location, whatever the request.
++type Redirect struct {
++	Status int `json:"status,omitempty"` // 301 | 302 | 303 | 307 | 308
++	// Location is http or https, a host name, an optional port and an optional
++	// escaped path; it has no query and no fragment.
++	Location      string `json:"location,omitempty"`
++	PreservePath  bool   `json:"preserve_path,omitempty"`  // append the request's path to Location
++	PreserveQuery bool   `json:"preserve_query,omitempty"` // append the request's query to it
++}
++
++// Respond answers with a fixed response.
++type Respond struct {
++	Status      int    `json:"status,omitempty"`       // 200..599
++	ContentType string `json:"content_type,omitempty"` // the header value, sent as it is; absent without a body
++	Body        string `json:"body,omitempty"`
++	RetryAfter  int    `json:"retry_after,omitempty"` // seconds, for the Retry-After header; 0 = none
++}
++
++// Check reports why an edge cannot send the redirect.
++func (r *Redirect) Check() error {
++	switch r.Status {
++	case 301, 302, 303, 307, 308:
++	default:
++		return fmt.Errorf("redirect status %d", r.Status)
++	}
++	u, err := url.Parse(r.Location)
++	if err != nil {
++		return fmt.Errorf("redirect location: %w", err)
++	}
++	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || strings.ContainsAny(r.Location, "?#") {
++		return fmt.Errorf("redirect location %q is not http or https with a host name and an optional path", r.Location)
++	}
++	return nil
++}
++
++// Target returns the address that a request for u is redirected to, and false
++// if it is longer than MaxRedirectTarget. What it takes from u stands after
++// the host of Location, so u cannot change where the redirect leads.
++func (r *Redirect) Target(u *url.URL) (string, bool) {
++	t := r.Location
++	if r.PreservePath {
++		if p := u.EscapedPath(); strings.HasPrefix(p, "/") { // not of "OPTIONS *"
++			t = strings.TrimSuffix(t, "/") + p
++		}
++	}
++	if r.PreserveQuery && u.RawQuery != "" {
++		t += "?" + escapeQuery(u.RawQuery)
++	}
++	return t, len(t) <= MaxRedirectTarget
++}
++
++// escapeQuery percent-encodes the bytes of a received query that cannot stand
++// in the query of a URL: HTTP/2 lets spaces and '#' in, both versions let in
++// what is not ASCII.
++func escapeQuery(q string) string {
++	var b strings.Builder
++	for i := range len(q) {
++		if c := q[i]; c > ' ' && c < 0x7f && c != '#' {
++			b.WriteByte(c)
++		} else {
++			fmt.Fprintf(&b, "%%%02X", c)
++		}
++	}
++	return b.String()
++}
+diff --git a/internal/edgeconfig/answers_test.go b/internal/edgeconfig/answers_test.go
+new file mode 100644
+index 0000000..411d175
+--- /dev/null
++++ b/internal/edgeconfig/answers_test.go
+@@ -0,0 +1,100 @@
++package edgeconfig
++
++import (
++	"net/url"
++	"slices"
++	"strings"
++	"testing"
++)
++
++func TestRedirectTarget(t *testing.T) {
++	const both = "both"
++	for _, tc := range []struct {
++		location, keep, request, want string
++	}{
++		{"https://shop.test", "", "/a/b?x=1", "https://shop.test"},
++		{"https://shop.test", both, "/a/b?x=1", "https://shop.test/a/b?x=1"},
++		{"https://shop.test", both, "/", "https://shop.test/"},
++		{"https://shop.test/", both, "/a", "https://shop.test/a"},
++		{"https://shop.test/new", both, "/a?", "https://shop.test/new/a"},
++		{"https://shop.test/new/", both, "/a", "https://shop.test/new/a"},
++		{"https://shop.test/new/", both, "/", "https://shop.test/new/"},
++		{"https://shop.test/new", "path", "/a?x=1", "https://shop.test/new/a"},
++		{"https://shop.test/new", "query", "/a?x=1", "https://shop.test/new?x=1"},
++		{"https://shop.test:8443", both, "/a", "https://shop.test:8443/a"},
++
++		// What the visitor sends cannot change where the redirect leads.
++		{"https://shop.test", both, "//evil.test/x", "https://shop.test//evil.test/x"},
++		{"https://shop.test/", both, "//evil.test/x", "https://shop.test//evil.test/x"},
++		{"https://shop.test", both, "/@evil.test", "https://shop.test/@evil.test"},
++		{"https://shop.test", both, "/%20%C3%A9%25%0d%0aSet-Cookie:x", "https://shop.test/%20%C3%A9%25%0d%0aSet-Cookie:x"},
++		{"https://shop.test", both, "/a?@evil.test/?y", "https://shop.test/a?@evil.test/?y"},
++		{"https://shop.test", both, "/a?x=%0d%0a", "https://shop.test/a?x=%0d%0a"},
++		{"https://shop.test", both, "/a?x=\u00e9 #y", "https://shop.test/a?x=%C3%A9%20%23y"},
++		{"https://shop.test", both, "*", "https://shop.test"},
++	} {
++		u, err := url.ParseRequestURI(tc.request) // as net/http does
++		if err != nil {
++			t.Fatal(err)
++		}
++		r := Redirect{Status: 302, Location: tc.location, PreservePath: tc.keep == both || tc.keep == "path", PreserveQuery: tc.keep == both || tc.keep == "query"}
++		if err := r.Check(); err != nil {
++			t.Errorf("%s: %v", tc.location, err)
++		}
++		got, ok := r.Target(u)
++		if got != tc.want || !ok {
++			t.Errorf("%s of %s: %s, %v, want %s", tc.location, tc.request, got, ok, tc.want)
++		}
++		from, err1 := url.Parse(tc.location)
++		to, err2 := url.Parse(got)
++		if err1 != nil || err2 != nil || to.Scheme != from.Scheme || to.Host != from.Host || to.User != nil {
++			t.Errorf("%s of %s leads to %s", tc.location, tc.request, got)
++		}
++	}
++	// A URL that holds a byte no header may hold.
++	if got, _ := (&Redirect{Location: "https://shop.test", PreserveQuery: true}).Target(&url.URL{Path: "/", RawQuery: "a\r\nX: y\x00\x7f"}); got != "https://shop.test?a%0D%0AX:%20y%00%7F" {
++		t.Errorf("%q", got)
++	}
++}
++
++func TestRedirectTargetLimit(t *testing.T) {
++	r := Redirect{Location: "https://shop.test", PreservePath: true, PreserveQuery: true}
++	for n, ok := range map[int]bool{MaxRedirectTarget: true, MaxRedirectTarget + 1: false} {
++		path := "/" + strings.Repeat("a", n-len(r.Location)-1)
++		if got, fits := r.Target(&url.URL{Path: path}); len(got) != n || fits != ok {
++			t.Errorf("%d bytes: %v (%d)", n, fits, len(got))
++		}
++	}
++}
++
++func TestRedirectCheck(t *testing.T) {
++	for _, r := range []Redirect{
++		{},
++		{Status: 200, Location: "https://a.test"},
++		{Status: 302},
++		{Status: 302, Location: "/a"},
++		{Status: 302, Location: "//a.test"},
++		{Status: 302, Location: "ftp://a.test"},
++		{Status: 302, Location: "javascript:alert(1)"},
++		{Status: 302, Location: "https://"},
++		{Status: 302, Location: "https://u@a.test"},
++		{Status: 302, Location: "https://a.test?x"},
++		{Status: 302, Location: "https://a.test#x"},
++		{Status: 302, Location: "https://a.test\r\nX: y"},
++	} {
++		if r.Check() == nil {
++			t.Errorf("%+v is accepted", r)
++		}
++	}
++}
++
++func TestImplements(t *testing.T) {
++	got := Implements()
++	if !slices.Contains(got, RequiresAnswerRules) {
++		t.Errorf("Implements() = %v", got)
++	}
++	got[0] = "x"
++	if http, dns := Unmet(&Zone{Requires: []string{RequiresAnswerRules}}); len(http)+len(dns) != 0 {
++		t.Errorf("unmet %v %v", http, dns)
++	}
++}
+diff --git a/internal/edgeconfig/config.go b/internal/edgeconfig/config.go
+index fba7435..98451bd 100644
+--- a/internal/edgeconfig/config.go
++++ b/internal/edgeconfig/config.go
+@@ -197,6 +197,8 @@ type ActionParams struct {
+ 	RateLimit *RateLimit   `json:"rate_limit,omitempty"` // rate_limit
+ 	Cache     *CacheAction `json:"cache,omitempty"`      // cache
+ 	Execute   *Execute     `json:"execute,omitempty"`    // execute (managed rulesets)
++	Redirect  *Redirect    `json:"redirect,omitempty"`   // redirect (answers.go)
++	Respond   *Respond     `json:"respond,omitempty"`    // respond (answers.go)
+ }
+ 
+ // RateLimit counts requests matching the rule per key and mitigates keys
+@@ -650,8 +652,13 @@ func RequiredSchema(_ *Config) int { return 1 }
+ const RequiresDNS = "dns:"
+ 
+ // implements names what this build can be required to implement
+-// (Zone.Requires). Nothing yet.
+-var implements []string
++// (Zone.Requires).
++var implements = []string{RequiresAnswerRules}
++
++// Implements returns what this build can be required to implement
++// (Zone.Requires). Edges report it, so that the control plane can tell before
++// it publishes a config which of them are too old for it.
++func Implements() []string { return slices.Clone(implements) }
+ 
+ // Unmet returns what z requires and this build does not implement: what its
+ // HTTP(S) service needs and what its DNS answers need (names that start with
+diff --git a/internal/edgeconfig/testdata/contract.txt b/internal/edgeconfig/testdata/contract.txt
+index c776a8a..810cc4e 100644
+--- a/internal/edgeconfig/testdata/contract.txt
++++ b/internal/edgeconfig/testdata/contract.txt
+@@ -86,6 +86,18 @@ zones[].policy.phases[].rules[].params.execute.ruleset string
+ zones[].policy.phases[].rules[].params.execute.mode string
+ zones[].policy.phases[].rules[].params.execute.paranoia optional number int64
+ zones[].policy.phases[].rules[].params.execute.disabled optional array of string
++zones[].policy.phases[].rules[].params.redirect optional object = ignore: an older edge leaves the respond phase out and serves the request as before the rule
++zones[].policy.phases[].rules[].params.redirect.status optional number int64 = ignore: an older edge leaves the respond phase out and serves the request as before the rule
++zones[].policy.phases[].rules[].params.redirect.location optional string = ignore: an older edge leaves the respond phase out and serves the request as before the rule
++zones[].policy.phases[].rules[].params.redirect.preserve_path optional bool = ignore: an older edge leaves the respond phase out and serves the request as before the rule
++zones[].policy.phases[].rules[].params.redirect.preserve_query optional bool = ignore: an older edge leaves the respond phase out and serves the request as before the rule
++# Zone.Requires has answer_rules only for a status of 400 or above: a 403 must
++# not go missing, and leaving out an answer below 400 is as safe as a redirect.
++zones[].policy.phases[].rules[].params.respond optional object = requires: answer_rules
++zones[].policy.phases[].rules[].params.respond.status optional number int64 = requires: answer_rules
++zones[].policy.phases[].rules[].params.respond.content_type optional string = requires: answer_rules
++zones[].policy.phases[].rules[].params.respond.body optional string = requires: answer_rules
++zones[].policy.phases[].rules[].params.respond.retry_after optional number int64 = requires: answer_rules
+ zones[].policy.phases[].rules[].simulate optional bool
+ zones[].policy.fail_mode optional string
+ zones[].policy.challenge_key optional string
+diff --git a/internal/model/ruleset.go b/internal/model/ruleset.go
+index cd4aaa9..48e4040 100644
+--- a/internal/model/ruleset.go
++++ b/internal/model/ruleset.go
+@@ -25,6 +25,10 @@ const (
+ 	MaxRulesPerPhase   = 200
+ 	MaxRuleDescription = 500
+ 	MaxRuleExpression  = 4096 // policy.MaxExprLen
++	// MaxAnswerBody and MaxAnswerBodies bound the body of one respond rule
++	// and the bodies of a zone together, in bytes.
++	MaxAnswerBody   = 32 << 10
++	MaxAnswerBodies = 256 << 10
+ 	// ReservedRulePrefix starts the IDs of rules the platform adds itself
+ 	// ("platform-waf", "platform-bot"); user rule IDs may not use it.
+ 	ReservedRulePrefix = "platform-"
+@@ -37,7 +41,7 @@ var ruleIDRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
+ type Ruleset struct {
+ 	Meta
+ 	ZoneID string `json:"zone_id"`
+-	Phase  string `json:"phase"` // access | firewall | firewall_managed | ratelimit | cache
++	Phase  string `json:"phase"` // access | firewall | firewall_managed | ratelimit | respond | cache
+ 	Rules  []Rule `json:"rules"`
+ }
+ 
+@@ -70,11 +74,13 @@ type RuleParams struct {
+ 	Phases    []string         `json:"phases,omitempty"`     // skip: later phases to skip
+ 	RateLimit *RateLimitParams `json:"rate_limit,omitempty"` // rate_limit
+ 	Cache     *CacheParams     `json:"cache,omitempty"`      // cache
++	Redirect  *RedirectParams  `json:"redirect,omitempty"`   // redirect
++	Respond   *RespondParams   `json:"respond,omitempty"`    // respond
+ }
+ 
+ // IsZero reports whether no parameter is set.
+ func (p *RuleParams) IsZero() bool {
+-	return p == nil || (p.Status == 0 && len(p.Phases) == 0 && p.RateLimit == nil && p.Cache == nil)
++	return p == nil || (p.Status == 0 && len(p.Phases) == 0 && p.RateLimit == nil && p.Cache == nil && p.Redirect == nil && p.Respond == nil)
+ }
+ 
+ // RateLimitParams count matching requests per key on each edge.
+@@ -96,6 +102,25 @@ type CacheParams struct {
+ 	IgnoreQuery bool     `json:"ignore_query,omitempty"` // the cache key ignores the query string
+ }
+ 
++// RedirectParams answer matching requests with a redirect.
++type RedirectParams struct {
++	Status int `json:"status,omitempty"` // 301 | 302 (default) | 303 | 307 | 308
++	// Location is fixed text: "https://example.com", with an optional port
++	// and path. Only what PreservePath and PreserveQuery append to it comes
++	// from the request.
++	Location      string `json:"location"`
++	PreservePath  bool   `json:"preserve_path,omitempty"`  // append the request's path
++	PreserveQuery bool   `json:"preserve_query,omitempty"` // append the request's query
++}
++
++// RespondParams answer matching requests with a fixed response.
++type RespondParams struct {
++	Status      int    `json:"status"`                 // 200 | 204 | 400 | 401 | 403 | 404 | 410 | 418 | 429 | 451 | 500 | 503
++	ContentType string `json:"content_type,omitempty"` // text/plain (default) | text/html | application/json
++	Body        string `json:"body,omitempty"`         // none with status 204
++	RetryAfter  int    `json:"retry_after,omitempty"`  // seconds, 0..86400, for the Retry-After header; 0 = none
++}
++
+ // Normalize trims IDs, generates missing rule IDs and makes Enabled
+ // explicit. It never fails.
+ func (r *Ruleset) Normalize() {
+@@ -142,6 +167,15 @@ func (r *Ruleset) Validate() error {
+ 		ve.Add("rules", "has %d rules; the limit is %d per phase", len(r.Rules), MaxRulesPerPhase)
+ 		return ve.Err()
+ 	}
++	bodies := 0
++	for _, rule := range r.Rules {
++		if rule.Params != nil && rule.Params.Respond != nil {
++			bodies += len(rule.Params.Respond.Body)
++		}
++	}
++	if bodies > MaxAnswerBodies {
++		ve.Add("rules", "the bodies of the respond rules have %d bytes together; the limit is %d per zone", bodies, MaxAnswerBodies)
++	}
+ 	seen := make(map[string]int, len(r.Rules))
+ 	for i, rule := range r.Rules {
+ 		f := fmt.Sprintf("rules[%d]", i)
+@@ -182,6 +216,11 @@ func (r Rule) validate() error {
+ 		if len(p.Phases) > 16 {
+ 			ve.Add("params.phases", "too many phases")
+ 		}
++		if a := p.Respond; a != nil && len(a.Body) > MaxAnswerBody {
++			ve.Add("params.respond.body", "has %d bytes; the limit is %d", len(a.Body), MaxAnswerBody)
++		} else if a != nil && !utf8.ValidString(a.Body) {
++			ve.Add("params.respond.body", "must be valid UTF-8")
++		}
+ 	}
+ 	return ve.Err()
+ }
+diff --git a/internal/model/ruleset_test.go b/internal/model/ruleset_test.go
+index de6014c..bdaf595 100644
+--- a/internal/model/ruleset_test.go
++++ b/internal/model/ruleset_test.go
+@@ -3,6 +3,7 @@ package model
+ import (
+ 	"encoding/json"
+ 	"regexp"
++	"strconv"
+ 	"strings"
+ 	"testing"
+ )
+@@ -19,6 +20,8 @@ func TestRulesetNormalize(t *testing.T) {
+ 		{ID: "", Expression: "true", Action: " block ", Params: &RuleParams{}},
+ 		{ID: " keep ", Expression: "true", Action: "log", Enabled: new(bool)},
+ 		{ID: "p", Expression: "true", Action: "block", Params: &RuleParams{Status: 429}},
++		{ID: "d", Expression: "true", Action: "redirect", Params: &RuleParams{Redirect: &RedirectParams{}}},
++		{ID: "s", Expression: "true", Action: "respond", Params: &RuleParams{Respond: &RespondParams{}}},
+ 	}}
+ 	rs.Normalize()
+ 	if rs.Phase != "firewall" {
+@@ -42,6 +45,9 @@ func TestRulesetNormalize(t *testing.T) {
+ 	if rs.Rules[2].Params == nil || rs.Rules[2].Params.Status != 429 {
+ 		t.Error("non-zero params must be kept")
+ 	}
++	if rs.Rules[3].Params == nil || rs.Rules[4].Params == nil {
++		t.Error("redirect and respond params must be kept")
++	}
+ 	if a, b := NewRuleID(), NewRuleID(); a == b {
+ 		t.Errorf("NewRuleID repeated %q", a)
+ 	}
+@@ -95,6 +101,12 @@ func TestRulesetValidate(t *testing.T) {
+ 		{"too many skip phases", func(r *Ruleset) {
+ 			r.Rules[0].Params = &RuleParams{Phases: make([]string, 17)}
+ 		}, []string{"rules[0].params.phases"}},
++		{"answer bodies at the limits", func(r *Ruleset) { r.Rules = respondRules(8, long(MaxAnswerBody)) }, nil},
++		{"answer body too long", func(r *Ruleset) { r.Rules = respondRules(1, long(MaxAnswerBody+1)) }, []string{"rules[0].params.respond.body"}},
++		{"answer body invalid utf8", func(r *Ruleset) { r.Rules = respondRules(1, "a\xffb") }, []string{"rules[0].params.respond.body"}},
++		{"answer bodies too long together", func(r *Ruleset) {
++			r.Rules = append(respondRules(8, long(MaxAnswerBody)), Rule{ID: "more", Expression: "true", Action: "respond", Params: &RuleParams{Respond: &RespondParams{Body: "x"}}})
++		}, []string{"rules"}},
+ 		{"too many rules", func(r *Ruleset) {
+ 			r.Rules = make([]Rule, MaxRulesPerPhase+1)
+ 		}, []string{"rules"}},
+@@ -108,6 +120,15 @@ func TestRulesetValidate(t *testing.T) {
+ 	}
+ }
+ 
++// respondRules returns n respond rules with body.
++func respondRules(n int, body string) []Rule {
++	out := make([]Rule, n)
++	for i := range out {
++		out[i] = Rule{ID: "r" + strconv.Itoa(i), Expression: "true", Action: "respond", Params: &RuleParams{Respond: &RespondParams{Status: 503, Body: body}}}
++	}
++	return out
++}
++
+ func TestRulesetLimitIsInclusive(t *testing.T) {
+ 	rs := Ruleset{ZoneID: "zn_1", Phase: "firewall", Rules: make([]Rule, MaxRulesPerPhase)}
+ 	for i := range rs.Rules {
+diff --git a/internal/policy/analyze.go b/internal/policy/analyze.go
+index 482cc62..e9cadd1 100644
+--- a/internal/policy/analyze.go
++++ b/internal/policy/analyze.go
+@@ -36,8 +36,9 @@ type Finding struct {
+ //     phase;
+ //   - shadowed rules: rules that can never be evaluated because an earlier
+ //     non-simulated rule is unconditional (its expression is constantly
+-//     true) and stops evaluation: block stops everything after it, allow
+-//     stops its phase and, from a security phase, the later security phases.
++//     true) and stops evaluation: block, redirect and respond stop
++//     everything after them, allow stops its phase and, from a security
++//     phase, the later security phases.
+ //
+ // Phases are visited in pipeline order (unknown phases last); rule order
+ // within a phase is preserved. Findings are reported in that order.
+@@ -59,7 +60,7 @@ func Analyze(rules []AnalyzedRule) []Finding {
+ 	var out []Finding
+ 	seen := map[string]map[string]string{} // phase -> canonical expression -> first rule ID
+ 	stopPhase := map[string]string{}       // phase -> rule that ends it
+-	var stopAll, stopSecurity string
++	var stopAll, stopAllWhy, stopSecurity string
+ 	for _, i := range order {
+ 		r := rules[i]
+ 		if seen[r.Phase] == nil {
+@@ -75,7 +76,7 @@ func Analyze(rules []AnalyzedRule) []Finding {
+ 		by, why := "", ""
+ 		switch {
+ 		case stopAll != "":
+-			by, why = stopAll, "blocks every request"
++			by, why = stopAll, stopAllWhy
+ 		case stopPhase[r.Phase] != "":
+ 			by, why = stopPhase[r.Phase], "ends the phase for every request"
+ 		case stopSecurity != "" && IsSecurityPhase(r.Phase):
+@@ -91,7 +92,9 @@ func Analyze(rules []AnalyzedRule) []Finding {
+ 		}
+ 		switch r.Action {
+ 		case ActionBlock:
+-			stopAll = r.ID
++			stopAll, stopAllWhy = r.ID, "blocks every request"
++		case ActionRedirect, ActionRespond:
++			stopAll, stopAllWhy = r.ID, "answers every request"
+ 		case ActionAllow:
+ 			stopPhase[r.Phase] = r.ID
+ 			if IsSecurityPhase(r.Phase) {
+diff --git a/internal/policy/analyze_test.go b/internal/policy/analyze_test.go
+index a5b86f2..382ccb0 100644
+--- a/internal/policy/analyze_test.go
++++ b/internal/policy/analyze_test.go
+@@ -2,6 +2,7 @@ package policy
+ 
+ import (
+ 	"fmt"
++	"strings"
+ 	"testing"
+ )
+ 
+@@ -69,6 +70,26 @@ func TestAnalyze(t *testing.T) {
+ 			},
+ 			want: []string{"shadowed b<-a"},
+ 		},
++		{
++			name: "unconditional redirect answers every request",
++			rules: []AnalyzedRule{
++				r("access", "a", "allow", `true`),
++				r("respond", "b", "redirect", `http.path == "/old"`),
++				r("respond", "c", "redirect", `true`),
++				r("respond", "d", "respond", `ssl`),
++				r("cache", "e", "cache", `ssl`),
++			},
++			want: []string{"shadowed d<-c", "shadowed e<-c"},
++		},
++		{
++			name: "unconditional respond answers every request",
++			rules: []AnalyzedRule{
++				{Phase: "respond", ID: "a", Action: "respond", Simulate: true, Program: mustCompile(t, `1 == 1`)},
++				r("respond", "b", "respond", `true`),
++				r("respond", "c", "redirect", `ssl`),
++			},
++			want: []string{"shadowed c<-b"},
++		},
+ 		{
+ 			name: "conditional, simulated, challenge and log rules shadow nothing",
+ 			rules: []AnalyzedRule{
+@@ -115,6 +136,11 @@ func TestAnalyze(t *testing.T) {
+ 			}
+ 		})
+ 	}
++	for _, f := range Analyze([]AnalyzedRule{r("respond", "a", "redirect", `true`), r("respond", "b", "log", `ssl`)}) {
++		if !strings.Contains(f.Message, "answers every request") {
++			t.Errorf("message %q", f.Message)
++		}
++	}
+ 	if Analyze(nil) != nil {
+ 		t.Error("Analyze(nil) should be empty")
+ 	}
+diff --git a/internal/policy/catalog.go b/internal/policy/catalog.go
+index 3aae5a8..2144671 100644
+--- a/internal/policy/catalog.go
++++ b/internal/policy/catalog.go
+@@ -13,13 +13,15 @@ const (
+ 	PhaseFirewall        = "firewall"
+ 	PhaseFirewallManaged = "firewall_managed"
+ 	PhaseRateLimit       = "ratelimit"
++	PhaseRespond         = "respond"
+ 	PhaseCache           = "cache"
+ )
+ 
+ // Actions.
+ //
+ //   - allow: stop evaluating the current phase AND skip every remaining
+-//     security phase (access..ratelimit). Never skips the cache phase.
++//     security phase (access..ratelimit). Never skips the respond and
++//     cache phases.
+ //   - block: terminating; the request is answered with a 4xx.
+ //   - challenge: terminating unless the visitor has cleared a challenge
+ //     (bot.cleared), in which case evaluation continues.
+@@ -29,6 +31,10 @@ const (
+ //     is over its limit.
+ //   - execute: run a managed ruleset (firewall_managed phase).
+ //   - cache: set the cache directive for the request (cache phase).
++//   - redirect: terminating; the request is answered with a redirect to a
++//     fixed address (respond phase).
++//   - respond: terminating; the request is answered with a fixed status and
++//     body (respond phase).
+ const (
+ 	ActionAllow     = "allow"
+ 	ActionBlock     = "block"
+@@ -38,21 +44,24 @@ const (
+ 	ActionRateLimit = "rate_limit"
+ 	ActionExecute   = "execute"
+ 	ActionCache     = "cache"
++	ActionRedirect  = "redirect"
++	ActionRespond   = "respond"
+ )
+ 
+-var phaseOrder = []string{PhaseAccess, PhaseFirewall, PhaseFirewallManaged, PhaseRateLimit, PhaseCache}
++var phaseOrder = []string{PhaseAccess, PhaseFirewall, PhaseFirewallManaged, PhaseRateLimit, PhaseRespond, PhaseCache}
+ 
+ var phaseActions = map[string][]string{
+ 	PhaseAccess:          {ActionAllow, ActionBlock, ActionChallenge, ActionLog, ActionSkip},
+ 	PhaseFirewall:        {ActionAllow, ActionBlock, ActionChallenge, ActionLog, ActionSkip},
+ 	PhaseFirewallManaged: {ActionExecute, ActionLog, ActionSkip},
+ 	PhaseRateLimit:       {ActionRateLimit, ActionLog},
++	PhaseRespond:         {ActionRedirect, ActionRespond, ActionLog},
+ 	PhaseCache:           {ActionCache, ActionLog},
+ }
+ 
+ var actionOrder = []string{
+ 	ActionAllow, ActionBlock, ActionChallenge, ActionLog, ActionSkip,
+-	ActionRateLimit, ActionExecute, ActionCache,
++	ActionRateLimit, ActionExecute, ActionCache, ActionRedirect, ActionRespond,
+ }
+ 
+ // Phases returns the phase names in pipeline order.
+@@ -80,12 +89,12 @@ func IsSecurityPhase(p string) bool {
+ }
+ 
+ // IsTerminating reports whether action can end request processing with an
+-// edge-generated response: block always, challenge unless cleared,
+-// rate_limit when over the limit. Such actions must be attributable (rule ID
+-// plus config revision).
++// edge-generated response: block, redirect and respond always, challenge
++// unless cleared, rate_limit when over the limit. Such actions must be
++// attributable (rule ID plus config revision).
+ func IsTerminating(action string) bool {
+ 	switch action {
+-	case ActionBlock, ActionChallenge, ActionRateLimit:
++	case ActionBlock, ActionChallenge, ActionRateLimit, ActionRedirect, ActionRespond:
+ 		return true
+ 	}
+ 	return false
+@@ -107,7 +116,9 @@ func ValidateAction(phase, action string) error {
+ }
+ 
+ // ValidateSkip checks the targets of a skip action in phase: at least one,
+-// each a phase strictly later than phase, no duplicates.
++// each a phase strictly later than phase, no duplicates. The respond phase
++// cannot be skipped: an edge that does not know it refuses the skip rule and
++// with it every rule of the phase the rule is in.
+ func ValidateSkip(phase string, targets []string) error {
+ 	from := PhaseIndex(phase)
+ 	if from < 0 {
+@@ -122,6 +133,8 @@ func ValidateSkip(phase string, targets []string) error {
+ 		switch {
+ 		case i < 0:
+ 			return fmt.Errorf("policy: skip: unknown phase %q", t)
++		case t == PhaseRespond:
++			return fmt.Errorf("policy: phase %s cannot be skipped", t)
+ 		case i <= from:
+ 			return fmt.Errorf("policy: skip: phase %q does not come after %q", t, phase)
+ 		case seen[t]:
+diff --git a/internal/policy/catalog_test.go b/internal/policy/catalog_test.go
+index b68434e..10030fc 100644
+--- a/internal/policy/catalog_test.go
++++ b/internal/policy/catalog_test.go
+@@ -7,7 +7,7 @@ import (
+ )
+ 
+ func TestPhasesAndActions(t *testing.T) {
+-	want := []string{"access", "firewall", "firewall_managed", "ratelimit", "cache"}
++	want := []string{"access", "firewall", "firewall_managed", "ratelimit", "respond", "cache"}
+ 	if got := Phases(); !slices.Equal(got, want) {
+ 		t.Fatalf("Phases() = %v, want %v", got, want)
+ 	}
+@@ -23,7 +23,7 @@ func TestPhasesAndActions(t *testing.T) {
+ 	if PhaseIndex("nope") != -1 {
+ 		t.Error("PhaseIndex of unknown phase")
+ 	}
+-	if len(Actions()) != 8 {
++	if len(Actions()) != 10 {
+ 		t.Errorf("Actions() = %v", Actions())
+ 	}
+ 
+@@ -32,6 +32,7 @@ func TestPhasesAndActions(t *testing.T) {
+ 		"firewall":         {"allow", "block", "challenge", "log", "skip"},
+ 		"firewall_managed": {"execute", "log", "skip"},
+ 		"ratelimit":        {"rate_limit", "log"},
++		"respond":          {"redirect", "respond", "log"},
+ 		"cache":            {"cache", "log"},
+ 	}
+ 	for phase, acts := range allowed {
+@@ -62,7 +63,7 @@ func TestPhasesAndActions(t *testing.T) {
+ 
+ func TestSecurityAndTerminating(t *testing.T) {
+ 	for _, p := range Phases() {
+-		if IsSecurityPhase(p) != (p != PhaseCache) {
++		if IsSecurityPhase(p) != (p != PhaseRespond && p != PhaseCache) {
+ 			t.Errorf("IsSecurityPhase(%q) = %v", p, IsSecurityPhase(p))
+ 		}
+ 	}
+@@ -70,7 +71,7 @@ func TestSecurityAndTerminating(t *testing.T) {
+ 		t.Error("unknown phase is not a security phase")
+ 	}
+ 	for _, a := range Actions() {
+-		want := a == ActionBlock || a == ActionChallenge || a == ActionRateLimit
++		want := a == ActionBlock || a == ActionChallenge || a == ActionRateLimit || a == ActionRedirect || a == ActionRespond
+ 		if IsTerminating(a) != want {
+ 			t.Errorf("IsTerminating(%q) = %v", a, IsTerminating(a))
+ 		}
+@@ -91,6 +92,7 @@ func TestValidateSkip(t *testing.T) {
+ 		{"firewall", []string{"firewall"}, "does not come after"},
+ 		{"firewall", []string{"access"}, "does not come after"},
+ 		{"access", []string{"cache", "cache"}, "duplicate"},
++		{"firewall", []string{"cache", "respond"}, "phase respond cannot be skipped"},
+ 	}
+ 	for _, tc := range tests {
+ 		err := ValidateSkip(tc.phase, tc.targets)
+diff --git a/internal/policy/doc.go b/internal/policy/doc.go
+index 65f1e60..4b7f415 100644
+--- a/internal/policy/doc.go
++++ b/internal/policy/doc.go
+@@ -84,5 +84,5 @@
+ // # Phases and actions
+ //
+ // Phases run in the order access, firewall, firewall_managed, ratelimit,
+-// cache; see the Action* constants for action semantics.
++// respond, cache; see the Action* constants for action semantics.
+ package policy

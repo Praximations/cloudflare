@@ -1,0 +1,2018 @@
+diff --git a/cmd/platform/cmd_dev.go b/cmd/platform/cmd_dev.go
+index 7e572f3..9f82012 100644
+--- a/cmd/platform/cmd_dev.go
++++ b/cmd/platform/cmd_dev.go
+@@ -22,6 +22,7 @@ import (
+ 	"github.com/Praximations/cloudflare/internal/control"
+ 	"github.com/Praximations/cloudflare/internal/edge/egress"
+ 	"github.com/Praximations/cloudflare/internal/edgeconfig"
++	"github.com/Praximations/cloudflare/internal/rollout"
+ )
+ 
+ // Files in the dev state directory.
+@@ -127,6 +128,10 @@ func runDev(ctx context.Context, e *env, f *devFlags) int {
+ 			// One local edge: feed its reports to the rollout often, so a
+ 			// change reaches it in a fraction of a second.
+ 			RolloutTick: devRolloutTick,
++			// No change waits for an approval here because of its size or of
++			// what it removes; the log says what would. After a halt the next
++			// one does wait.
++			RolloutLimits: rollout.Limits{Exempt: rollout.Sections(), BudgetWindow: -1},
+ 			// The dev edge's origin policy (devEdgeConfig): pools on
+ 			// loopback and private addresses are saved without a warning.
+ 			EdgeOrigins: control.EdgeOriginPolicy{AllowLoopback: true, AllowPrivate: true},
+diff --git a/cmd/platform/dev_hold_test.go b/cmd/platform/dev_hold_test.go
+new file mode 100644
+index 0000000..4ffb423
+--- /dev/null
++++ b/cmd/platform/dev_hold_test.go
+@@ -0,0 +1,40 @@
++package main
++
++import (
++	"fmt"
++	"path/filepath"
++	"regexp"
++	"testing"
++
++	"github.com/miekg/dns"
++)
++
++// The first hour of a new user: the WAF on and off again, then a record.
++// Dev mode holds nothing, so the record is in DNS once the wait is over.
++func TestDevHoldsNothing(t *testing.T) {
++	p := start(t, devArgs(filepath.Join(t.TempDir(), "state"))...)
++	p.waitFor(p.out, reReady)
++	m := reAPI.FindStringSubmatch(p.out.String())
++	edgeDNS := regexp.MustCompile(`edge DNS +(\S+)`).FindStringSubmatch(p.out.String())[1]
++	api := apiClient{t: t, base: m[1], token: mustRead(t, m[2])}
++	id, _ := api.id("POST", "/api/v1/zones", map[string]any{"name": "example.test", "settings": map[string]any{"ssl_mode": "flexible"}})
++	for _, mode := range []string{"block", "off"} {
++		rev := api.do("PATCH", "/api/v1/zones/"+id+"/settings", map[string]any{"security": map[string]any{"waf": map[string]any{"mode": mode}}}, nil)
++		api.do("GET", fmt.Sprintf("/api/v1/config/status?wait_rev=%d&timeout=10s", rev), nil, nil)
++	}
++	_, rev := api.id("POST", "/api/v1/zones/"+id+"/dns_records", map[string]any{"name": "note", "type": "TXT", "content": "hello"})
++	var st struct {
++		Warnings []string `json:"warnings"`
++	}
++	api.do("GET", fmt.Sprintf("/api/v1/config/status?wait_rev=%d&timeout=10s", rev), nil, &st)
++	if len(st.Warnings) != 0 {
++		t.Errorf("warnings %q", st.Warnings)
++	}
++	in, err := dns.Exchange(new(dns.Msg).SetQuestion("note.example.test.", dns.TypeTXT), edgeDNS)
++	if err != nil || len(in.Answer) != 1 {
++		t.Fatalf("TXT note.example.test: %v, %v", in, err)
++	}
++	if code := p.stop(); code != exitOK {
++		t.Errorf("dev exited %d\n%s", code, p.err.String())
++	}
++}
+diff --git a/internal/api/api.go b/internal/api/api.go
+index b61390d..358c72f 100644
+--- a/internal/api/api.go
++++ b/internal/api/api.go
+@@ -6,7 +6,8 @@
+ // version; lists are {"items":[...],"next_cursor":""}; errors are
+ // {"error":{"code","message","details":[{field,message}]}}; If-Match makes
+ // PUT, PATCH and DELETE conditional; every write returns X-Config-Revision,
+-// the store revision to pass to GET /api/v1/config/status?wait_rev=N.
++// the store revision to pass to GET /api/v1/config/status?wait_rev=N, and
++// X-Config-Rollout: waiting_for_approval while no change reaches the edges.
+ package api
+ 
+ import (
+diff --git a/internal/api/auth.go b/internal/api/auth.go
+index d80504c..391bce8 100644
+--- a/internal/api/auth.go
++++ b/internal/api/auth.go
+@@ -230,11 +230,13 @@ func (s *server) guard(method, pattern string, h http.HandlerFunc) http.HandlerF
+ 			h(w, r)
+ 			return
+ 		}
+-		if !rule.dryRun {
+-			if dry, err := dryRun(r); dry || err != nil {
+-				writeError(w, http.StatusBadRequest, "dry_run_not_supported", "this call cannot be rehearsed with dry_run; nothing was changed", nil)
+-				return
+-			}
++		dry, err := dryRun(r)
++		if !rule.dryRun && (dry || err != nil) {
++			writeError(w, http.StatusBadRequest, "dry_run_not_supported", "this call cannot be rehearsed with dry_run; nothing was changed", nil)
++			return
++		}
++		if !dry {
++			w = changeWriter{w, s.svc} // respond.go: X-Config-Rollout
+ 		}
+ 		s.audited(w, r, p, h)
+ 	}
+diff --git a/internal/api/config.go b/internal/api/config.go
+index 8ca34a9..4dd607e 100644
+--- a/internal/api/config.go
++++ b/internal/api/config.go
+@@ -2,6 +2,7 @@ package api
+ 
+ import (
+ 	"context"
++	"errors"
+ 	"net/http"
+ 	"strconv"
+ 	"time"
+@@ -17,7 +18,9 @@ const (
+ // admin token store's (TokenStore.warnings). With wait_rev=N it first waits
+ // until revision N is published and applied by every live edge, for at
+ // most timeout (default 30s, capped at 60s): 504 if that runs out, 502 if
+-// an edge rejected the config.
++// an edge rejected the config, and 409 at once while N, or a revision before
++// it whose changes it carries, waits for an operator (rollout_held,
++// rollout_halted).
+ func (s *server) configStatus(w http.ResponseWriter, r *http.Request) {
+ 	q := r.URL.Query()
+ 	if v := q.Get("wait_rev"); v != "" {
+@@ -32,8 +35,12 @@ func (s *server) configStatus(w http.ResponseWriter, r *http.Request) {
+ 			return
+ 		}
+ 		ctx, cancel := context.WithTimeout(r.Context(), wait)
+-		err = s.svc.WaitApplied(ctx, rev)
++		err = s.svc.WaitDelivered(ctx, rev)
+ 		cancel()
++		if errors.Is(err, context.DeadlineExceeded) {
++			writeError(w, http.StatusGatewayTimeout, "timeout", "timed out: "+s.svc.NotDelivered(rev), nil)
++			return
++		}
+ 		if err != nil {
+ 			s.fail(w, r, err)
+ 			return
+diff --git a/internal/api/fleet_test.go b/internal/api/fleet_test.go
+index b573d62..e652c1a 100644
+--- a/internal/api/fleet_test.go
++++ b/internal/api/fleet_test.go
+@@ -609,7 +609,10 @@ func TestFleetJoinTokensAPI(t *testing.T) {
+ }
+ 
+ func TestFleetNodesAndDrain(t *testing.T) {
+-	e := newFleetAPI(t)
++	// Without a delegation checker config status has one more warning.
++	e := newFleetAPI(t, func(o *control.Options) {
++		o.CheckDelegation = func(context.Context, string) ([]string, error) { return nil, nil }
++	})
+ 	a := e.enroll(t, "edge-a", "192.0.2.1", "2001:db8::1")
+ 	b := e.enroll(t, "edge-b", "192.0.2.2", "2001:db8::2")
+ 
+diff --git a/internal/api/respond.go b/internal/api/respond.go
+index c144c25..04fa680 100644
+--- a/internal/api/respond.go
++++ b/internal/api/respond.go
+@@ -87,6 +87,24 @@ func setRevision(w http.ResponseWriter, rev model.Rev) {
+ 	w.Header().Set("X-Config-Revision", strconv.FormatUint(uint64(rev), 10))
+ }
+ 
++// changeWriter answers a call that changes something. While no change
++// reaches the edges until somebody acts, the answer that names the change's
++// revision says so. The value is fixed: it tells nothing about other zones.
++type changeWriter struct {
++	http.ResponseWriter
++	svc *control.Service
++}
++
++func (w changeWriter) WriteHeader(code int) {
++	if h := w.Header(); h.Get("X-Config-Revision") != "" && w.svc.RolloutWaits() {
++		h.Set("X-Config-Rollout", "waiting_for_approval")
++	}
++	w.ResponseWriter.WriteHeader(code)
++}
++
++// Unwrap lets http.ResponseController reach the underlying writer.
++func (w changeWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
++
+ // created writes a 201 response for a new object at path base+"/"+id.
+ func created(w http.ResponseWriter, r *http.Request, id string, rev model.Rev, version uint64, v any) {
+ 	w.Header().Set("Location", strings.TrimSuffix(r.URL.Path, "/")+"/"+id)
+@@ -119,6 +137,7 @@ func classify(err error) (int, string, string, []model.FieldError) {
+ 		ve  *model.ValidationError
+ 		re  *requestError
+ 		rej *configsync.RejectedError
++		rb  *control.RolloutBlocked
+ 	)
+ 	switch {
+ 	case errors.As(err, &re):
+@@ -137,6 +156,11 @@ func classify(err error) (int, string, string, []model.FieldError) {
+ 		return http.StatusForbidden, "forbidden", err.Error(), nil
+ 	case errors.As(err, &rej):
+ 		return http.StatusBadGateway, "config_rejected", err.Error(), nil
++	case errors.As(err, &rb):
++		if rb.Halted() {
++			return http.StatusConflict, "rollout_halted", rb.Text, nil
++		}
++		return http.StatusConflict, "rollout_held", rb.Text, nil
+ 	case errors.Is(err, context.DeadlineExceeded):
+ 		return http.StatusGatewayTimeout, "timeout", "timed out", nil
+ 	case errors.Is(err, context.Canceled):
+diff --git a/internal/api/rollout_waits_test.go b/internal/api/rollout_waits_test.go
+new file mode 100644
+index 0000000..c91c7b9
+--- /dev/null
++++ b/internal/api/rollout_waits_test.go
+@@ -0,0 +1,144 @@
++package api
++
++import (
++	"context"
++	"encoding/json"
++	"net/http"
++	"path/filepath"
++	"slices"
++	"strconv"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/Praximations/cloudflare/internal/control"
++	"github.com/Praximations/cloudflare/internal/model"
++	"github.com/Praximations/cloudflare/internal/rollout"
++)
++
++// While no change reaches the edges until somebody acts, every write says so
++// in a header, the config status says why with the call that ends it, and
++// whoever waits for a revision is told at once.
++func TestWritesSayThatTheyWait(t *testing.T) {
++	var a, b *model.Zone
++	e := newRolloutAPI(t, func(svc *control.Service) {
++		set := model.DefaultZoneSettings()
++		set.AutoCertificates = false
++		set.Security.WAF.Mode = model.WAFBlock
++		for i, z := range []**model.Zone{&a, &b} {
++			var err error
++			if *z, _, err = svc.CreateZone(context.Background(), []string{"a.test", "b.test"}[i], &set); err != nil {
++				t.Fatal(err)
++			}
++			set.Security.WAF.Mode = model.WAFOff
++		}
++	})
++	path := writeTokenFile(t, filepath.Join(t.TempDir(), "tokens"), tokDef{name: "editor-b", secret: sEditor, role: RoleEditor, zones: []string{b.ID}})
++	tokens, err := NewTokenStore([]string{path}, 0, nil, quietLogger())
++	if err != nil {
++		t.Fatal(err)
++	}
++	e = e.withOptions(t, Options{Tokens: []string{testToken}, TokenStore: tokens, Audit: openTestAudit(t, filepath.Join(t.TempDir(), "audit"), AuditOptions{})})
++	zone := "/api/v1/zones/" + b.ID
++	waits := func(r *response) []string { return r.header.Values("X-Config-Rollout") }
++	status := func(q string) *response { return e.do(t, "GET", "/api/v1/config/status"+q, nil) }
++	line := func(prefix string) string {
++		t.Helper()
++		var st control.ConfigStatus
++		status("").want(t, http.StatusOK).decode(t, &st)
++		for _, w := range st.Warnings {
++			if s, ok := strings.CutPrefix(w, prefix+": "); ok {
++				return s
++			}
++		}
++		return ""
++	}
++	record := func(name string) *response {
++		t.Helper()
++		return e.as(t, sEditor, "POST", zone+"/dns_records", map[string]any{"name": name, "type": "A", "content": "192.0.2.1"}).write(t, http.StatusCreated)
++	}
++
++	// Nothing waits: the revision rolls out, and a timeout says how far it is
++	// and which edge misses it.
++	r := record("www")
++	if v := waits(r); v != nil {
++		t.Errorf("a write that goes out has X-Config-Rollout %q", v)
++	}
++	e.waitRollout(t, "the rollout", func(s rolloutBody) bool { return s.Phase == rollout.PhaseRolling && s.Candidate == r.rev(t) })
++	eb := errorBodyOf(t, status("?timeout=20ms&wait_rev="+strconv.FormatUint(r.rev(t), 10)).want(t, http.StatusGatewayTimeout))
++	if eb.Code != "timeout" || !strings.Contains(eb.Message, "is at stage canary") || !strings.Contains(eb.Message, "edge-0 (runs no config)") {
++		t.Errorf("a timeout: %+v", eb)
++	}
++
++	// Zone a turns its WAF off: that empties the rules section, once the
++	// revision that rolls is out of the way.
++	e.do(t, "POST", "/api/v1/config/rollout/abort", nil).want(t, http.StatusOK)
++	e.do(t, "PATCH", "/api/v1/zones/"+a.ID+"/settings", map[string]any{"security": map[string]any{"waf": map[string]any{"mode": "off"}}}).write(t, http.StatusOK)
++	held := func(s rolloutBody) bool { return s.Phase == rollout.PhaseHeld && s.Candidate == uint64(e.store.Rev()) }
++	e.waitRollout(t, "the hold", held)
++	for what, r := range map[string]*response{
++		"record":    record("w1"),
++		"purge":     e.as(t, sEditor, "POST", zone+"/purge_cache", map[string]any{"purge_everything": true}).write(t, http.StatusOK),
++		"delete":    e.do(t, "DELETE", zone+"/dns_records/"+recordID(t, record("w2")), nil).write(t, http.StatusNoContent),
++		"operator":  e.do(t, "POST", "/api/v1/tunnels", map[string]any{"name": "office"}).write(t, http.StatusCreated),
++		"zone list": e.do(t, "PATCH", zone+"/settings", map[string]any{}).write(t, http.StatusOK),
++	} {
++		if v := waits(r); !slices.Equal(v, []string{"waiting_for_approval"}) {
++			t.Errorf("%s during the hold: X-Config-Rollout %q", what, v)
++		}
++		// The zone's token learns nothing about zone a.
++		if raw, _ := json.Marshal(r.header); strings.Contains(string(raw)+string(r.body), a.ID) || strings.Contains(string(raw)+string(r.body), "a.test") {
++			t.Errorf("%s during the hold names the other zone: %s %s", what, raw, r.body)
++		}
++	}
++	for what, r := range map[string]*response{
++		"read":       e.as(t, sEditor, "GET", zone, nil).want(t, http.StatusOK),
++		"refused":    e.as(t, sEditor, "POST", zone+"/dns_records", map[string]any{"name": "www", "type": "A", "content": "nonsense"}).want(t, http.StatusUnprocessableEntity),
++		"rehearsal":  e.as(t, sEditor, "PUT", zone+"/rulesets/firewall?dry_run=true", map[string]any{"rules": []any{}}).want(t, http.StatusOK),
++		"forbidden":  e.as(t, sEditor, "GET", "/api/v1/config/status", nil).want(t, http.StatusForbidden),
++		"not a call": e.do(t, "POST", "/api/v1/config/preview", nil).want(t, http.StatusOK),
++	} {
++		if v := waits(r); v != nil {
++			t.Errorf("%s during the hold: X-Config-Rollout %q", what, v)
++		}
++	}
++
++	// Why, and what to do; the printed call works as it is.
++	wait := func(rev uint64) errorDetail {
++		t.Helper()
++		start := time.Now()
++		eb := errorBodyOf(t, status("?wait_rev="+strconv.FormatUint(rev, 10)).want(t, http.StatusConflict))
++		if d := time.Since(start); d > time.Second {
++			t.Errorf("wait_rev=%d answered after %v", rev, d)
++		}
++		return eb
++	}
++	st := e.waitRollout(t, "the last write to be held", held)
++	text := line("rollout_held")
++	if eb := wait(st.Candidate); eb.Code != "rollout_held" || eb.Message != text || !strings.Contains(text, "rules went from 1 to 0") {
++		t.Errorf("wait_rev of the held revision: %+v; the status says %q", eb, text)
++	}
++	_, call, _ := strings.Cut(text, "POST ")
++	target, body, _ := strings.Cut(call, " with ")
++	body, _, _ = strings.Cut(body, "}")
++	e.do(t, "POST", target, body+"}").want(t, http.StatusOK)
++	if v := waits(record("w3")); v != nil || line("rollout_held") != "" {
++		t.Errorf("approved: X-Config-Rollout %q, line %q", v, line("rollout_held"))
++	}
++
++	// A halt says so too.
++	e.do(t, "POST", "/api/v1/config/rollout/abort", nil).want(t, http.StatusOK)
++	e.waitRollout(t, "the write after the halt", held)
++	e.do(t, "POST", "/api/v1/config/rollout/abort", nil).want(t, http.StatusOK)
++	st = e.waitRollout(t, "the halt", func(s rolloutBody) bool { return s.Phase == rollout.PhaseHalted })
++	if eb := wait(st.Candidate); eb.Code != "rollout_halted" || eb.Message != line("rollout_halted") || eb.Message == "" {
++		t.Errorf("wait_rev of the halted revision: %+v", eb)
++	}
++}
++
++func recordID(t *testing.T, r *response) string {
++	t.Helper()
++	var rec model.Record
++	r.decode(t, &rec)
++	return rec.ID
++}
+diff --git a/internal/control/fleet_test.go b/internal/control/fleet_test.go
+index 5f9da85..6524766 100644
+--- a/internal/control/fleet_test.go
++++ b/internal/control/fleet_test.go
+@@ -856,7 +856,11 @@ func edgeAddrIPs(cfg *edgeconfig.Config) []string {
+ func TestPublisherSteeringInputs(t *testing.T) {
+ 	ctx := context.Background()
+ 	clk := newFakeClock()
+-	noStatic := func(o *Options) { o.Platform = testPlatform(); o.Platform.EdgeAddrs = nil }
++	noStatic := func(o *Options) {
++		o.Platform = testPlatform()
++		o.Platform.EdgeAddrs = nil
++		o.CheckDelegation = (&fakeDelegation{}).check // without it config status warns
++	}
+ 	e := newFleetEnv(t, clk, noStatic)
+ 	e.run(t)
+ 	a := e.enroll(t, "edge-a", "192.0.2.1", "2001:db8::1")
+diff --git a/internal/control/publisher.go b/internal/control/publisher.go
+index 7432237..669e1c6 100644
+--- a/internal/control/publisher.go
++++ b/internal/control/publisher.go
+@@ -25,8 +25,9 @@ type ConfigStatus struct {
+ 	// e.g. steering kept draining nodes because no active node is left, and
+ 	// managed certificates whose issuance keeps failing (CertWarnings: one
+ 	// line per certificate with its last error, at most maxCertWarnings
+-	// and a line counting the rest), and connected edges that refused a
+-	// config or leave out a part of it (edge_configs.go).
++	// and a line counting the rest), connected edges that refused a config
++	// or leave out a part of it (edge_configs.go), and changes that do not go
++	// out, with the call that lets them through (status_warnings.go).
+ 	Warnings []string `json:"warnings,omitempty"`
+ 	// Rollout is the staged rollout's state (rollout.go): phase, stable and
+ 	// candidate revisions, lane, stage, held violations, halt reason.
+@@ -215,6 +216,7 @@ func (s *Service) ConfigStatus(ctx context.Context) (ConfigStatus, error) {
+ 	st.Warnings = append(st.Warnings, s.platformPendingWarnings()...)               // platform_pending.go
+ 	st.Warnings = append(st.Warnings, s.secretWarnings(ctx)...)                     // secret_rotation.go, secret_acme.go
+ 	st.Warnings = append(st.Warnings, s.tunnelKeyWarnings(ctx)...)                  // tunnel_signing_key.go
++	st.Warnings = append(st.Warnings, s.deliveryWarnings(ctx, st.Edges)...)         // status_warnings.go
+ 	st.Warnings = append(st.Warnings, s.addedWarnings()...)                         // status_warnings.go
+ 	ro := s.rolloutState()
+ 	st.Rollout = &ro
+diff --git a/internal/control/rollout.go b/internal/control/rollout.go
+index 0066af8..56306fd 100644
+--- a/internal/control/rollout.go
++++ b/internal/control/rollout.go
+@@ -93,6 +93,13 @@ import (
+ // one report round (RolloutSeedWait; if no edge has reported by then, until
+ // the first report and one more round), and then the stable revision is
+ // decided from what the live edges report (decideSeedLocked):
++//   - If live edges run a revision of another store epoch and none runs one of
++//     this epoch, this store is not the one they were served from: it was lost,
++//     replaced or restored, and may be an empty one that would take every zone
++//     off the edges. They keep what they run (RolloutState.SeedHold) until an
++//     operator approves the latest revision, which then reaches every edge at
++//     once. A state file of another epoch stays as it is until then, so that
++//     the next start can use it if the right store is back.
+ //   - The saved stable revision of a usable Options.RolloutStateFile
+ //     (signature-checked when SigningKeys are set) is trusted unless most
+ //     live edges of this epoch run newer revisions, which means the file is
+@@ -105,8 +112,6 @@ import (
+ //     approval, unless this process can compile the data the edges run
+ //     (recompiledBasesLocked), and edges keep what they run until a stage
+ //     of the candidate targets them, also after a halt.
+-//   - If every live edge runs a revision of another store epoch, the store
+-//     was reset: the latest revision completes at once.
+ //   - If no live edge runs a revision of this epoch (new edges, edges whose
+ //     last-known-good config did not load), nothing tells what the fleet
+ //     runs: every edge stays held (RolloutState.SeedHold) until
+@@ -183,6 +188,8 @@ type rolloutManager struct {
+ 	// its config is published) and the rolling candidate. Read without
+ 	// locks by the Hub's Target hook.
+ 	view atomic.Pointer[[]uint64]
++	// waits: no change reaches the edges until somebody acts (RolloutWaits).
++	waits atomic.Bool
+ 
+ 	mu      sync.Mutex
+ 	started bool // rolloutStart ran
+@@ -373,8 +380,12 @@ func (s *Service) rolloutStart() *time.Timer {
+ 			s.log.Error("rollout: saved state unusable; learning the stable revision from the edges", "err", err)
+ 			r.persistErr = truncate(err.Error(), maxLastErrorLen)
+ 			// What this process publishes makes the file stale, but it may
+-			// be usable again for the next one (other signing keys).
+-			s.setAsideRolloutFile()
++			// be usable again for the next one (other signing keys). That of
++			// another store says what the edges run until this store's first
++			// stable revision overwrites it.
++			if !errors.Is(err, errOtherEpoch) {
++				s.setAsideRolloutFile()
++			}
+ 		}
+ 	}
+ 	if r.lane == rollout.LaneImmediate {
+@@ -391,6 +402,9 @@ func (s *Service) rolloutStart() *time.Timer {
+ 	return time.NewTimer(r.seedWait)
+ }
+ 
++// errOtherEpoch refuses the state file of another store.
++var errOtherEpoch = errors.New("is of store epoch")
++
+ // loadRolloutFileLocked reads the state file and checks it against the
+ // store and the signing keys. The saved stable config, re-signed with the
+ // current keys, is published (the Hub retains it; it is pinned while the
+@@ -404,7 +418,7 @@ func (s *Service) loadRolloutFileLocked() error {
+ 	}
+ 	epoch := s.store.Epoch()
+ 	if f.Epoch != epoch {
+-		return fmt.Errorf("control: rollout state %s is of store epoch %s, not %s", r.file, f.Epoch, epoch)
++		return fmt.Errorf("control: rollout state %s %w %s, not %s", r.file, errOtherEpoch, f.Epoch, epoch)
+ 	}
+ 	named := f.Stable
+ 	if p := f.Proposed; p != nil {
+@@ -505,6 +519,12 @@ func (s *Service) seedDueNow(timer bool, edges []configsync.EdgeState) bool {
+ 	return true
+ }
+ 
++// otherStore is the seed hold when edges run a revision of another store epoch
++// and none runs one of this store's.
++const otherStore = "the store is not the one these edges were served from: it was lost, replaced or restored. " +
++	"Approve only if the zones listed by GET /api/v1/zones are complete. " +
++	"Otherwise stop the control plane and bring back the store file or a backup of it"
++
+ // seedEvidence is what the live edges report about the store epoch.
+ type seedEvidence struct {
+ 	live    int
+@@ -559,6 +579,10 @@ func (s *Service) decideSeedLocked(ev seedEvidence) {
+ 	r := s.rollout
+ 	epoch := s.store.Epoch()
+ 	total := ev.total()
++	if ev.other > 0 && ev.other+ev.none == ev.live {
++		s.seedHoldLocked(otherStore) // also with a state file: both may be another platform's
++		return
++	}
+ 	if f := r.fileStable; f != nil {
+ 		newer := 0
+ 		for rev, n := range ev.revs {
+@@ -574,15 +598,11 @@ func (s *Service) decideSeedLocked(ev seedEvidence) {
+ 			"saved", f.Rev, "newer", newer, "edges", total)
+ 	}
+ 	if total == 0 {
+-		if ev.none == 0 && ev.beyond == 0 {
+-			s.endSeedLocked("")
+-			r.fileHalt = nil
+-			s.log.Warn("rollout: every live edge runs a revision of another store epoch (store reset); the latest revision completes at once", "live", ev.live)
+-			s.proposeLatestLocked(0)
+-			s.syncRolloutLocked(nil)
+-			return
++		why := fmt.Sprintf("no live edge runs a revision of this store epoch (%d run none, %d another epoch, %d name one that this store did not offer them and has not skipped: it is too far beyond its latest, or was named shortly after another edge's)", ev.none, ev.other, ev.beyond)
++		if ev.none == ev.live {
++			why += ". This is normal for the first edges of a new control plane"
+ 		}
+-		s.seedHoldLocked(fmt.Sprintf("no live edge runs a revision of this store epoch (%d run none, %d another epoch, %d name one that this store did not offer them and has not skipped: it is too far beyond its latest, or was named shortly after another edge's)", ev.none, ev.other, ev.beyond))
++		s.seedHoldLocked(why)
+ 		return
+ 	}
+ 	newest := slices.Max(slices.Collect(maps.Keys(ev.revs)))
+@@ -839,6 +859,11 @@ func (s *Service) proposeLocked(next *edgeconfig.Config) {
+ 	}
+ 	r.ctrl.Propose(next.Epoch, next.Rev, a.Lane, a.Violations)
+ 	s.noteBudgetHoldLocked(next, a.Violations)
++	if s.devMode && len(a.Violations) == 0 { // `platform dev` turns the guard off
++		if vs := rollout.Check(r.stable, next, rollout.Limits{}); len(vs) > 0 {
++			s.log.Warn("rollout: outside platform dev this change would wait for an approval", "rev", next.Rev, "why", inWords(vs))
++		}
++	}
+ }
+ 
+ // waitLocked says why next must wait for the candidate in flight instead of
+@@ -1429,6 +1454,7 @@ func (r *rolloutManager) unlockAfter() bool {
+ // rolloutEffects runs unlock (which releases the manager's lock) and then,
+ // outside the lock, writes the state file if needed.
+ func (s *Service) rolloutEffects(unlock func() bool) {
++	s.rollout.waits.Store(s.rolloutStateLocked().blocked() != nil)
+ 	if unlock() {
+ 		s.persistRollout()
+ 	}
+@@ -1571,6 +1597,9 @@ type RolloutState struct {
+ 	// StableKnown reports that the stable revision's config is known; it is
+ 	// not after a restart that could not tell what completed.
+ 	StableKnown bool `json:"stable_known"`
++	// incomparable: nothing tells what the stable revision's edges run, so
++	// every change waits for an approval, one that reverts another too.
++	incomparable bool
+ 	// StickyHalt is the halt that still holds later revisions for approval
+ 	// while the phase does not show it: a later candidate is held or rolls,
+ 	// or, after a restart, the halted revision is the stable one because
+@@ -1591,7 +1620,7 @@ type RolloutState struct {
+ 	SeedHold string `json:"seed_hold,omitempty"`
+ 	// Restored says how the stable revision was decided at start:
+ 	// "file" (RolloutStateFile), "edges", "approved" (SeedHold approved),
+-	// or "" (a first revision, or a store reset).
++	// or "" (a first revision).
+ 	Restored string `json:"restored,omitempty"`
+ 	// PersistError is the last failure to read or write the state file.
+ 	PersistError string `json:"persist_error,omitempty"`
+@@ -1657,6 +1686,10 @@ func (s *Service) rolloutStateLocked() RolloutState {
+ 	if out.Stable == 0 {
+ 		out.StableKnown = false
+ 	}
++	out.incomparable = !out.StableKnown && out.Stable != 0 && r.recompiledBasesLocked(out.Stable) == nil
++	if out.Phase == rollout.PhaseComplete {
++		out.Held = nil // approved, or left from before
++	}
+ 	if l := r.latest; l != nil {
+ 		out.Latest = l.Rev
+ 	}
+diff --git a/internal/control/rollout_test.go b/internal/control/rollout_test.go
+index c41b0f5..a173a6a 100644
+--- a/internal/control/rollout_test.go
++++ b/internal/control/rollout_test.go
+@@ -947,9 +947,11 @@ func TestRolloutRestartKeepsHalt(t *testing.T) {
+ 	}
+ }
+ 
+-// A new store epoch (store reset): the edges' revisions of the old epoch
+-// are ignored and the first revision of the new one completes at once.
+-func TestRolloutEpochChangeCompletesAtOnce(t *testing.T) {
++// The edges run what another store told them (its file was lost, replaced or
++// restored): nothing changes on them until an operator approves the latest
++// revision of this store, which then reaches every edge at once.
++func TestRolloutOtherStoreWaitsForApproval(t *testing.T) {
++	ctx := context.Background()
+ 	file := filepath.Join(t.TempDir(), "rollout.json")
+ 	old := newRolloutEnv(t, nil, func(o *Options) { o.RolloutStateFile = file })
+ 	old.zone(t, "example.com")
+@@ -958,22 +960,138 @@ func TestRolloutEpochChangeCompletesAtOnce(t *testing.T) {
+ 	old.tick()
+ 
+ 	e := newRolloutEnv(t, nil, func(o *Options) { o.RolloutStateFile = file })
+-	if err := e.hub.Report(context.Background(), configsync.Status{EdgeID: "edge-1", Applied: configsync.Of(oldCfg)}); err != nil {
++	if err := e.hub.Report(ctx, configsync.Status{EdgeID: "edge-1", Applied: configsync.Of(oldCfg)}); err != nil {
+ 		t.Fatal(err)
+ 	}
+-	e.run(t)
+-	waitFor(t, 5*time.Second, "first revision", func() bool { return e.state().Phase == rollout.PhaseComplete })
+-	s := e.state()
+-	if s.Epoch != e.store.Epoch() || s.Restored != "" || s.Stable == 0 {
+-		t.Fatalf("state %+v", s)
++	e.start(t)
++	e.endRound()
++	for range 3 { // neither time nor a write lets it through
++		e.zone(t, fmt.Sprintf("z%d.test", e.store.Rev()))
++		e.publish(t)
++		e.clk.Advance(time.Hour)
++		e.tick()
++		if s, tg := e.state(), e.targets(); s.SeedHold != otherStore || s.Phase != rollout.PhaseIdle || len(tg) != 1 || tg[0] != 1 {
++			t.Fatalf("targets %v, state %+v", tg, s)
++		}
++	}
++	e.report(t, "edge-2", "", 0) // an edge that runs nothing changes nothing about that
++	e.tick()
++	latest := e.hub.Current().Rev
++	line := e.line(t, "rollout_seed_hold: ")
++	wantIn(t, line, "lost, replaced or restored", "Approve only if the zones listed by GET /api/v1/zones are complete",
++		"Otherwise stop the control plane", approveCall(latest))
++	if strings.Contains(line, "normal") {
++		t.Errorf("the line calls it normal: %s", line)
++	}
++
++	if _, err := e.svc.ApproveRollout(ctx, latest); err != nil {
++		t.Fatal(err)
++	}
++	e.tick()
++	if s, tg := e.state(), e.targets(); s.Stable != latest || s.Restored != RestoredApproved || tg[latest] != 2 {
++		t.Fatalf("after the approval: targets %v, state %+v", tg, s)
++	}
++	if l := e.line(t, "rollout_"); l != "" {
++		t.Errorf("after the approval: %s", l)
+ 	}
+-	// The state file now records the new epoch's stable revision.
+-	waitFor(t, 5*time.Second, "state file", func() bool {
+-		f, _, err := readRolloutFile(file)
+-		return err == nil && f.Epoch == e.store.Epoch() && f.Stable == s.Stable
+-	})
+-	if tg, _ := e.svc.RolloutTarget("edge-1", ""); tg != s.Stable || tg == 0 {
+-		t.Fatalf("target %d, want the new epoch's %d", tg, s.Stable)
++	// The state file now records this store's stable revision.
++	if f, _, err := readRolloutFile(file); err != nil || f.Epoch != e.store.Epoch() || f.Stable != latest {
++		t.Errorf("state file %+v, %v", f, err)
++	}
++}
++
++// The same with a rollout state file of this store: the control plane was
++// started on another platform's files. An edge that runs nothing says nothing
++// about that. With an edge that runs this store's revision the file is
++// trusted as before.
++func TestRolloutOtherStoreWithItsStateFile(t *testing.T) {
++	file := filepath.Join(t.TempDir(), "rollout.json")
++	withFile := func(o *Options) { o.RolloutStateFile = file }
++	a := newRolloutEnv(t, nil, withFile)
++	a.zone(t, "example.com")
++	a.start(t)
++	a.report(t, "edge-1", "", 0)
++	a.endRound()
++	a.endRound() // the first report starts one more round
++	stable := a.hub.Current().Rev
++	if _, err := a.svc.ApproveRollout(context.Background(), stable); err != nil {
++		t.Fatal(err)
++	}
++
++	b := newRolloutEnv(t, a.store, withFile)
++	if err := b.hub.Report(context.Background(), configsync.Status{EdgeID: "edge-2", Applied: configsync.Version{Epoch: "ep-other", Rev: 9}}); err != nil {
++		t.Fatal(err)
++	}
++	b.report(t, "edge-3", "", 0)
++	b.start(t)
++	b.endRound()
++	if s, tg := b.state(), b.targets(); s.SeedHold != otherStore || tg[0] != 2 {
++		t.Fatalf("targets %v, state %+v", tg, s)
++	}
++	b.report(t, "edge-1", "", stable)
++	b.tick()
++	if s := b.state(); s.SeedHold != "" || s.Restored != RestoredFromFile || s.Stable != stable {
++		t.Errorf("an edge of this store reported: %+v", s)
++	}
++}
++
++// The store file was missing for one start. When it is back, as the status
++// line says, the next start finds the rollout state as it was: a halt too.
++func TestRolloutStoreFileBroughtBack(t *testing.T) {
++	file := filepath.Join(t.TempDir(), "rollout.json")
++	withFile := func(o *Options) { o.RolloutStateFile = file }
++	a := newRolloutEnv(t, nil, withFile)
++	z := a.zone(t, "example.com")
++	good := a.publish(t)
++	a.report(t, "edge-1", "", good.Rev)
++	a.tick()
++	a.record(t, z.ID, "www", "A", "192.0.2.66", false)
++	bad := a.publish(t)
++	if _, err := a.svc.AbortRollout(context.Background(), bad.Rev); err != nil {
++		t.Fatal(err)
++	}
++
++	empty := newRolloutEnv(t, nil, withFile)
++	if err := empty.hub.Report(context.Background(), configsync.Status{EdgeID: "edge-1", Applied: configsync.Of(good)}); err != nil {
++		t.Fatal(err)
++	}
++	empty.start(t)
++	empty.endRound()
++	if s := empty.state(); s.SeedHold != otherStore || !strings.Contains(s.PersistError, "is of store epoch "+a.store.Epoch()) {
++		t.Fatalf("without the store file: %+v", s)
++	}
++
++	back := newRolloutEnv(t, a.store, withFile)
++	back.report(t, "edge-1", "", good.Rev)
++	back.start(t)
++	back.endRound()
++	back.wantPhase(t, rollout.PhaseHalted, bad.Rev)
++	wantIn(t, back.line(t, "rollout_halted: "), fmt.Sprintf("revision %d was halted: ", bad.Rev))
++	if s := back.state(); s.Stable != good.Rev || !s.StableKnown {
++		t.Errorf("the store file is back: %+v", s)
++	}
++}
++
++// Without a live edge, and in the immediate lane, another store changes
++// nothing: the rollout waits for the first edge, or completes at once.
++func TestRolloutOtherStoreExceptions(t *testing.T) {
++	other := configsync.Version{Epoch: "ep-other", Rev: 9}
++	report := func(e *rolloutEnv) {
++		if err := e.hub.Report(context.Background(), configsync.Status{EdgeID: "edge-1", Applied: other}); err != nil {
++			t.Fatal(err)
++		}
++	}
++	e := newRolloutEnv(t, nil)
++	e.start(t)
++	e.endRound()
++	if s := e.state(); !s.Seeding || s.SeedHold != "" {
++		t.Errorf("no live edge: %+v", s)
++	}
++	im := newRolloutEnv(t, nil, func(o *Options) { o.RolloutLane = rollout.LaneImmediate })
++	report(im)
++	im.start(t)
++	if s := im.state(); s.Stable != im.hub.Current().Rev || s.SeedHold != "" {
++		t.Errorf("immediate lane: %+v", s)
+ 	}
+ }
+ 
+diff --git a/internal/control/service.go b/internal/control/service.go
+index 536bcc8..232ffbf 100644
+--- a/internal/control/service.go
++++ b/internal/control/service.go
+@@ -136,11 +136,11 @@ type Options struct {
+ 	// revision, e.g. a first deployment) the latest revision is held as a
+ 	// seed hold until an operator approves it (RolloutState.SeedHold,
+ 	// ApproveRollout with the latest revision); it then completes at once.
+-	// After a store reset (every reporting edge runs another epoch) the
+-	// first revision completes at once. If the file or an edge names a
+-	// revision beyond the store's latest (the store was restored from a
+-	// backup), it skips those numbers, and what it holds rolls out as a
+-	// change (rollout_renumber.go).
++	// The same goes, with or without a file, for a store that is not the
++	// one the edges were served from (some run another epoch, none this
++	// one). If the file or an edge names a revision beyond the store's
++	// latest (the store was restored from a backup), it skips those
++	// numbers, and what it holds rolls out as a change (rollout_renumber.go).
+ 	RolloutStateFile string
+ 	// RolloutSeedWait is the length of that report round after a start.
+ 	// If no edge has reported by its end, the rollout waits for the first
+diff --git a/internal/control/status_warnings.go b/internal/control/status_warnings.go
+index 746b35a..87cc775 100644
+--- a/internal/control/status_warnings.go
++++ b/internal/control/status_warnings.go
+@@ -1,14 +1,29 @@
+ package control
+ 
+ import (
++	"cmp"
++	"context"
++	"errors"
+ 	"fmt"
+ 	"slices"
++	"strings"
++	"time"
++
++	"github.com/Praximations/cloudflare/internal/configsync"
++	"github.com/Praximations/cloudflare/internal/model"
++	"github.com/Praximations/cloudflare/internal/rollout"
++	"github.com/Praximations/cloudflare/internal/store"
+ )
+ 
+-// statusSource is one source of ConfigStatus.Warnings outside this package.
++// ConfigStatus lines about changes that do not go out, edges that are gone,
++// tunnels without a connector, uploaded certificates that end and flags that
++// are missing. A line shows at most maxWaitingEdges names and counts the rest
++// (edgeNames).
++
++// statusSource is one source of ConfigStatus.Warnings.
+ type statusSource struct {
+ 	name string
+-	f    func() []string
++	f    func() ([]string, error)
+ }
+ 
+ // AddStatusWarnings adds the lines that f returns to every ConfigStatus,
+@@ -18,14 +33,17 @@ type statusSource struct {
+ func (s *Service) AddStatusWarnings(name string, f func() []string) {
+ 	s.mu.Lock()
+ 	defer s.mu.Unlock()
+-	s.statusSources = append(s.statusSources, statusSource{name, f})
++	s.statusSources = append(s.statusSources, statusSource{name, func() ([]string, error) { return f(), nil }})
+ }
+ 
+ func (s *Service) addedWarnings() []string {
+ 	s.mu.Lock()
+ 	sources := slices.Clone(s.statusSources)
+ 	s.mu.Unlock()
+-	var out []string
++	return warningsOf(sources)
++}
++
++func warningsOf(sources []statusSource) (out []string) {
+ 	for _, src := range sources {
+ 		out = append(out, src.warnings()...)
+ 	}
+@@ -33,10 +51,368 @@ func (s *Service) addedWarnings() []string {
+ }
+ 
+ func (s statusSource) warnings() (out []string) {
++	unavailable := func(why any) []string {
++		return []string{truncate(fmt.Sprintf("status of %s unavailable: %v", s.name, why), maxLastErrorLen)}
++	}
+ 	defer func() {
+ 		if r := recover(); r != nil {
+-			out = []string{truncate(fmt.Sprintf("status of %s unavailable: %v", s.name, r), maxLastErrorLen)}
++			out = unavailable(r)
+ 		}
+ 	}()
+-	return s.f()
++	out, err := s.f()
++	if err != nil {
++		return unavailable(err)
++	}
++	return out
++}
++
++// deliveryWarnings returns the lines of this file; edges is the ConfigStatus's
++// edge list.
++func (s *Service) deliveryWarnings(ctx context.Context, edges []configsync.EdgeState) []string {
++	stored := func(name string, f func(store.Tx) ([]string, error)) statusSource {
++		return statusSource{name, func() (out []string, err error) {
++			err = s.store.View(ctx, func(tx store.Tx) error {
++				var err error
++				out, err = f(tx)
++				return err
++			})
++			return out, err
++		}}
++	}
++	sources := []statusSource{
++		{"the rollout", func() ([]string, error) {
++			if b := s.RolloutBlocked(); b != nil {
++				return []string{b.Source + ": " + b.Text}, nil
++			}
++			return nil, nil
++		}},
++		stored("edges", func(tx store.Tx) ([]string, error) { return s.edgesGone(tx, edges) }),
++		stored("tunnels", func(tx store.Tx) ([]string, error) { return s.tunnelsDown(tx, edges) }),
++		stored("uploaded certificates", s.certificatesEnding),
++	}
++	if !s.devMode {
++		sources = append(sources, stored("the set-up", s.missingSetup))
++	}
++	return warningsOf(sources)
++}
++
++// ---- changes that do not go out -------------------------------------------------
++
++// RolloutBlocked says why no change reaches the edges until somebody acts.
++type RolloutBlocked struct {
++	Source string // what the ConfigStatus line starts with: rollout_held, rollout_halted or rollout_seed_hold
++	Text   string // what happened, what it means and the call that ends it
++}
++
++func (b *RolloutBlocked) Error() string { return b.Text }
++
++// Halted reports that a rollout was stopped; otherwise a revision waits for
++// an approval.
++func (b *RolloutBlocked) Halted() bool { return b.Source == "rollout_halted" }
++
++// RolloutBlocked returns why no change reaches the edges until somebody acts,
++// or nil while changes go out.
++func (s *Service) RolloutBlocked() *RolloutBlocked { return s.rolloutState().blocked() }
++
++// RolloutWaits reports whether RolloutBlocked has a reason, for the answer of
++// a write: it does not wait for a revision that is being compared with the
++// stable one.
++func (s *Service) RolloutWaits() bool { return s.rollout.waits.Load() }
++
++func (st RolloutState) blocked() *RolloutBlocked {
++	switch {
++	case !st.Enforced: // every edge is sent the latest revision
++	case st.Seeding && st.SeedHold == "": // the control plane just started
++	case st.Seeding:
++		text := "no change reaches the edges since the control plane started: they keep what they run, and an edge that runs nothing gets nothing. " +
++			"Why: " + st.SeedHold + ". "
++		if st.Latest == 0 {
++			text += "There is no revision to approve yet: see last_error in GET /api/v1/config/status."
++		} else {
++			text += fmt.Sprintf("To send revision %d to every edge at once: %s.", st.Latest, approveCall(st.Latest))
++		}
++		return &RolloutBlocked{"rollout_seed_hold", text}
++	case st.Phase == rollout.PhaseHeld:
++		text := fmt.Sprintf("revision %d waits for an approval, and until then no later change reaches the edges, "+
++			"of any zone, cache purges included. Why: %s. ", st.Candidate, inWords(st.Held))
++		if st.incomparable {
++			if st.StickyHalt != "" {
++				text += "Before it, " + st.StickyHalt + ". "
++			}
++			text += "Every change waits until one is approved, a revert too. Check that the zones are as they should be, then: " + approveCall(st.Candidate) + "."
++		} else {
++			text += "If this is intended: " + approveCall(st.Candidate) + ". If not, revert the change."
++		}
++		return &RolloutBlocked{"rollout_held", text}
++	case st.Phase == rollout.PhaseHalted:
++		return st.halted(fmt.Sprintf("revision %d was halted: %s", st.Candidate, st.Halt))
++	case st.Phase == rollout.PhaseComplete && st.StickyHalt != "": // the edges ran it already when the control plane started
++		return st.halted(st.StickyHalt)
++	}
++	return nil
++}
++
++func (st RolloutState) halted(what string) *RolloutBlocked {
++	text := what + ". No later change reaches the edges without an approval, of any zone, cache purges included. "
++	if !st.StableKnown {
++		text += "Edges that run it keep it until then. "
++	}
++	return &RolloutBlocked{"rollout_halted", text +
++		"Write a change that corrects or reverts what went wrong. To try the same again: " + writeAndApprove + "."}
++}
++
++// approveCall is the call that approves revision rev.
++func approveCall(rev uint64) string {
++	return fmt.Sprintf(`POST /api/v1/config/rollout/approve with {"rev": %d}`, rev)
++}
++
++// inWords says what holds a revision.
++func inWords(vs []rollout.Violation) string {
++	var out []string
++	for _, v := range vs[:min(len(vs), maxWaitingEdges)] {
++		out = append(out, v.Plain())
++	}
++	s := strings.Join(out, "; ")
++	if more := len(vs) - len(out); more > 0 {
++		s += fmt.Sprintf(" and %d more", more)
++	}
++	return s
++}
++
++// blockedFor is RolloutBlocked for somebody who waits for revision rev: nil
++// too before rev is published (it may be the one that ends the hold), and when
++// every edge may have rev already.
++func (s *Service) blockedFor(rev uint64) *RolloutBlocked {
++	if cur := s.hub.Current(); cur == nil || cur.Rev < rev {
++		return nil
++	}
++	// This waits until the publisher has proposed what it gave the Hub: it
++	// holds the rollout's lock for both.
++	st := s.rolloutState()
++	if !st.Seeding && rev <= st.Stable {
++		return nil
++	}
++	return st.blocked()
++}
++
++// WaitDelivered is WaitApplied for a caller who wants to know at once that the
++// wait is in vain: it returns a *RolloutBlocked as soon as rev, or one before
++// it whose changes it carries, waits for somebody to act.
++func (s *Service) WaitDelivered(ctx context.Context, rev uint64) error {
++	for {
++		if b := s.blockedFor(rev); b != nil {
++			return b
++		}
++		step, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
++		err := s.WaitApplied(step, rev)
++		if err == nil && s.firstRound() {
++			<-step.Done() // edges that do not run rev may not have reported yet
++			err = step.Err()
++		}
++		cancel()
++		if ctx.Err() != nil || !errors.Is(err, context.DeadlineExceeded) {
++			return err
++		}
++	}
++}
++
++// firstRound reports whether the first report round after a start is not over.
++func (s *Service) firstRound() bool {
++	r := s.rollout
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	return r.seeding && !r.roundEnded
++}
++
++// NotDelivered says where the delivery of revision rev is, and which connected
++// edges do not run it yet.
++func (s *Service) NotDelivered(rev uint64) string {
++	var out string
++	cur, st := s.hub.Current(), s.rolloutState()
++	switch b := st.blocked(); {
++	case cur == nil || cur.Rev < rev:
++		out = fmt.Sprintf("revision %d is not published yet", rev)
++		s.mu.Lock()
++		if s.publishErr != "" {
++			out += ": " + s.publishErr
++		}
++		s.mu.Unlock()
++	case b != nil:
++		out = b.Text
++	case st.Seeding:
++		out = "the control plane just started and waits for the edges to say what they run"
++	case st.Phase == rollout.PhaseRolling && st.Candidate < rev:
++		out = fmt.Sprintf("revision %d waits for revision %d, which rolls out first and is at stage %s", rev, st.Candidate, st.StageName)
++	case st.Phase == rollout.PhaseRolling:
++		out = fmt.Sprintf("revision %d rolls out and is at stage %s", st.Candidate, st.StageName)
++	default:
++		out = fmt.Sprintf("every edge is sent revision %d", st.Stable)
++	}
++	if behind, _ := s.edgesBefore(rev); behind.n > 0 {
++		out += fmt.Sprintf(". Connected edges that do not run revision %d or a later one: %s", rev, behind.String())
++	}
++	return out
++}
++
++// ---- edges, tunnels, certificates, set-up -----------------------------------------
++
++// edgesGone names the edges that should run and were not heard from for longer
++// than the live window: the active nodes, and the edges with a shared token.
++// Of those the Hub knows only the ones seen since the control plane started.
++func (s *Service) edgesGone(tx store.Tx, edges []configsync.EdgeState) ([]string, error) {
++	list, err := store.List[*model.Node](tx, model.KindNode, "")
++	if err != nil {
++		return nil, err
++	}
++	nodes := make(map[string]*model.Node, len(list))
++	for _, n := range list {
++		nodes[n.ID] = n
++	}
++	var gone edgeNames
++	for _, e := range edges {
++		n := nodes[e.EdgeID]
++		delete(nodes, e.EdgeID)
++		deleted := n == nil && strings.HasPrefix(e.EdgeID, model.PrefixNode+"_")
++		if e.Live || deleted || n != nil && n.State != model.NodeActive {
++			continue
++		}
++		seen := "last seen " + stamp(e.LastSeen)
++		if n != nil {
++			seen = n.Name + ", " + seen
++		}
++		gone.add(e.EdgeID, seen)
++	}
++	started, until := s.reportWindow()
++	now, window := s.now(), s.hub.LiveWindow()
++	if !started.IsZero() && !now.Before(until) {
++		for _, n := range list { // in the order of their IDs
++			if nodes[n.ID] != nil && n.State == model.NodeActive && !now.Before(n.EnrolledAt.Add(window)) {
++				gone.add(n.ID, n.Name+", not seen since the control plane started at "+stamp(started))
++			}
++		}
++	}
++	if gone.n == 0 {
++		return nil, nil
++	}
++	return []string{fmt.Sprintf("edges_gone: %s not heard from for more than %s: %s. If such an edge still runs, it serves what it last received and "+
++		"gets no change. Start it again or repair its connection to the control plane. If it is not coming back, delete the node "+
++		"(DELETE /api/v1/nodes/{node_id}) or drain it (POST /api/v1/nodes/{node_id}/drain); an edge with a shared token leaves this line "+
++		"when the control plane is restarted.", plural(gone.n, "edge"), window, gone.String())}, nil
++}
++
++// tunnelsDown names the tunnels that an enabled route leads to and that no
++// connected edge has a connector of.
++func (s *Service) tunnelsDown(tx store.Tx, edges []configsync.EdgeState) ([]string, error) {
++	if _, until := s.reportWindow(); s.now().Before(until) {
++		return nil, nil // edges that have a connector may not have reported yet
++	}
++	tunnels, err := store.List[*model.Tunnel](tx, model.KindTunnel, "")
++	if err != nil || len(tunnels) == 0 {
++		return nil, err
++	}
++	routes, err := store.List[*model.Route](tx, model.KindRoute, "")
++	if err != nil {
++		return nil, err
++	}
++	pools, err := store.List[*model.Pool](tx, model.KindPool, "")
++	if err != nil {
++		return nil, err
++	}
++	hosts := make(map[string]string) // pool ID -> the host of a route to it
++	for _, r := range routes {
++		for _, id := range r.Pools {
++			if !r.Disabled {
++				hosts[id] = r.Host
++			}
++		}
++	}
++	used := make(map[string]string) // tunnel ID -> such a host
++	for _, p := range pools {
++		for _, o := range p.Origins {
++			if id, ok := strings.CutPrefix(o.Address, model.TunnelPrefix); ok && !o.Disabled && hosts[p.ID] != "" {
++				used[id] = hosts[p.ID]
++			}
++		}
++	}
++	for _, e := range edges {
++		for _, id := range e.Tunnels {
++			if e.Live {
++				delete(used, id)
++			}
++		}
++	}
++	var down edgeNames
++	for _, t := range tunnels {
++		if host := used[t.ID]; host != "" {
++			down.add(t.Name, t.ID+", for "+host)
++		}
++	}
++	if down.n == 0 {
++		return nil, nil
++	}
++	return []string{fmt.Sprintf("tunnel_down: %s without a connector on any connected edge: %s. Requests for it fail (tunnel_unavailable) "+
++		"unless another origin takes them. Start platform connector for it, or look at its log.", plural(down.n, "tunnel"), down.String())}, nil
++}
++
++// certificatesEnding names the uploaded certificates that end soon or have
++// ended, the first to end first: nothing renews them.
++func (s *Service) certificatesEnding(tx store.Tx) ([]string, error) {
++	list, err := store.List[*model.Certificate](tx, model.KindCertificate, "")
++	if err != nil {
++		return nil, err
++	}
++	now := s.now()
++	list = slices.DeleteFunc(list, func(c *model.Certificate) bool {
++		return c.Source != model.CertUploaded || c.NotAfter.IsZero() || c.NotAfter.Sub(now) >= certEndingBefore
++	})
++	if len(list) == 0 {
++		return nil, nil
++	}
++	slices.SortFunc(list, func(a, b *model.Certificate) int {
++		return cmp.Or(a.NotAfter.Compare(b.NotAfter), cmp.Compare(a.ID, b.ID))
++	})
++	var names edgeNames
++	for _, c := range list {
++		ends := "ends "
++		if !now.Before(c.NotAfter) {
++			ends = "ended "
++		}
++		host := "no name"
++		if len(c.Hostnames) > 0 {
++			host = c.Hostnames[0]
++		}
++		if more := len(c.Hostnames) - 1; more > 0 {
++			host += fmt.Sprintf(" and %s", plural(more, "other name"))
++		}
++		names.add(host, c.ID+", "+ends+stamp(c.NotAfter))
++	}
++	return []string{fmt.Sprintf("certificate_ending: %s with less than 14 days left, which nothing renews: %s. Once it has ended, visitors get an error for each name "+
++		"that no other valid certificate covers. Upload a new one for these names (POST /api/v1/zones/{zone_id}/certificates), then delete the old one.",
++		plural(names.n, "uploaded certificate"), names.String())}, nil
++}
++
++// certEndingBefore is how long before its end an uploaded certificate is named.
++const certEndingBefore = 14 * 24 * time.Hour
++
++// missingSetup says what does not work without a flag that is not set.
++func (s *Service) missingSetup(tx store.Tx) ([]string, error) {
++	nodes, err := store.List[*model.Node](tx, model.KindNode, "")
++	if err != nil {
++		return nil, err
++	}
++	var out []string
++	if len(s.platform.Nameservers) == 0 {
++		out = append(out, "setup: -nameserver is not set: zones have no nameservers to enter at a registrar, so no domain can be moved to this platform. "+
++			"Restart the control plane with -nameserver, once for each nameserver.")
++	}
++	if addrs, _ := steeringAddrs(s.platform.EdgeAddrs, nodes); len(addrs) == 0 {
++		out = append(out, "setup: no edge address is known: DNS has no address for proxied names, so visitors cannot reach them. "+
++			`Restart the control plane with -edge-addr, or give each enrolled edge its address: PATCH /api/v1/nodes/{node_id} with {"addrs": ["IP"]} `+
++			"(the edge's -addr flag counts only when it enrolls).")
++	}
++	if s.checkDelegation == nil {
++		out = append(out, "setup: -delegation-resolver is not set: nobody checks where a domain is delegated, so zones stay pending "+
++			"and get no certificate from an ACME CA. Restart the control plane with -delegation-resolver.")
++	}
++	return out, nil
+ }
+diff --git a/internal/control/status_warnings_test.go b/internal/control/status_warnings_test.go
+index 99edf67..f592424 100644
+--- a/internal/control/status_warnings_test.go
++++ b/internal/control/status_warnings_test.go
+@@ -2,8 +2,19 @@ package control
+ 
+ import (
+ 	"context"
++	"errors"
++	"fmt"
++	"log/slog"
+ 	"slices"
++	"strings"
+ 	"testing"
++	"time"
++
++	"github.com/Praximations/cloudflare/internal/configsync"
++	"github.com/Praximations/cloudflare/internal/edgeconfig"
++	"github.com/Praximations/cloudflare/internal/model"
++	"github.com/Praximations/cloudflare/internal/rollout"
++	"github.com/Praximations/cloudflare/internal/store"
+ )
+ 
+ func TestAddStatusWarnings(t *testing.T) {
+@@ -21,3 +32,573 @@ func TestAddStatusWarnings(t *testing.T) {
+ 		t.Errorf("warnings = %q, want them to end with %q", st.Warnings, want)
+ 	}
+ }
++
++// lines returns the ConfigStatus warnings that start with prefix.
++func (e *testEnv) lines(t *testing.T, prefix string) []string {
++	t.Helper()
++	st, err := e.svc.ConfigStatus(context.Background())
++	if err != nil {
++		t.Fatal(err)
++	}
++	return slices.DeleteFunc(st.Warnings, func(w string) bool { return !strings.HasPrefix(w, prefix) })
++}
++
++// line returns the only one, or "" without one.
++func (e *testEnv) line(t *testing.T, prefix string) string {
++	t.Helper()
++	switch l := e.lines(t, prefix); len(l) {
++	case 0:
++		return ""
++	case 1:
++		return l[0]
++	default:
++		t.Fatalf("%d lines start with %q: %q", len(l), prefix, l)
++		return ""
++	}
++}
++
++func wantIn(t *testing.T, line string, parts ...string) {
++	t.Helper()
++	for _, p := range parts {
++		if !strings.Contains(line, p) {
++			t.Errorf("%q does not say %q", line, p)
++		}
++	}
++}
++
++// waf sets the zone's WAF mode and publishes the change.
++func (e *rolloutEnv) waf(t *testing.T, zoneID, mode string) *edgeconfig.Config {
++	t.Helper()
++	set := *noAutoCert()
++	set.Security.WAF.Mode = mode
++	if _, _, err := e.svc.UpdateZoneSettings(context.Background(), zoneID, set, 0); err != nil {
++		t.Fatal(err)
++	}
++	return e.publish(t)
++}
++
++// finish lets the candidate roll through all its stages.
++func (e *rolloutEnv) finish(t *testing.T, rev uint64) {
++	t.Helper()
++	for range 4 {
++		e.bake(t, 2*time.Minute)
++	}
++	e.wantPhase(t, rollout.PhaseComplete, rev)
++}
++
++// waitFast runs WaitDelivered with a minute to go and returns why it gave up,
++// which must take less than a second.
++func (e *rolloutEnv) waitFast(t *testing.T, rev uint64) *RolloutBlocked {
++	t.Helper()
++	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
++	defer cancel()
++	start := time.Now()
++	err := e.svc.WaitDelivered(ctx, rev)
++	var b *RolloutBlocked
++	if !errors.As(err, &b) {
++		t.Fatalf("WaitDelivered(%d) = %v, want a *RolloutBlocked", rev, err)
++	}
++	if d := time.Since(start); d > time.Second {
++		t.Errorf("WaitDelivered(%d) took %v", rev, d)
++	}
++	return b
++}
++
++// The first hour of a new user: a zone turns its WAF on and off again. The
++// status says what waits, why, and the call that lets it through, which works
++// as it is printed.
++func TestStatusRolloutHeld(t *testing.T) {
++	ctx := context.Background()
++	e := newRolloutEnv(t, nil)
++	z := e.zone(t, "example.com")
++	first := e.publish(t)
++	e.report(t, "edge-1", "", first.Rev)
++	e.tick()
++	if l := e.line(t, "rollout_"); l != "" || e.svc.RolloutWaits() {
++		t.Fatalf("nothing is held: %q", l)
++	}
++	on := e.waf(t, z.ID, model.WAFBlock)
++	e.finish(t, on.Rev)
++	off := e.waf(t, z.ID, model.WAFOff)
++	e.record(t, z.ID, "txt", "TXT", "hello", false)
++	last := e.publish(t)
++	held := e.wantPhase(t, rollout.PhaseHeld, last.Rev)
++	wantIn(t, e.line(t, "rollout_held: "), fmt.Sprintf("revision %d waits for an approval", last.Rev), "rules went from 1 to 0 (emptied)",
++		fmt.Sprintf(`POST /api/v1/config/rollout/approve with {"rev": %d}`, last.Rev))
++	if len(held.Held) != 1 || !e.svc.RolloutWaits() {
++		t.Errorf("held for %v (only the rules section is judged), waits %v", held.Held, e.svc.RolloutWaits())
++	}
++	// Whoever waits for that revision, or for the one before it whose change
++	// it carries, is told at once; whoever waits for an earlier one is not.
++	for _, rev := range []uint64{off.Rev, last.Rev} {
++		if b := e.waitFast(t, rev); b.Halted() || "rollout_held: "+b.Text != e.line(t, "rollout_held: ") {
++			t.Errorf("waiting for %d: %+v", rev, b)
++		}
++	}
++	if err := e.svc.WaitDelivered(ctx, on.Rev); err != nil {
++		t.Errorf("waiting for the stable revision: %v", err)
++	}
++
++	if _, err := e.svc.ApproveRollout(ctx, last.Rev); err != nil {
++		t.Fatal(err)
++	}
++	if l := e.line(t, "rollout_"); l != "" || e.svc.RolloutWaits() || len(e.state().Held) == 0 {
++		t.Errorf("approved: line %q, state %+v", l, e.state())
++	}
++	e.finish(t, last.Rev)
++	if s := e.state(); s.Held != nil {
++		t.Errorf("complete, and held still says %v", s.Held)
++	}
++	if err := e.svc.WaitDelivered(ctx, last.Rev); err != nil {
++		t.Errorf("waiting for the approved revision: %v", err)
++	}
++}
++
++// A zone with rules of its own turns its WAF off: nothing waits. The rules of
++// the managed ruleset leave the config with the last zone that ran them.
++func TestRolloutWAFOffIsNotHeld(t *testing.T) {
++	e := newRolloutEnv(t, nil)
++	z := e.zone(t, "example.com")
++	if _, err := e.svc.PutRuleset(context.Background(), z.ID, "firewall", []model.Rule{{Expression: `http.path == "/x"`, Action: "block"}}, 0, false); err != nil {
++		t.Fatal(err)
++	}
++	on := e.waf(t, z.ID, model.WAFBlock)
++	e.report(t, "edge-1", "", on.Rev)
++	e.tick()
++	e.wantPhase(t, rollout.PhaseComplete, on.Rev)
++	off := e.waf(t, z.ID, model.WAFOff)
++	if len(on.ManagedRulesets) != 1 || len(off.ManagedRulesets) != 0 {
++		t.Fatalf("managed rulesets %d, then %d", len(on.ManagedRulesets), len(off.ManagedRulesets))
++	}
++	e.wantPhase(t, rollout.PhaseRolling, off.Rev)
++	e.finish(t, off.Rev)
++}
++
++// `platform dev` guards nothing: every change goes out, unless one before it
++// was halted, and the log says what would have waited elsewhere.
++func TestRolloutDevLimits(t *testing.T) {
++	var logs syncBuffer
++	e := newRolloutEnv(t, nil, func(o *Options) {
++		o.DevMode = true
++		o.Logger = slog.New(slog.NewTextHandler(&logs, nil))
++		o.RolloutLimits = rollout.Limits{Exempt: rollout.Sections(), BudgetWindow: -1}
++	})
++	z := e.zone(t, "example.com")
++	first := e.publish(t)
++	e.report(t, "edge-1", "", first.Rev)
++	for _, mode := range []string{model.WAFBlock, model.WAFOff} {
++		c := e.waf(t, z.ID, mode)
++		e.report(t, "edge-1", "", c.Rev)
++		e.tick()
++		e.wantPhase(t, rollout.PhaseComplete, c.Rev)
++	}
++	if out := logs.String(); strings.Count(out, "outside platform dev this change would wait for an approval") != 1 || !strings.Contains(out, "rules went from 1 to 0") {
++		t.Errorf("log:\n%s", out)
++	}
++	if l := e.lines(t, "setup:"); len(l) != 0 {
++		t.Errorf("set-up lines in dev mode: %q", l)
++	}
++	// A halt still counts: the next change waits for an approval.
++	e.record(t, z.ID, "www", "A", "192.0.2.7", false)
++	bad := e.publish(t)
++	if _, err := e.svc.AbortRollout(context.Background(), bad.Rev); err != nil {
++		t.Fatal(err)
++	}
++	e.record(t, z.ID, "w2", "A", "192.0.2.7", false)
++	next := e.publish(t)
++	e.wantPhase(t, rollout.PhaseHeld, next.Rev)
++	wantIn(t, e.line(t, "rollout_held: "), fmt.Sprintf("candidate %d was halted", bad.Rev), approveCall(next.Rev))
++}
++
++func TestStatusRolloutHalted(t *testing.T) {
++	ctx := context.Background()
++	st := store.NewMemory()
++	t.Cleanup(func() { st.Close() })
++	file := t.TempDir() + "/rollout.json"
++	withFile := func(o *Options) { o.RolloutStateFile = file }
++	e := newRolloutEnv(t, st, withFile)
++	z := e.zone(t, "example.com")
++	first := e.publish(t)
++	e.report(t, "edge-1", "", first.Rev)
++	e.tick()
++	e.record(t, z.ID, "www", "A", "192.0.2.7", false)
++	bad := e.publish(t)
++	if _, err := e.svc.AbortRollout(ctx, bad.Rev); err != nil {
++		t.Fatal(err)
++	}
++	check := func(e *rolloutEnv, what string) {
++		t.Helper()
++		e.wantPhase(t, rollout.PhaseHalted, bad.Rev)
++		l := e.line(t, "rollout_halted: ")
++		wantIn(t, l, fmt.Sprintf("revision %d was halted: ", bad.Rev), "aborted", "Write a change that corrects", "approve its revision", "/config/rollout/approve")
++		if b := e.waitFast(t, bad.Rev); !b.Halted() || "rollout_halted: "+b.Text != l {
++			t.Errorf("%s: %+v", what, b)
++		}
++		if !e.svc.RolloutWaits() {
++			t.Errorf("%s: writes do not say that they wait", what)
++		}
++	}
++	check(e, "after the abort")
++
++	// Read back after a restart.
++	r := newRolloutEnv(t, st, withFile)
++	r.report(t, "edge-1", "", first.Rev)
++	r.start(t)
++	if l := r.line(t, "rollout_"); l != "" || r.svc.RolloutWaits() {
++		t.Errorf("before the first report round is over: %q", l)
++	}
++	r.endRound()
++	check(r, "after a restart")
++
++	// A corrected change waits for its approval, then the line goes.
++	r.record(t, z.ID, "ok", "A", "192.0.2.8", false)
++	next := r.publish(t)
++	wantIn(t, r.line(t, "rollout_held: "), fmt.Sprintf("candidate %d was halted", bad.Rev), approveCall(next.Rev))
++	if _, err := r.svc.ApproveRollout(ctx, next.Rev); err != nil {
++		t.Fatal(err)
++	}
++	if l := r.line(t, "rollout_"); l != "" {
++		t.Errorf("while the approved revision rolls: %s", l)
++	}
++	r.finish(t, next.Rev)
++	if l := r.line(t, "rollout_"); l != "" || r.svc.RolloutWaits() {
++		t.Errorf("complete: %q", l)
++	}
++}
++
++// Nothing tells what the edges run (the state file is lost and they run
++// different revisions): a revert waits like any change, so the line does not
++// ask for one. After a halt edges keep what they run, and the line says that.
++func TestStatusStableUnknown(t *testing.T) {
++	ctx := context.Background()
++	a := newRolloutEnv(t, nil)
++	z := a.zone(t, "example.com")
++	first := a.publish(t)
++	rec := a.record(t, z.ID, "www", "A", "192.0.2.66", false)
++	second := a.publish(t)
++
++	e := newRolloutEnv(t, a.store)
++	e.report(t, "edge-1", "", first.Rev)
++	e.report(t, "edge-2", "", second.Rev)
++	e.start(t)
++	e.endRound()
++	unknown := func(rev uint64, more ...string) {
++		t.Helper()
++		e.wantPhase(t, rollout.PhaseHeld, rev)
++		l := e.line(t, "rollout_held: ")
++		wantIn(t, l, append(more, fmt.Sprintf("the config of stable revision %d is unknown", first.Rev), "a revert too", approveCall(rev))...)
++		if strings.Contains(l, "If not, revert") {
++			t.Errorf("the line asks for a revert: %s", l)
++		}
++	}
++	unknown(second.Rev)
++	if _, err := e.svc.DeleteRecord(ctx, z.ID, rec.ID, 0); err != nil {
++		t.Fatal(err)
++	}
++	reverted := e.publish(t)
++	unknown(reverted.Rev)
++
++	if _, err := e.svc.ApproveRollout(ctx, reverted.Rev); err != nil {
++		t.Fatal(err)
++	}
++	e.applyTargets(t)
++	if _, err := e.svc.AbortRollout(ctx, reverted.Rev); err != nil {
++		t.Fatal(err)
++	}
++	if tg := e.targets(); tg[0] != 2 {
++		t.Fatalf("targets after the halt: %v", tg)
++	}
++	wantIn(t, e.line(t, "rollout_halted: "), "Edges that run it keep it until then")
++	e.record(t, z.ID, "www", "A", "192.0.2.7", false)
++	unknown(e.publish(t).Rev, fmt.Sprintf("Before it, revision %d was halted: ", reverted.Rev))
++}
++
++// Most edges run the halted revision when the control plane starts: it is the
++// stable one then, and what follows still waits.
++func TestStatusHaltedRevisionIsStable(t *testing.T) {
++	e := newRolloutEnv(t, nil)
++	e.zone(t, "example.com")
++	cfg := e.publish(t)
++	r := e.svc.rollout
++	r.mu.Lock()
++	r.halt = &rolloutHalt{Rev: cfg.Rev, Reason: "edge edge-1 rejected it"}
++	r.mu.Unlock()
++	wantIn(t, e.line(t, "rollout_halted: "), fmt.Sprintf("revision %d was halted: edge edge-1 rejected it. No later change", cfg.Rev))
++	if err := e.svc.WaitDelivered(context.Background(), cfg.Rev); err != nil {
++		t.Errorf("waiting for what the edges run: %v", err)
++	}
++}
++
++func TestStatusSeedHold(t *testing.T) {
++	ctx := context.Background()
++	e := newRolloutEnv(t, nil)
++	z := e.zone(t, "example.com")
++	e.report(t, "edge-1", "", 0)
++	e.start(t)
++	if l := e.line(t, "rollout_"); l != "" {
++		t.Errorf("before the first report round is over: %s", l)
++	}
++	e.endRound()
++	latest := e.hub.Current().Rev
++	e.report(t, "edge-1", "", 1<<40) // it runs something, so it is not a first edge
++	e.tick()
++	if l := e.line(t, "rollout_seed_hold: "); !strings.Contains(l, "1 name one that this store did not offer") || strings.Contains(l, "normal") {
++		t.Errorf("an edge from before a restore: %s", l)
++	}
++	e.report(t, "edge-1", "", 0)
++	e.tick()
++	l := e.line(t, "rollout_seed_hold: ")
++	wantIn(t, l, "no live edge runs a revision of this store epoch", "This is normal for the first edges", approveCall(latest))
++	if b := e.waitFast(t, latest); b.Halted() || "rollout_seed_hold: "+b.Text != l || !e.svc.RolloutWaits() {
++		t.Errorf("%+v, waits %v", b, e.svc.RolloutWaits())
++	}
++	if _, err := e.svc.ApproveRollout(ctx, latest); err != nil {
++		t.Fatal(err)
++	}
++	if l := e.line(t, "rollout_"); l != "" || e.svc.RolloutWaits() {
++		t.Errorf("approved: %q", l)
++	}
++
++	// Nothing waits: a timeout says where the revision is and who misses it.
++	e.applyTargets(t)
++	for i := range 6 {
++		e.report(t, fmt.Sprintf("other-%d", i), "", latest)
++	}
++	e.tick()
++	e.record(t, z.ID, "www", "A", "192.0.2.7", false)
++	next := e.publish(t)
++	wctx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
++	defer cancel()
++	if err := e.svc.WaitDelivered(wctx, next.Rev); !errors.Is(err, context.DeadlineExceeded) {
++		t.Fatalf("WaitDelivered during the rollout = %v", err)
++	}
++	wantIn(t, e.svc.NotDelivered(next.Rev), fmt.Sprintf("revision %d rolls out and is at stage canary", next.Rev),
++		fmt.Sprintf("do not run revision %d or a later one: edge-1 (runs %d), other-0", next.Rev, latest), "and 2 more")
++	e.record(t, z.ID, "w2", "A", "192.0.2.7", false)
++	wantIn(t, e.svc.NotDelivered(uint64(e.store.Rev())), "is not published yet")
++	wantIn(t, e.svc.NotDelivered(e.publish(t).Rev), fmt.Sprintf("waits for revision %d, which rolls out first", next.Rev))
++	if err := e.svc.WaitDelivered(ctx, uint64(e.store.Rev())+1); err == nil || !strings.Contains(err.Error(), "has not been committed") {
++		t.Errorf("a revision nobody wrote: %v", err)
++	}
++}
++
++// A control plane that just started does not know yet which edges miss a
++// revision: whoever waits for it is not told that every edge runs it.
++func TestWaitDeliveredFirstRound(t *testing.T) {
++	e := newRolloutEnv(t, nil)
++	e.zone(t, "example.com")
++	e.start(t)
++	rev := e.hub.Current().Rev
++	wait := func() error {
++		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
++		defer cancel()
++		return e.svc.WaitDelivered(ctx, rev)
++	}
++	if err := wait(); !errors.Is(err, context.DeadlineExceeded) {
++		t.Errorf("before the first report round is over: %v", err)
++	}
++	wantIn(t, e.svc.NotDelivered(rev), "the control plane just started")
++	e.endRound()
++	if err := wait(); err != nil {
++		t.Errorf("without any edge: %v", err)
++	}
++}
++
++// Nothing waits while the Hub serves every edge the latest revision.
++func TestStatusRolloutNotEnforced(t *testing.T) {
++	e := newEnv(t)
++	e.svc.publish(context.Background())
++	if b := (RolloutState{State: rollout.State{Phase: rollout.PhaseHeld}}).blocked(); b != nil {
++		t.Errorf("not enforced: %+v", b)
++	}
++	if l := e.line(t, "rollout_"); l != "" {
++		t.Error(l)
++	}
++}
++
++// liveWindowEnv is newRolloutEnv with a live window of 90 s.
++func liveWindowEnv(t *testing.T, mod ...func(*Options)) *rolloutEnv {
++	t.Helper()
++	return newRolloutEnvHub(t, nil, func(o *configsync.HubOptions) { o.LiveWindow = 90 * time.Second }, mod...)
++}
++
++func TestStatusEdgesGone(t *testing.T) {
++	ctx := context.Background()
++	e := liveWindowEnv(t)
++	live := func(ids ...string) {
++		t.Helper()
++		for _, id := range ids {
++			e.report(t, id, "", 0)
++		}
++	}
++	node := e.enroll(t, "fra-1")
++	drained := e.enroll(t, "fra-2")
++	removed := e.enroll(t, "fra-3")
++	seen := e.clk.Now()
++	live("edge-a", "edge-b", node.NodeID, drained.NodeID, removed.NodeID)
++	e.clk.Advance(90 * time.Second)
++	live("edge-b")
++	if l := e.line(t, "edges_gone"); l != "" {
++		t.Fatalf("within the live window: %s", l)
++	}
++	if _, _, err := e.svc.SetNodeState(ctx, drained.NodeID, model.NodeDraining); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := e.svc.DeleteNode(ctx, removed.NodeID, 0); err != nil {
++		t.Fatal(err)
++	}
++	e.clk.Advance(time.Second)
++	l := e.line(t, "edges_gone")
++	wantIn(t, l, "2 edges not heard from for more than 1m30s", "edge-a (last seen "+stamp(seen)+")", node.NodeID+" (fra-1, last seen "+stamp(seen)+")", "Start it again")
++	for _, id := range []string{"edge-b", drained.NodeID, removed.NodeID} {
++		if strings.Contains(l, id) {
++			t.Errorf("the line names %s: %s", id, l)
++		}
++	}
++	live("edge-a", node.NodeID)
++	if l := e.line(t, "edges_gone"); l != "" {
++		t.Errorf("after they reported: %s", l)
++	}
++	for i := range 6 {
++		live(fmt.Sprintf("many-%d", i))
++	}
++	e.clk.Advance(91 * time.Second)
++	wantIn(t, e.line(t, "edges_gone"), "9 edges not", " and 4 more")
++
++	// A node that has not reported since the control plane started is named
++	// once the edges had the time to report.
++	r := newRolloutEnvHub(t, e.store, func(o *configsync.HubOptions) { o.LiveWindow = 90 * time.Second })
++	r.clk.Advance(time.Hour) // after the enrollment
++	r.svc.markSecretsStarted()
++	if l := r.line(t, "edges_gone"); l != "" {
++		t.Errorf("just started: %s", l)
++	}
++	since := stamp(r.clk.Now())
++	r.clk.Advance(90 * time.Second)
++	wantIn(t, r.line(t, "edges_gone"), "1 edge not", node.NodeID+" (fra-1, not seen since the control plane started at "+since+")")
++}
++
++func TestStatusTunnelDown(t *testing.T) {
++	ctx := context.Background()
++	e := liveWindowEnv(t)
++	z := e.zone(t, "example.com")
++	id, _ := e.tunnel(t, "office", "")
++	e.tunnel(t, "unused", "")
++	p := e.pool(t, "web", "tunnel:"+id)
++	report := func(tunnels ...string) {
++		t.Helper()
++		if err := e.hub.Report(ctx, configsync.Status{EdgeID: "edge-1", Tunnels: tunnels}); err != nil {
++			t.Fatal(err)
++		}
++	}
++	report()
++	if l := e.line(t, "tunnel_down"); l != "" {
++		t.Fatalf("no route leads to it: %s", l)
++	}
++	r, _, err := e.svc.CreateRoute(ctx, z.ID, &model.Route{Host: "app.example.com", Pools: []string{p.ID}})
++	if err != nil {
++		t.Fatal(err)
++	}
++	wantIn(t, e.line(t, "tunnel_down"), "1 tunnel without a connector", "office ("+id+", for app.example.com)", "Start platform connector")
++	report(id)
++	if l := e.line(t, "tunnel_down"); l != "" {
++		t.Errorf("connected: %s", l)
++	}
++	e.clk.Advance(91 * time.Second) // the edge with the connector is gone
++	if e.line(t, "tunnel_down") == "" {
++		t.Error("no line although no live edge has a connector")
++	}
++	r.Disabled = true
++	if _, _, err := e.svc.UpdateRoute(ctx, z.ID, r); err != nil {
++		t.Fatal(err)
++	}
++	if l := e.line(t, "tunnel_down"); l != "" {
++		t.Errorf("its route is disabled: %s", l)
++	}
++	for i := range 6 {
++		id, _ := e.tunnel(t, fmt.Sprintf("t%d", i), "")
++		p := e.pool(t, fmt.Sprintf("p%d", i), "tunnel:"+id)
++		if _, _, err := e.svc.CreateRoute(ctx, z.ID, &model.Route{Host: fmt.Sprintf("h%d.example.com", i), Pools: []string{p.ID}}); err != nil {
++			t.Fatal(err)
++		}
++	}
++	wantIn(t, e.line(t, "tunnel_down"), "6 tunnels without", " and 1 more")
++	e.svc.markSecretsStarted()
++	if l := e.line(t, "tunnel_down"); l != "" {
++		t.Errorf("edges with a connector may not have reported yet: %s", l)
++	}
++}
++
++func TestStatusCertificateEnding(t *testing.T) {
++	ctx := context.Background()
++	e := newRolloutEnv(t, nil)
++	z := e.zone(t, "example.com")
++	const day = 24 * time.Hour
++	now := e.clk.Now()
++	put := func(source model.CertSource, end time.Time, hosts ...string) string {
++		t.Helper()
++		c := &model.Certificate{Meta: model.Meta{ID: model.NewID(model.PrefixCertificate)}, ZoneID: z.ID, Hostnames: hosts,
++			Source: source, Status: model.CertActive, NotAfter: end}
++		if _, err := e.store.Update(ctx, func(tx store.Tx) error { return store.Create(tx, model.KindCertificate, c) }); err != nil {
++			t.Fatal(err)
++		}
++		return c.ID
++	}
++	put(model.CertManaged, now.Add(day), "managed.example.com")
++	id := put(model.CertUploaded, now.Add(14*day), "www.example.com", "a.example.com", "b.example.com")
++	if l := e.line(t, "certificate_ending"); l != "" {
++		t.Fatalf("14 days left: %s", l)
++	}
++	e.clk.Advance(time.Second)
++	wantIn(t, e.line(t, "certificate_ending"), "1 uploaded certificate with", "www.example.com and 2 other names ("+id+", ends "+stamp(now.Add(14*day))+")", "that no other valid certificate covers", "Upload a new one")
++	e.clk.Advance(14 * day)
++	wantIn(t, e.line(t, "certificate_ending"), id+", ended "+stamp(now.Add(14*day)))
++	for i := range 5 {
++		put(model.CertUploaded, now.Add(time.Duration(20+i)*day), fmt.Sprintf("h%d.example.com", i))
++	}
++	wantIn(t, e.line(t, "certificate_ending"), "6 uploaded certificates with", "names ("+id+", ended ", "h3.example.com (", " and 1 more")
++	if _, err := e.svc.DeleteCert(ctx, z.ID, id, 0); err != nil {
++		t.Fatal(err)
++	}
++	if l := e.line(t, "certificate_ending"); strings.Contains(l, id) {
++		t.Errorf("deleted: %s", l)
++	}
++}
++
++func TestStatusSetup(t *testing.T) {
++	bare := newEnv(t, func(o *Options) { o.Platform.Nameservers, o.Platform.EdgeAddrs, o.Platform.Zone = nil, nil, "" })
++	l := bare.lines(t, "setup: ")
++	if len(l) != 3 {
++		t.Fatalf("lines %q", l)
++	}
++	for i, flag := range []string{"-nameserver", "-edge-addr", "-delegation-resolver"} {
++		wantIn(t, l[i], flag)
++	}
++	wantIn(t, l[1], `PATCH /api/v1/nodes/{node_id} with {"addrs": ["IP"]}`) // of an edge that is enrolled
++	bare.enroll(t, "fra-1", "192.0.2.1")
++	if l := bare.lines(t, "setup: "); len(l) != 2 || strings.Contains(l[1], "-edge-addr") {
++		t.Errorf("with the address of an enrolled edge: %q", l)
++	}
++	full := newEnv(t, func(o *Options) { o.CheckDelegation = (&fakeDelegation{}).check })
++	if l := full.lines(t, "setup: "); len(l) != 0 {
++		t.Errorf("all set: %q", l)
++	}
++}
++
++// brokenStore is a store that cannot be read.
++type brokenStore struct{ store.Store }
++
++func (brokenStore) View(context.Context, func(store.Tx) error) error {
++	return errors.New("disk on fire")
++}
++
++func TestStatusStoreUnreadable(t *testing.T) {
++	e := newEnv(t)
++	e.svc.store = brokenStore{e.store}
++	l := e.lines(t, "status of ")
++	for _, what := range []string{"edges", "tunnels", "uploaded certificates", "the set-up"} {
++		if !slices.Contains(l, "status of "+what+" unavailable: disk on fire") {
++			t.Errorf("no line for %s in %q", what, l)
++		}
++	}
++}
+diff --git a/internal/rollout/budget.go b/internal/rollout/budget.go
+index 950a082..e92318f 100644
+--- a/internal/rollout/budget.go
++++ b/internal/rollout/budget.go
+@@ -374,9 +374,12 @@ func (b *Budget) check(prev, next *edgeconfig.Config, ps, ns map[string]SectionS
+ 		window += " before the hold at " + end.UTC().Format(time.RFC3339)
+ 	}
+ 	pct := int64(l.MaxShrinkPercent)
++	// The history counts the managed rulesets together, so their peak is only
++	// compared while next executes one (executedRulesets).
++	managed := len(executedRulesets(next)) > 0
+ 	var vs []Violation
+ 	for _, s := range sectionNames {
+-		if s == "total" || slices.Contains(l.Exempt, s) || heldForShrink(held, s) {
++		if s == "total" || s == managedRules && !managed || slices.Contains(l.Exempt, s) || heldForShrink(held, s) {
+ 			continue
+ 		}
+ 		peak := 0
+diff --git a/internal/rollout/guard.go b/internal/rollout/guard.go
+index adac2bb..fb23f07 100644
+--- a/internal/rollout/guard.go
++++ b/internal/rollout/guard.go
+@@ -286,7 +286,7 @@ type artifactKey struct {
+ 
+ // label is how violation messages name the artifact.
+ func (k artifactKey) label() string {
+-	if k.section == "managed_rules" {
++	if k.section == managedRules {
+ 		return "managed ruleset " + k.name
+ 	}
+ 	return "list " + k.name
+@@ -319,7 +319,7 @@ func artifactStats(c *edgeconfig.Config) map[artifactKey]SectionStats {
+ 	}
+ 	for i := range c.ManagedRulesets {
+ 		rs := &c.ManagedRulesets[i]
+-		k := artifactKey{"managed_rules", rs.ID}
++		k := artifactKey{managedRules, rs.ID}
+ 		s := out[k]
+ 		for j := range rs.Rules {
+ 			s.add(encodedSize(&rs.Rules[j]))
+@@ -329,6 +329,35 @@ func artifactStats(c *edgeconfig.Config) map[artifactKey]SectionStats {
+ 	return out
+ }
+ 
++// managedRules is the section of the managed rulesets.
++const managedRules = "managed_rules"
++
++// executedRulesets returns the IDs of the managed rulesets that a rule of
++// some zone of c executes. The compiler publishes only those, so the last zone
++// that turns its WAF off takes the ruleset out of the config. That is no loss:
++// the emptied and shrink rules, and the change budget, judge only rulesets
++// that the next config still executes. The zones' rules that execute them are
++// counted in the rules section, which is judged as any other.
++func executedRulesets(c *edgeconfig.Config) map[string]bool {
++	out := make(map[string]bool)
++	if c == nil {
++		return out
++	}
++	for i := range c.Zones {
++		if c.Zones[i].Policy == nil {
++			continue
++		}
++		for _, ph := range c.Zones[i].Policy.Phases {
++			for _, r := range ph.Rules {
++				if r.Params != nil && r.Params.Execute != nil {
++					out[r.Params.Execute.Ruleset] = true
++				}
++			}
++		}
++	}
++	return out
++}
++
+ // checkArtifacts judges every generated artifact present in prev and next
+ // (see above), in section order and then by name, listing at most
+ // maxArtifactViolations violations.
+@@ -349,8 +378,12 @@ func checkArtifacts(prev, next *edgeconfig.Config, l Limits) []Violation {
+ 		omitted *artifactKey // the first artifact not listed
+ 		rule    string       // its first rule
+ 	)
++	executed := executedRulesets(next)
+ 	for _, k := range keys {
+ 		v := judge(pa[k], na[k], l, unitArtifact)
++		if k.section == managedRules && !executed[k.name] {
++			v.emptied, v.shrink = false, false // no zone runs it: its rules are no loss
++		}
+ 		n := v.count()
+ 		if n == 0 {
+ 			continue
+@@ -535,6 +568,15 @@ type Violation struct {
+ 	Message  string `json:"message"` // e.g. "zones: 120 -> 3 (-97%)"
+ }
+ 
++// Plain returns v in words: "zones went from 120 to 3 (-97%)".
++func (v Violation) Plain() string {
++	what, change, ok := strings.Cut(v.Message, ": ")
++	if !ok || v.Rule == RuleInternal || !strings.Contains(change, " -> ") {
++		return v.Message
++	}
++	return what + " went from " + strings.ReplaceAll(change, " -> ", " to ")
++}
++
+ // Check compares next with prev and returns the reasons to hold next for
+ // approval: the sections' violations ordered by section (see Sections),
+ // then the generated artifacts'. A nil prev (nothing to compare with) yields
+@@ -565,6 +607,14 @@ func CheckWithBudget(prev, next *edgeconfig.Config, b *Budget, now time.Time, l
+ 	}()
+ 	l = l.withDefaults()
+ 	ps, ns := Stats(prev), Stats(next)
++	// Only the rules of rulesets that next still executes can be lost.
++	managed, executed := ps[managedRules], executedRulesets(next)
++	for i := range prev.ManagedRulesets {
++		if rs := &prev.ManagedRulesets[i]; !executed[rs.ID] {
++			managed.Items -= len(rs.Rules)
++		}
++	}
++	ps[managedRules] = managed
+ 	for _, s := range sectionNames {
+ 		if slices.Contains(l.Exempt, s) {
+ 			continue
+diff --git a/internal/rollout/guard_managed_test.go b/internal/rollout/guard_managed_test.go
+new file mode 100644
+index 0000000..0fc95f5
+--- /dev/null
++++ b/internal/rollout/guard_managed_test.go
+@@ -0,0 +1,98 @@
++package rollout
++
++import (
++	"fmt"
++	"slices"
++	"testing"
++	"time"
++
++	"github.com/Praximations/cloudflare/internal/edgeconfig"
++)
++
++// executed is a config whose managed rulesets have the rules of sets, with
++// one zone for each of ids that executes that ruleset, next to a rule of its
++// own (so that turning the WAF off does not empty the rules section).
++func executed(rev uint64, sets map[string]int, ids ...string) *edgeconfig.Config {
++	c := edgeconfig.Empty()
++	c.Epoch, c.Rev = "ep", rev
++	for _, id := range []string{"core", "other"} {
++		if n, ok := sets[id]; ok {
++			c.ManagedRulesets = append(c.ManagedRulesets, managed(id, n).ManagedRulesets...)
++		}
++	}
++	for i, id := range append(ids, "") {
++		ph := edgeconfig.Phase{Name: "firewall_managed", Rules: []edgeconfig.Rule{{ID: "own", Expression: "true", Action: "log"}}}
++		if id != "" {
++			ph.Rules = append(ph.Rules, edgeconfig.Rule{ID: "platform-waf", Expression: "true", Action: "execute",
++				Params: &edgeconfig.ActionParams{Execute: &edgeconfig.Execute{Ruleset: id}}})
++		}
++		c.Zones = append(c.Zones, edgeconfig.Zone{ID: fmt.Sprint("z", i), Name: fmt.Sprintf("z%d.test", i),
++			Policy: &edgeconfig.Policy{Phases: []edgeconfig.Phase{ph}}})
++	}
++	return c
++}
++
++// The rules of a managed ruleset are no loss once no zone executes it: the
++// last zone that turned its WAF off took it out of the config. While a zone
++// executes it, a ruleset that lost its rules is held as before.
++func TestCheckManagedRulesOfNoZone(t *testing.T) {
++	core := map[string]int{"core": 51}
++	section, artifact := hit{"managed_rules", RuleEmptied}, hit{"managed_rules/core", RuleShrink}
++	for _, tc := range []struct {
++		name       string
++		prev, next *edgeconfig.Config
++		want       []hit
++	}{
++		{"the last zone turns it off", executed(1, core, "core"), executed(2, nil), nil},
++		{"one of two zones turns it off", executed(1, core, "core", "core"), executed(2, core, "core"), nil},
++		{"gone although a zone executes it", executed(1, core, "core", "core"), executed(2, nil, "core"), []hit{section}},
++		{"empty although a zone executes it", executed(1, core, "core"), executed(2, map[string]int{"core": 0}, "core"),
++			[]hit{section, {"managed_rules/core", RuleEmptied}}},
++		{"shrunk while a zone executes it", executed(1, core, "core"), executed(2, map[string]int{"core": 20}, "core"),
++			[]hit{{"managed_rules", RuleShrink}, artifact}},
++		{"shrunk while no zone executes it", executed(1, core, "core"), executed(2, map[string]int{"core": 20}), nil},
++		{"another ruleset stays", executed(1, map[string]int{"core": 51, "other": 12}, "core", "other"),
++			executed(2, map[string]int{"other": 12}, "other"), nil},
++		{"another ruleset shrinks", executed(1, map[string]int{"core": 51, "other": 12}, "core", "other"),
++			executed(2, map[string]int{"other": 6}, "other"), []hit{{"managed_rules", RuleShrink}, {"managed_rules/other", RuleShrink}}},
++	} {
++		if got := hits(Check(tc.prev, tc.next, Limits{})); !slices.Equal(got, tc.want) {
++			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
++		}
++	}
++}
++
++// The change budget follows the same rule.
++func TestBudgetManagedRulesOfNoZone(t *testing.T) {
++	core := map[string]int{"core": 51}
++	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
++	on, off := executed(1, core, "core"), executed(2, nil)
++	var b Budget
++	b.Stable(on, nil, now, time.Hour)
++	b.Stable(off, on, now.Add(time.Minute), time.Hour)
++	now = now.Add(2 * time.Minute)
++	if vs := CheckWithBudget(off, executed(3, nil), &b, now, Limits{}); len(vs) != 0 {
++		t.Errorf("a write after the WAF was turned off: %v", vs)
++	}
++	if got := hits(CheckWithBudget(off, executed(3, map[string]int{"core": 20}, "core"), &b, now, Limits{})); !slices.Equal(got, []hit{{"managed_rules", RuleBudgetShrink}}) {
++		t.Errorf("a zone executes a ruleset of 20 of the 51 rules: %v", got)
++	}
++}
++
++func TestViolationPlain(t *testing.T) {
++	for msg, want := range map[string]string{
++		"managed_rules: 51 -> 0 (emptied)":                     "managed_rules went from 51 to 0 (emptied)",
++		"list bots: 60 -> 120 items (x2.00)":                   "list bots went from 60 to 120 items (x2.00)",
++		"total: 1.0 MiB -> 2.0 MiB (x2.00), 5 -> 10 items":     "total went from 1.0 MiB to 2.0 MiB (x2.00), 5 to 10 items",
++		"zones: 5 removed within 1h, 25% of the 20 it had":     "zones: 5 removed within 1h, 25% of the 20 it had",
++		"zones: 12 -> 0 within 1h (emptied; since revision 4)": "zones went from 12 to 0 within 1h (emptied; since revision 4)",
++	} {
++		if got := (Violation{Rule: RuleShrink, Message: msg}).Plain(); got != want {
++			t.Errorf("Plain(%q) = %q, want %q", msg, got, want)
++		}
++	}
++	internal := Violation{Rule: RuleInternal, Message: "candidate 7 was halted (edge a: x -> y); approve"}
++	if got := internal.Plain(); got != internal.Message {
++		t.Errorf("Plain of an internal violation = %q", got)
++	}
++}
+diff --git a/internal/rollout/guard_test.go b/internal/rollout/guard_test.go
+index 58cc290..8311bea 100644
+--- a/internal/rollout/guard_test.go
++++ b/internal/rollout/guard_test.go
+@@ -288,7 +288,8 @@ func TestCheck(t *testing.T) {
+ 				{"zones", RuleEmptied}, {"records", RuleEmptied}, {"proxied", RuleEmptied}, {"hosts", RuleEmptied},
+ 				{"routes", RuleEmptied}, {"pools", RuleEmptied}, {"origins", RuleEmptied}, {"certs", RuleEmptied},
+ 				{"rules", RuleEmptied}, {"lists", RuleEmptied}, {"list_items", RuleEmptied},
+-				{"managed_rules", RuleEmptied}, {"tunnels", RuleEmptied}, {"edge_addrs", RuleEmptied},
++				// not managed_rules: no zone executes the ruleset any more
++				{"tunnels", RuleEmptied}, {"edge_addrs", RuleEmptied},
+ 			}},
+ 		{name: "one tunnel removed", prev: sampleConfig(), next: func() *edgeconfig.Config {
+ 			c := sampleConfig()

@@ -385,6 +385,7 @@ func New(o Options) (*Service, error) {
 		secrets:         newSecretState(o),
 	}
 	ro.startRev = uint64(o.Store.Rev()) // before anything here writes
+	o.Hub.PublishedBefore(o.Store.Epoch(), ro.startRev)
 	// Share the lists and pools an earlier version stored with the zones
 	// that use them, before anything is served (sharing.go).
 	if err := svc.shareStoredObjects(context.Background()); err != nil {

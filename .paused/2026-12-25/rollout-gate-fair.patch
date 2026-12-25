@@ -1,5 +1,20 @@
+diff --git a/internal/configsync/source.go b/internal/configsync/source.go
+index 6e0f586..ed55e17 100644
+--- a/internal/configsync/source.go
++++ b/internal/configsync/source.go
+@@ -108,6 +108,10 @@ type GateMetrics struct {
+ 	Errors5xx  uint64    `json:"errors_5xx"`  // responses with status >= 500 (origin or edge)
+ 	EdgeErrors uint64    `json:"edge_errors"` // edge-internal failures (recovered panics, module faults)
+ 	Panics     uint64    `json:"panics"`      // recovered panics in any stage
++	// Excluded5xx are those of Errors5xx that Applied cannot have caused: the
++	// origin's, for a zone that it serves exactly as the config the edge ran
++	// before did, and answers that a rule asks for. Older edges omit it.
++	Excluded5xx uint64 `json:"excluded_5xx,omitempty"`
+ }
+ 
+ // Revert describes an automatic local revert to last-known-good.
 diff --git a/internal/edge/edge.go b/internal/edge/edge.go
-index f0e38785d3f5fa2fb7b56f0b7a29d4dd537fbe4b..cd09bd6e8c8e14dc8e9f13e9e545a7a9c79be897 100644
+index f0e3878..d97ae38 100644
 --- a/internal/edge/edge.go
 +++ b/internal/edge/edge.go
 @@ -785,6 +785,7 @@ func (e *Edge) verifyAndBuild(cfg *edgeconfig.Config) (*generation, error) {
@@ -10,37 +25,29 @@ index f0e38785d3f5fa2fb7b56f0b7a29d4dd537fbe4b..cd09bd6e8c8e14dc8e9f13e9e545a7a9
  	e.cur = &install{
  		gen:       g,
  		at:        e.now(),
-@@ -942,12 +943,14 @@ func (e *Edge) gateLocked() configsync.GateMetrics {
- 	// are not counted. Answers 503 edge_too_old are no errors either: the
- 	// config asks for them, and one zone must not halt a rollout for all.
- 	// They stay in Requests: without them the errors of the other zones
--	// would weigh more here than on an edge that serves the zone.
-+	// would weigh more here than on an edge that serves the zone. The same
-+	// goes for the 5xx answers this config cannot have caused
-+	// (proxy.Stats.Unchanged5xx): the origin's, for a zone it left as it was.
- 	secFaults := sub(s.PhaseFailures, sb.PhaseFailures) - min(sub(s.FailClosed, sb.FailClosed), sub(s.PhaseFailures, sb.PhaseFailures))
- 	return configsync.GateMetrics{
- 		Since:      in.at,
- 		Requests:   sub(p.Requests, pb.Requests),
--		Errors5xx:  sub(sub(p.Errors5xx, pb.Errors5xx), sub(p.EdgeTooOld, pb.EdgeTooOld)),
-+		Errors5xx:  sub(sub(p.Errors5xx, pb.Errors5xx), sub(p.EdgeTooOld, pb.EdgeTooOld)+sub(p.Unchanged5xx, pb.Unchanged5xx)),
+@@ -950,6 +951,8 @@ func (e *Edge) gateLocked() configsync.GateMetrics {
+ 		Errors5xx:  sub(sub(p.Errors5xx, pb.Errors5xx), sub(p.EdgeTooOld, pb.EdgeTooOld)),
  		EdgeErrors: sub(p.EdgeErrors, pb.EdgeErrors) + secFaults + sub(c.Errors, cb.Errors),
  		Panics:     sub(p.Panics, pb.Panics) + sub(s.Panics, sb.Panics) + sub(d.Panics, db.Panics),
++		// Of Errors5xx: the control plane leaves them out where it may.
++		Excluded5xx: sub(p.Unchanged5xx, pb.Unchanged5xx),
  	}
+ }
+ 
 diff --git a/internal/edge/metrics.go b/internal/edge/metrics.go
-index 41089fa17e7a86b7668eb8e358f7e1969322bb19..60798bdb91c7286d88465cb1fa56f6f6209028f7 100644
+index 41089fa..f429d8a 100644
 --- a/internal/edge/metrics.go
 +++ b/internal/edge/metrics.go
 @@ -91,6 +91,7 @@ func (e *Edge) registerMetrics() {
  		{"edge_proxy_edge_errors_total", "Requests answered internal_error or policy_unavailable.", px(func(s proxy.Stats) uint64 { return s.EdgeErrors })},
  		{"edge_proxy_edge_responses_total", "Requests the edge answered itself (any edge error code).", px(func(s proxy.Stats) uint64 { return s.EdgeResponses })},
  		{"edge_proxy_origin_forbidden_total", "Requests answered 502 origin_forbidden: the origin dial policy refused the origin address (not an edge error).", px(func(s proxy.Stats) uint64 { return s.OriginForbidden })},
-+		{"edge_gate_excluded_5xx_total", "Requests answered with a 5xx status that the rollout gate does not count as an error: the origin failed and the config that served the request had not changed the zone, a rule of the zone asks for the answer, or edge_too_old.", px(func(s proxy.Stats) uint64 { return s.Unchanged5xx + s.EdgeTooOld })},
++		{"edge_gate_excluded_5xx_total", "Requests answered with a 5xx status that the rollout gate does not hold against the config that served them: the origin failed and the config had not changed the zone, a rule of the zone asks for the answer, or edge_too_old.", px(func(s proxy.Stats) uint64 { return s.Unchanged5xx + s.EdgeTooOld })},
  		{"edge_proxy_panics_total", "Panics recovered by the proxy.", px(func(s proxy.Stats) uint64 { return s.Panics })},
  		{"edge_proxy_hook_panics_total", "Panics recovered in the request completion hook.", px(func(s proxy.Stats) uint64 { return s.HookPanics })},
  
 diff --git a/internal/edge/newer_config_test.go b/internal/edge/newer_config_test.go
-index 2290e5469e6ffe289452881956c0a9dbc94e78cc..5de736a5a6add1ccca7ebda2157252c9a23ee5f2 100644
+index 2290e54..2acb578 100644
 --- a/internal/edge/newer_config_test.go
 +++ b/internal/edge/newer_config_test.go
 @@ -255,7 +255,9 @@ func TestEdgeTooOldIsNoErrorInTheGate(t *testing.T) {
@@ -49,13 +56,13 @@ index 2290e5469e6ffe289452881956c0a9dbc94e78cc..5de736a5a6add1ccca7ebda2157252c9
  			observe()
 -			mustLoad(t, canary, threeZones(t, 2, false, tc.candidate))
 +			// The candidate changes the loop token too, which concerns every
-+			// zone: the gate counts all origin errors (unchanged.go).
++			// zone: it can have caused all origin errors (unchanged.go).
 +			mustLoad(t, canary, threeZones(t, 2, false, tc.candidate, func(c *edgeconfig.Config) { c.Platform.CDNLoopToken = "other" }))
  			clock.Advance(time.Second)
  			sendMix(control, 50, tc.dead, tc.fail)
  			sendMix(canary, 50, tc.dead, tc.failNow)
 diff --git a/internal/edge/proxy/ingress.go b/internal/edge/proxy/ingress.go
-index d72a0cefb931d9bcd1708636741ea2e62b1771f5..608fe05c0b639cf56aa53c81b9091fc6091a7d04 100644
+index d72a0ce..608fe05 100644
 --- a/internal/edge/proxy/ingress.go
 +++ b/internal/edge/proxy/ingress.go
 @@ -171,7 +171,7 @@ func (v *View) finish(rec *responseRecorder, r *http.Request, info *reqctx.Info)
@@ -68,17 +75,17 @@ index d72a0cefb931d9bcd1708636741ea2e62b1771f5..608fe05c0b639cf56aa53c81b9091fc6
  		v.accessLog(r.Context(), r, info, status, bytes, dur)
  	}
 diff --git a/internal/edge/proxy/stats.go b/internal/edge/proxy/stats.go
-index feb12ef0d8c601602fae02073a8d19ad22c69f8e..21132b86d748ba4e0f1945ceb70860978021ce52 100644
+index feb12ef..895db47 100644
 --- a/internal/edge/proxy/stats.go
 +++ b/internal/edge/proxy/stats.go
 @@ -54,6 +54,11 @@ type Stats struct {
  	// Requests, Errors5xx and EdgeResponses but never of EdgeErrors: the
  	// config asks for this answer.
  	EdgeTooOld uint64
-+	// Unchanged5xx counts the answers with status >= 500 that say nothing
-+	// about this snapshot's config: the origin's, for a zone the config did
-+	// not change (SetUnchangedZones), and every rule_answer. See
-+	// notFromConfig. They are part of Requests and Errors5xx.
++	// Unchanged5xx counts the answers with status >= 500 that this snapshot's
++	// config cannot have caused: the origin's, for a zone the config did not
++	// change (SetUnchangedZones), and every rule_answer. They are part of
++	// Requests and Errors5xx.
 +	Unchanged5xx uint64
  }
  
@@ -157,7 +164,7 @@ index feb12ef0d8c601602fae02073a8d19ad22c69f8e..21132b86d748ba4e0f1945ceb7086097
  
 diff --git a/internal/edge/proxy/stats_test.go b/internal/edge/proxy/stats_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..cf2cf953b8554036db24b76b3bc056953261a15c
+index 0000000..cf2cf95
 --- /dev/null
 +++ b/internal/edge/proxy/stats_test.go
 @@ -0,0 +1,72 @@
@@ -234,7 +241,7 @@ index 0000000000000000000000000000000000000000..cf2cf953b8554036db24b76b3bc05695
 +	}
 +}
 diff --git a/internal/edge/proxy/view.go b/internal/edge/proxy/view.go
-index bebad0e997bb338e9dae111ad0f58eef668fa163..a5a0eedcee9e1910913a7c5360cd7b14a8ac641d 100644
+index bebad0e..a5a0eed 100644
 --- a/internal/edge/proxy/view.go
 +++ b/internal/edge/proxy/view.go
 @@ -97,7 +97,8 @@ type View struct {
@@ -249,10 +256,10 @@ index bebad0e997bb338e9dae111ad0f58eef668fa163..a5a0eedcee9e1910913a7c5360cd7b14
  type zoneView struct {
 diff --git a/internal/edge/unchanged.go b/internal/edge/unchanged.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..ce2b9f2f876d3c1e2960e41d03bc23cb4f502ccb
+index 0000000..fb8effa
 --- /dev/null
 +++ b/internal/edge/unchanged.go
-@@ -0,0 +1,136 @@
+@@ -0,0 +1,141 @@
 +package edge
 +
 +import (
@@ -266,14 +273,16 @@ index 0000000000000000000000000000000000000000..ce2b9f2f876d3c1e2960e41d03bc23cb
 +)
 +
 +// markUnchangedLocked tells the proxy view of g, before g serves, which zones
-+// g serves exactly as the config live until now. The rollout gate does not
-+// count their origins' errors against g (gateLocked). The first config counts
-+// in full, and so does every zone if the comparison panics: a fault here
-+// must not keep the edge from its new config. e.mu is held.
++// g serves exactly as the config live until now. Their origins' errors cannot
++// be the doing of g (GateMetrics.Excluded5xx). The first config after a start
++// has nothing to compare with, so no zone is unchanged, and none is if the
++// comparison panics: a fault here must not keep the edge from its new config.
++// e.mu is held.
 +//
-+// The config live until now is the one the rollout compares g with: the
-+// control plane replaces no revision that is still rolling out by the next
-+// one.
++// The config live until now need not be the stable one: after a halt or a
++// restart of the control plane the edge can go from one candidate to the next.
++// The rollout controller takes Excluded5xx only from an edge that came from
++// the stable revision.
 +func (e *Edge) markUnchangedLocked(g *generation) {
 +	var ids map[string]bool
 +	defer func() {
@@ -360,6 +369,9 @@ index 0000000000000000000000000000000000000000..ce2b9f2f876d3c1e2960e41d03bc23cb
 +	return &out
 +}
 +
++// listNameChars are the characters of a list's name.
++const listNameChars = "abcdefghijklmnopqrstuvwxyz0123456789_"
++
 +// usesAny reports whether z routes to one of pools, or has a rule that uses
 +// one of lists or rulesets.
 +func usesAny(z *edgeconfig.Zone, pools, lists, rulesets map[string]bool) bool {
@@ -380,8 +392,8 @@ index 0000000000000000000000000000000000000000..ce2b9f2f876d3c1e2960e41d03bc23cb
 +			if r.Params != nil && r.Params.Execute != nil && rulesets[r.Params.Execute.Ruleset] {
 +				return true
 +			}
-+			for name := range lists {
-+				if strings.Contains(r.Expression, "$"+name) {
++			for _, s := range strings.Split(r.Expression, "$")[1:] {
++				if lists[s[:len(s)-len(strings.TrimLeft(s, listNameChars))]] {
 +					return true
 +				}
 +			}
@@ -391,7 +403,7 @@ index 0000000000000000000000000000000000000000..ce2b9f2f876d3c1e2960e41d03bc23cb
 +}
 diff --git a/internal/edge/unchanged_test.go b/internal/edge/unchanged_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..f3eae832b5c856606d68e0d5382c1d3e88c42444
+index 0000000..df97f47
 --- /dev/null
 +++ b/internal/edge/unchanged_test.go
 @@ -0,0 +1,341 @@
@@ -430,11 +442,13 @@ index 0000000000000000000000000000000000000000..f3eae832b5c856606d68e0d5382c1d3e
 +
 +// fullZones is a config of n zones, z0 to z<n-1>, that use everything a
 +// zone can use: z<i> routes to pool p<i> through tunnel t<i> and to the
-+// shared pool "shared", and its rules use list l<i%3> and ruleset "waf".
++// shared pool "shared", and its rules use one of three lists and ruleset
++// "waf". The name of each list is the start of the next one's.
 +func fullZones(n int) *edgeconfig.Config {
 +	c := &edgeconfig.Config{Schema: 1, Epoch: testEpoch, Rev: 1, Platform: edgeconfig.Platform{ProxiedTTL: 60, CDNLoopToken: "platform"}}
-+	for i := range 3 {
-+		c.Lists = append(c.Lists, edgeconfig.List{Name: fmt.Sprintf("l%d", i), Kind: "ip", Items: []string{"192.0.2.0/24", "198.51.100.7"}})
++	lists := []string{"office", "office2", "office2_ips"}
++	for _, name := range lists {
++		c.Lists = append(c.Lists, edgeconfig.List{Name: name, Kind: "ip", Items: []string{"192.0.2.0/24", "198.51.100.7"}})
 +	}
 +	c.ManagedRulesets = []edgeconfig.ManagedRuleset{
 +		{ID: "waf", Version: "1", Rules: []edgeconfig.ManagedRule{{ID: "m1", Expression: `http.path contains "/etc/passwd"`, Action: "block", Paranoia: 1}}},
@@ -452,7 +466,7 @@ index 0000000000000000000000000000000000000000..f3eae832b5c856606d68e0d5382c1d3e
 +			Access:   &edgeconfig.Access{ServiceTokens: []edgeconfig.ServiceToken{{ID: "st", Name: "ci", SecretSHA256: hashHex(name), ExpiresAt: t0}}},
 +			Policy: &edgeconfig.Policy{ChallengeKey: challengeKey, Bot: &edgeconfig.BotConfig{Version: "1", BadUserAgents: []string{"curl/", "python-requests"}}, Phases: []edgeconfig.Phase{
 +				{Name: "firewall", Rules: []edgeconfig.Rule{
-+					{ID: "list", Expression: fmt.Sprintf("ip.src in $l%d", i%3), Action: "block", Params: &edgeconfig.ActionParams{Status: 403}},
++					{ID: "list", Expression: "(ip.src in $" + lists[i%3] + ")", Action: "block", Params: &edgeconfig.ActionParams{Status: 403}},
 +					{ID: "admin", Expression: `http.path starts_with "/admin"`, Action: "challenge"},
 +				}},
 +				{Name: "ratelimit", Rules: []edgeconfig.Rule{{ID: "rl", Expression: "true", Action: "rate_limit", Params: &edgeconfig.ActionParams{RateLimit: &edgeconfig.RateLimit{
@@ -545,17 +559,18 @@ index 0000000000000000000000000000000000000000..f3eae832b5c856606d68e0d5382c1d3e
 +	return e.gateLocked()
 +}
 +
-+// wantGate checks requests and errors of the gate.
-+func wantGate(t *testing.T, e *Edge, what string, requests, errors uint64) {
++// wantGate checks the gate: every request failed, and the config cannot have
++// caused excluded of the failures.
++func wantGate(t *testing.T, e *Edge, what string, requests, excluded uint64) {
 +	t.Helper()
-+	if g := gateOf(e); g.Requests != requests || g.Errors5xx != errors || g.EdgeErrors != 0 || g.Panics != 0 {
-+		t.Fatalf("%s: gate %+v, want %d requests with %d 5xx", what, g, requests, errors)
++	if g := gateOf(e); g.Requests != requests || g.Errors5xx != requests || g.Excluded5xx != excluded || g.EdgeErrors != 0 || g.Panics != 0 {
++		t.Fatalf("%s: gate %+v, want %d requests, all of them 5xx, with %d excluded", what, g, requests, excluded)
 +	}
 +}
 +
-+// The gate counts an origin's errors only for the zones the config changed
-+// against the one before it.
-+func TestGateLeavesOutUnchangedZones(t *testing.T) {
++// The gate counters say which errors are those of origins of zones that the
++// config left as they were in the one before it.
++func TestGateExcludesUnchangedZones(t *testing.T) {
 +	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusInternalServerError) }))
 +	t.Cleanup(origin.Close)
 +	// dead.test routes to a closed port, failing.test to an origin that
@@ -590,31 +605,31 @@ index 0000000000000000000000000000000000000000..f3eae832b5c856606d68e0d5382c1d3e
 +
 +	mustLoad(t, e, config(1))
 +	send()
-+	wantGate(t, e, "the first config counts in full", 8, 8)
++	wantGate(t, e, "the first config", 8, 0)
 +
 +	mustLoad(t, e, config(2, func(c *edgeconfig.Config) {
 +		c.Zones[1].Records = append(c.Zones[1].Records, "new.dead.test. 60 IN TXT \"x\"")
 +	}))
 +	send()
-+	wantGate(t, e, "a new TXT record", 8, 0)
++	wantGate(t, e, "a new TXT record", 8, 8)
 +	if s := e.rts.proxy.Stats(); s.Errors5xx != 16 || s.Unchanged5xx != 8 {
 +		t.Fatalf("process counters %+v, want 16 5xx, 8 of them of unchanged zones", s)
 +	}
 +
 +	mustLoad(t, e, config(3, func(c *edgeconfig.Config) { c.Pools[1].Origins[0].Weight = 2 }))
 +	send()
-+	wantGate(t, e, "the pool of dead.test changed", 8, 5)
++	wantGate(t, e, "the pool of dead.test changed", 8, 3)
 +
 +	mustLoad(t, e, config(4, func(c *edgeconfig.Config) { c.Pools[1].Origins[0].Weight = 2; c.Lists[0].Items[0] = "198.18.0.0/15" }))
 +	send()
-+	wantGate(t, e, "a list both zones use changed", 8, 8)
++	wantGate(t, e, "a list both zones use changed", 8, 0)
 +
-+	// A second edge start: the config counts in full again, as the first one.
++	// A second edge start: nothing is excluded, as for the first config.
 +	e2 := newTestEdge(t, Options{})
 +	e, e2 = e2, e
 +	mustLoad(t, e, config(4))
 +	send()
-+	wantGate(t, e, "after a restart", 8, 8)
++	wantGate(t, e, "after a restart", 8, 0)
 +	e = e2
 +
 +	body := admin(e.AdminHandler(), "/metrics", "").Body.String()
@@ -624,8 +639,7 @@ index 0000000000000000000000000000000000000000..f3eae832b5c856606d68e0d5382c1d3e
 +}
 +
 +// A config that comes back is compared with the one it replaces, and its
-+// counters start again: what it excluded in its earlier life is not
-+// subtracted twice.
++// counters start again.
 +func TestGateOfAReinstatedConfig(t *testing.T) {
 +	origin := newOrigin(t, "a")
 +	clock := newClock()
@@ -646,15 +660,15 @@ index 0000000000000000000000000000000000000000..f3eae832b5c856606d68e0d5382c1d3e
 +	v2 := testConfig(t, 2, origin.URL, dead(1))
 +	mustLoad(t, e, v2)
 +	send(5)
-+	wantGate(t, e, "revision 2 changes nothing", 5, 0)
++	wantGate(t, e, "revision 2 changes nothing", 5, 5)
 +	markGood(t, e, clock)
 +	mustLoad(t, e, testConfig(t, 3, origin.URL, dead(2)))
 +	send(4)
-+	wantGate(t, e, "revision 3 changes the pool", 4, 4)
++	wantGate(t, e, "revision 3 changes the pool", 4, 0)
 +	mustLoad(t, e, v2) // the rollout of 3 was aborted
 +	wantGate(t, e, "revision 2 again", 0, 0)
 +	send(6)
-+	wantGate(t, e, "revision 2 again differs from 3", 6, 6)
++	wantGate(t, e, "revision 2 again differs from 3", 6, 0)
 +}
 +
 +// A panic in the comparison does not stop the new config: it is served, every
@@ -678,7 +692,7 @@ index 0000000000000000000000000000000000000000..f3eae832b5c856606d68e0d5382c1d3e
 +	if st := e.Status(); st.Applied.Rev != 2 {
 +		t.Fatalf("runs revision %d, want 2", st.Applied.Rev)
 +	}
-+	wantGate(t, e, "after the panic", 1, 1)
++	wantGate(t, e, "after the panic", 1, 0)
 +	if l := logs.lines("comparing the new config with the previous one panicked"); len(l) != 1 {
 +		t.Fatalf("%d log lines, want 1: %q", len(l), l)
 +	}
@@ -704,15 +718,13 @@ index 0000000000000000000000000000000000000000..f3eae832b5c856606d68e0d5382c1d3e
 +	}})
 +	mustLoad(t, e, testConfig(t, 1, origin.URL, failClosedPolicy))
 +	do(e.Handler(), "GET", "http://"+testHost+"/rule")
-+	if g := gateOf(e); g.Errors5xx != 0 || g.Requests != 1 {
-+		t.Fatalf("an answer a rule asks for, first config: %+v", g)
-+	}
++	wantGate(t, e, "an answer a rule asks for, first config", 1, 1)
 +	mustLoad(t, e, testConfig(t, 2, origin.URL, failClosedPolicy))
 +	for _, path := range []string{"/panic", "/unexplained", "/", "/rule"} {
 +		do(e.Handler(), "GET", "http://"+testHost+path)
 +	}
-+	if g := gateOf(e); g.Requests != 4 || g.Errors5xx != 3 || g.EdgeErrors != 2 || g.Panics != 1 {
-+		t.Fatalf("gate %+v, want 4 requests, 3 5xx (panic, unexplained, policy_unavailable), 2 edge errors, 1 panic", g)
++	if g := gateOf(e); g.Requests != 4 || g.Errors5xx != 4 || g.Excluded5xx != 1 || g.EdgeErrors != 2 || g.Panics != 1 {
++		t.Fatalf("gate %+v, want 4 requests, 4 5xx, 1 excluded (the rule's; not the panic, the unexplained 500 and policy_unavailable), 2 edge errors, 1 panic", g)
 +	}
 +}
 +
@@ -738,7 +750,7 @@ index 0000000000000000000000000000000000000000..f3eae832b5c856606d68e0d5382c1d3e
 +}
 diff --git a/internal/replay/r10_test.go b/internal/replay/r10_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..ec8811a3e096bd93903bf4e8cf7b0eafaa4f1058
+index 0000000..aba1c86
 --- /dev/null
 +++ b/internal/replay/r10_test.go
 @@ -0,0 +1,232 @@
@@ -748,7 +760,6 @@ index 0000000000000000000000000000000000000000..ec8811a3e096bd93903bf4e8cf7b0eaf
 +	"fmt"
 +	"io"
 +	"net/http"
-+	"slices"
 +	"strconv"
 +	"sync"
 +	"sync/atomic"
@@ -767,7 +778,7 @@ index 0000000000000000000000000000000000000000..ec8811a3e096bd93903bf4e8cf7b0eaf
 +	Name:       "a tenant's dead origin during another tenant's change",
 +	FaultClass: "5xx answers on the canary alone that the new config cannot have caused",
 +	Incident:   "none (found by review: 60 requests to any dead site froze every tenant's changes)",
-+	Protection: "the edge leaves the origin errors of zones the config did not change out of its gate counters",
++	Protection: "the edge tells the origin errors of zones the config did not change apart, and the 5xx gate halts only for the others",
 +}
 +
 +var scR10b = Scenario{
@@ -791,8 +802,11 @@ index 0000000000000000000000000000000000000000..ec8811a3e096bd93903bf4e8cf7b0eaf
 +}
 +
 +const (
-+	r10Edges       = 3
-+	r10MinRequests = 200 // the gate's default
++	r10Edges = 3
++	// Fewer than the gate's default, so that a busy machine answers as many
++	// while the canary bakes. A tenth of the answers fail, or more: far above
++	// the gate's limit.
++	r10MinRequests = 50
 +)
 +
 +// r10Env starts three edges, edge 0 the canary, that report every 50 ms. The
@@ -949,8 +963,8 @@ index 0000000000000000000000000000000000000000..ec8811a3e096bd93903bf4e8cf7b0eaf
 +
 +// testR10b: every edge has answered 1,500 requests well when a tenth of the
 +// requests to shop.test starts to fail at its origin, on every edge alike.
-+// Then a setting of shop.test changes, so its errors count on the canary, as
-+// they do on the other edges, whose revision created its route.
++// Then a setting of shop.test changes, so the candidate can have caused its
++// errors.
 +func testR10b(t *testing.T, res *Result) {
 +	env := r10Env(t)
 +	shop, rev := Site(env, "shop.test", env.Origin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -970,12 +984,10 @@ index 0000000000000000000000000000000000000000..ec8811a3e096bd93903bf4e8cf7b0eaf
 +	outage.Store(true)
 +	time.Sleep(300 * time.Millisecond) // reported by every edge: the control plane's counters are of the outage from here
 +	change := env.Call("PATCH", "/api/v1/zones/"+shop+"/settings", map[string]any{"min_tls_version": "1.3"}, nil)
-+	counted := slices.ContainsFunc(env.Edges()[1:], func(e *testenv.Edge) bool { return e.Status().Gate.Errors5xx > 0 })
 +	r10Judge(t, res, env, l, change)
-+	res.Check("the errors count on the edges on the stable revision", "yes", counted, "%v", counted)
 +}
 diff --git a/internal/rollout/controller.go b/internal/rollout/controller.go
-index 1ac4521a702488d98f508bed91e51a050464ce5a..0e8ba2988550e0019dc7a59765e45c0b354bb8c1 100644
+index 1ac4521..7faac73 100644
 --- a/internal/rollout/controller.go
 +++ b/internal/rollout/controller.go
 @@ -6,6 +6,7 @@ import (
@@ -986,17 +998,15 @@ index 1ac4521a702488d98f508bed91e51a050464ce5a..0e8ba2988550e0019dc7a59765e45c0b
  	"slices"
  	"strings"
  	"sync"
-@@ -129,12 +130,14 @@ func normalizePlan(p []Stage) []Stage {
+@@ -129,12 +130,13 @@ func normalizePlan(p []Stage) []Stage {
  // GateOptions parameterise the health gate. Zero fields take the defaults
  // (DefaultGateOptions).
  type GateOptions struct {
 -	// MinRequests: the 5xx comparison is made only when the candidate group
 -	// and the control group each served at least this many requests;
--	// below it the comparison abstains (neither halts nor holds a stage).
 +	// MinRequests: the error ratios are compared only when the candidate
-+	// group and the control group each served at least this many requests
-+	// since the candidate started; below it the comparison abstains (neither
-+	// halts nor holds a stage).
++	// group and the control group each served at least this many requests;
+ 	// below it the comparison abstains (neither halts nor holds a stage).
  	MinRequests uint64 `json:"min_requests"`
  	// MaxErrorRateDelta is the largest allowed absolute increase of the
 -	// candidate group's 5xx ratio over the control group's.
@@ -1005,27 +1015,27 @@ index 1ac4521a702488d98f508bed91e51a050464ce5a..0e8ba2988550e0019dc7a59765e45c0b
  	MaxErrorRateDelta float64 `json:"max_error_rate_delta"`
  	// ApplyTimeout is how long a targeted edge may take to apply the
  	// candidate, counted from when it was first targeted.
-@@ -248,6 +251,19 @@ type Controller struct {
+@@ -248,6 +250,19 @@ type Controller struct {
  	// (absent: none). A rejection that names no revision and differs from
  	// this baseline came after the offer: see gateFailureLocked.
  	rejectedBefore map[string]rejection
 +
-+	// gates holds the gate counters each edge of the last Observe reported.
++	// gates holds what each edge of the last Observe reported.
 +	gates map[string]gateReport
-+	// controlBase (rolling only) holds what those counters were when the
-+	// candidate started: the control group is judged by what came after
-+	// (sinceStartLocked).
++	// controlBase (rolling only) holds what gates was when the candidate
++	// started, to tell what the control group served since (sinceStartLocked).
 +	controlBase map[string]gateReport
 +}
 +
 +// gateReport is an edge's gate counters and the revision they are of.
 +type gateReport struct {
 +	applied configsync.Version
++	before  configsync.Version // what it was seen running before applied; zero if not seen
 +	gate    configsync.GateMetrics
  }
  
  // rejection is what an edge reported about the last config it rejected.
-@@ -302,7 +318,7 @@ func (c *Controller) Propose(epoch string, rev uint64, lane Lane, violations []V
+@@ -302,7 +317,7 @@ func (c *Controller) Propose(epoch string, rev uint64, lane Lane, violations []V
  	c.stage, c.stageStarted, c.bakeStart = 0, now, time.Time{}
  	c.halt = ""
  	c.held = cloneViolations(violations)
@@ -1034,35 +1044,51 @@ index 1ac4521a702488d98f508bed91e51a050464ce5a..0e8ba2988550e0019dc7a59765e45c0b
  	switch {
  	case len(c.held) > 0:
  		c.phase = PhaseHeld
-@@ -349,9 +365,13 @@ func (c *Controller) Abort() {
+@@ -349,8 +364,8 @@ func (c *Controller) Abort() {
  //   - Any edge reporting Rejected == Candidate or Reverted from Candidate,
  //     a targeted edge not on Candidate reporting a new rejection that names
  //     no revision (see below), any edge on Candidate with Panics > 0, a
 -//     candidate 5xx ratio more than MaxErrorRateDelta above the control
 -//     group's (once both groups have MinRequests), or a targeted edge not on
--//     Candidate ApplyTimeout after it was first targeted, halts the rollout.
 +//     candidate 5xx ratio or edge error ratio more than MaxErrorRateDelta
-+//     above the control group's (once both groups have MinRequests), or a
-+//     targeted edge not on Candidate ApplyTimeout after it was first
-+//     targeted, halts the rollout. The control group (the edges on Stable)
-+//     is judged by what it served since the candidate started, as the
-+//     candidate group is: trouble that starts meanwhile on all edges alike
-+//     would otherwise weigh less in counters that hold days of traffic.
++//     above the control group's (ratioFailureLocked), or a targeted edge not on
+ //     Candidate ApplyTimeout after it was first targeted, halts the rollout.
  //   - Status.Rejected is historical (an edge reports its last rejection
  //     until it restarts), so a rejection never halts a later candidate by
- //     itself. A rejection that names no revision (Rev 0 or no epoch: the
-@@ -383,8 +403,10 @@ func (c *Controller) Observe(edges []configsync.Status, now time.Time) {
+@@ -383,8 +398,17 @@ func (c *Controller) Observe(edges []configsync.Status, now time.Time) {
  	obs := dedupe(edges)
  	c.cohorts = make(map[string]string, len(obs))
  	c.rejections = make(map[string]rejection)
++	last := c.gates
 +	c.gates = make(map[string]gateReport, len(obs))
  	for i := range obs {
  		c.cohorts[obs[i].EdgeID] = obs[i].Cohort
-+		c.gates[obs[i].EdgeID] = gateReport{applied: obs[i].Applied, gate: obs[i].Gate}
++		g := gateReport{applied: obs[i].Applied, gate: obs[i].Gate}
++		if l := last[obs[i].EdgeID]; l.applied == g.applied {
++			g.before = l.before
++		} else {
++			g.before = l.applied
++		}
++		c.gates[obs[i].EdgeID] = g
  		if r := obs[i].Rejected; r != nil {
  			c.rejections[obs[i].EdgeID] = rejection{ver: *r, err: obs[i].Error}
  		}
-@@ -469,6 +491,8 @@ func (c *Controller) startRollingLocked(now time.Time) {
+@@ -395,11 +419,12 @@ func (c *Controller) Observe(edges []configsync.Status, now time.Time) {
+ 	c.recomputeOrderLocked()
+ 	c.refreshMembersLocked(now)
+ 	for range len(c.plan) + 1 { // each iteration passes at most one stage
+-		if reason := c.gateFailureLocked(obs, now); reason != "" {
++		passed := c.stagePassedLocked(obs, now)
++		if reason := c.gateFailureLocked(obs, now, passed); reason != "" {
+ 			c.haltLocked(reason)
+ 			return
+ 		}
+-		if !c.stagePassedLocked(obs, now) {
++		if !passed {
+ 			return
+ 		}
+ 		c.advanceLocked(now)
+@@ -469,6 +494,8 @@ func (c *Controller) startRollingLocked(now time.Time) {
  	c.stage, c.stageStarted, c.bakeStart = 0, now, time.Time{}
  	c.memberSince = make(map[string]time.Time)
  	c.rejectedBefore = make(map[string]rejection)
@@ -1071,7 +1097,7 @@ index 1ac4521a702488d98f508bed91e51a050464ce5a..0e8ba2988550e0019dc7a59765e45c0b
  	c.recomputeOrderLocked()
  	c.refreshMembersLocked(now)
  }
-@@ -480,14 +504,14 @@ func (c *Controller) completeLocked() {
+@@ -480,14 +507,14 @@ func (c *Controller) completeLocked() {
  		c.stage = n - 1
  	}
  	c.bakeStart = time.Time{}
@@ -1088,7 +1114,7 @@ index 1ac4521a702488d98f508bed91e51a050464ce5a..0e8ba2988550e0019dc7a59765e45c0b
  }
  
  func (c *Controller) advanceLocked(now time.Time) {
-@@ -506,7 +530,8 @@ func (c *Controller) recomputeOrderLocked() {
+@@ -506,7 +533,8 @@ func (c *Controller) recomputeOrderLocked() {
  }
  
  // refreshMembersLocked starts the apply clock (at t) of edges the current
@@ -1098,7 +1124,7 @@ index 1ac4521a702488d98f508bed91e51a050464ce5a..0e8ba2988550e0019dc7a59765e45c0b
  //
  // It also records, for each newly targeted edge, the rejection it reported
  // in the last Observe: that report predates the offer of the candidate
-@@ -538,6 +563,10 @@ func (c *Controller) refreshMembersLocked(t time.Time) {
+@@ -538,6 +566,10 @@ func (c *Controller) refreshMembersLocked(t time.Time) {
  			delete(c.rejectedBefore, id)
  		}
  	}
@@ -1109,44 +1135,98 @@ index 1ac4521a702488d98f508bed91e51a050464ce5a..0e8ba2988550e0019dc7a59765e45c0b
  }
  
  func (c *Controller) targeted(id string) bool {
-@@ -566,14 +595,22 @@ func (c *Controller) gateFailureLocked(obs []configsync.Status, now time.Time) s
+@@ -546,11 +578,12 @@ func (c *Controller) targeted(id string) bool {
+ }
+ 
+ // gateFailureLocked returns why the candidate must halt, or "". obs is
+-// sorted by EdgeID, so the reported edge is deterministic.
+-func (c *Controller) gateFailureLocked(obs []configsync.Status, now time.Time) string {
++// sorted by EdgeID, so the reported edge is deterministic. stageEnds: the
++// stage passes if nothing fails.
++func (c *Controller) gateFailureLocked(obs []configsync.Status, now time.Time, stageEnds bool) string {
+ 	cand := configsync.Version{Epoch: c.epoch, Rev: c.candidate}
+ 	stable := configsync.Version{Epoch: c.epoch, Rev: c.stable}
+-	var cg, kg group // candidate and control groups
++	var cg, kg, all group // candidate group; control group since the candidate started, and in all
+ 	for i := range obs {
+ 		st := &obs[i]
+ 		if st.Rejected != nil && *st.Rejected == cand {
+@@ -564,17 +597,18 @@ func (c *Controller) gateFailureLocked(obs []configsync.Status, now time.Time) s
+ 			if st.Gate.Panics > 0 {
+ 				return fmt.Sprintf("panics on %s: %d", st.EdgeID, st.Gate.Panics)
  			}
- 			cg.add(st.Gate)
+-			cg.add(st.Gate)
++			g := st.Gate
++			if c.gates[st.EdgeID].before != stable {
++				g.Excluded5xx = 0 // compared with another config than the stable one
++			}
++			cg.add(g)
  		case c.stable != 0 && st.Applied == stable:
 -			kg.add(st.Gate)
 +			kg.add(c.sinceStartLocked(st))
++			all.add(st.Gate)
  		}
  	}
- 	if cg.requests >= c.gate.MinRequests && kg.requests >= c.gate.MinRequests && cg.requests > 0 && kg.requests > 0 {
+-	if cg.requests >= c.gate.MinRequests && kg.requests >= c.gate.MinRequests && cg.requests > 0 && kg.requests > 0 {
 -		cr, kr := cg.ratio(), kg.ratio()
 -		if cr-kr > c.gate.MaxErrorRateDelta+rateEpsilon {
 -			return fmt.Sprintf("5xx ratio %.4f on candidate vs %.4f on control (delta %.4f > %.4f)",
 -				cr, kr, cr-kr, c.gate.MaxErrorRateDelta)
-+		for _, r := range [...]struct {
-+			name      string
-+			cand, ctl uint64
-+		}{
-+			{"5xx", cg.errors, kg.errors},
-+			{"edge error", cg.edgeErrors, kg.edgeErrors},
-+		} {
-+			cr, kr := float64(r.cand)/float64(cg.requests), float64(r.ctl)/float64(kg.requests)
-+			if cr-kr > c.gate.MaxErrorRateDelta+rateEpsilon {
-+				return fmt.Sprintf("%s ratio %.4f on candidate vs %.4f on control (delta %.4f > %.4f)",
-+					r.name, cr, kr, cr-kr, c.gate.MaxErrorRateDelta)
-+			}
- 		}
+-		}
++	if reason := c.ratioFailureLocked(cg, kg, all, stageEnds); reason != "" {
++		return reason
  	}
  	for i := range obs {
-@@ -591,6 +628,33 @@ func (c *Controller) gateFailureLocked(obs []configsync.Status, now time.Time) s
+ 		st := &obs[i]
+@@ -591,6 +625,73 @@ func (c *Controller) gateFailureLocked(obs []configsync.Status, now time.Time) s
  	return ""
  }
  
++// ratioFailureLocked returns why the error ratios of the candidate group cg
++// must halt it, or "": a ratio is more than MaxErrorRateDelta above the
++// control group's (the edges on Stable), and the errors in it that the
++// candidate can have caused are alone more than MaxErrorRateDelta. What the
++// control group's edges exclude does not matter: older edges and edges that
++// restarted exclude nothing.
++//
++// The control group's ratio is the higher one of what it served since the
++// candidate started (kg) and of all it served on Stable (all). In all, which
++// can hold days of traffic, trouble that starts now on every edge weighs less
++// than in the candidate group; kg can lack trouble that every edge had before.
++//
++// Below MinRequests in kg the comparison waits for the end of the stage, since
++// kg is still filling up: each edge reports at its own time. If kg has fewer
++// even then, its errors are taken for those of MinRequests requests: one
++// failure in a handful of requests must not hide what the candidate does.
++func (c *Controller) ratioFailureLocked(cg, kg, all group, stageEnds bool) string {
++	n := c.gate.MinRequests
++	if cg.requests < n || all.requests < n || kg.requests < n && !stageEnds {
++		return ""
++	}
++	kg.requests = max(kg.requests, n)
++	limit := c.gate.MaxErrorRateDelta + rateEpsilon
++	for _, r := range [...]struct {
++		name                string
++		cand, own, ctl, all uint64 // own: those of cand that the candidate can have caused
++	}{
++		{"5xx", cg.errors, cg.errors - cg.excluded, kg.errors, all.errors},
++		{"edge error", cg.edgeErrors, cg.edgeErrors, kg.edgeErrors, all.edgeErrors},
++	} {
++		cr, kr := ratio(r.cand, cg.requests), max(ratio(r.ctl, kg.requests), ratio(r.all, all.requests))
++		if cr-kr > limit && ratio(r.own, cg.requests) > limit {
++			return fmt.Sprintf("%s ratio %.4f on candidate vs %.4f on control (delta %.4f > %.4f)",
++				r.name, cr, kr, cr-kr, c.gate.MaxErrorRateDelta)
++		}
++	}
++	return ""
++}
++
 +// sinceStartLocked returns what st, a status of a control edge, counted since
 +// the candidate started: its counters less those it had then. An edge first
-+// seen later counts from there. Counters that belong to another installation
-+// (Since or Applied changed) or went down started again at zero meanwhile,
-+// so all they hold is newer than the candidate. An edge that reports no Since
-+// does not tell its installations apart: its counters are taken as they are.
++// seen later counts from there. Counters of another installation (Since or
++// Applied changed, or fewer requests) started again at zero meanwhile, so all
++// they hold is newer than the candidate. An edge that reports no Since does
++// not tell its installations apart: its counters are taken as they are.
 +func (c *Controller) sinceStartLocked(st *configsync.Status) configsync.GateMetrics {
 +	now := st.Gate
 +	if now.Since.IsZero() {
@@ -1157,48 +1237,62 @@ index 1ac4521a702488d98f508bed91e51a050464ce5a..0e8ba2988550e0019dc7a59765e45c0b
 +	switch {
 +	case !seen:
 +		was = now
-+	case base.applied != st.Applied || !was.Since.Equal(now.Since) ||
-+		now.Requests < was.Requests || now.Errors5xx < was.Errors5xx || now.EdgeErrors < was.EdgeErrors:
++	case base.applied != st.Applied || !was.Since.Equal(now.Since) || now.Requests < was.Requests:
 +		was = configsync.GateMetrics{Since: now.Since}
 +	}
 +	c.controlBase[st.EdgeID] = gateReport{applied: st.Applied, gate: was}
 +	now.Requests -= was.Requests
-+	now.Errors5xx -= was.Errors5xx
-+	now.EdgeErrors -= was.EdgeErrors
++	// An edge reads its counters while it serves: its errors can be a few
++	// lower than in the report before.
++	now.Errors5xx -= min(was.Errors5xx, now.Errors5xx)
++	now.EdgeErrors -= min(was.EdgeErrors, now.EdgeErrors)
 +	return now
 +}
 +
  // unnamedRejectionLocked returns why st, a targeted edge not running the
  // candidate, must halt it: it reports a rejection that names no revision of
  // any epoch it could be checked against (an unreadable config) and that
-@@ -642,16 +706,16 @@ func (c *Controller) stagePassedLocked(obs []configsync.Status, now time.Time) b
+@@ -615,7 +716,7 @@ func (c *Controller) unnamedRejectionLocked(st *configsync.Status) string {
+ 
+ // stagePassedLocked reports whether the current stage is done: it targets
+ // at least one edge, every targeted edge runs the candidate, and has for the
+-// stage's bake time. The gate was checked by the caller.
++// stage's bake time. The caller checks the gate.
+ func (c *Controller) stagePassedLocked(obs []configsync.Status, now time.Time) bool {
+ 	if c.stage >= len(c.plan) {
+ 		return true
+@@ -641,16 +742,21 @@ func (c *Controller) stagePassedLocked(obs []configsync.Status, now time.Time) b
+ 	return now.Sub(c.bakeStart) >= c.plan[c.stage].Bake
  }
  
- // group sums gate counters over a set of edges.
+-// group sums gate counters over a set of edges.
 -type group struct{ requests, errors uint64 }
-+type group struct{ requests, errors, edgeErrors uint64 }
++// group sums gate counters over a set of edges. excluded (used for the
++// candidate group) are those of errors that the candidate cannot have caused.
++type group struct{ requests, errors, excluded, edgeErrors uint64 }
  
  func (g *group) add(m configsync.GateMetrics) {
 -	errs := min(m.Errors5xx, m.Requests) // a ratio above 1 is a reporting bug
  	g.requests = satAdd(g.requests, m.Requests)
--	g.errors = satAdd(g.errors, errs)
 +	// No ratio is above 1: more 5xx than requests is a reporting bug, and one
 +	// request can meet several edge errors.
-+	g.errors = satAdd(g.errors, min(m.Errors5xx, m.Requests))
++	errs := min(m.Errors5xx, m.Requests)
+ 	g.errors = satAdd(g.errors, errs)
++	g.excluded = satAdd(g.excluded, min(m.Excluded5xx, errs))
 +	g.edgeErrors = satAdd(g.edgeErrors, min(m.EdgeErrors, m.Requests))
  }
  
 -func (g group) ratio() float64 { return float64(g.errors) / float64(g.requests) }
--
++func ratio(part, of uint64) float64 { return float64(part) / float64(of) }
+ 
  func satAdd(a, b uint64) uint64 {
  	if s := a + b; s >= a {
- 		return s
 diff --git a/internal/rollout/gate_baseline_test.go b/internal/rollout/gate_baseline_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..29fe2cd20d67224614b4eb876c664820de8e2054
+index 0000000..355136f
 --- /dev/null
 +++ b/internal/rollout/gate_baseline_test.go
-@@ -0,0 +1,230 @@
+@@ -0,0 +1,378 @@
 +package rollout
 +
 +import (
@@ -1266,9 +1360,9 @@ index 0000000000000000000000000000000000000000..29fe2cd20d67224614b4eb876c664820
 +	}
 +}
 +
-+// An outage that starts during a rollout and hits every edge alike does not
-+// halt it, however much good traffic the control edges had before; a fault
-+// of the candidate does.
++// Trouble that hits every edge alike does not halt a rollout, whether it
++// starts during the rollout, however much good traffic the control edges had
++// before, or was there earlier; a fault of the candidate does.
 +func TestControlGroupCountsFromTheStart(t *testing.T) {
 +	t.Run("an outage on all edges", func(t *testing.T) {
 +		s := newGateSim(t)
@@ -1276,6 +1370,15 @@ index 0000000000000000000000000000000000000000..29fe2cd20d67224614b4eb876c664820
 +		s.canary(332, 32, 0)
 +		s.serve(332, 32, 0)
 +		s.wantHalt("after the outage", "")
++	})
++	t.Run("trouble that all edges had before", func(t *testing.T) {
++		s := newGateSim(t)
++		s.serve(5000, 1000, 0)
++		s.step(0)
++		s.roll(2)
++		s.canary(332, 32, 0)
++		s.serve(332, 0, 0) // their reports with new errors come later
++		s.wantHalt("the canary reports first", "")
 +	})
 +	t.Run("a fault of the candidate", func(t *testing.T) {
 +		s := newGateSim(t)
@@ -1306,7 +1409,7 @@ index 0000000000000000000000000000000000000000..29fe2cd20d67224614b4eb876c664820
 +		s.roll(3)
 +		s.canary(300, 60, 0)
 +		s.serve(300, 0, 0)
-+		s.wantHalt("a fault of the second candidate", "5xx ratio 0.2000 on candidate vs 0.0000 on control (delta 0.2000 > 0.0200)")
++		s.wantHalt("a fault of the second candidate", "5xx ratio 0.2000 on candidate vs 0.0268 on control (delta 0.1732 > 0.0200)")
 +	})
 +	t.Run("a held candidate starts at its approval", func(t *testing.T) {
 +		s := newGateSim(t)
@@ -1321,7 +1424,7 @@ index 0000000000000000000000000000000000000000..29fe2cd20d67224614b4eb876c664820
 +		s.step(0)
 +		s.canary(300, 60, 0)
 +		s.serve(300, 0, 0)
-+		s.wantHalt("errors before the approval", "5xx ratio 0.2000 on candidate vs 0.0000 on control (delta 0.2000 > 0.0200)")
++		s.wantHalt("errors before the approval", "5xx ratio 0.2000 on candidate vs 0.0794 on control (delta 0.1206 > 0.0200)")
 +	})
 +}
 +
@@ -1428,4 +1531,143 @@ index 0000000000000000000000000000000000000000..29fe2cd20d67224614b4eb876c664820
 +	if st := observe(counters(clk.Now(), 900, 180, 0), counters(long, 5600, 30, 0)); st.Halt != "5xx ratio 0.2000 on candidate vs 0.0500 on control (delta 0.1500 > 0.0200)" {
 +		t.Fatalf("a fault of the candidate: %+v", st)
 +	}
++}
++
++// What an edge says its config cannot have caused (Excluded5xx) halts nothing.
++// But the whole 5xx ratio is what must be worse than the control group's, so
++// that it does not matter which edges leave something out.
++func TestExcludedErrors(t *testing.T) {
++	for _, tc := range []struct {
++		name                       string
++		errors, excluded           uint64 // of 1,000 requests of the canary
++		controlErrors, controlExcl uint64 // of 1,000 requests of each control edge
++		want                       string
++	}{
++		{"a dead origin whose visitors reach the canary alone", 300, 300, 0, 0, ""},
++		{"with what the candidate can have caused at the limit", 320, 300, 0, 0, ""},
++		{"and above it", 321, 300, 0, 0, "5xx ratio 0.3210 on candidate vs 0.0000 on control (delta 0.3210 > 0.0200)"},
++		{"trouble on all edges that the canary counts in full", 100, 0, 100, 100, ""},
++		{"trouble on all edges that the control edges count in full", 100, 100, 100, 0, ""},
++		{"and a fault of the candidate on top", 180, 100, 100, 0, "5xx ratio 0.1800 on candidate vs 0.1000 on control (delta 0.0800 > 0.0200)"},
++		{"a report with more excluded than counted", 300, 301, 0, 0, ""},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			s := newGateSim(t)
++			s.roll(2)
++			s.canary(1000, tc.errors, 0)
++			s.edge("edge-00").gate.Excluded5xx = tc.excluded
++			s.serve(1000, tc.controlErrors, 0)
++			for _, e := range s.edges[1:] {
++				e.gate.Excluded5xx = tc.controlExcl
++			}
++			s.wantHalt(tc.name, tc.want)
++		})
++	}
++}
++
++// An edge compares the candidate with the config it ran before. If that was
++// not the stable revision, or nobody saw it, what it leaves out may be what
++// both changed: it counts in full. Revision 2 broke a zone, and revision 3,
++// which carries the same change, follows after a restart of the control plane.
++func TestExcludedErrorsNeedTheStableRevisionBefore(t *testing.T) {
++	const halt = "5xx ratio 0.3000 on candidate vs 0.0000 on control (delta 0.3000 > 0.0200)"
++	for _, tc := range []struct {
++		name string
++		runs []uint64 // what the canary is seen running after the restart
++		want string
++	}{
++		{"by way of the stable revision", []uint64{2, 1, 3}, ""},
++		{"straight from the bad one", []uint64{2, 3}, halt},
++		{"straight from the bad one, seen twice", []uint64{2, 2, 3, 3}, halt},
++		{"never seen on another one", []uint64{3}, halt},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			clk := newClock()
++			c := New(Options{Now: clk.Now})
++			long := clk.Now().Add(-time.Hour)
++			observe := func(rev uint64, canary, control configsync.GateMetrics) {
++				clk.Advance(time.Second)
++				c.Observe([]configsync.Status{
++					{EdgeID: "a", Cohort: CohortCanary, Applied: configsync.Version{Epoch: ep, Rev: rev}, Gate: canary},
++					{EdgeID: "b", Applied: configsync.Version{Epoch: ep, Rev: 1}, Gate: control},
++				}, clk.Now())
++			}
++			for i, rev := range tc.runs {
++				if rev == 3 && c.State().Candidate == 0 {
++					c.Propose(ep, 1, LaneNormal, nil) // the stable revision of the state file
++					c.Propose(ep, 3, LaneNormal, nil)
++				}
++				observe(rev, counters(long.Add(time.Duration(i)*time.Minute), 0, 0, 0), counters(long, 5000, 0, 0))
++			}
++			g := counters(clk.Now(), 1000, 300, 0)
++			g.Excluded5xx = 300
++			observe(3, g, counters(long, 6000, 0, 0))
++			if st := c.State(); st.Candidate != 3 || st.Halt != tc.want {
++				t.Fatalf("%s of %d (%s), want %q", st.Phase, st.Candidate, st.Halt, tc.want)
++			}
++		})
++	}
++}
++
++// Control edges that serve fewer than MinRequests while the candidate rolls
++// out do not switch the comparison off: it is made when the stage ends.
++func TestQuietControlGroup(t *testing.T) {
++	for _, tc := range []struct {
++		name             string
++		errors           uint64 // of the canary's 1,000 requests
++		requests, failed uint64 // of each of 3 control edges
++		want             string // when the canary stage ends
++	}{
++		{"a fault of the candidate", 1000, 66, 0, "5xx ratio 1.0000 on candidate vs 0.0000 on control (delta 1.0000 > 0.0200)"},
++		{"no requests at all", 1000, 0, 0, "5xx ratio 1.0000 on candidate vs 0.0000 on control (delta 1.0000 > 0.0200)"},
++		{"a few failures on the control edges", 900, 1, 1, "5xx ratio 0.9000 on candidate vs 0.0150 on control (delta 0.8850 > 0.0200)"},
++		{"an outage on all edges", 100, 60, 6, ""},
++		{"nothing fails", 0, 66, 0, ""},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			s := newGateSim(t)
++			s.roll(2)
++			s.canary(1000, tc.errors, 0)
++			s.serve(tc.requests, tc.failed, 0)
++			s.wantHalt("while the canary bakes", "")
++			if st := s.c.State(); st.Stage != 0 {
++				t.Fatalf("stage %d after 10 s", st.Stage)
++			}
++			s.step(2 * time.Minute)
++			if st := s.c.State(); st.Halt != tc.want || (tc.want == "") != (st.Stage == 1) {
++				t.Fatalf("when the stage ends: %s, stage %d (%s), want %q", st.Phase, st.Stage, st.Halt, tc.want)
++			}
++		})
++	}
++	t.Run("too few in all", func(t *testing.T) {
++		s := newGateSim(t)
++		for _, e := range s.edges[1:] {
++			e.gate = counters(s.clk.Now(), 60, 0, 0)
++		}
++		s.step(0)
++		s.roll(2)
++		s.canary(1000, 1000, 0)
++		s.step(2 * time.Minute)
++		if st := s.c.State(); st.Phase != PhaseRolling || st.Stage != 1 {
++			t.Fatalf("%s, stage %d (%s), want the comparison to abstain", st.Phase, st.Stage, st.Halt)
++		}
++	})
++}
++
++// An edge reads its counters while it serves, so a report can show one error
++// less than the one before. That is no new start of its counters.
++func TestControlErrorsOneLower(t *testing.T) {
++	s := newGateSim(t)
++	for _, e := range s.edges[1:] {
++		e.gate.Errors5xx, e.gate.EdgeErrors = 3, 3
++	}
++	s.step(0)
++	s.roll(2)
++	for _, e := range s.edges[1:] {
++		e.gate.Requests, e.gate.Errors5xx, e.gate.EdgeErrors = 5032, 2, 2
++	}
++	s.step(0)
++	s.canary(332, 32, 32)
++	s.serve(300, 33, 33)
++	s.wantHalt("an outage on all edges", "")
 +}

@@ -1,5 +1,5 @@
 diff --git a/internal/api/analytics.go b/internal/api/analytics.go
-index e7b699546f93be261d4569d6f98b4c20ca52612e..796c27093ba9e281febbed7e2bf1b54b1e397a14 100644
+index e7b6995..796c270 100644
 --- a/internal/api/analytics.go
 +++ b/internal/api/analytics.go
 @@ -3,6 +3,7 @@ package api
@@ -65,7 +65,7 @@ index e7b699546f93be261d4569d6f98b4c20ca52612e..796c27093ba9e281febbed7e2bf1b54b
  // does.
  func (s *server) analyticsFail(w http.ResponseWriter, r *http.Request, err error) {
 diff --git a/internal/api/analytics_test.go b/internal/api/analytics_test.go
-index 826fd7ea7facbde42c46887acaf00fdcdfdf145c..8d4be9e29801a49f14db6565b23a2ca0a2252358 100644
+index 826fd7e..8d4be9e 100644
 --- a/internal/api/analytics_test.go
 +++ b/internal/api/analytics_test.go
 @@ -111,6 +111,12 @@ func TestAnalyticsParams(t *testing.T) {
@@ -103,7 +103,7 @@ index 826fd7ea7facbde42c46887acaf00fdcdfdf145c..8d4be9e29801a49f14db6565b23a2ca0
  	e := newAPI(t)
  	if code := e.do(t, "GET", "/api/v1/zones/nope/analytics", nil).want(t, http.StatusNotFound).errCode(t); code != "not_found" {
 diff --git a/internal/api/api.go b/internal/api/api.go
-index b61390dfe1a9ab1a48869ed226da1260957f3942..622a9326604b280ffce6021ecaa7557eea99e20f 100644
+index b61390d..622a932 100644
 --- a/internal/api/api.go
 +++ b/internal/api/api.go
 @@ -311,6 +311,8 @@ type statusRecorder struct {
@@ -116,7 +116,7 @@ index b61390dfe1a9ab1a48869ed226da1260957f3942..622a9326604b280ffce6021ecaa7557e
  
  func (r *statusRecorder) WriteHeader(code int) {
 diff --git a/internal/api/audit.go b/internal/api/audit.go
-index 520fff8373e66c88ae58e88dd089bae0154eecf3..e71163fab587352e71a56a369897d8635a4b6982 100644
+index 520fff8..e71163f 100644
 --- a/internal/api/audit.go
 +++ b/internal/api/audit.go
 @@ -16,6 +16,7 @@ import (
@@ -224,7 +224,7 @@ index 520fff8373e66c88ae58e88dd089bae0154eecf3..e71163fab587352e71a56a369897d863
  // request (status 401 or 403) and sets its X-Request-ID.
  func (s *server) auditAuthFailure(w http.ResponseWriter, r *http.Request, p Principal, status int, reason string) {
 diff --git a/internal/api/audit_bounds_test.go b/internal/api/audit_bounds_test.go
-index 215fc92267b45e1bd8b7ead0f62dd9fddb8c5b75..2651bb1e80c77ed7c4f1413694f30da56eae615e 100644
+index 215fc92..2651bb1 100644
 --- a/internal/api/audit_bounds_test.go
 +++ b/internal/api/audit_bounds_test.go
 @@ -92,7 +92,7 @@ func TestAuditFailureEntryBound(t *testing.T) {
@@ -264,7 +264,7 @@ index 215fc92267b45e1bd8b7ead0f62dd9fddb8c5b75..2651bb1e80c77ed7c4f1413694f30da5
  	}
 diff --git a/internal/api/audit_result_test.go b/internal/api/audit_result_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..ffc2b840e113d22a4f392e74800169750a9540e1
+index 0000000..ffc2b84
 --- /dev/null
 +++ b/internal/api/audit_result_test.go
 @@ -0,0 +1,164 @@
@@ -433,7 +433,7 @@ index 0000000000000000000000000000000000000000..ffc2b840e113d22a4f392e7480016975
 +	}
 +}
 diff --git a/internal/api/audit_test.go b/internal/api/audit_test.go
-index 06ea1bef129feca48c814acc84796cdc60dd6b24..5bcb6ae56676c251cf89678afb5d8378c607980b 100644
+index 06ea1be..5bcb6ae 100644
 --- a/internal/api/audit_test.go
 +++ b/internal/api/audit_test.go
 @@ -119,7 +119,7 @@ func TestAuditMutationIntentOutcome(t *testing.T) {
@@ -455,7 +455,7 @@ index 06ea1bef129feca48c814acc84796cdc60dd6b24..5bcb6ae56676c251cf89678afb5d8378
  	}
  	if out.Kind != AuditOutcome || out.Status != http.StatusCreated || out.RequestID != id || out.Seq != 2 || out.Prev != in.Hash {
 diff --git a/internal/api/auth.go b/internal/api/auth.go
-index d80504cfec9946dd68b32249abcfb5bdc4fb81ab..9a6c2617f4a466b7ab4c6839b79eb31aeb4627e1 100644
+index d80504c..9a6c261 100644
 --- a/internal/api/auth.go
 +++ b/internal/api/auth.go
 @@ -2,6 +2,7 @@ package api
@@ -497,7 +497,7 @@ index d80504cfec9946dd68b32249abcfb5bdc4fb81ab..9a6c2617f4a466b7ab4c6839b79eb31a
  	}
  }
 diff --git a/internal/api/dry_run_test.go b/internal/api/dry_run_test.go
-index 872eab091866c2a8f3df4c250ed763b6721adae3..3f78405e750ea2803dbd199e3a510ed13b9ac4c4 100644
+index 872eab0..3f78405 100644
 --- a/internal/api/dry_run_test.go
 +++ b/internal/api/dry_run_test.go
 @@ -20,6 +20,16 @@ func TestDryRunNotSupported(t *testing.T) {
@@ -518,7 +518,7 @@ index 872eab091866c2a8f3df4c250ed763b6721adae3..3f78405e750ea2803dbd199e3a510ed1
  
  	// Every route that changes something and is not marked refuses it before
 diff --git a/internal/api/features.go b/internal/api/features.go
-index 2c7a6805bdb75ce37686a4998e9e3ef3404c8356..4b634c2f4791ac39a7fe3f54889a0c3780621148 100644
+index 2c7a680..4b634c2 100644
 --- a/internal/api/features.go
 +++ b/internal/api/features.go
 @@ -3,8 +3,10 @@ package api
@@ -551,7 +551,7 @@ index 2c7a6805bdb75ce37686a4998e9e3ef3404c8356..4b634c2f4791ac39a7fe3f54889a0c37
  // validate and compile, commit nothing). Present without a value it is an
  // error: the caller most likely meant true. Routes that call it are marked
 diff --git a/internal/api/rollout.go b/internal/api/rollout.go
-index f218148b178a212cab7be1458c7e71086f4d7563..ad77a01f2e21fccce74e7aeefffc43b4638b58c0 100644
+index f218148..ad77a01 100644
 --- a/internal/api/rollout.go
 +++ b/internal/api/rollout.go
 @@ -52,6 +52,14 @@ func (s *server) rolloutFail(w http.ResponseWriter, r *http.Request, err error)
@@ -587,7 +587,7 @@ index f218148b178a212cab7be1458c7e71086f4d7563..ad77a01f2e21fccce74e7aeefffc43b4
  
 diff --git a/internal/api/zone_token_answers_test.go b/internal/api/zone_token_answers_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..4e1a4a3f766bd7d06c07807aff262c9cf2ce35d0
+index 0000000..4e1a4a3
 --- /dev/null
 +++ b/internal/api/zone_token_answers_test.go
 @@ -0,0 +1,200 @@
@@ -792,7 +792,7 @@ index 0000000000000000000000000000000000000000..4e1a4a3f766bd7d06c07807aff262c9c
 +	}
 +}
 diff --git a/internal/compile/proxied.go b/internal/compile/proxied.go
-index 6f2115dd360602e5fa40caddd1c222ac8d071a9e..8c2d9f7f8b1d4ee106b223f06e0adae5af27706b 100644
+index 6f2115d..8c2d9f7 100644
 --- a/internal/compile/proxied.go
 +++ b/internal/compile/proxied.go
 @@ -73,6 +73,24 @@ func (ix addrIndex) follow(start, target string) ([]string, error) {
@@ -821,7 +821,7 @@ index 6f2115dd360602e5fa40caddd1c222ac8d071a9e..8c2d9f7f8b1d4ee106b223f06e0adae5
  // at name ("" if none). With several CNAMEs (invalid DNS) the smallest
  // target is used, so the result is deterministic and chains stay linear.
 diff --git a/internal/control/analytics.go b/internal/control/analytics.go
-index 836e1785bbad801574da677046f590be56e1324f..037e1e0b49c45c7ac9a5ea15ef36c1440fb08553 100644
+index 836e178..037e1e0 100644
 --- a/internal/control/analytics.go
 +++ b/internal/control/analytics.go
 @@ -413,6 +413,7 @@ type anBucket struct {
@@ -856,7 +856,7 @@ index 836e1785bbad801574da677046f590be56e1324f..037e1e0b49c45c7ac9a5ea15ef36c144
  	b.paths = addTop(b.paths, sd.paths)
  	b.ips = addTop(b.ips, sd.ips)
 diff --git a/internal/control/analytics_query.go b/internal/control/analytics_query.go
-index 039d185e23a0a78fb8d8b4586f672933dd7bdff2..ea0b90bcb29f4396e4a2ef24c5103bcc610dcfbc 100644
+index 039d185..ea0b90b 100644
 --- a/internal/control/analytics_query.go
 +++ b/internal/control/analytics_query.go
 @@ -3,6 +3,7 @@ package control
@@ -1031,7 +1031,7 @@ index 039d185e23a0a78fb8d8b4586f672933dd7bdff2..ea0b90bcb29f4396e4a2ef24c5103bcc
  			for _, e := range za.edges {
  				edges = setBit(edges, e)
 diff --git a/internal/control/analytics_test.go b/internal/control/analytics_test.go
-index a88ea7492066b2318283f2925ddd0df722b6510b..1e29ff975ed7e908720046e4eba999e51951786e 100644
+index a88ea74..1e29ff9 100644
 --- a/internal/control/analytics_test.go
 +++ b/internal/control/analytics_test.go
 @@ -274,7 +274,7 @@ func TestAnalyticsTopKMerge(t *testing.T) {
@@ -1044,7 +1044,7 @@ index a88ea7492066b2318283f2925ddd0df722b6510b..1e29ff975ed7e908720046e4eba999e5
  	sA.TopPaths = []wireItem{{Key: "www.a.test/x", Count: 3}, {Key: "www.b.test/y", Count: 9}}
  	sA.TopClientIPs = []wireItem{{Key: "192.0.2.1", Count: 4}}
 diff --git a/internal/control/dryrun.go b/internal/control/dryrun.go
-index 8bc7145887d04ee3f0c4ec0dfb131c5658b62708..90a6a282cc575d46166ac972c029833b666a641f 100644
+index 8bc7145..90a6a28 100644
 --- a/internal/control/dryrun.go
 +++ b/internal/control/dryrun.go
 @@ -1,6 +1,7 @@
@@ -1145,7 +1145,7 @@ index 8bc7145887d04ee3f0c4ec0dfb131c5658b62708..90a6a282cc575d46166ac972c029833b
  // routes, pools, challenges and feature objects (rulesets, access, service
  // tokens, purges, list kinds, tunnels) as seen by tx.
 diff --git a/internal/control/publisher.go b/internal/control/publisher.go
-index 7432237452475f739b51dcca6e44f6748ecd127a..958d23518f243015a95f9f8e4f2262162382917a 100644
+index 7432237..958d235 100644
 --- a/internal/control/publisher.go
 +++ b/internal/control/publisher.go
 @@ -177,6 +177,9 @@ func (s *Service) setPublishErr(err error) {
@@ -1159,7 +1159,7 @@ index 7432237452475f739b51dcca6e44f6748ecd127a..958d23518f243015a95f9f8e4f226216
  // every edge known to the Hub.
  func (s *Service) ConfigStatus(ctx context.Context) (ConfigStatus, error) {
 diff --git a/internal/control/records.go b/internal/control/records.go
-index 1b0d3c1c0dabbad062d929a26210f3fdb4192e23..b70d14d73465d878e88a3fbf7bc7025d9719c6e2 100644
+index 1b0d3c1..b70d14d 100644
 --- a/internal/control/records.go
 +++ b/internal/control/records.go
 @@ -45,7 +45,7 @@ func (s *Service) CreateRecord(ctx context.Context, zoneID string, r *model.Reco
@@ -1198,7 +1198,7 @@ index 1b0d3c1c0dabbad062d929a26210f3fdb4192e23..b70d14d73465d878e88a3fbf7bc7025d
  	return s.dryRunZone(tx, z)
  }
 diff --git a/internal/control/secret_rotation.go b/internal/control/secret_rotation.go
-index 513802925b3fada5c821380155176ed101747443..7e115206a9f877107cfb03b2e28dfa2d512bea23 100644
+index 5138029..7e11520 100644
 --- a/internal/control/secret_rotation.go
 +++ b/internal/control/secret_rotation.go
 @@ -733,7 +733,7 @@ func (s *Service) RotatePlatformSecret(ctx context.Context) (PlatformSecretStatu
@@ -1220,7 +1220,7 @@ index 513802925b3fada5c821380155176ed101747443..7e115206a9f877107cfb03b2e28dfa2d
  }
  
 diff --git a/internal/control/solvers.go b/internal/control/solvers.go
-index 8f51488b0eb10e0a45a9594555da65814d17a890..29c58b2694a4e2459ad4c1a2a84eaba2fcf41c58 100644
+index 8f51488..29c58b2 100644
 --- a/internal/control/solvers.go
 +++ b/internal/control/solvers.go
 @@ -8,6 +8,7 @@ import (
@@ -1246,7 +1246,7 @@ index 8f51488b0eb10e0a45a9594555da65814d17a890..29c58b2694a4e2459ad4c1a2a84eaba2
  	return nil
 diff --git a/internal/control/zone_scope_answers_test.go b/internal/control/zone_scope_answers_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..928081cf515858047d82722efa4f66e19e933c04
+index 0000000..928081c
 --- /dev/null
 +++ b/internal/control/zone_scope_answers_test.go
 @@ -0,0 +1,144 @@

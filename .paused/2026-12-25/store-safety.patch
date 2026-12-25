@@ -1,5 +1,5 @@
 diff --git a/cmd/platform/cmd_control.go b/cmd/platform/cmd_control.go
-index 51035fde3e17350567bdcc823a798a6c22fd7f03..b651be6a642ae486e14cf2cb5968f91937207a20 100644
+index 51035fd..00d3aec 100644
 --- a/cmd/platform/cmd_control.go
 +++ b/cmd/platform/cmd_control.go
 @@ -43,6 +43,8 @@ const (
@@ -15,7 +15,7 @@ index 51035fde3e17350567bdcc823a798a6c22fd7f03..b651be6a642ae486e14cf2cb5968f919
  func (f *controlFlags) define(fs *flag.FlagSet) {
  	fs.StringVar(&f.listen, "listen", "127.0.0.1:8000", "`address` of the API and edge endpoints (a non-loopback address needs -tls-cert-file or -insecure-plaintext)")
  	fs.StringVar(&f.storeFile, "store-file", "", "JSON `file` holding the desired state (required; its directory must exist)")
-+	fs.BoolVar(&f.newStore, "new-store", false, "start with an empty store although the -store-file is gone and its rollout state or audit log is still there (refused when the store file exists)")
++	fs.BoolVar(&f.newStore, "new-store", false, "start with an empty store although there was one: the -store-file is gone, but its rollout state, audit log or snapshots are not (refused when the store file exists)")
 +	defineSnapshotDir(fs, &f.storeSnapshotDir) // cmd_store.go
  	fs.StringVar(&f.rolloutStateFile, "rollout-state-file", "", "`file` of the saved stable rollout revision, mode 0600 (default: the store file + \""+assemble.RolloutStateSuffix+"\")")
  	fs.Var(&f.adminTokenFiles, "admin-token-file", "`file` of API admin tokens: one legacy admin token, or v2 lines {name, sha256, role, zones, expires} (see platform token new) (required; repeatable; reloaded when it changes)")
@@ -44,7 +44,7 @@ index 51035fde3e17350567bdcc823a798a6c22fd7f03..b651be6a642ae486e14cf2cb5968f919
  		return "", fmt.Errorf("control: write the dev CA certificate: %w", err)
  	}
 diff --git a/cmd/platform/cmd_dev.go b/cmd/platform/cmd_dev.go
-index 7e572f3410065fdde79a0a5c6500e6e2edcfb432..84636c8e36c9792adac298aee005420fce03817d 100644
+index 7e572f3..84636c8 100644
 --- a/cmd/platform/cmd_dev.go
 +++ b/cmd/platform/cmd_dev.go
 @@ -114,8 +114,10 @@ func runDev(ctx context.Context, e *env, f *devFlags) int {
@@ -61,10 +61,10 @@ index 7e572f3410065fdde79a0a5c6500e6e2edcfb432..84636c8e36c9792adac298aee005420f
  		Logger:      e.log,
 diff --git a/cmd/platform/cmd_store.go b/cmd/platform/cmd_store.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..f5e4e98052bec95f69a3363669bbb6a1014e1538
+index 0000000..fbaa677
 --- /dev/null
 +++ b/cmd/platform/cmd_store.go
-@@ -0,0 +1,234 @@
+@@ -0,0 +1,261 @@
 +package main
 +
 +import (
@@ -74,9 +74,11 @@ index 0000000000000000000000000000000000000000..f5e4e98052bec95f69a3363669bbb6a1
 +	"flag"
 +	"fmt"
 +	"io/fs"
++	"math"
 +	"os"
 +	"path/filepath"
 +	"slices"
++	"strings"
 +	"text/tabwriter"
 +	"time"
 +
@@ -90,7 +92,7 @@ index 0000000000000000000000000000000000000000..f5e4e98052bec95f69a3363669bbb6a1
 +const maxRestoreLines = 50
 +
 +func defineSnapshotDir(fs *flag.FlagSet, dir *string) {
-+	fs.StringVar(dir, "store-snapshot-dir", "", "`directory` of the store file's snapshots, for this store alone, or none for no snapshots: one an hour if there are changes, 24 hourly and 14 daily ones are kept, at most 2 GiB; they hold private keys as the store does (default: the store file + \".snapshots\")")
++	fs.StringVar(dir, "store-snapshot-dir", "", "`directory` of the store file's snapshots, for this store alone, or none for no snapshots: one an hour if there are changes, 24 hourly and 14 daily ones are kept, at most 2 GiB and a quarter of the free space; they hold private keys as the store does (default: the store file + \".snapshots\")")
 +}
 +
 +// snapshotDir returns the snapshot directory of storeFile for a value of
@@ -106,19 +108,24 @@ index 0000000000000000000000000000000000000000..f5e4e98052bec95f69a3363669bbb6a1
 +}
 +
 +func defineStoreFile(fs *flag.FlagSet, file *string) {
-+	fs.StringVar(file, "store-file", devStoreFile, "store `file` of the control plane")
++	fs.StringVar(file, "store-file", "", "store `file` of the control plane (its -store-file)")
 +}
 +
 +func setupStoreList(fs *flag.FlagSet, e *env) func(context.Context) int {
 +	var file, dir string
 +	defineStoreFile(fs, &file)
 +	defineSnapshotDir(fs, &dir)
-+	return func(context.Context) int { return runStoreList(e, snapshotDir(file, dir)) }
++	return func(context.Context) int {
++		if dir == "none" || file == "" && dir == "" {
++			return e.usageErr("store list", "which snapshots? name the -store-file, or the -store-snapshot-dir if the control plane has one")
++		}
++		return runStoreList(e, snapshotDir(file, dir))
++	}
 +}
 +
 +func runStoreList(e *env, dir string) int {
-+	if dir == "" {
-+		return e.usageErr("store list", "-store-snapshot-dir none: there are no snapshots to list")
++	if !pathExists(dir) {
++		return e.fail(fmt.Errorf("store list: %s does not exist: no snapshot was taken yet, or the control plane keeps them elsewhere (its -store-snapshot-dir)", dir))
 +	}
 +	all, err := store.Snapshots(dir)
 +	if err != nil {
@@ -171,10 +178,13 @@ index 0000000000000000000000000000000000000000..f5e4e98052bec95f69a3363669bbb6a1
 +	f := &storeRestoreFlags{}
 +	defineStoreFile(fs, &f.storeFile)
 +	fs.BoolVar(&f.dryRun, "dry-run", false, "only say what would change; the control plane may run")
-+	fs.BoolVar(&f.acceptRevoked, "accept-revoked", false, "restore although access that was removed since the backup works again then (it is listed first)")
++	fs.BoolVar(&f.acceptRevoked, "accept-revoked", false, "restore although access that does not work now works again then (it is listed first)")
 +	return func(context.Context) int {
 +		if len(e.args) != 1 {
 +			return e.usageErr("store restore", "name the snapshot or backup to restore (platform store list shows the snapshots)")
++		}
++		if f.storeFile == "" {
++			return e.usageErr("store restore", "-store-file is required: the store file of the control plane, which is replaced")
 +		}
 +		if err := runStoreRestore(e, f, e.args[0], time.Now()); err != nil {
 +			return e.fail(fmt.Errorf("store restore: %w", err))
@@ -187,20 +197,29 @@ index 0000000000000000000000000000000000000000..f5e4e98052bec95f69a3363669bbb6a1
 +// what belongs to the running edges (store.PlanRestore). It says what changes
 +// first, and stops there if that brings back access that was removed.
 +func runStoreRestore(e *env, f *storeRestoreFlags, backupFile string, now time.Time) (err error) {
-+	if !f.dryRun {
-+		lock, err := store.Lock(f.storeFile)
-+		if err != nil {
-+			return fmt.Errorf("%w; stop it first", err)
-+		}
-+		defer lock.Release()
-+	}
 +	backup, err := store.ReadImage(backupFile)
 +	if err != nil {
 +		return err
 +	}
++	if !f.dryRun {
++		lock, err := store.Lock(f.storeFile)
++		switch {
++		case err == nil:
++			defer lock.Release()
++		case errors.Is(err, store.ErrInUse):
++			return fmt.Errorf("%w; stop it first", err)
++		case errors.Is(err, fs.ErrNotExist): // the directory
++			return err
++		default:
++			e.log.Warn("the store cannot be locked: make sure that the control plane is stopped", "err", err)
++		}
++	}
 +	current, err := store.ReadImage(f.storeFile)
-+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-+		fmt.Fprintf(e.stdout, "the store file cannot be read (%v); it is treated as missing\n", err)
++	switch {
++	case errors.Is(err, store.ErrContent):
++		fmt.Fprintf(e.stdout, "the store file is damaged and treated as missing: %v\n", err)
++	case err != nil && !errors.Is(err, fs.ErrNotExist):
++		return err // it may be a good one
 +	}
 +	var currentRev model.Rev
 +	if current != nil {
@@ -211,7 +230,7 @@ index 0000000000000000000000000000000000000000..f5e4e98052bec95f69a3363669bbb6a1
 +	switch {
 +	case len(plan.Access) > 0 && !f.acceptRevoked:
 +		if !f.dryRun {
-+			return errors.New("nothing was changed: the access listed above was removed since the backup and would work again; add -accept-revoked if that is acceptable, and remove it again after the start")
++			return errors.New("nothing was changed, because the restore gives the access listed above; run the same command with -accept-revoked if that is acceptable, and remove after the start what must not work")
 +		}
 +		fmt.Fprintln(e.stdout, "dry run: nothing was changed; the restore needs -accept-revoked for the access listed above")
 +		return nil
@@ -219,17 +238,20 @@ index 0000000000000000000000000000000000000000..f5e4e98052bec95f69a3363669bbb6a1
 +		fmt.Fprintln(e.stdout, "dry run: nothing was changed")
 +		return nil
 +	}
-+	kept, err := plan.Write(f.storeFile, snapshotDir(f.storeFile, ""), currentRev)
++	kept, unconfirmed, err := plan.Write(f.storeFile, snapshotDir(f.storeFile, ""), currentRev)
 +	if err != nil {
-+		return err
++		return fmt.Errorf("the store is as it was: %w", err)
 +	}
 +	fmt.Fprintf(e.stdout, "restored: %s is at revision %d\n", f.storeFile, plan.Result.Rev)
 +	if kept != "" {
 +		fmt.Fprintf(e.stdout, "the file it replaced is kept as %s\n", kept)
 +	}
++	if unconfirmed != nil {
++		e.log.Warn("the disk did not confirm the restore, so a power failure may undo it", "err", unconfirmed)
++	}
 +	auditRestore(e, f.storeFile, fmt.Sprintf("%s: revision %d replaces revision %d of %s, as revision %d", backupFile, backup.Rev, currentRev, f.storeFile, plan.Result.Rev))
 +	fmt.Fprintln(e.stdout, "Start the control plane now. The restored state is rolled out like any change; the rollout guard may take it for a large removal "+
-+		"and hold it until it is approved: GET /api/v1/config/rollout shows it, POST /api/v1/config/rollout/approve releases it.")
++		"and hold it until it is approved: GET /api/v1/config/rollout shows it as the candidate N, POST /api/v1/config/rollout/approve with the body {\"rev\": N} releases it.")
 +	return nil
 +}
 +
@@ -256,12 +278,17 @@ index 0000000000000000000000000000000000000000..f5e4e98052bec95f69a3363669bbb6a1
 +	for _, n := range plan.Notes {
 +		fmt.Fprintf(e.stdout, "note: %s\n", n)
 +	}
-+	if len(plan.Access) > 0 {
-+		fmt.Fprintln(e.stdout, "access that was removed since the backup and would work again:")
++	list := func(title string, lines []string) {
++		if len(lines) > 0 {
++			fmt.Fprintf(e.stdout, "%s\n  %s\n", title, strings.Join(lines, "\n  "))
++		}
 +	}
-+	for _, a := range plan.Access {
-+		fmt.Fprintf(e.stdout, "  %s\n", a)
++	ends := plan.Ends
++	if len(ends) > maxRestoreLines {
++		ends = append(ends[:maxRestoreLines:maxRestoreLines], fmt.Sprintf("... and %d more", len(ends)-maxRestoreLines))
 +	}
++	list("credentials that the restore ends:", ends)
++	list("works after the restore, but not now or not for long:", plan.Access)
 +}
 +
 +// rolloutRev returns the highest revision that the rollout state file names,
@@ -291,7 +318,7 @@ index 0000000000000000000000000000000000000000..f5e4e98052bec95f69a3363669bbb6a1
 +		fmt.Fprintf(e.stdout, "there is no audit log %s to note the restore in\n", path)
 +		return
 +	}
-+	a, err := api.OpenAuditLog(path, api.AuditOptions{Logger: e.log})
++	a, err := api.OpenAuditLog(path, api.AuditOptions{Logger: e.log, MaxBytes: math.MaxInt64}) // only the control plane knows its limit
 +	if err == nil {
 +		err = errors.Join(a.StoreRestored(what), a.Close())
 +	}
@@ -300,7 +327,7 @@ index 0000000000000000000000000000000000000000..f5e4e98052bec95f69a3363669bbb6a1
 +	}
 +}
 diff --git a/cmd/platform/cryptoreport.go b/cmd/platform/cryptoreport.go
-index c84e90c49aa138a145a225238c7c73f7bf410993..9692d057ab7f2cab20be7765bd2f0c2eff861de0 100644
+index c84e90c..8f1f8b8 100644
 --- a/cmd/platform/cryptoreport.go
 +++ b/cmd/platform/cryptoreport.go
 @@ -119,14 +119,17 @@ func runCryptoReport(ctx context.Context, e *env, f *controlFlags, opts control.
@@ -310,7 +337,7 @@ index c84e90c49aa138a145a225238c7c73f7bf410993..9692d057ab7f2cab20be7765bd2f0c2e
 +	if opts.RolloutStateFile == "" {
 +		opts.RolloutStateFile = f.storeFile + assemble.RolloutStateSuffix
 +	}
-+	if err := assemble.CheckStoreFile(f.storeFile, f.newStore, opts.RolloutStateFile, facts.AuditLog); err != nil {
++	if err := assemble.CheckStoreFile(f.storeFile, snapshotDir(f.storeFile, f.storeSnapshotDir), f.newStore, opts.RolloutStateFile, facts.AuditLog); err != nil {
 +		return e.fail(fmt.Errorf("assemble: open the store: %w", err))
 +	}
  	st, missing, err := openReportStore(f.storeFile)
@@ -325,7 +352,7 @@ index c84e90c49aa138a145a225238c7c73f7bf410993..9692d057ab7f2cab20be7765bd2f0c2e
  	inv := tokens.CryptoInventory(time.Now())
  	rep, err := control.OfflineCryptoReport(ctx, st, opts, control.CryptoLive{
 diff --git a/cmd/platform/main.go b/cmd/platform/main.go
-index 23610adef6cac87658d9b639277de400d466ff9c..075e97dc269e9d4a6c1368b8ed04786066ea68eb 100644
+index 23610ad..075e97d 100644
 --- a/cmd/platform/main.go
 +++ b/cmd/platform/main.go
 @@ -9,6 +9,9 @@
@@ -421,10 +448,10 @@ index 23610adef6cac87658d9b639277de400d466ff9c..075e97dc269e9d4a6c1368b8ed047860
  	return fs
 diff --git a/cmd/platform/store_test.go b/cmd/platform/store_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..fba34814e260cef36029a36bb0fdef727f96d219
+index 0000000..e17fe2f
 --- /dev/null
 +++ b/cmd/platform/store_test.go
-@@ -0,0 +1,448 @@
+@@ -0,0 +1,605 @@
 +package main
 +
 +import (
@@ -434,13 +461,16 @@ index 0000000000000000000000000000000000000000..fba34814e260cef36029a36bb0fdef72
 +	"crypto/x509"
 +	"encoding/pem"
 +	"fmt"
++	"net/http"
 +	"os"
++	"os/exec"
 +	"path/filepath"
 +	"regexp"
 +	"strings"
 +	"testing"
 +	"time"
 +
++	"github.com/Praximations/cloudflare/internal/api"
 +	"github.com/Praximations/cloudflare/internal/configsync"
 +	"github.com/Praximations/cloudflare/internal/model"
 +	"github.com/Praximations/cloudflare/internal/store"
@@ -503,7 +533,9 @@ index 0000000000000000000000000000000000000000..fba34814e260cef36029a36bb0fdef72
 +		{[]string{"store", "verify", "a", "b"}, exitUsage, "", "unexpected arguments: b"},
 +		{[]string{"store", "restore", "a", "-dry-run", "b"}, exitUsage, "", "unexpected arguments: b"},
 +		{[]string{"store", "list", "a"}, exitUsage, "", "unexpected arguments: a"},
-+		{[]string{"store", "list", "-store-snapshot-dir", "none"}, exitUsage, "", "no snapshots to list"},
++		{[]string{"store", "list", "-store-snapshot-dir", "none"}, exitUsage, "", "name the -store-file"},
++		{[]string{"store", "list"}, exitUsage, "", "name the -store-file"},
++		{[]string{"store", "restore", missing}, exitUsage, "", "-store-file is required"},
 +		{[]string{"store", "verify", missing}, exitFail, "", "no such file"},
 +		{[]string{"token", "new", "a"}, exitUsage, "", "unexpected arguments: a"},
 +		{[]string{"control", "a", "-new-store"}, exitUsage, "", "unexpected arguments: a -new-store"},
@@ -580,6 +612,9 @@ index 0000000000000000000000000000000000000000..fba34814e260cef36029a36bb0fdef72
 +	if code, _, errOut := l.store("restore", backup); code != exitFail || !strings.Contains(errOut, fmt.Sprintf("in use by process %d ", os.Getpid())) || !strings.Contains(errOut, "stop it first") {
 +		t.Errorf("restore under a running control plane: exit %d, %s", code, errOut)
 +	}
++	if code, _, errOut := l.store("restore", backup+".typo"); code != exitFail || !strings.Contains(errOut, "no such file") || strings.Contains(errOut, "stop it first") {
++		t.Errorf("restore of a missing backup: exit %d, %s", code, errOut)
++	}
 +	if code, _, errOut := l.store("restore", "-dry-run", backup); code != exitOK {
 +		t.Errorf("dry run under a running control plane: exit %d, %s", code, errOut)
 +	}
@@ -588,7 +623,7 @@ index 0000000000000000000000000000000000000000..fba34814e260cef36029a36bb0fdef72
 +	}
 +
 +	access := []string{
-+		"access that was removed since the backup and would work again:",
++		"works after the restore, but not now or not for long:",
 +		"the key " + key.Key.ID + " of the tunnel office (" + tunnelID + ")",
 +		"an earlier platform secret",
 +	}
@@ -615,7 +650,7 @@ index 0000000000000000000000000000000000000000..fba34814e260cef36029a36bb0fdef72
 +	}
 +
 +	storeBefore, auditBefore := mustRead(t, l.file), mustRead(t, filepath.Join(l.dir, "audit.jsonl"))
-+	if code, out, errOut = l.store("restore", backup); code != exitFail || !strings.Contains(errOut, "add -accept-revoked") {
++	if code, out, errOut = l.store("restore", backup); code != exitFail || !strings.Contains(errOut, "run the same command with -accept-revoked") {
 +		t.Fatalf("restore without -accept-revoked: exit %d, %s", code, errOut)
 +	}
 +	hasAll(t, "refused restore", out, access...)
@@ -626,7 +661,7 @@ index 0000000000000000000000000000000000000000..fba34814e260cef36029a36bb0fdef72
 +	if code, out, errOut = l.store("restore", "-accept-revoked", backup); code != exitOK {
 +		t.Fatalf("restore: exit %d, %s", code, errOut)
 +	}
-+	hasAll(t, "restore", out, "restored: ", "the file it replaced is kept as "+l.file+".snapshots", "rollout guard", "/api/v1/config/rollout/approve")
++	hasAll(t, "restore", out, "restored: ", "the file it replaced is kept as "+l.file+".snapshots", "rollout guard", `POST /api/v1/config/rollout/approve with the body {"rev": N}`)
 +	img, err := store.ReadImage(l.file)
 +	if err != nil {
 +		t.Fatal(err)
@@ -691,9 +726,9 @@ index 0000000000000000000000000000000000000000..fba34814e260cef36029a36bb0fdef72
 +		if code != exitOK {
 +			t.Fatalf("damaged %v: restore: exit %d, %s", damaged, code, errOut)
 +		}
-+		hasAll(t, "restore", out, "becomes "+l.file, "must be enrolled again")
++		hasAll(t, "restore", out, "becomes "+l.file, "DELETE /api/v1/nodes/{id}", "identity.json")
 +		if damaged {
-+			hasAll(t, "restore", out, "cannot be read", "the file it replaced is kept as")
++			hasAll(t, "restore", out, "is damaged and treated as missing", "the file it replaced is kept as")
 +			snaps, err := store.Snapshots(l.file + ".snapshots")
 +			if err != nil || len(snaps) == 0 || mustRead(t, snaps[0].Path) != content[:len(content)/2] {
 +				t.Errorf("the damaged file was not kept: %+v, %v", snaps, err)
@@ -705,6 +740,149 @@ index 0000000000000000000000000000000000000000..fba34814e260cef36029a36bb0fdef72
 +		if len(zones.Items) != 1 {
 +			t.Errorf("damaged %v: zones %+v", damaged, zones.Items)
 +		}
++	}
++}
++
++// paste runs a printed `platform` command as a shell takes it apart.
++func paste(t *testing.T, command string) (code int, stdout, stderr string) {
++	t.Helper()
++	sh := exec.Command("sh", "-c", command)
++	sh.Env = []string{"PATH=" + t.TempDir()}
++	writeFile(t, filepath.Join(strings.TrimPrefix(sh.Env[0], "PATH="), "platform"), "#!/bin/sh\nfor a; do printf '%s\\0' \"$a\"; done\n", 0o700)
++	b, err := sh.Output()
++	if err != nil {
++		t.Fatalf("%s: %v", command, err)
++	}
++	return runCmd(strings.Split(strings.TrimSuffix(string(b), "\x00"), "\x00")...)
++}
++
++// The commands in the texts about a lost and about a changed store work as
++// they are printed, from any directory.
++func TestStorePrintedCommands(t *testing.T) {
++	l := newStoreLab(t)
++	l.file = filepath.Join(l.dir, "the store.json")
++	flags := []string{"-dev-mode", "-store-snapshot-dir", filepath.Join(t.TempDir(), "my snapshots")}
++	zone := func(c apiClient, name string) {
++		c.do("POST", "/api/v1/zones", map[string]any{"name": name, "settings": map[string]any{"auto_certificates": false}}, nil)
++	}
++	zones := func(c apiClient) (names []string) {
++		var l struct{ Items []model.Zone }
++		c.do("GET", "/api/v1/zones", nil, &l)
++		for _, z := range l.Items {
++			names = append(names, z.Name)
++		}
++		return names
++	}
++	home := t.TempDir()
++	t.Chdir(home)
++
++	// Changed by somebody else: an older copy was put in its place.
++	cp, c := l.start(flags...)
++	zone(c, "one.test")
++	older := mustRead(t, l.file)
++	zone(c, "two.test")
++	writeFile(t, l.file, older, 0o600)
++	req, err := http.NewRequest("POST", c.base+"/api/v1/zones", strings.NewReader(`{"name":"three.test"}`))
++	if err != nil {
++		t.Fatal(err)
++	}
++	req.Header.Set("Authorization", "Bearer "+c.token)
++	resp, err := http.DefaultClient.Do(req)
++	if err != nil {
++		t.Fatal(err)
++	}
++	resp.Body.Close()
++	if resp.StatusCode != http.StatusServiceUnavailable {
++		t.Fatalf("a change on a changed store: %s", resp.Status)
++	}
++	var status struct{ Warnings []string }
++	c.do("GET", "/api/v1/config/status", nil, &status)
++	cp.stop()
++	m := regexp.MustCompile(`\((platform store restore .* -accept-revoked)\)`).FindStringSubmatch(strings.Join(status.Warnings, "\n"))
++	if m == nil {
++		t.Fatalf("no command in %q", status.Warnings)
++	}
++	if code, out, errOut := paste(t, m[1]); code != exitOK {
++		t.Fatalf("%s: exit %d, %s%s", m[1], code, out, errOut)
++	}
++	cp, c = l.start(flags...)
++	if got := zones(c); len(got) != 2 {
++		t.Errorf("zones %q, want one.test and two.test", got)
++	}
++	cp.stop()
++
++	// Lost.
++	if err := os.Remove(l.file); err != nil {
++		t.Fatal(err)
++	}
++	code, _, errOut := runCmd(l.args(flags...)...)
++	m = regexp.MustCompile(`\((platform store restore .*); all of them: (platform store list .*)\), or`).FindStringSubmatch(errOut)
++	if code != exitFail || m == nil {
++		t.Fatalf("start without the store: exit %d, %s", code, errOut)
++	}
++	if code, out, errOut := paste(t, m[2]); code != exitOK || !strings.Contains(out, "my snapshots") {
++		t.Errorf("%s: exit %d, %s%s", m[2], code, out, errOut)
++	}
++	if code, out, errOut := paste(t, m[1]); code != exitOK {
++		t.Fatalf("%s: exit %d, %s%s", m[1], code, out, errOut)
++	}
++	if _, c = l.start(flags...); len(zones(c)) == 0 {
++		t.Error("no zones after the restore")
++	}
++	if left, _ := os.ReadDir(home); len(left) != 0 {
++		t.Errorf("the commands left %v in the current directory", left)
++	}
++}
++
++// A restore that does not happen leaves nothing behind, one in a missing
++// directory says so, and a store file that cannot be read is no missing one.
++func TestStoreRestoreRefused(t *testing.T) {
++	l := newStoreLab(t)
++	backup := writeFile(t, filepath.Join(t.TempDir(), "backup.json"), `{"format":1,"epoch":"0123456789abcdef","rev":4,"docs":[]}`, 0o600)
++	if code, _, errOut := l.store("restore", backup+".typo"); code != exitFail || !strings.Contains(errOut, "no such file") {
++		t.Errorf("a missing backup: exit %d, %s", code, errOut)
++	}
++	if left, _ := os.ReadDir(l.dir); len(left) != 0 {
++		t.Errorf("a missing backup: %v was left behind", left)
++	}
++	gone := filepath.Join(l.dir, "gone", "store.json")
++	if code, _, errOut := runCmd("store", "restore", backup, "-store-file", gone); code != exitFail || !strings.Contains(errOut, "no such file") || strings.Contains(errOut, "stop it first") {
++		t.Errorf("a missing directory: exit %d, %s", code, errOut)
++	}
++	if err := os.Mkdir(l.file, 0o700); err != nil { // stands for an I/O error
++		t.Fatal(err)
++	}
++	if code, out, errOut := l.store("restore", backup, "-dry-run"); code != exitFail || !strings.Contains(errOut, "is a directory") {
++		t.Errorf("an unreadable store: exit %d, %s%s", code, out, errOut)
++	}
++}
++
++// The control plane may have a larger limit of the audit log than the default
++// one, which the restore must not apply.
++func TestStoreRestoreDoesNotRotateAudit(t *testing.T) {
++	l := newStoreLab(t)
++	cp, c := l.start("-dev-mode")
++	c.do("POST", "/api/v1/zones", map[string]any{"name": "one.test", "settings": map[string]any{"auto_certificates": false}}, nil)
++	cp.stop()
++	path := filepath.Join(l.dir, "audit.jsonl")
++	lines := strings.SplitAfter(strings.TrimSpace(mustRead(t, path)), "\n")
++	f, err := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, 0)
++	if err != nil {
++		t.Fatal(err)
++	}
++	// Sparse, so that it takes no space; only the last entry is read.
++	if _, err := f.WriteAt([]byte("\n"+lines[len(lines)-1]+"\n"), api.DefaultAuditMaxBytes); err != nil {
++		t.Fatal(err)
++	}
++	if err := f.Close(); err != nil {
++		t.Fatal(err)
++	}
++	was, _ := os.Stat(path)
++	if code, _, errOut := l.store("restore", l.file, "-accept-revoked"); code != exitOK || strings.Contains(errOut, "WARN") {
++		t.Fatalf("restore: exit %d, %s", code, errOut)
++	}
++	if now, err := os.Stat(path); err != nil || !os.SameFile(was, now) || now.Size() <= was.Size() {
++		t.Errorf("the audit log was rotated: %v, %v", now, err)
 +	}
 +}
 +
@@ -742,8 +920,11 @@ index 0000000000000000000000000000000000000000..fba34814e260cef36029a36bb0fdef72
 +
 +func TestStoreListAndVerify(t *testing.T) {
 +	l := newStoreLab(t)
-+	if code, out, _ := l.store("list"); code != exitOK || !strings.HasPrefix(out, "no snapshots in "+l.file+".snapshots") {
-+		t.Errorf("list without snapshots: exit %d, %s", code, out)
++	if code, _, errOut := l.store("list"); code != exitFail || !strings.Contains(errOut, l.file+".snapshots does not exist") || !strings.Contains(errOut, "-store-snapshot-dir") {
++		t.Errorf("list without a directory: exit %d, %s", code, errOut)
++	}
++	if code, out, _ := l.store("list", "-store-snapshot-dir", l.dir); code != exitOK || out != "no snapshots in "+l.dir+"\n" {
++		t.Errorf("list of an empty directory: exit %d, %s", code, out)
 +	}
 +	cp, c := l.start("-dev-mode")
 +	c.do("POST", "/api/v1/zones", map[string]any{"name": "one.test", "settings": map[string]any{"auto_certificates": false}}, nil)
@@ -798,8 +979,15 @@ index 0000000000000000000000000000000000000000..fba34814e260cef36029a36bb0fdef72
 +			t.Fatal("no platform secret")
 +		}
 +	}
-+	files := func() string {
-+		return regexp.MustCompile(`(?m)^(\.|\S*\.rollout\S*) .*\n`).ReplaceAllString(dirState(t, l.dir), "")
++	files := func() (all string) {
++		for _, name := range []string{l.file, l.file + ".lock", filepath.Join(l.dir, "audit.jsonl")} {
++			fi, err := os.Stat(name)
++			if err != nil {
++				t.Fatal(err)
++			}
++			all += name + " " + fi.ModTime().String() + "\n" + mustRead(t, name)
++		}
++		return all + dirState(t, l.file+".snapshots")
 +	}
 +	before := files()
 +	if code, out, errOut := runCmd(l.args("-crypto-report")...); code != exitOK || !strings.Contains(out, `"items"`) {
@@ -807,10 +995,6 @@ index 0000000000000000000000000000000000000000..fba34814e260cef36029a36bb0fdef72
 +	}
 +	if after := files(); after != before {
 +		t.Errorf("the report changed files:\n%s\nwas:\n%s", after, before)
-+	}
-+	c.do("POST", "/api/v1/zones", map[string]any{"name": "two.test", "settings": map[string]any{"auto_certificates": false}}, nil)
-+	if code, _, errOut := runCmd(l.args()...); code != exitFail || !strings.Contains(errOut, "only one control plane may use it") {
-+		t.Errorf("a second control plane: exit %d, %s", code, errOut)
 +	}
 +	cp.stop()
 +	if err := os.Remove(l.file); err != nil {
@@ -873,9 +1057,62 @@ index 0000000000000000000000000000000000000000..fba34814e260cef36029a36bb0fdef72
 +		t.Errorf("a new certificate was not written (%v): %s", err, mustRead(t, path))
 +	}
 +}
+diff --git a/internal/api/audit.go b/internal/api/audit.go
+index 520fff8..578c500 100644
+--- a/internal/api/audit.go
++++ b/internal/api/audit.go
+@@ -18,6 +18,7 @@ import (
+ 	"path/filepath"
+ 	"strings"
+ 	"sync"
++	"syscall"
+ 	"time"
+ 	"unicode/utf8"
+ 
+@@ -160,6 +161,10 @@ type AuditOptions struct {
+ 	Now func() time.Time
+ 	// Logger defaults to slog.Default().
+ 	Logger *slog.Logger
++	// MakeRoom, if set, deletes something from the volume of the log when an
++	// entry does not fit on it any more; false: there is nothing to delete.
++	// It is not called for auth_failure entries, which anyone can cause.
++	MakeRoom func() bool
+ }
+ 
+ // auditFile is what the log writes to (an *os.File; tests inject faults).
+@@ -177,6 +182,7 @@ type AuditLog struct {
+ 	max  int64
+ 	now  func() time.Time
+ 	log  *slog.Logger
++	room func() bool // AuditOptions.MakeRoom
+ 
+ 	mu      sync.Mutex
+ 	f       auditFile // nil after a failed reopen (retried) or Close
+@@ -205,7 +211,7 @@ func OpenAuditLog(path string, o AuditOptions) (*AuditLog, error) {
+ 	if o.Logger == nil {
+ 		o.Logger = slog.Default()
+ 	}
+-	a := &AuditLog{path: path, max: o.MaxBytes, now: o.Now, log: o.Logger.With("component", "audit")}
++	a := &AuditLog{path: path, max: o.MaxBytes, now: o.Now, log: o.Logger.With("component", "audit"), room: o.MakeRoom}
+ 	f, err := openAuditFile(path)
+ 	if err != nil {
+ 		return nil, fmt.Errorf("api: audit log: %w", err)
+@@ -380,7 +386,11 @@ func (a *AuditLog) Close() error {
+ func (a *AuditLog) write(e AuditEntry) error {
+ 	a.mu.Lock()
+ 	defer a.mu.Unlock()
+-	return a.writeLocked(&e)
++	err := a.writeLocked(&e)
++	for a.room != nil && (errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT)) && a.room() {
++		err = a.writeLocked(&e)
++	}
++	return err
+ }
+ 
+ // authFailure appends e if the auth-failure rate limit allows it, and
 diff --git a/internal/api/audit_store.go b/internal/api/audit_store.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..346dcb8808eb329c9983261372951acbec6c4d7b
+index 0000000..346dcb8
 --- /dev/null
 +++ b/internal/api/audit_store.go
 @@ -0,0 +1,9 @@
@@ -889,7 +1126,7 @@ index 0000000000000000000000000000000000000000..346dcb8808eb329c9983261372951acb
 +	return a.write(AuditEntry{Kind: AuditOutcome, Principal: "local", Path: "store_restore", Reason: what})
 +}
 diff --git a/internal/api/respond.go b/internal/api/respond.go
-index c144c25972c6c8f4c72d210a5f65a623ced2231c..a5d482f70eca3ddbe59a013fe96e93f757392df4 100644
+index c144c25..a5d482f 100644
 --- a/internal/api/respond.go
 +++ b/internal/api/respond.go
 @@ -119,8 +119,14 @@ func classify(err error) (int, string, string, []model.FieldError) {
@@ -909,7 +1146,7 @@ index c144c25972c6c8f4c72d210a5f65a623ced2231c..a5d482f70eca3ddbe59a013fe96e93f7
  	case errors.As(err, &ve):
 diff --git a/internal/api/store_errors_test.go b/internal/api/store_errors_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..f332bea1d6734f2e9d2768176aa1e43d94a514a2
+index 0000000..f332bea
 --- /dev/null
 +++ b/internal/api/store_errors_test.go
 @@ -0,0 +1,63 @@
@@ -977,10 +1214,26 @@ index 0000000000000000000000000000000000000000..f332bea1d6734f2e9d2768176aa1e43d
 +	}
 +}
 diff --git a/internal/assemble/control.go b/internal/assemble/control.go
-index 1c7ba5649cf65180991642842a2a778076941831..992891d4578511bfe7316de183dcbdc3bc6921da 100644
+index 1c7ba56..7162df3 100644
 --- a/internal/assemble/control.go
 +++ b/internal/assemble/control.go
-@@ -57,9 +57,19 @@ const (
+@@ -13,6 +13,7 @@ import (
+ 	"net"
+ 	"net/http"
+ 	"os"
++	"slices"
+ 	"sync/atomic"
+ 	"time"
+ 
+@@ -22,6 +23,7 @@ import (
+ 	"github.com/Praximations/cloudflare/internal/certs"
+ 	"github.com/Praximations/cloudflare/internal/configsync"
+ 	"github.com/Praximations/cloudflare/internal/control"
++	"github.com/Praximations/cloudflare/internal/model"
+ 	"github.com/Praximations/cloudflare/internal/rollout"
+ 	"github.com/Praximations/cloudflare/internal/store"
+ 	"github.com/Praximations/cloudflare/internal/tlskex"
+@@ -57,9 +59,20 @@ const (
  
  // ControlConfig configures NewControl.
  type ControlConfig struct {
@@ -989,11 +1242,12 @@ index 1c7ba5649cf65180991642842a2a778076941831..992891d4578511bfe7316de183dcbdc3
 +	// StoreFile is the JSON file holding the desired state (store.Open; its
 +	// directory must exist). "" keeps the state in memory. NewControl takes
 +	// its lock (store.Lock) and Close releases it: a file that another control
-+	// plane uses is a start error.
++	// plane keeps using is a start error. Where no lock can be had, the status
++	// says so.
  	StoreFile string
 +	// NewStore starts with an empty store; an existing StoreFile is a start
-+	// error then. Without it a missing StoreFile is one, if the rollout state
-+	// file or the audit log is still there: the store was lost.
++	// error then. Without it a missing StoreFile is one, if something shows
++	// that the store was lost (CheckStoreFile).
 +	NewStore bool
 +	// StoreSnapshotDir is where snapshots of StoreFile are kept, a directory of
 +	// its own. "": none are taken. Build names this build for them.
@@ -1002,15 +1256,15 @@ index 1c7ba5649cf65180991642842a2a778076941831..992891d4578511bfe7316de183dcbdc3
  	// Options are passed to control.New. Store and Hub must be unset:
  	// NewControl sets them. Logger defaults to ControlConfig.Logger.
  	// RolloutStateFile defaults to StoreFile+RolloutStateSuffix when
-@@ -176,6 +186,7 @@ type Control struct {
+@@ -176,6 +189,7 @@ type Control struct {
  	TLSKex *tlskex.Monitor
  
  	log        *slog.Logger
-+	storeLock  *store.FileLock // nil without StoreFile
++	storeLock  storeLock
  	stateFile  string
  	limits     serverLimits
  	ran        atomic.Bool
-@@ -231,19 +242,15 @@ func NewControl(ctx context.Context, cfg ControlConfig) (*Control, error) {
+@@ -231,19 +245,15 @@ func NewControl(ctx context.Context, cfg ControlConfig) (*Control, error) {
  		return nil, err
  	}
  
@@ -1022,7 +1276,7 @@ index 1c7ba5649cf65180991642842a2a778076941831..992891d4578511bfe7316de183dcbdc3
 -		}
 -	} else {
 -		st = store.NewMemory()
-+	st, lock, err := openStore(cfg, o.RolloutStateFile, log)
++	st, lock, err := openStore(ctx, cfg, o.RolloutStateFile, log)
 +	if err != nil {
 +		return nil, fmt.Errorf("assemble: open the store: %w", err)
  	}
@@ -1030,15 +1284,15 @@ index 1c7ba5649cf65180991642842a2a778076941831..992891d4578511bfe7316de183dcbdc3
  	defer func() {
  		if !ok {
  			_ = st.Close()
-+			_ = releaseStore(lock)
++			_ = lock.release()
  		}
  	}()
  
-@@ -268,9 +275,11 @@ func NewControl(ctx context.Context, cfg ControlConfig) (*Control, error) {
+@@ -268,9 +278,11 @@ func NewControl(ctx context.Context, cfg ControlConfig) (*Control, error) {
  	if err != nil {
  		return nil, err
  	}
-+	svc.AddStatusWarnings("store", st.Warnings)
++	svc.AddStatusWarnings("store", func() []string { return slices.Concat(lock.warnings, st.Warnings()) })
  
  	c := &Control{
  		Store:     st,
@@ -1046,67 +1300,133 @@ index 1c7ba5649cf65180991642842a2a778076941831..992891d4578511bfe7316de183dcbdc3
  		Hub:       hub,
  		Service:   svc,
  		log:       log,
-@@ -326,6 +335,59 @@ func NewControl(ctx context.Context, cfg ControlConfig) (*Control, error) {
+@@ -312,7 +324,10 @@ func NewControl(ctx context.Context, cfg ControlConfig) (*Control, error) {
+ 		}
+ 	}
+ 	if cfg.AuditLog != "" {
+-		if c.audit, err = api.OpenAuditLog(cfg.AuditLog, api.AuditOptions{MaxBytes: cfg.AuditLogMaxBytes, Now: o.Now, Logger: log}); err != nil {
++		if c.audit, err = api.OpenAuditLog(cfg.AuditLog, api.AuditOptions{
++			MaxBytes: cfg.AuditLogMaxBytes, Now: o.Now, Logger: log,
++			MakeRoom: func() bool { return st.MakeRoom(cfg.AuditLog) },
++		}); err != nil {
+ 			return nil, fmt.Errorf("assemble: %w", err)
+ 		}
+ 		defer func() {
+@@ -326,6 +341,113 @@ func NewControl(ctx context.Context, cfg ControlConfig) (*Control, error) {
  	return c, nil
  }
  
++// storeLockWait is how long a start waits for the lock of the store: a control
++// plane that was told to stop has it until its last requests are done
++// (DefaultShutdownTimeout). Tests shorten it.
++var storeLockWait = 15 * time.Second
++
++// storeLock is the lock of the store file, or the warning that there is none.
++type storeLock struct {
++	file     *store.FileLock // nil: no lock
++	warnings []string
++}
++
++func (l storeLock) release() error {
++	if l.file == nil {
++		return nil
++	}
++	return l.file.Release()
++}
++
 +// openStore opens the store of cfg and, if it is a file, takes its lock first.
-+func openStore(cfg ControlConfig, rolloutFile string, log *slog.Logger) (st *store.Memory, lock *store.FileLock, err error) {
++func openStore(ctx context.Context, cfg ControlConfig, rolloutFile string, log *slog.Logger) (*store.Memory, storeLock, error) {
 +	if cfg.StoreFile == "" {
-+		return store.NewMemory(), nil, nil
++		return store.NewMemory(), storeLock{}, nil
 +	}
-+	if lock, err = store.Lock(cfg.StoreFile); err != nil {
-+		return nil, nil, err
++	lock, err := lockStore(ctx, cfg.StoreFile, log)
++	if err != nil {
++		return nil, storeLock{}, err
 +	}
-+	if err = CheckStoreFile(cfg.StoreFile, cfg.NewStore, rolloutFile, cfg.AuditLog); err == nil {
++	var st *store.Memory
++	if err = CheckStoreFile(cfg.StoreFile, cfg.StoreSnapshotDir, cfg.NewStore, rolloutFile, cfg.AuditLog); err == nil {
 +		st, err = store.Open(cfg.StoreFile, store.FileOptions{
 +			SnapshotDir: cfg.StoreSnapshotDir, Build: cfg.Build, Now: cfg.Options.Now, Logger: log,
 +		})
++		if errors.Is(err, store.ErrContent) {
++			err = fmt.Errorf("%w. Either put a good copy of it in its place, or %s; the present file is kept then", err, restoreHint(cfg.StoreFile, cfg.StoreSnapshotDir))
++		}
 +	}
 +	if err != nil {
-+		_ = lock.Release()
-+		return nil, nil, err
++		_ = lock.release()
++		return nil, storeLock{}, err
 +	}
 +	return st, lock, nil
 +}
 +
-+func releaseStore(lock *store.FileLock) error {
-+	if lock == nil {
-+		return nil
++func lockStore(ctx context.Context, file string, log *slog.Logger) (storeLock, error) {
++	l, err := store.Lock(file)
++	if errors.Is(err, store.ErrInUse) {
++		log.Warn("waiting for the other process to end", "why", err.Error(), "at_most", storeLockWait.String())
++		ctx, cancel := context.WithTimeout(ctx, storeLockWait)
++		defer cancel()
++		for errors.Is(err, store.ErrInUse) {
++			select {
++			case <-ctx.Done():
++				return storeLock{}, err
++			case <-time.After(100 * time.Millisecond):
++				l, err = store.Lock(file)
++			}
++		}
 +	}
-+	return lock.Release()
++	if errors.Is(err, fs.ErrNotExist) {
++		return storeLock{}, err // the directory
++	}
++	if err != nil {
++		w := fmt.Sprintf("store_not_locked: nothing keeps a second control plane from using the store %s at the same time, which would lose changes: see to it that only one runs. It could not be locked: %v", file, err)
++		log.Warn(w)
++		return storeLock{warnings: []string{w}}, nil
++	}
++	return storeLock{file: l}, nil
 +}
 +
 +// CheckStoreFile is the check NewControl makes before it opens file: it
 +// refuses to start with an empty store in place of one that was lost, which
 +// would take every zone from the edges, and with an existing one as a new one
-+// (newStore). left are the files that only a control plane that had a store
-+// leaves behind ("": none).
-+func CheckStoreFile(file string, newStore bool, left ...string) error {
-+	exists := func(path string) bool {
-+		_, err := os.Stat(path)
-+		return !errors.Is(err, fs.ErrNotExist)
-+	}
++// (newStore). A store was lost if it has snapshots in snapshotDir ("": none
++// are kept), or if there is something in one of the files left ("": none),
++// which only a control plane at work writes.
++func CheckStoreFile(file, snapshotDir string, newStore bool, left ...string) error {
++	_, err := os.Stat(file)
++	exists := !errors.Is(err, fs.ErrNotExist)
 +	switch {
-+	case exists(file) && newStore:
++	case exists && newStore:
 +		return fmt.Errorf("-new-store starts with an empty store, but %s exists: start without -new-store to use it, or move it away first", file)
-+	case exists(file) || newStore:
++	case exists || newStore:
 +		return nil
 +	}
++	if snaps, _ := store.Snapshots(snapshotDir); len(snaps) > 0 {
++		left = append(left, snaps[0].Path)
++	}
 +	for _, l := range left {
-+		if l != "" && exists(l) {
-+			return fmt.Errorf("%[1]s does not exist, but %[2]s does, so there was a store before. Starting without it would take every zone from the edges. "+
-+				"Either put %[1]s back, or restore a snapshot of it (platform store list -store-file %[1]s, then platform store restore), "+
-+				"or start with an empty store on purpose with -new-store", file, l)
++		if fi, err := os.Stat(l); err == nil && fi.Size() > 0 {
++			return fmt.Errorf("%s does not exist, but %s does, so there was a store before. Starting without it would take every zone from the edges. "+
++				"Either put it back, or %s, or start with an empty store on purpose (-new-store), for example for another store in the same directory", file, l, restoreHint(file, snapshotDir))
 +		}
 +	}
 +	return nil
 +}
 +
++// restoreHint says how to bring back the store file from its snapshots in
++// dir, with commands to paste.
++func restoreHint(file, dir string) string {
++	snap, img := store.NewestGood(dir, time.Now())
++	if img == nil {
++		return "restore a backup of it (platform store restore BACKUP -store-file " + store.ShellPath(file) + ")"
++	}
++	return fmt.Sprintf("restore its newest good snapshot, revision %d with %d zones, which has the state before %s (%s; all of them: platform store list -store-snapshot-dir %s)",
++		img.Rev, img.Counts()[model.KindZone], snap.Time.Format(time.RFC3339), store.RestoreCommand(file, snap.Path), store.ShellPath(dir))
++}
++
  // checkTokens returns the non-blank admin tokens, or an error if there are
  // none (and no token file: files) or one is oversized.
  func checkTokens(in []string, files bool) ([]string, error) {
-@@ -422,14 +484,14 @@ func (c *Control) Run(ctx context.Context, ln net.Listener, tlsConfig *tls.Confi
+@@ -422,14 +544,14 @@ func (c *Control) Run(ctx context.Context, ln net.Listener, tlsConfig *tls.Confi
  	return err
  }
  
@@ -1120,16 +1440,16 @@ index 1c7ba5649cf65180991642842a2a778076941831..992891d4578511bfe7316de183dcbdc3
  		aerr = c.audit.Close()
  	}
 -	return errors.Join(c.Store.Close(), aerr)
-+	return errors.Join(c.Store.Close(), aerr, releaseStore(c.storeLock))
++	return errors.Join(c.Store.Close(), aerr, c.storeLock.release())
  }
  
  // ApproveSeedHold releases a rollout seed hold: when the stable revision
 diff --git a/internal/assemble/store_test.go b/internal/assemble/store_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..2a5ac70a47106087ff7dea8400d4a527a7362115
+index 0000000..91819cd
 --- /dev/null
 +++ b/internal/assemble/store_test.go
-@@ -0,0 +1,184 @@
+@@ -0,0 +1,269 @@
 +package assemble
 +
 +import (
@@ -1147,6 +1467,24 @@ index 0000000000000000000000000000000000000000..2a5ac70a47106087ff7dea8400d4a527
 +	"time"
 +)
 +
++const goodStore = `{"format":1,"epoch":"0123456789abcdef","rev":4,"docs":[]}`
++
++// shortLockWait makes a start wait for the store's lock for d only.
++func shortLockWait(t *testing.T, d time.Duration) {
++	was := storeLockWait
++	storeLockWait = d
++	t.Cleanup(func() { storeLockWait = was })
++}
++
++func statusWarnings(t *testing.T, c *Control) []string {
++	t.Helper()
++	st, err := c.Service.ConfigStatus(context.Background())
++	if err != nil {
++		t.Fatal(err)
++	}
++	return st.Warnings
++}
++
 +// openControl is NewControl without a server, closed at the end of the test.
 +func openControl(t *testing.T, cfg ControlConfig) (*Control, error) {
 +	t.Helper()
@@ -1161,6 +1499,7 @@ index 0000000000000000000000000000000000000000..2a5ac70a47106087ff7dea8400d4a527
 +// Two control planes on one store overwrite each other's changes, so the
 +// second does not start, and leaves the first one's lock alone.
 +func TestSecondControlOnOneStore(t *testing.T) {
++	shortLockWait(t, 300*time.Millisecond)
 +	cfg := ControlConfig{StoreFile: filepath.Join(t.TempDir(), "store.json")}
 +	first, err := openControl(t, cfg)
 +	if err != nil {
@@ -1193,59 +1532,125 @@ index 0000000000000000000000000000000000000000..2a5ac70a47106087ff7dea8400d4a527
 +	}
 +}
 +
-+// A store that is gone while the files next to it are not was lost: an empty
-+// one in its place would take every zone from the edges.
++// A restart does not wait for the process before to be gone: that one keeps
++// the lock until its last requests are done.
++func TestStartWaitsForLock(t *testing.T) {
++	cfg := ControlConfig{StoreFile: filepath.Join(t.TempDir(), "store.json")}
++	first, err := openControl(t, cfg)
++	if err != nil {
++		t.Fatal(err)
++	}
++	time.AfterFunc(500*time.Millisecond, func() { _ = first.Close() })
++	next, err := openControl(t, cfg)
++	if err != nil {
++		t.Fatal(err)
++	}
++	// A start that is told to stop while it waits does so.
++	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
++	defer cancel()
++	start := time.Now()
++	if _, err := NewControl(ctx, ControlConfig{StoreFile: cfg.StoreFile, AdminTokens: []string{adminToken}, Logger: quiet()}); err == nil || time.Since(start) > storeLockWait/2 {
++		t.Errorf("after %s: %v", time.Since(start), err)
++	}
++	if w := statusWarnings(t, next); slices.ContainsFunc(w, func(s string) bool { return strings.HasPrefix(s, "store_") }) {
++		t.Errorf("warnings %q", w)
++	}
++}
++
++// Where no lock can be had, the control plane starts as it did before there
++// was one, and says so.
++func TestStartWithoutLock(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "store.json")
++	if err := os.Mkdir(path+".lock", 0o700); err != nil { // stands for a file system that refuses it
++		t.Fatal(err)
++	}
++	c, err := openControl(t, ControlConfig{StoreFile: path})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if w := statusWarnings(t, c); !slices.ContainsFunc(w, func(s string) bool { return strings.HasPrefix(s, "store_not_locked: ") && strings.Contains(s, path) }) {
++		t.Errorf("warnings %q", w)
++	}
++}
++
++// A store that is gone while there is proof that it was there was lost: an
++// empty one in its place would take every zone from the edges.
 +func TestMissingStore(t *testing.T) {
++	const (
++		rollout  = "store.json.rollout"
++		audit    = "audit.jsonl"
++		older    = "disk2/snaps/store-20260301T100000Z-rev3.json"
++		snapshot = "disk2/snaps/store-20260301T110000Z-rev4.json"
++		later    = "disk2/snaps/store-20260301T120000Z-rev0.json"
++		future   = "disk2/snaps/store-29990301T110000Z-rev2.json"
++	)
 +	for _, tc := range []struct {
 +		name     string
-+		left     string // a file next to the store
-+		exists   bool   // the store file itself
++		files    map[string]string // next to the store, with their content
 +		newStore bool
-+		want     []string // in the error; none: it starts
++		want     []string // in the error, DIR being the directory; none: it starts
 +	}{
 +		{name: "first start"},
 +		{name: "first start with -new-store", newStore: true},
-+		{name: "existing store", exists: true, left: "store.json.rollout"},
-+		{name: "rollout state left", left: "store.json.rollout", want: []string{"store.json.rollout does, so there was a store before", "back, or restore", "platform store restore", "-new-store"}},
-+		{name: "audit log left", left: "audit.jsonl", want: []string{"audit.jsonl does", "-new-store"}},
-+		{name: "rollout state left, -new-store", left: "store.json.rollout", newStore: true},
-+		{name: "existing store, -new-store", exists: true, newStore: true, want: []string{"store.json exists: start without -new-store"}},
++		{name: "existing store", files: map[string]string{"store.json": goodStore, rollout: "{}", audit: "x"}},
++		{name: "empty files prove nothing", files: map[string]string{rollout: "", audit: ""}},
++		{
++			name: "rollout state left", files: map[string]string{rollout: "{}"},
++			want: []string{"DIR/store.json does not exist, but DIR/store.json.rollout does, so there was a store before",
++				"(platform store restore BACKUP -store-file DIR/store.json)", "(-new-store)"},
++		},
++		{name: "audit log left", files: map[string]string{audit: "x"}, want: []string{"DIR/audit.jsonl does"}},
++		{
++			name: "snapshots left on another disk", files: map[string]string{older: goodStore, snapshot: goodStore},
++			want: []string{"DIR/" + snapshot + " does", "newest good snapshot, revision 4 with 0 zones, which has the state before 2026-03-01T11:00:00Z (platform store restore DIR/" + snapshot + " -store-file DIR/store.json; all of them: platform store list -store-snapshot-dir DIR/disk2/snaps)"},
++		},
++		{
++			name: "the newest snapshot is the damaged store of an earlier restore, another is of a clock that was ahead",
++			files: map[string]string{snapshot: goodStore, later: goodStore[:20], future: goodStore},
++			want:  []string{"(platform store restore DIR/" + snapshot + " -store-file DIR/store.json; "},
++		},
++		{
++			name: "all snapshots damaged", files: map[string]string{later: goodStore[:20]},
++			want: []string{"(platform store restore BACKUP -store-file DIR/store.json)"},
++		},
++		{name: "rollout state left, -new-store", files: map[string]string{rollout: "{}", snapshot: goodStore}, newStore: true},
++		{name: "existing store, -new-store", files: map[string]string{"store.json": goodStore}, newStore: true, want: []string{"store.json exists: start without -new-store"}},
++		{
++			name: "damaged store", files: map[string]string{"store.json": goodStore[:20], snapshot: goodStore},
++			want: []string{"load DIR/store.json: ", "Either put a good copy", "(platform store restore DIR/" + snapshot + " -store-file DIR/store.json; ", "the present file is kept"},
++		},
 +	} {
 +		t.Run(tc.name, func(t *testing.T) {
 +			dir := t.TempDir()
-+			cfg := ControlConfig{StoreFile: filepath.Join(dir, "store.json"), AuditLog: filepath.Join(dir, "audit.jsonl")}
-+			c, err := openControl(t, cfg)
-+			if err != nil {
++			cfg := ControlConfig{StoreFile: filepath.Join(dir, "store.json"), StoreSnapshotDir: filepath.Join(dir, "disk2", "snaps"), NewStore: tc.newStore}
++			if err := os.MkdirAll(cfg.StoreSnapshotDir, 0o700); err != nil {
 +				t.Fatal(err)
 +			}
-+			if err := c.Close(); err != nil {
-+				t.Fatal(err)
-+			}
-+			for _, name := range []string{"store.json", "audit.jsonl"} {
-+				if name == tc.left || name == "store.json" && tc.exists {
-+					continue
-+				}
-+				if err := os.Remove(filepath.Join(dir, name)); err != nil {
++			for name, content := range tc.files {
++				if err := os.WriteFile(filepath.Join(dir, filepath.FromSlash(name)), []byte(content), 0o600); err != nil {
 +					t.Fatal(err)
 +				}
 +			}
-+			if tc.left == "store.json.rollout" {
-+				if err := os.WriteFile(filepath.Join(dir, tc.left), []byte("{}"), 0o600); err != nil {
-+					t.Fatal(err)
-+				}
++			if _, ok := tc.files[audit]; ok {
++				cfg.AuditLog = filepath.Join(dir, audit)
 +			}
-+			cfg.NewStore = tc.newStore
-+			_, err = openControl(t, cfg)
-+			if len(tc.want) == 0 && err != nil {
++			if len(tc.want) > 0 {
++				err := func() error { _, err := openControl(t, cfg); return err }()
++				for _, want := range tc.want {
++					if want = strings.ReplaceAll(want, "DIR", dir); err == nil || !strings.Contains(err.Error(), want) {
++						t.Errorf("error %v lacks %q", err, want)
++					}
++				}
++				if b, err := os.ReadFile(cfg.StoreFile); string(b) != tc.files["store.json"] {
++					t.Errorf("the store file after the start: %q, %v", b, err)
++				}
++				return
++			}
++			if tc.files[audit] != "" {
++				cfg.AuditLog = "" // only a real one opens
++			}
++			if _, err := openControl(t, cfg); err != nil {
 +				t.Fatal(err)
-+			}
-+			for _, want := range tc.want {
-+				if err == nil || !strings.Contains(err.Error(), want) {
-+					t.Errorf("error %v lacks %q", err, want)
-+				}
-+			}
-+			if _, serr := os.Stat(cfg.StoreFile); (serr == nil) != (tc.exists || err == nil) {
-+				t.Errorf("store file after the start (%v): %v", err, serr)
 +			}
 +		})
 +	}
@@ -1315,7 +1720,7 @@ index 0000000000000000000000000000000000000000..2a5ac70a47106087ff7dea8400d4a527
 +	}
 +}
 diff --git a/internal/store/file_test.go b/internal/store/file_test.go
-index 3dd55ffe96b8422721b9cec50cfd046222d1c7a5..6b327a9acd7b3e6363c9a68bd44126541b158e4f 100644
+index 3dd55ff..10e7ba6 100644
 --- a/internal/store/file_test.go
 +++ b/internal/store/file_test.go
 @@ -5,11 +5,14 @@ import (
@@ -1333,7 +1738,7 @@ index 3dd55ffe96b8422721b9cec50cfd046222d1c7a5..6b327a9acd7b3e6363c9a68bd4412654
  
  	"github.com/Praximations/cloudflare/internal/model"
  )
-@@ -343,3 +346,225 @@ func TestFileUnchangedWithoutCommit(t *testing.T) {
+@@ -343,3 +346,261 @@ func TestFileUnchangedWithoutCommit(t *testing.T) {
  		t.Errorf("file does not record rev 1: %s", before)
  	}
  }
@@ -1421,14 +1826,36 @@ index 3dd55ffe96b8422721b9cec50cfd046222d1c7a5..6b327a9acd7b3e6363c9a68bd4412654
 +			if got := readFile(t, snaps[0].Path); !bytes.Equal(got, mine) {
 +				t.Errorf("saved state = %s, want %s", got, mine)
 +			}
-+			if w := warning(m, "store_changed: "); !strings.Contains(w, path) || !strings.Contains(w, snaps[0].Path) {
-+				t.Errorf("warning %q does not name the file and the copy", w)
++			if w := warning(m, "store_changed: "); !strings.Contains(w, "(platform store restore "+snaps[0].Path+" -store-file "+path+" -accept-revoked)") {
++				t.Errorf("warning %q does not say how to go on from the copy", w)
 +			}
 +			m.Close()
 +			if re := openFile(t, path); re.Rev() < 7 || update(re, "c") != nil {
 +				t.Errorf("opening it again: rev %d, or no write", re.Rev())
 +			}
 +		})
++	}
++}
++
++// A state file that only looks new, as after a touch or on a file system that
++// gives files another number after a while, was not changed.
++func TestSameContentIsNoChange(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "state.json")
++	m := openFile(t, path)
++	for id, touch := range map[string]func() error{
++		"a": func() error { return os.Chtimes(path, time.Now(), time.Now().Add(-time.Hour)) },
++		"b": func() error {
++			return errors.Join(os.WriteFile(path+".x", readFile(t, path), 0o600), os.Rename(path+".x", path))
++		},
++	} {
++		write(t, m, id)
++		if err := touch(); err != nil {
++			t.Fatal(err)
++		}
++		write(t, m, id+"2")
++	}
++	if w := m.Warnings(); w != nil || openFile(t, path).Rev() != 4 {
++		t.Errorf("warnings %q, revision %d", w, openFile(t, path).Rev())
 +	}
 +}
 +
@@ -1559,12 +1986,26 @@ index 3dd55ffe96b8422721b9cec50cfd046222d1c7a5..6b327a9acd7b3e6363c9a68bd4412654
 +		}
 +	}
 +}
++
++func TestRestoreCommand(t *testing.T) {
++	t.Chdir("/")
++	for _, tc := range []struct{ path, want string }{
++		{"/srv/a-b_c.d/store.json", "/srv/a-b_c.d/store.json"},
++		{"store.json", "/store.json"}, // the shell may be elsewhere
++		{"/srv/my store/x.json", "'/srv/my store/x.json'"},
++		{"/srv/it's $HOME", `'/srv/it'\''s $HOME'`},
++	} {
++		if got := RestoreCommand(tc.path, "/b.json"); got != "platform store restore /b.json -store-file "+tc.want {
++			t.Errorf("%s: %s", tc.path, got)
++		}
++	}
++}
 diff --git a/internal/store/lock.go b/internal/store/lock.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..bfbcc0b371a20e6b144007361bd0b2fba6894c51
+index 0000000..7792119
 --- /dev/null
 +++ b/internal/store/lock.go
-@@ -0,0 +1,60 @@
+@@ -0,0 +1,87 @@
 +package store
 +
 +import (
@@ -1572,14 +2013,17 @@ index 0000000000000000000000000000000000000000..bfbcc0b371a20e6b144007361bd0b2fb
 +	"errors"
 +	"fmt"
 +	"os"
++	"path/filepath"
 +	"time"
 +)
 +
 +// lockSuffix is appended to the state file's name to name its lock file.
 +const lockSuffix = ".lock"
 +
-+// errLocked is acquireLock's error for a lock that is taken.
-+var errLocked = errors.New("locked")
++// ErrInUse is in Lock's error while another process has the lock. Any other
++// error means that no lock can be had at all, for example because the file
++// system is read-only or has none.
++var ErrInUse = errors.New("in use")
 +
 +// FileLock is the right to write a state file, which one process has at a
 +// time (Lock).
@@ -1593,21 +2037,21 @@ index 0000000000000000000000000000000000000000..bfbcc0b371a20e6b144007361bd0b2fb
 +}
 +
 +// Lock takes the lock of the state file at path, which need not exist, or
-+// fails at once with an error that names the process that has it. The end of
-+// the process releases it, however it ends (lock_unix.go; elsewhere see
-+// lock_other.go).
++// fails at once. The end of the process releases it, however it ends
++// (lock_unix.go; elsewhere see lock_other.go).
 +//
 +// OpenFile neither takes nor needs it: a file in use may be read.
 +func Lock(path string) (*FileLock, error) {
-+	name := path + lockSuffix
-+	f, err := acquireLock(name)
-+	if errors.Is(err, errLocked) {
++	real := realPath(path)
++	name := real + lockSuffix
++	f, err := acquireLock(name, real)
++	if errors.Is(err, ErrInUse) {
 +		var h lockHolder
 +		who := "another process"
 +		if b, err := os.ReadFile(name); err == nil && json.Unmarshal(b, &h) == nil && h.PID != 0 {
 +			who = fmt.Sprintf("process %d on host %s since %s", h.PID, h.Host, h.Since.Format(time.RFC3339))
 +		}
-+		return nil, fmt.Errorf("the store %s is in use by %s: only one control plane may use it%s", path, who, staleLockHint(name))
++		return nil, fmt.Errorf("the store %s is %w by %s: only one control plane may use it%s", path, ErrInUse, who, staleLockHint(name))
 +	}
 +	if err != nil {
 +		return nil, fmt.Errorf("store: lock %s: %w", path, err)
@@ -1625,12 +2069,36 @@ index 0000000000000000000000000000000000000000..bfbcc0b371a20e6b144007361bd0b2fb
 +
 +// Release gives the lock back.
 +func (l *FileLock) Release() error { return releaseLock(l.f) }
++
++// realPath follows symbolic links, so that every name of a state file has the
++// same lock, and a write replaces the file and not a link to it. The file may
++// be missing: a link then still says where it belongs.
++func realPath(path string) string {
++	for range 10 { // links to links
++		if real, err := filepath.EvalSymlinks(path); err == nil {
++			return real
++		}
++		to, err := os.Readlink(path)
++		if err != nil {
++			break
++		}
++		if !filepath.IsAbs(to) {
++			dir, err := filepath.EvalSymlinks(filepath.Dir(path))
++			if err != nil {
++				break
++			}
++			to = filepath.Join(dir, to)
++		}
++		path = to
++	}
++	return path
++}
 diff --git a/internal/store/lock_other.go b/internal/store/lock_other.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..c9f68b3418bacdcc8ea64beece2e8a5b7d972711
+index 0000000..8d2d01d
 --- /dev/null
 +++ b/internal/store/lock_other.go
-@@ -0,0 +1,28 @@
+@@ -0,0 +1,34 @@
 +//go:build !(darwin || dragonfly || freebsd || illumos || linux || netbsd || openbsd)
 +
 +package store
@@ -1643,10 +2111,10 @@ index 0000000000000000000000000000000000000000..c9f68b3418bacdcc8ea64beece2e8a5b
 +
 +// acquireLock creates the file name, whose existence is the lock. A process
 +// that is killed leaves it behind.
-+func acquireLock(name string) (*os.File, error) {
++func acquireLock(name, _ string) (*os.File, error) {
 +	f, err := os.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 +	if errors.Is(err, fs.ErrExist) {
-+		return nil, errLocked
++		return nil, ErrInUse
 +	}
 +	return f, err
 +}
@@ -1659,17 +2127,25 @@ index 0000000000000000000000000000000000000000..c9f68b3418bacdcc8ea64beece2e8a5b
 +func staleLockHint(name string) string {
 +	return "; if that process does not run any more, remove " + name
 +}
++
++// keepOwner and sameVolume are for systems with file owners and mounts
++// (lock_unix.go).
++func keepOwner(string, ...string) {}
++
++func sameVolume(_, _ string) bool { return false }
 diff --git a/internal/store/lock_test.go b/internal/store/lock_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..41752fad7a368ad40278943dcd6b6a0c989e3cfe
+index 0000000..4f41b8f
 --- /dev/null
 +++ b/internal/store/lock_test.go
-@@ -0,0 +1,97 @@
+@@ -0,0 +1,245 @@
 +package store
 +
 +import (
 +	"bufio"
++	"errors"
 +	"fmt"
++	"io/fs"
 +	"os"
 +	"os/exec"
 +	"path/filepath"
@@ -1687,8 +2163,8 @@ index 0000000000000000000000000000000000000000..41752fad7a368ad40278943dcd6b6a0c
 +	}
 +	host, _ := os.Hostname()
 +	_, err = Lock(path)
-+	if err == nil {
-+		t.Fatal("two locks on one file")
++	if !errors.Is(err, ErrInUse) {
++		t.Fatalf("second lock: %v, want ErrInUse", err)
 +	}
 +	for _, want := range []string{"the store " + path + " is in use by process", fmt.Sprintf("process %d on host %s since 20", os.Getpid(), host), "only one control plane may use it"} {
 +		if !strings.Contains(err.Error(), want) {
@@ -1710,8 +2186,8 @@ index 0000000000000000000000000000000000000000..41752fad7a368ad40278943dcd6b6a0c
 +	if err := l.Release(); err != nil {
 +		t.Fatal(err)
 +	}
-+	if _, err := Lock(filepath.Join(t.TempDir(), "missing", "state.json")); err == nil {
-+		t.Error("lock in a missing directory: no error")
++	if _, err := Lock(filepath.Join(t.TempDir(), "missing", "state.json")); err == nil || errors.Is(err, ErrInUse) {
++		t.Errorf("lock in a missing directory: %v", err)
 +	}
 +}
 +
@@ -1762,27 +2238,182 @@ index 0000000000000000000000000000000000000000..41752fad7a368ad40278943dcd6b6a0c
 +		t.Fatal(err)
 +	}
 +}
++
++// A symbolic link to a state file is that file: it has the same lock, and a
++// write goes to the file and leaves the link.
++func TestLockAndWriteThroughLink(t *testing.T) {
++	dir := t.TempDir()
++	path, link := filepath.Join(dir, "state.json"), filepath.Join(t.TempDir(), "link.json")
++	openFile(t, path).Close()
++	if err := os.Symlink(path, link); err != nil {
++		t.Skip(err)
++	}
++	l, err := Lock(path)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer l.Release()
++	if _, err := Lock(link); !errors.Is(err, ErrInUse) {
++		t.Errorf("lock through the link: %v, want ErrInUse", err)
++	}
++	m := openFile(t, link)
++	for _, id := range []string{"a", "b"} {
++		if err := update(m, id); err != nil {
++			t.Fatal(err)
++		}
++	}
++	if fi, err := os.Lstat(link); err != nil || fi.Mode()&os.ModeSymlink == 0 {
++		t.Errorf("the link was replaced: %v, %v", fi, err)
++	}
++	if got := openFile(t, path).Rev(); got != 2 {
++		t.Errorf("the file is at revision %d, want 2", got)
++	}
++}
++
++// A link whose file is missing says where the file belongs, at a first start
++// and after a loss.
++func TestLinkToMissingFile(t *testing.T) {
++	dir := t.TempDir()
++	path, link, second := filepath.Join(dir, "data", "state.json"), filepath.Join(dir, "etc", "link.json"), filepath.Join(dir, "second.json")
++	for _, d := range []string{path, link} {
++		if err := os.Mkdir(filepath.Dir(d), 0o700); err != nil {
++			t.Fatal(err)
++		}
++	}
++	for l, to := range map[string]string{link: filepath.Join("..", "data", "state.json"), second: link} {
++		if err := os.Symlink(to, l); err != nil {
++			t.Skip(err)
++		}
++	}
++	for _, l := range []string{link, second} {
++		lock, err := Lock(path)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if _, err := Lock(l); !errors.Is(err, ErrInUse) {
++			t.Errorf("lock through %s: %v, want ErrInUse", l, err)
++		}
++		if err := lock.Release(); err != nil {
++			t.Fatal(err)
++		}
++		m := openFile(t, l)
++		write(t, m, "a")
++		if got := openFile(t, path); got.Epoch() != m.Epoch() || got.Rev() != 1 {
++			t.Errorf("through %s the file is at revision %d", l, got.Rev())
++		}
++		if err := os.Remove(path); err != nil {
++			t.Fatal(err)
++		}
++	}
++	for _, l := range []string{link, second} {
++		if fi, err := os.Lstat(l); err != nil || fi.Mode()&os.ModeSymlink == 0 {
++			t.Errorf("the link was replaced: %v, %v", fi, err)
++		}
++	}
++	// Without the directory, such as a volume that is not mounted, there is
++	// no place for the file, and none is made up.
++	if err := os.RemoveAll(filepath.Dir(path)); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := Lock(link); !errors.Is(err, fs.ErrNotExist) {
++		t.Errorf("lock without the directory: %v", err)
++	}
++	if _, err := OpenFile(link); !errors.Is(err, fs.ErrNotExist) {
++		t.Errorf("open without the directory: %v", err)
++	}
++}
++
++// What root creates belongs to the owner of the store: a control plane that
++// runs as another user must be able to open it.
++func TestRootKeepsOwner(t *testing.T) {
++	const uid, gid = 65533, 65532
++	owned := func(want bool, names ...string) {
++		t.Helper()
++		for _, name := range names {
++			fi, err := os.Stat(name)
++			if err != nil {
++				t.Fatal(err)
++			}
++			if sys := fmt.Sprintf("%+v", fi.Sys()); strings.Contains(sys, fmt.Sprintf("Uid:%d Gid:%d ", uid, gid)) != want {
++				t.Errorf("%s: %s", name, sys)
++			}
++		}
++	}
++	for _, tc := range []struct {
++		dirOwned bool // by the user of the control plane; or he may only write in it
++		lost     bool
++	}{{true, false}, {true, true}, {false, true}} {
++		dir, snaps := t.TempDir(), t.TempDir()
++		path := filepath.Join(dir, "state.json")
++		owner := dir
++		if !tc.dirOwned { // the lock file is his
++			owner = path + lockSuffix
++			if err := os.WriteFile(owner, nil, 0o600); err != nil {
++				t.Fatal(err)
++			}
++		}
++		if err := os.Chown(owner, uid, gid); err != nil {
++			t.Skip("not root: ", err)
++		}
++		openFile(t, path).Close()
++		owned(false, path) // a control plane of root's own keeps its secrets
++		img, err := ReadImage(path)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if tc.lost {
++			err = os.Remove(path)
++		} else {
++			err = os.Chown(path, uid, gid)
++		}
++		if err != nil {
++			t.Fatal(err)
++		}
++		l, err := Lock(path)
++		if err != nil {
++			t.Fatal(err)
++		}
++		defer l.Release()
++		kept, _, err := PlanRestore(img, nil, 0, restoreNow).Write(path, snaps, 0)
++		if err != nil {
++			t.Fatal(err)
++		}
++		owned(true, path, path+lockSuffix)
++		if !tc.lost {
++			owned(true, kept)
++		}
++	}
++}
 diff --git a/internal/store/lock_unix.go b/internal/store/lock_unix.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..fdf42485e250768ff4b051c2fabcc4cf55e03932
+index 0000000..35b7ce3
 --- /dev/null
 +++ b/internal/store/lock_unix.go
-@@ -0,0 +1,40 @@
+@@ -0,0 +1,72 @@
 +//go:build darwin || dragonfly || freebsd || illumos || linux || netbsd || openbsd
 +
 +package store
 +
 +import (
 +	"errors"
++	"io/fs"
 +	"os"
++	"path/filepath"
 +	"syscall"
 +)
 +
 +// acquireLock takes an exclusive flock on the file name, which it creates if
-+// needed. The system releases it when the process ends, so the file may stay:
-+// removing it would let two processes lock two files of the same name.
-+func acquireLock(name string) (*os.File, error) {
-+	f, err := os.OpenFile(name, os.O_RDWR|os.O_CREATE, 0o600)
++// needed, for the state file at path. The system releases it when the process
++// ends, so the file may stay: removing it would let two processes lock two
++// files of the same name.
++func acquireLock(name, path string) (*os.File, error) {
++	f, err := os.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
++	switch {
++	case err == nil:
++		keepOwner(name, path, filepath.Dir(path))
++	case errors.Is(err, fs.ErrExist):
++		f, err = os.OpenFile(name, os.O_RDWR|syscall.O_NOFOLLOW, 0)
++	}
 +	if err != nil {
 +		return nil, err
 +	}
@@ -1797,7 +2428,7 @@ index 0000000000000000000000000000000000000000..fdf42485e250768ff4b051c2fabcc4cf
 +	}
 +	_ = f.Close()
 +	if errors.Is(err, syscall.EWOULDBLOCK) {
-+		return nil, errLocked
++		return nil, ErrInUse
 +	}
 +	return nil, &os.PathError{Op: "flock", Path: name, Err: err}
 +}
@@ -1808,17 +2439,41 @@ index 0000000000000000000000000000000000000000..fdf42485e250768ff4b051c2fabcc4cf
 +}
 +
 +func staleLockHint(string) string { return "" }
++
++// keepOwner gives name, which this process just made, to the owner of the
++// first of the files like that exists. Only root can and needs to: a restore
++// run as root must leave files that the user of the control plane can open.
++func keepOwner(name string, like ...string) {
++	if os.Geteuid() != 0 {
++		return
++	}
++	for _, l := range like {
++		if fi, err := os.Stat(l); err == nil {
++			if st, ok := fi.Sys().(*syscall.Stat_t); ok {
++				_ = os.Lchown(name, int(st.Uid), int(st.Gid))
++			}
++			return
++		}
++	}
++}
++
++// sameVolume reports whether two directories share their free space.
++func sameVolume(a, b string) bool {
++	var sa, sb syscall.Stat_t
++	return syscall.Stat(a, &sa) == nil && syscall.Stat(b, &sb) == nil && sa.Dev == sb.Dev
++}
 diff --git a/internal/store/memory.go b/internal/store/memory.go
-index b3ac2a83b3cad580313837636146a392f7858597..c859d65449339d11d0adbba420cf6936cda33296 100644
+index b3ac2a8..cc7b6b9 100644
 --- a/internal/store/memory.go
 +++ b/internal/store/memory.go
-@@ -10,12 +10,15 @@ import (
+@@ -10,12 +10,16 @@ import (
  	"fmt"
  	"io"
  	"io/fs"
 +	"log/slog"
  	"os"
  	"path/filepath"
++	"regexp"
  	"slices"
  	"strings"
  	"sync"
@@ -1828,7 +2483,7 @@ index b3ac2a83b3cad580313837636146a392f7858597..c859d65449339d11d0adbba420cf6936
  	"unicode/utf8"
  
  	"github.com/Praximations/cloudflare/internal/model"
-@@ -36,6 +39,33 @@ const (
+@@ -36,6 +40,41 @@ const (
  // errTxDone is returned when a Tx is used after its View or Update returned.
  var errTxDone = errors.New("store: transaction used after it finished")
  
@@ -1837,6 +2492,10 @@ index b3ac2a83b3cad580313837636146a392f7858597..c859d65449339d11d0adbba420cf6936
 +// so nothing is written any more: the store has to be opened again.
 +var ErrStoreChanged = errors.New("store: the state file was changed by something else")
 +
++// ErrContent is in the error of Open and ReadImage for a file that can be read
++// but is no valid state file, for example because it is damaged.
++var ErrContent = errors.New("not a valid store file")
++
 +// WriteError is returned by Update when the state file could not be written.
 +// The transaction was not committed: neither memory nor the file has it.
 +type WriteError struct{ Err error }
@@ -1844,10 +2503,14 @@ index b3ac2a83b3cad580313837636146a392f7858597..c859d65449339d11d0adbba420cf6936
 +func (e *WriteError) Error() string { return "store: write the state file: " + e.Err.Error() }
 +func (e *WriteError) Unwrap() error { return e.Err }
 +
++func diskFull(err error) bool {
++	return errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT)
++}
++
 +// Reason says in plain words, without a path, why the write failed.
 +func (e *WriteError) Reason() string {
 +	switch {
-+	case errors.Is(e.Err, syscall.ENOSPC), errors.Is(e.Err, syscall.EDQUOT):
++	case diskFull(e.Err):
 +		return "the disk that holds the store file is full"
 +	case errors.Is(e.Err, syscall.EROFS):
 +		return "the file system that holds the store file is read-only"
@@ -1862,7 +2525,7 @@ index b3ac2a83b3cad580313837636146a392f7858597..c859d65449339d11d0adbba420cf6936
  // Memory is a Store that keeps all committed state in memory and, when opened
  // with OpenFile, persists every commit atomically to a JSON file.
  //
-@@ -50,12 +80,23 @@ var errTxDone = errors.New("store: transaction used after it finished")
+@@ -50,12 +89,23 @@ var errTxDone = errors.New("store: transaction used after it finished")
  type Memory struct {
  	epoch string
  	path  string // state file; "" means no persistence
@@ -1886,7 +2549,7 @@ index b3ac2a83b3cad580313837636146a392f7858597..c859d65449339d11d0adbba420cf6936
  
  	wmu      sync.Mutex
  	watchers map[*watcher]struct{}
-@@ -75,23 +116,56 @@ func NewMemory() *Memory {
+@@ -75,23 +125,56 @@ func NewMemory() *Memory {
  	return newMemory(newEpoch(), "", 0, nil)
  }
  
@@ -1933,7 +2596,7 @@ index b3ac2a83b3cad580313837636146a392f7858597..c859d65449339d11d0adbba420cf6936
 +			m.log = o.Logger
 +		}
 +		if o.SnapshotDir != "" {
-+			m.snaps = newSnapshots(o.SnapshotDir, o.Build, o.Now)
++			m.snaps = newSnapshots(path, o.SnapshotDir, o.Build, o.Now)
 +		}
 +		return m
 +	}
@@ -1950,7 +2613,7 @@ index b3ac2a83b3cad580313837636146a392f7858597..c859d65449339d11d0adbba420cf6936
  		if err := m.persist(m.stateAfter(&tx{m: m})); err != nil {
  			return nil, err
  		}
-@@ -108,6 +182,8 @@ func newMemory(epoch, path string, rev model.Rev, docs map[string]map[string]Doc
+@@ -108,6 +191,8 @@ func newMemory(epoch, path string, rev model.Rev, docs map[string]map[string]Doc
  	m := &Memory{
  		epoch:    epoch,
  		path:     path,
@@ -1959,7 +2622,7 @@ index b3ac2a83b3cad580313837636146a392f7858597..c859d65449339d11d0adbba420cf6936
  		docs:     docs,
  		watchers: make(map[*watcher]struct{}),
  	}
-@@ -514,40 +590,165 @@ func (m *Memory) stateAfter(t *tx) stateFile {
+@@ -514,40 +599,198 @@ func (m *Memory) stateAfter(t *tx) stateFile {
  	return sf
  }
  
@@ -1986,7 +2649,8 @@ index b3ac2a83b3cad580313837636146a392f7858597..c859d65449339d11d0adbba420cf6936
 +	gone, err := m.checkFile()
 +	if err != nil {
 +		return m.writeFailed(err)
-+	}
+ 	}
+-	return nil
 +	if gone {
 +		m.log.Warn("store: the state file is gone; writing all of it again", "file", m.path)
 +	}
@@ -1996,7 +2660,7 @@ index b3ac2a83b3cad580313837636146a392f7858597..c859d65449339d11d0adbba420cf6936
 +	}
 +	if m.snaps != nil {
 +		// A failure is no reason to refuse the change.
-+		if err := m.snaps.beforeWrite(m.path, m.Rev()); err != nil {
++		if err := m.snaps.beforeWrite(m.Rev()); err != nil {
 +			m.warn(warnSnapshot, "store_snapshot_failed: the store is saved, but no snapshot of it could be taken in %s (tried again with the next change): %v", m.snaps.dir, err)
 +		} else {
 +			m.warn(warnSnapshot, "")
@@ -2004,7 +2668,11 @@ index b3ac2a83b3cad580313837636146a392f7858597..c859d65449339d11d0adbba420cf6936
 +	}
 +	// Once more right before the file is replaced: writing the new one may
 +	// have taken a while.
-+	fi, err := m.write(m.path, b, func() error { _, err := m.checkFile(); return err })
++	ready := func() error { _, err := m.checkFile(); return err }
++	fi, err := m.write(m.path, b, ready)
++	for fi == nil && diskFull(err) && m.makeRoom(m.path, int64(len(b))) {
++		fi, err = m.write(m.path, b, ready)
++	}
 +	switch {
 +	case fi != nil:
 +		m.file = fi
@@ -2016,8 +2684,29 @@ index b3ac2a83b3cad580313837636146a392f7858597..c859d65449339d11d0adbba420cf6936
 +		return nil
 +	default:
 +		return m.writeFailed(err)
- 	}
--	return nil
++	}
++}
++
++// makeRoom deletes the oldest snapshots if that frees need bytes that file can
++// use. False means that there is none to delete. Called with mu held.
++func (m *Memory) makeRoom(file string, need int64) bool {
++	if m.snaps == nil {
++		return false
++	}
++	n := m.snaps.makeRoom(file, need)
++	if n > 0 {
++		m.log.Warn("store: the disk is full; deleted the oldest snapshots of the store to save the change", "deleted", n, "dir", m.snaps.dir)
++	}
++	return n > 0
++}
++
++// MakeRoom deletes the oldest snapshot if file is on the same volume, whose
++// space ran out. False means that there is none to delete. It must not be
++// called in a transaction.
++func (m *Memory) MakeRoom(file string) bool {
++	m.mu.Lock()
++	defer m.mu.Unlock()
++	return m.makeRoom(file, 1)
 +}
 +
 +func (m *Memory) writeFailed(err error) error {
@@ -2030,8 +2719,10 @@ index b3ac2a83b3cad580313837636146a392f7858597..c859d65449339d11d0adbba420cf6936
 +}
 +
 +// checkFile returns ErrStoreChanged if the state file is not the one that m
-+// read or wrote last. A missing one (gone) is no reason to refuse: m holds all
-+// that was in it, and the write puts it back.
++// read or wrote last. One that only looks new (touched, or replaced by a copy
++// of itself) is that one: it holds what m holds. A missing one (gone) is no
++// reason to refuse either: m has all that was in it, and the write puts it
++// back.
 +func (m *Memory) checkFile() (gone bool, err error) {
 +	if m.changed {
 +		return false, ErrStoreChanged
@@ -2045,14 +2736,19 @@ index b3ac2a83b3cad580313837636146a392f7858597..c859d65449339d11d0adbba420cf6936
 +	case m.file != nil && os.SameFile(m.file, fi) && fi.Size() == m.file.Size() && fi.ModTime().Equal(m.file.ModTime()):
 +		return false, nil
 +	}
++	mine, err := encodeState(m.stateAfter(&tx{m: m, rev: m.Rev()}))
++	if err == nil && m.file != nil && fi.Size() == int64(len(mine)) {
++		if b, err := os.ReadFile(m.path); err == nil && bytes.Equal(b, mine) {
++			m.file = fi
++			return false, nil
++		}
++	}
 +	m.changed = true
 +	keep := " What the control plane holds is in no file: read over the API what you need of it first."
-+	if m.file != nil && m.snaps != nil {
++	if err == nil && m.file != nil && m.snaps != nil {
 +		// What was committed since the last snapshot may be nowhere else.
-+		if b, err := encodeState(m.stateAfter(&tx{m: m, rev: m.Rev()})); err == nil {
-+			if name, _ := m.snaps.save(b, m.Rev()); name != "" {
-+				keep = fmt.Sprintf(" What the control plane holds is in %s: to go on from that instead, stop it and run platform store restore with this file.", name)
-+			}
++		if name, _ := m.snaps.save(mine, m.Rev()); name != "" {
++			keep = fmt.Sprintf(" What the control plane holds is in %s: to go on from that instead, stop it, put this file in the place of the store (%s -accept-revoked) and start it.", name, RestoreCommand(m.path, name))
 +		}
 +	}
 +	m.warn(warnChanged, "store_changed: something other than this control plane changed %s, so nothing is written to it and every change is refused; the edges keep what they have. "+
@@ -2130,24 +2826,49 @@ index b3ac2a83b3cad580313837636146a392f7858597..c859d65449339d11d0adbba420cf6936
  	sf, docs, err := decodeState(b)
  	if err != nil {
 -		return stateFile{}, nil, fmt.Errorf("store: load %s: %w", path, err)
-+		return fail("load %s: %w", path, err)
++		return fail("load %s: %w: %w", path, ErrContent, err)
  	}
 -	return sf, docs, nil
 +	return sf, docs, fi, nil
  }
  
  // decodeState parses and validates a state file image.
-@@ -586,33 +787,45 @@ func decodeState(b []byte) (stateFile, map[string]map[string]Doc, error) {
+@@ -584,39 +827,74 @@ func decodeState(b []byte) (stateFile, map[string]map[string]Doc, error) {
+ 	return sf, docs, nil
+ }
  
- // writeFileAtomic replaces path with data: it writes a temporary file in the
- // same directory (created with mode 0600), syncs it, renames it over path and
+-// writeFileAtomic replaces path with data: it writes a temporary file in the
+-// same directory (created with mode 0600), syncs it, renames it over path and
 -// syncs the directory, so readers see either the old or the new file.
 -func writeFileAtomic(path string, data []byte) (err error) {
-+// syncs the directory, so readers see either the old or the new file. It
++// RestoreCommand is the command that puts the file backup in the place of the
++// state file at path, for a shell in any directory.
++func RestoreCommand(path, backup string) string {
++	return "platform store restore " + ShellPath(backup) + " -store-file " + ShellPath(path)
++}
++
++var plainPath = regexp.MustCompile(`^[\w@%+=:,./-]+$`)
++
++// ShellPath returns path, made absolute, as a word of a shell command.
++func ShellPath(path string) string {
++	if abs, err := filepath.Abs(path); err == nil {
++		path = abs
++	}
++	if plainPath.MatchString(path) {
++		return path
++	}
++	return "'" + strings.ReplaceAll(path, "'", `'\''`) + "'"
++}
++
++// writeFileAtomic replaces the file at path (that a symbolic link there names)
++// with data: it writes a temporary file in the same directory (created with
++// mode 0600, for the owner of the old file if there is one), syncs it, renames it over path
++// and syncs the directory, so readers see either the old or the new file. It
 +// returns the new file once it is in place, also when the last step, which
 +// makes that durable, failed. An error of ready (nil: none), called before the
 +// rename, keeps the old file.
 +func writeFileAtomic(path string, data []byte, ready func() error) (fs.FileInfo, error) {
++	path = realPath(path)
  	dir := filepath.Dir(path)
  	f, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
  	if err != nil {
@@ -2156,6 +2877,7 @@ index b3ac2a83b3cad580313837636146a392f7858597..c859d65449339d11d0adbba420cf6936
  	}
  	tmp := f.Name()
 -	defer func() {
++	keepOwner(tmp, path)
 +	fi, err := func() (fs.FileInfo, error) {
 +		if _, err := f.Write(data); err != nil {
 +			return nil, err
@@ -2200,13 +2922,20 @@ index b3ac2a83b3cad580313837636146a392f7858597..c859d65449339d11d0adbba420cf6936
 +	return fi, syncDir(dir)
  }
  
- // syncDir fsyncs a directory so a rename inside it is durable.
+-// syncDir fsyncs a directory so a rename inside it is durable.
+-func syncDir(dir string) error {
++// syncDir fsyncs a directory so a rename inside it is durable. Tests replace
++// it.
++var syncDir = func(dir string) error {
+ 	d, err := os.Open(dir)
+ 	if err != nil {
+ 		return err
 diff --git a/internal/store/restore.go b/internal/store/restore.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..42d8c23e160ba041a04aba9d33c3d5157db549b4
+index 0000000..e7a7bcb
 --- /dev/null
 +++ b/internal/store/restore.go
-@@ -0,0 +1,394 @@
+@@ -0,0 +1,466 @@
 +package store
 +
 +import (
@@ -2218,6 +2947,8 @@ index 0000000000000000000000000000000000000000..42d8c23e160ba041a04aba9d33c3d515
 +	"fmt"
 +	"io/fs"
 +	"maps"
++	"os"
++	"path/filepath"
 +	"slices"
 +	"strings"
 +	"time"
@@ -2275,7 +3006,7 @@ index 0000000000000000000000000000000000000000..42d8c23e160ba041a04aba9d33c3d515
 +		}
 +		for id, d := range byID {
 +			if err := json.Unmarshal(d.Data, kindTypes[kind]()); err != nil {
-+				return nil, fmt.Errorf("store: load %s: %s/%s: %w", path, kind, id, err)
++				return nil, fmt.Errorf("store: load %s: %w: %s/%s: %w", path, ErrContent, kind, id, err)
 +			}
 +		}
 +	}
@@ -2323,19 +3054,25 @@ index 0000000000000000000000000000000000000000..42d8c23e160ba041a04aba9d33c3d515
 +// Restore is what restoring a backup does. Nothing is done before Write.
 +type Restore struct {
 +	Result *Image
-+	// Changes are the zones, records, pools and routes that change, and
-+	// Counts those of every kind.
++	// Changes are the zones, rules, access configs, records, pools and routes
++	// that change, and Counts those of every kind.
 +	Changes []Change
 +	Counts  []KindChange
-+	// Access is what was removed since the backup and would give access
-+	// again. No line shows a secret.
++	// Access is what gives access after the restore and does not now, or only
++	// for a while, normally because it was removed since the backup. No line
++	// shows a secret.
 +	Access []string
++	// Ends is what gives access now and does not after the restore, and
++	// certificates in use that the backup has no valid one for.
++	Ends []string
 +	// Notes says what became of the edges' nodes.
 +	Notes []string
 +}
 +
++const enrollAgain = "create a join token (POST /api/v1/join_tokens), stop the edge, remove identity.json from its -state-dir and start it with the new token as its -join-token-file"
++
 +// PlanRestore plans to replace the store current (nil: there is none, or it
-+// cannot be read) with backup. The result has a revision above both and above
++// is damaged) with backup. The result has a revision above both and above
 +// floor. What belongs to the running edges stays as it is now: the epoch,
 +// the nodes with their tokens, the join tokens and the cache purges.
 +// Everything else comes from the backup.
@@ -2344,24 +3081,30 @@ index 0000000000000000000000000000000000000000..42d8c23e160ba041a04aba9d33c3d515
 +	r := &Restore{Result: res}
 +	if current == nil {
 +		r.Notes = append(r.Notes,
-+			"there is no store to take the edges' present tokens from: an edge whose token was rotated or that was enrolled after the backup is refused (401) and must be enrolled again",
++			"there is no store to take the edges' present tokens from. An edge whose token was rotated after the backup is refused (401 in its log); it keeps serving what it has until it is stopped. "+
++				"To enroll it again, first DELETE /api/v1/nodes/{id} (GET /api/v1/nodes shows the id), then "+enrollAgain+". An edge that was enrolled after the backup needs the same without the DELETE",
 +			"nothing tells which access was removed after the backup: check the nodes, join tokens, service tokens, tunnels and certificates once the control plane runs")
 +		return r
 +	}
 +	res.Epoch, res.Rev = current.Epoch, max(current.Rev, backup.Rev, floor)+1
-+	r.Notes = keepFleet(res, backup, current)
-+	purges := maps.Clone(backup.docs[model.KindPurgeState])
-+	for id, d := range current.docs[model.KindPurgeState] {
-+		if _, ok := res.docs[model.KindZone][id]; ok && d.ModRev > purges[id].ModRev {
-+			if purges == nil {
-+				purges = make(map[string]Doc)
-+			}
-+			purges[id] = d // a purge must not be undone: the edges still have what it covers
++	r.Access, r.Notes = keepFleet(res, backup, current)
++	purges := latest(current.docs[model.KindPurgeState], backup.docs[model.KindPurgeState])
++	for id, d := range backup.docs[model.KindPurgeState] {
++		if _, ok := purges[id]; !ok {
++			purges[id] = d
 +		}
 +	}
++	maps.DeleteFunc(purges, func(id string, _ Doc) bool { _, ok := res.docs[model.KindZone][id]; return !ok })
 +	res.set(model.KindPurgeState, purges)
 +	r.compare(current)
-+	r.Access = accessAgain(res, current, now)
++	was, will := access(current, "the present", now), access(res, "an earlier", now)
++	r.Access = append(r.Access, namesOnlyIn(will, was)...)
++	r.Ends = namesOnlyIn(was, will)
++	r.compareCertificates(current, now)
++	for _, l := range []*[]string{&r.Access, &r.Ends} {
++		slices.Sort(*l)
++		*l = slices.Compact(*l) // one credential can have two identities
++	}
 +	return r
 +}
 +
@@ -2373,61 +3116,68 @@ index 0000000000000000000000000000000000000000..42d8c23e160ba041a04aba9d33c3d515
 +	img.docs[kind] = byID
 +}
 +
-+// keepFleet gives res the nodes and join tokens as they are now: those of the
-+// later of the two stores, normally current. If somebody put an old copy in
-+// its place, the backup is the later one, or has later versions of nodes.
-+//
-+// A store of another epoch, one that started empty after the first was lost,
-+// never knew the nodes of the backup, so they are added.
-+func keepFleet(res, backup, current *Image) (notes []string) {
-+	same := backup.Epoch == current.Epoch
-+	later, earlier := current, backup
-+	if same && backup.Rev > current.Rev {
-+		later, earlier = backup, current
-+	}
-+	for _, kind := range []string{model.KindNode, model.KindJoinToken} {
-+		byID := maps.Clone(later.docs[kind])
-+		for id, d := range earlier.docs[kind] {
-+			if l, ok := byID[id]; ok && same && d.ModRev > l.ModRev {
-+				byID[id] = d
-+			}
++// latest returns the documents of current, each in the version of backup if
++// that is the later one: somebody may have put an old copy in the place of the
++// store. Revisions do not tell: the two stores have gone on independently then.
++func latest(current, backup map[string]Doc) map[string]Doc {
++	updated := func(d Doc) time.Time {
++		var v struct {
++			At time.Time `json:"updated_at"`
 +		}
-+		res.set(kind, byID)
++		_ = json.Unmarshal(d.Data, &v) // ReadImage has decoded it before
++		return v.At
 +	}
-+	nodes := objects[model.Node](res, model.KindNode)
-+	var gone, added []string
-+	for id, n := range objects[model.Node](earlier, model.KindNode) {
-+		switch _, ok := nodes[id]; {
++	out := make(map[string]Doc, len(current))
++	for id, d := range current {
++		if b, ok := backup[id]; ok && updated(b).After(updated(d)) {
++			d = b
++		}
++		out[id] = d
++	}
++	return out
++}
++
++// keepFleet gives res the nodes and join tokens as they are now. A node that
++// only the backup has was deleted since, and stays away, if current is the
++// same store at a later revision. Otherwise current may never have known it (an
++// old copy, or a store that started empty after a loss): it is brought back,
++// and named in access, because it may as well have been deleted.
++func keepFleet(res, backup, current *Image) (access, notes []string) {
++	res.set(model.KindJoinToken, latest(current.docs[model.KindJoinToken], backup.docs[model.KindJoinToken]))
++	docs := latest(current.docs[model.KindNode], backup.docs[model.KindNode])
++	deleted := backup.Epoch == current.Epoch && backup.Rev < current.Rev
++	nodes := slices.Collect(maps.Values(objects[model.Node](current, model.KindNode)))
++	var away []string
++	for id, n := range objects[model.Node](backup, model.KindNode) {
++		name := n.Name + " (" + id + ")"
++		switch _, ok := docs[id]; {
 +		case ok:
-+		case same || slices.ContainsFunc(slices.Collect(maps.Values(nodes)), func(o *model.Node) bool { return conflict(n, o) }):
-+			gone = append(gone, n.Name+" ("+id+")")
++		case deleted || slices.ContainsFunc(nodes, func(o *model.Node) bool { return conflict(n, o) }):
++			away = append(away, name)
 +		default:
-+			if res.docs[model.KindNode] == nil {
-+				res.docs[model.KindNode] = make(map[string]Doc)
-+			}
-+			res.docs[model.KindNode][id], nodes[id] = earlier.docs[model.KindNode][id], n
-+			added = append(added, n.Name+" ("+id+")")
++			docs[id] = backup.docs[model.KindNode][id]
++			access = append(access, "the edge node "+name)
 +		}
 +	}
-+	// A rotation that is not of the node's present token has no effect.
++	res.set(model.KindNode, docs)
++	// The open token rotation of a node goes with its token.
 +	rotations := make(map[string]Doc)
-+	for _, img := range []*Image{earlier, later} {
-+		for id, d := range img.docs[nodeRotationKind] {
-+			if _, ok := nodes[id]; ok && d.ModRev >= rotations[id].ModRev {
-+				rotations[id] = d
-+			}
++	for id, d := range docs {
++		from := current
++		if !bytes.Equal(d.Data, current.docs[model.KindNode][id].Data) {
++			from = backup
++		}
++		if r, ok := from.docs[nodeRotationKind][id]; ok {
++			rotations[id] = r
 +		}
 +	}
 +	res.set(nodeRotationKind, rotations)
-+
-+	list := func(names []string) string { slices.Sort(names); return strings.Join(names, ", ") }
-+	if len(added) > 0 {
-+		notes = append(notes, "the present store is another one than the backup's; edge nodes of the backup that it does not know are added: "+list(added))
++	if len(away) > 0 {
++		slices.Sort(away)
++		notes = append(notes, "edge nodes of the backup that are not brought back, because they are not in the present store, which is the later one, or another node has their name or address: "+strings.Join(away, ", ")+
++			". If an edge still runs as one of them, it is refused (401 in its log); to enroll it again, "+enrollAgain)
 +	}
-+	if len(gone) > 0 {
-+		notes = append(notes, "edge nodes that are not brought back, because they are gone from the later store or another node has their name or address: "+list(gone))
-+	}
-+	return notes
++	return access, notes
 +}
 +
 +// conflict reports whether two nodes cannot both be registered.
@@ -2439,7 +3189,9 @@ index 0000000000000000000000000000000000000000..42d8c23e160ba041a04aba9d33c3d515
 +func (r *Restore) compare(current *Image) {
 +	kinds := maps.Clone(current.docs)
 +	maps.Copy(kinds, r.Result.docs)
-+	named := []string{model.KindZone, model.KindRecord, model.KindPool, model.KindRoute}
++	named := []string{model.KindZone, model.KindRuleset, model.KindAccessConfig, model.KindRecord, model.KindPool, model.KindRoute}
++	zones := objects[model.Zone](current, model.KindZone)
++	maps.Copy(zones, objects[model.Zone](r.Result, model.KindZone))
 +	order := slices.Clone(named)
 +	for _, k := range slices.Sorted(maps.Keys(kinds)) {
 +		if !slices.Contains(named, k) {
@@ -2453,7 +3205,7 @@ index 0000000000000000000000000000000000000000..42d8c23e160ba041a04aba9d33c3d515
 +		add := func(op byte, n *int, d Doc) {
 +			*n++
 +			if slices.Contains(named, kind) {
-+				lines = append(lines, Change{op, describe(d)})
++				lines = append(lines, Change{op, describe(d, zones)})
 +			}
 +		}
 +		for id, d := range will {
@@ -2476,11 +3228,15 @@ index 0000000000000000000000000000000000000000..42d8c23e160ba041a04aba9d33c3d515
 +	}
 +}
 +
-+// describe names a zone, record, pool or route.
-+func describe(d Doc) string {
++// describe names an object of a kind that compare names.
++func describe(d Doc, zones map[string]*model.Zone) string {
 +	v := kindTypes[d.Kind]()
 +	_ = json.Unmarshal(d.Data, v) // ReadImage has decoded it before
 +	switch v := v.(type) {
++	case *model.Ruleset:
++		return "the " + v.Phase + " rules of zone " + zoneName(zones, v.ZoneID)
++	case *model.AccessConfig:
++		return "the access config of zone " + zoneName(zones, v.ZoneID)
 +	case *model.Zone:
 +		return "zone " + v.Name
 +	case *model.Record:
@@ -2493,40 +3249,66 @@ index 0000000000000000000000000000000000000000..42d8c23e160ba041a04aba9d33c3d515
 +	return d.Kind + " " + d.ID
 +}
 +
-+// accessAgain names what gives access with res and does not with current.
-+func accessAgain(res, current *Image, now time.Time) []string {
-+	have := access(current, now)
-+	var out []string
-+	for id, name := range access(res, now) {
-+		if _, ok := have[id]; !ok {
++func zoneName(zones map[string]*model.Zone, id string) string {
++	if z := zones[id]; z != nil {
++		return z.Name
++	}
++	return id
++}
++
++// namesOnlyIn names what a has and b has not (access).
++func namesOnlyIn(a, b map[string]string) (out []string) {
++	for id, name := range a {
++		if _, ok := b[id]; !ok {
 +			out = append(out, name)
 +		}
 +	}
-+	certs := objects[model.Certificate](current, model.KindCertificate)
-+	for id, c := range objects[model.Certificate](res, model.KindCertificate) {
-+		cur := certs[id]
-+		switch {
-+		case c.KeyPEM == "" || !now.Before(c.NotAfter):
-+		case cur != nil && (cur.SHA256 == c.SHA256 || cur.Source == model.CertManaged): // a renewal removes no access
-+		default:
-+			out = append(out, fmt.Sprintf("the %s certificate for %s, valid until %s", c.Source, strings.Join(c.Hostnames, ", "), c.NotAfter.UTC().Format(time.DateOnly)))
-+		}
-+	}
-+	slices.Sort(out)
-+	return slices.Compact(out)
++	return out
 +}
 +
-+// access returns what gives access in img at now, except certificates: an
-+// identity of each credential, and what to call it.
-+func access(img *Image, now time.Time) map[string]string {
++// compareCertificates adds to Access the certificates that current does not
++// have, and to Ends those of current that leave names of a zone without a
++// valid one.
++func (r *Restore) compareCertificates(current *Image, now time.Time) {
++	valid := func(img *Image) map[string]*model.Certificate {
++		out := objects[model.Certificate](img, model.KindCertificate)
++		maps.DeleteFunc(out, func(_ string, c *model.Certificate) bool { return c.KeyPEM == "" || !now.Before(c.NotAfter) })
++		return out
++	}
++	name := func(c *model.Certificate) string {
++		return fmt.Sprintf("the %s certificate for %s, valid until %s", c.Source, strings.Join(c.Hostnames, ", "), c.NotAfter.UTC().Format(time.DateOnly))
++	}
++	all, was, will := objects[model.Certificate](current, model.KindCertificate), valid(current), valid(r.Result)
++	for id, c := range will {
++		if cur := all[id]; cur == nil || cur.SHA256 != c.SHA256 && cur.Source != model.CertManaged { // a renewal removes no access
++			r.Access = append(r.Access, name(c))
++		}
++	}
++	covered := map[string]bool{} // "<zone> <host name>" of the valid certificates
++	for _, c := range will {
++		for _, h := range c.Hostnames {
++			covered[c.ZoneID+" "+h] = true
++		}
++	}
++	wildcard := func(h string) string { _, parent, _ := strings.Cut(h, "."); return "*." + parent }
++	for _, c := range was {
++		if r.Result.docs[model.KindZone][c.ZoneID].ID == "" {
++			continue // the zone goes, and is named
++		}
++		if slices.ContainsFunc(c.Hostnames, func(h string) bool { return !covered[c.ZoneID+" "+h] && !covered[c.ZoneID+" "+wildcard(h)] }) {
++			r.Ends = append(r.Ends, name(c))
++		}
++	}
++}
++
++// access returns what gives access in img at now, except nodes and
++// certificates: an identity of each credential, and what to call it. which is
++// said of a secret that has no name of its own. What works now but not for
++// good, or is there but not in use, has fewer identities.
++func access(img *Image, which string, now time.Time) map[string]string {
 +	out := make(map[string]string)
 +	zones := objects[model.Zone](img, model.KindZone)
-+	zone := func(id string) string {
-+		if z := zones[id]; z != nil {
-+			return z.Name
-+		}
-+		return id
-+	}
++	zone := func(id string) string { return zoneName(zones, id) }
 +	for id, t := range objects[model.ServiceToken](img, model.KindServiceToken) {
 +		if t.ExpiresAt == nil || now.Before(*t.ExpiresAt) {
 +			out["service token/"+id+"/"+t.SecretSHA256] = fmt.Sprintf("the service token %s (%s) of zone %s", t.Name, id, zone(t.ZoneID))
@@ -2534,8 +3316,9 @@ index 0000000000000000000000000000000000000000..42d8c23e160ba041a04aba9d33c3d515
 +	}
 +	for id, t := range objects[model.Tunnel](img, model.KindTunnel) {
 +		if t.AuthMode() != model.TunnelAuthKey {
-+			name := fmt.Sprintf("an earlier secret of the tunnel %s (%s)", t.Name, id)
++			name := fmt.Sprintf("%s secret of the tunnel %s (%s)", which, t.Name, id)
 +			out["tunnel secret/"+id+"/"+t.SecretSHA256] = name
++			out["tunnel secret for good/"+id+"/"+t.SecretSHA256] = name
 +			if t.InGrace(now) {
 +				out["tunnel secret/"+id+"/"+t.PreviousSecretSHA256] = name
 +			}
@@ -2573,40 +3356,58 @@ index 0000000000000000000000000000000000000000..42d8c23e160ba041a04aba9d33c3d515
 +			Previous string `json:"previous_secret"`
 +		}
 +		_ = json.Unmarshal(s.Data, &d)
-+		for _, v := range []string{d.Secret, d.Next, d.Previous} {
-+			if v != "" {
-+				sum := sha256.Sum256([]byte(v))
-+				out["platform secret/"+hex.EncodeToString(sum[:])] = "an earlier platform secret, which signs the visitors' challenge clearances"
++		for i, v := range []string{d.Secret, d.Next, d.Previous} {
++			if v == "" {
++				continue
++			}
++			sum := sha256.Sum256([]byte(v))
++			id, name := "/"+hex.EncodeToString(sum[:]), which+" platform secret, which signs the visitors' challenge clearances"
++			out["platform secret"+id] = name
++			if i == 0 {
++				out["platform secret in use"+id] = name
 +			}
 +		}
 +	}
 +	return out
 +}
 +
-+// Write replaces the state file at path with the result and returns the
-+// snapshot of the file it replaced, "" if there was none. The caller holds
-+// the file's Lock.
-+func (r *Restore) Write(path, snapshotDir string, current model.Rev) (string, error) {
++// Write replaces the state file at path with the result. It returns the
++// snapshot of the file it replaced, "" if there was none, and an unconfirmed
++// error if the restore is done but the disk did not confirm all of it. After
++// err the state file is as it was. The caller holds the file's Lock.
++func (r *Restore) Write(path, snapshotDir string, current model.Rev) (kept string, unconfirmed, err error) {
 +	m := newMemory(r.Result.Epoch, path, r.Result.Rev, r.Result.docs)
 +	b, err := encodeState(m.stateAfter(&tx{m: m, rev: r.Result.Rev}))
 +	if err != nil {
-+		return "", err
++		return "", nil, err
 +	}
-+	kept, err := newSnapshots(snapshotDir, "", nil).take(path, current)
-+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-+		return "", fmt.Errorf("store: keep %s in %s: %w", path, snapshotDir, err)
++	was, err := os.ReadFile(path)
++	switch {
++	case err == nil:
++		if kept, unconfirmed = newSnapshots(path, snapshotDir, "", nil).save(was, current); kept == "" {
++			return "", nil, fmt.Errorf("store: keep %s in %s: %w", path, snapshotDir, unconfirmed)
++		}
++	case !errors.Is(err, fs.ErrNotExist):
++		return "", nil, err
 +	}
-+	if _, err := writeFileAtomic(path, b, nil); err != nil {
-+		return kept, &WriteError{Err: err}
++	fi, err := writeFileAtomic(path, b, nil)
++	if fi == nil {
++		return kept, nil, &WriteError{Err: err}
 +	}
-+	return kept, nil
++	if kept == "" {
++		// There was no file whose owner it could keep. The control plane that
++		// wrote it has left its lock file.
++		real := realPath(path)
++		keepOwner(real, real+lockSuffix, filepath.Dir(real))
++	}
++	return kept, errors.Join(unconfirmed, err), nil
 +}
 diff --git a/internal/store/restore_test.go b/internal/store/restore_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..b51f67a23a3e689b8603af3baa12e87ebf1a8611
+index 0000000..99a847d
 --- /dev/null
 +++ b/internal/store/restore_test.go
-@@ -0,0 +1,333 @@
+@@ -0,0 +1,411 @@
 +package store
 +
 +import (
@@ -2619,6 +3420,7 @@ index 0000000000000000000000000000000000000000..b51f67a23a3e689b8603af3baa12e87e
 +	"path/filepath"
 +	"slices"
 +	"strings"
++	"syscall"
 +	"testing"
 +	"time"
 +
@@ -2659,8 +3461,13 @@ index 0000000000000000000000000000000000000000..b51f67a23a3e689b8603af3baa12e87e
 +	return img
 +}
 +
-+func node(id, name, token string, rev model.Rev, addrs ...string) obj {
-+	return obj{model.KindNode, id, rev, &model.Node{Name: name, TokenSHA256: token, Addrs: addrs}}
++// at is the time of an object's last write.
++func at(day int) model.Meta {
++	return model.Meta{UpdatedAt: time.Date(2026, 5, day, 0, 0, 0, 0, time.UTC)}
++}
++
++func node(id, name, token string, rev model.Rev, day int, addrs ...string) obj {
++	return obj{model.KindNode, id, rev, &model.Node{Meta: at(day), Name: name, TokenSHA256: token, Addrs: addrs}}
 +}
 +
 +func zone(id, name string) obj { return obj{model.KindZone, id, 1, &model.Zone{Name: name}} }
@@ -2674,7 +3481,9 @@ index 0000000000000000000000000000000000000000..b51f67a23a3e689b8603af3baa12e87e
 +	return strings.Join(out, " ")
 +}
 +
-+// The nodes and their tokens stay as they are now, whatever "now" is.
++// The nodes and their tokens stay as they are now. One that only the backup
++// has is brought back only if the present store may never have known it, and
++// that needs a yes.
 +func TestRestoreKeepsNodes(t *testing.T) {
 +	for _, tc := range []struct {
 +		name            string
@@ -2682,36 +3491,42 @@ index 0000000000000000000000000000000000000000..b51f67a23a3e689b8603af3baa12e87e
 +		epoch           string
 +		rev             model.Rev
 +		want            string // node=token
-+		note            string
++		access, note    string
 +	}{
 +		{
-+			"rotated, enrolled and deleted since",
-+			image(t, "e", 10, node("n1", "a", "old", 5), node("n2", "b", "gone", 5)),
-+			image(t, "e", 20, node("n1", "a", "new", 15), node("n3", "c", "added", 18)),
-+			"e", 21, "n1=new n3=added", "b (n2)",
++			name:    "rotated, enrolled and deleted since",
++			backup:  image(t, "e", 10, node("n1", "a", "old", 5, 5), node("n2", "b", "gone", 5, 5)),
++			current: image(t, "e", 20, node("n1", "a", "new", 15, 15), node("n3", "c", "added", 18, 18)),
++			epoch:   "e", rev: 21, want: "n1=new n3=added", note: "b (n2)",
 +		},
 +		{
-+			"an old copy was put in place of the store before",
-+			image(t, "e", 50, node("n1", "a", "new", 40), node("n2", "b", "later", 45)),
-+			image(t, "e", 11, node("n1", "a", "old", 5), node("n3", "c", "gone", 6)),
-+			"e", 51, "n1=new n2=later", "c (n3)",
++			name:    "an old copy was put in place of the store before",
++			backup:  image(t, "e", 50, node("n1", "a", "new", 40, 20), node("n2", "b", "later", 45, 21)),
++			current: image(t, "e", 11, node("n1", "a", "old", 5, 5), node("n3", "c", "kept", 6, 6)),
++			epoch:   "e", rev: 51, want: "n1=new n2=later n3=kept", access: "the edge node b (n2)",
 +		},
 +		{
-+			"and skipped the numbers that the edges knew",
-+			image(t, "e", 50, node("n1", "a", "new", 40)),
-+			image(t, "e", 60, node("n1", "a", "old", 5), node("n3", "c", "added", 55)),
-+			"e", 61, "n1=new n3=added", "",
++			name:    "and an edge rotated its token there",
++			backup:  image(t, "e", 50, node("n1", "a", "yesterday", 40, 20)),
++			current: image(t, "e", 11, node("n1", "a", "today", 11, 21), node("n3", "c", "enrolled today", 10, 21)),
++			epoch:   "e", rev: 51, want: "n1=today n3=enrolled today",
 +		},
 +		{
-+			"the store was lost and started empty since",
-+			image(t, "e", 50, node("n1", "a", "old", 40), node("n2", "b", "replaced", 40), node("n4", "d", "address", 40, "192.0.2.1")),
-+			image(t, "f", 7, node("n3", "b", "added", 5, "192.0.2.1")),
-+			"f", 51, "n1=old n3=added", "added: a (n1)",
++			name:    "and skipped the numbers that the edges knew",
++			backup:  image(t, "e", 50, node("n1", "a", "new", 40, 20)),
++			current: image(t, "e", 60, node("n1", "a", "old", 5, 5), node("n3", "c", "added", 55, 22)),
++			epoch:   "e", rev: 61, want: "n1=new n3=added",
 +		},
 +		{
-+			"no store",
-+			image(t, "e", 50, node("n1", "a", "old", 40)), nil,
-+			"e", 51, "n1=old", "must be enrolled again",
++			name:    "the store was lost and started empty since",
++			backup:  image(t, "e", 50, node("n1", "a", "old", 40, 20), node("n2", "b", "replaced", 40, 20), node("n4", "d", "address", 40, 20, "192.0.2.1")),
++			current: image(t, "f", 7, node("n3", "b", "added", 5, 22, "192.0.2.1")),
++			epoch:   "f", rev: 51, want: "n1=old n3=added", access: "the edge node a (n1)", note: "b (n2), d (n4)",
++		},
++		{
++			name:   "no store",
++			backup: image(t, "e", 50, node("n1", "a", "old", 40, 20)),
++			epoch:  "e", rev: 51, want: "n1=old", note: "DELETE /api/v1/nodes/{id}",
 +		},
 +	} {
 +		t.Run(tc.name, func(t *testing.T) {
@@ -2721,6 +3536,9 @@ index 0000000000000000000000000000000000000000..b51f67a23a3e689b8603af3baa12e87e
 +			}
 +			if got := tokens(r); got != tc.want {
 +				t.Errorf("nodes %s, want %s", got, tc.want)
++			}
++			if got := strings.Join(r.Access, "\n"); got != tc.access {
++				t.Errorf("access %q, want %q", got, tc.access)
 +			}
 +			if notes := strings.Join(r.Notes, "\n"); !strings.Contains(notes, tc.note) || tc.note == "" && notes != "" {
 +				t.Errorf("notes %q, want %q", notes, tc.note)
@@ -2737,29 +3555,37 @@ index 0000000000000000000000000000000000000000..b51f67a23a3e689b8603af3baa12e87e
 +// rotation goes with its node.
 +func TestRestoreKeepsJoinTokensAndRotations(t *testing.T) {
 +	join := func(uses int, rev model.Rev) obj {
-+		return obj{model.KindJoinToken, "jt", rev, &model.JoinToken{MaxUses: 1, Uses: uses}}
++		return obj{model.KindJoinToken, "jt", rev, &model.JoinToken{Meta: at(int(rev)), MaxUses: 1, Uses: uses}}
 +	}
 +	rotation := func(id, to string, rev model.Rev) obj {
 +		return obj{nodeRotationKind, id, rev, map[string]string{"new_sha256": to}}
 +	}
 +	r := PlanRestore(
-+		image(t, "e", 10, join(0, 3), node("n1", "a", "old", 5), node("n2", "b", "x", 5), rotation("n1", "old", 5), rotation("n2", "x", 5)),
-+		image(t, "e", 20, join(1, 12), node("n1", "a", "new", 15), rotation("n1", "new", 15)), 0, restoreNow)
++		image(t, "e", 10, join(0, 3), node("n1", "a", "old", 5, 5), node("n2", "b", "x", 5, 5), rotation("n1", "old", 5), rotation("n2", "x", 5)),
++		image(t, "e", 20, join(1, 12), node("n1", "a", "new", 15, 15), rotation("n1", "new", 15)), 0, restoreNow)
 +	if jt := objects[model.JoinToken](r.Result, model.KindJoinToken)["jt"]; jt == nil || jt.Uses != 1 {
 +		t.Errorf("join token %+v, want it used up", jt)
 +	}
 +	if got := r.Result.docs[nodeRotationKind]; len(got) != 1 || !bytes.Contains(got["n1"].Data, []byte("new")) {
 +		t.Errorf("rotations %v, want the one of n1 as it is now", got)
 +	}
++	// After an old copy was put in place the backup has the later token, and
++	// the rotation that goes with it.
++	r = PlanRestore(
++		image(t, "e", 50, node("n1", "a", "new", 15, 15), rotation("n1", "new", 15)),
++		image(t, "e", 20, node("n1", "a", "old", 15, 5), rotation("n1", "old", 5)), 0, restoreNow)
++	if got := r.Result.docs[nodeRotationKind]; len(got) != 1 || !bytes.Contains(got["n1"].Data, []byte("new")) {
++		t.Errorf("rotations %v, want the one of the later token", got)
++	}
 +}
 +
 +// A purge since the backup is not undone; one of a zone that goes is dropped.
 +func TestRestoreKeepsPurges(t *testing.T) {
 +	purge := func(zone string, rev model.Rev, day int) obj {
-+		return obj{model.KindPurgeState, zone, rev, &model.PurgeState{ZoneID: zone, PurgedBefore: time.Date(2026, 5, day, 0, 0, 0, 0, time.UTC)}}
++		return obj{model.KindPurgeState, zone, rev, &model.PurgeState{Meta: at(day), ZoneID: zone, PurgedBefore: at(day).UpdatedAt}}
 +	}
 +	r := PlanRestore(
-+		image(t, "e", 10, zone("z1", "one.test"), zone("z2", "two.test"), purge("z1", 4, 1)),
++		image(t, "e", 10, zone("z1", "one.test"), zone("z2", "two.test"), purge("z1", 40, 1)), // a store that went on alone
 +		image(t, "e", 20, zone("z1", "one.test"), zone("z2", "two.test"), zone("z3", "three.test"),
 +			purge("z1", 14, 9), purge("z2", 15, 9), purge("z3", 16, 9)), 0, restoreNow)
 +	got := objects[model.PurgeState](r.Result, model.KindPurgeState)
@@ -2776,22 +3602,27 @@ index 0000000000000000000000000000000000000000..b51f67a23a3e689b8603af3baa12e87e
 +		image(t, "e", 10, zone("z1", "one.test"), zone("z2", "two.test"), record("r1", "www.one.test", "192.0.2.1"),
 +			obj{model.KindPool, "p1", 1, &model.Pool{Name: "web"}}, obj{model.KindList, "l1", 1, &model.List{Name: "blocked"}}),
 +		image(t, "e", 20, zone("z1", "one.test"), zone("z3", "three.test"), record("r1", "www.one.test", "192.0.2.2"),
-+			obj{model.KindRoute, "t1", 1, &model.Route{Host: "www.three.test", PathPrefix: "/api"}}), 0, restoreNow)
++			obj{model.KindRoute, "t1", 1, &model.Route{Host: "www.three.test", PathPrefix: "/api"}},
++			obj{model.KindRuleset, "rs1", 1, &model.Ruleset{ZoneID: "z1", Phase: "access"}},
++			obj{model.KindRuleset, "rs2", 1, &model.Ruleset{ZoneID: "z3", Phase: "firewall"}},
++			obj{model.KindAccessConfig, "ac1", 1, &model.AccessConfig{ZoneID: "z1"}}), 0, restoreNow)
 +	var got []string
 +	for _, c := range r.Changes {
 +		got = append(got, string(c.Op)+" "+c.Name)
 +	}
-+	want := []string{"- zone three.test", "+ zone two.test", "~ record www.one.test A 192.0.2.1", "+ pool web", "- route www.three.test/api"}
++	want := []string{"- zone three.test", "+ zone two.test",
++		"- the access rules of zone one.test", "- the firewall rules of zone three.test", "- the access config of zone one.test", "~ record www.one.test A 192.0.2.1", "+ pool web", "- route www.three.test/api"}
 +	if !slices.Equal(got, want) {
 +		t.Errorf("changes\n%q, want\n%q", got, want)
 +	}
-+	if got, want := fmt.Sprint(r.Counts), "[{zones 1 1 0} {dns_records 0 0 1} {pools 1 0 0} {routes 0 1 0} {lists 1 0 0}]"; got != want {
++	if got, want := fmt.Sprint(r.Counts), "[{zones 1 1 0} {rulesets 0 2 0} {access_configs 0 1 0} {dns_records 0 0 1} {pools 1 0 0} {routes 0 1 0} {lists 1 0 0}]"; got != want {
 +		t.Errorf("counts %s, want %s", got, want)
 +	}
 +}
 +
-+// Access that somebody removed since the backup is named, without a secret;
-+// access that is only newer or renewed is not.
++// Access that somebody removed since the backup is named, without a secret,
++// also if it still works for a while; access that is only renewed is not. So
++// is access that the restore ends.
 +func TestRestoreAccess(t *testing.T) {
 +	past, future := restoreNow.Add(-time.Hour), restoreNow.Add(time.Hour)
 +	st := func(sha string, end *time.Time) obj {
@@ -2813,6 +3644,9 @@ index 0000000000000000000000000000000000000000..b51f67a23a3e689b8603af3baa12e87e
 +	jwt := func(keys string) obj {
 +		return obj{model.KindAccessConfig, "ac1", 1, &model.AccessConfig{ZoneID: "z1", JWT: []model.JWTValidator{{Name: "sso", Issuer: "i", JWKS: `{"keys":[` + keys + `]}`}}}}
 +	}
++	names := func(id string, end time.Time, hosts ...string) obj {
++		return obj{model.KindCertificate, id, 1, &model.Certificate{ZoneID: "z1", Hostnames: hosts, Source: model.CertUploaded, KeyPEM: "SECRET", SHA256: id, NotAfter: end}}
++	}
 +	secret := func(data string) obj {
 +		return obj{model.KindSystem, platformSecretID, 1, &model.SystemItem{Data: json.RawMessage(data)}}
 +	}
@@ -2820,36 +3654,48 @@ index 0000000000000000000000000000000000000000..b51f67a23a3e689b8603af3baa12e87e
 +		token  = "the service token ci (st1) of zone one.test"
 +		key1   = "the key id1 of the tunnel office (tn1)"
 +		tnOld  = "an earlier secret of the tunnel office (tn1)"
++		tnNew  = "the present secret of the tunnel office (tn1)"
 +		jwtKey = "a JWT key of the validator sso of zone one.test"
 +		plat   = "an earlier platform secret, which signs the visitors' challenge clearances"
++		plat2  = "the present platform secret, which signs the visitors' challenge clearances"
++		upload = "the uploaded certificate for a.test, valid until 2026-06-01"
 +	)
++	later := restoreNow.AddDate(0, 1, 0)
 +	for _, tc := range []struct {
 +		name            string
 +		backup, current []obj
-+		want            []string
++		want, ends      []string
 +	}{
-+		{"service token deleted", []obj{st("SECRET1", nil)}, nil, []string{token}},
-+		{"service token with a new secret", []obj{st("SECRET1", &future)}, []obj{st("SECRET2", &future)}, []string{token}},
-+		{"service token ended early", []obj{st("SECRET1", nil)}, []obj{st("SECRET1", &past)}, []string{token}},
-+		{"service token as before", []obj{st("SECRET1", nil)}, []obj{st("SECRET1", nil)}, nil},
-+		{"service token over by now", []obj{st("SECRET1", &past)}, nil, nil},
-+		{"tunnel deleted", []obj{tn("secret_or_key", "SECRET1", "1")}, nil, []string{tnOld, key1}},
-+		{"tunnel key deleted", []obj{tn("key", model.NoTunnelSecret, "1", "2")}, []obj{tn("key", model.NoTunnelSecret, "2")}, []string{key1}},
-+		{"tunnel key deleted, not in use yet", []obj{tn("", "SECRET1", "1")}, []obj{tn("", "SECRET1")}, []string{key1}},
-+		{"tunnel back to secrets", []obj{tn("secret_or_key", "SECRET1", "1")}, []obj{tn("", "SECRET1", "1")}, []string{key1}},
-+		{"tunnel moved to keys", []obj{tn("secret_or_key", "SECRET1", "1")}, []obj{tn("key", model.NoTunnelSecret, "1")}, []string{tnOld}},
-+		{"tunnel key added", []obj{tn("key", model.NoTunnelSecret, "1")}, []obj{tn("key", model.NoTunnelSecret, "1", "2")}, nil},
-+		{"tunnel secret rotated", []obj{tn("", "SECRET1")}, []obj{grace("SECRET1", past)}, []string{tnOld}},
-+		{"tunnel secret rotated, in its grace", []obj{tn("", "SECRET1")}, []obj{grace("SECRET1", future)}, nil},
-+		{"certificate deleted", []obj{cert("c1", model.CertUploaded, "f1", future)}, nil, []string{"the uploaded certificate for a.test, valid until 2026-06-01"}},
-+		{"issued certificate deleted", []obj{cert("c1", model.CertManaged, "f1", future)}, nil, []string{"the managed certificate for a.test, valid until 2026-06-01"}},
-+		{"uploaded certificate replaced", []obj{cert("c1", model.CertUploaded, "f1", future)}, []obj{cert("c1", model.CertUploaded, "f2", future)}, []string{"the uploaded certificate for a.test, valid until 2026-06-01"}},
-+		{"certificate renewed", []obj{cert("c1", model.CertManaged, "f1", future)}, []obj{cert("c1", model.CertManaged, "f2", future)}, nil},
-+		{"certificate over by now", []obj{cert("c1", model.CertUploaded, "f1", past)}, nil, nil},
-+		{"JWT key removed", []obj{jwt(`{"kid":"1"},{"kid":"2"}`)}, []obj{jwt(`{"kid":"2"}`)}, []string{jwtKey}},
-+		{"JWT key added", []obj{jwt(`{"kid":"1"}`)}, []obj{jwt(`{"kid":"1"},{"kid":"2"}`)}, nil},
-+		{"platform secret rotated", []obj{secret(`{"secret":"SECRET1"}`)}, []obj{secret(`{"secret":"SECRET2"}`)}, []string{plat}},
-+		{"platform secret in rotation", []obj{secret(`{"secret":"SECRET1"}`)}, []obj{secret(`{"secret":"SECRET2","previous_secret":"SECRET1"}`)}, nil},
++		{"service token deleted", []obj{st("SECRET1", nil)}, nil, []string{token}, nil},
++		{"service token with a new secret", []obj{st("SECRET1", &future)}, []obj{st("SECRET2", &future)}, []string{token}, []string{token}},
++		{"service token ended early", []obj{st("SECRET1", nil)}, []obj{st("SECRET1", &past)}, []string{token}, nil},
++		{"service token as before", []obj{st("SECRET1", nil)}, []obj{st("SECRET1", nil)}, nil, nil},
++		{"service token over by now", []obj{st("SECRET1", &past)}, nil, nil, nil},
++		{"tunnel deleted", []obj{tn("secret_or_key", "SECRET1", "1")}, nil, []string{tnOld, key1}, nil},
++		{"tunnel key deleted", []obj{tn("key", model.NoTunnelSecret, "1", "2")}, []obj{tn("key", model.NoTunnelSecret, "2")}, []string{key1}, nil},
++		{"tunnel key deleted, not in use yet", []obj{tn("", "SECRET1", "1")}, []obj{tn("", "SECRET1")}, []string{key1}, nil},
++		{"tunnel back to secrets", []obj{tn("secret_or_key", "SECRET1", "1")}, []obj{tn("", "SECRET1", "1")}, []string{key1}, nil},
++		{"tunnel moved to keys", []obj{tn("secret_or_key", "SECRET1", "1")}, []obj{tn("key", model.NoTunnelSecret, "1")}, []string{tnOld}, nil},
++		{"tunnel key added", []obj{tn("key", model.NoTunnelSecret, "1")}, []obj{tn("key", model.NoTunnelSecret, "1", "2")}, nil, []string{"the key id2 of the tunnel office (tn1)"}},
++		{"tunnel secret rotated", []obj{tn("", "SECRET1")}, []obj{grace("SECRET1", past)}, []string{tnOld}, []string{tnNew}},
++		{"tunnel secret rotated, in its grace", []obj{tn("", "SECRET1")}, []obj{grace("SECRET1", future)}, []string{tnOld}, []string{tnNew}},
++		{"certificate deleted", []obj{cert("c1", model.CertUploaded, "f1", future)}, nil, []string{"the uploaded certificate for a.test, valid until 2026-06-01"}, nil},
++		{"issued certificate deleted", []obj{cert("c1", model.CertManaged, "f1", future)}, nil, []string{"the managed certificate for a.test, valid until 2026-06-01"}, nil},
++		{"uploaded certificate replaced", []obj{cert("c1", model.CertUploaded, "f1", future)}, []obj{cert("c1", model.CertUploaded, "f2", future)}, []string{upload}, nil},
++		{"certificate renewed", []obj{cert("c1", model.CertManaged, "f1", future)}, []obj{cert("c1", model.CertManaged, "f2", future)}, nil, nil},
++		{"certificate replaced since, and over by now", []obj{cert("c1", model.CertUploaded, "f1", past)}, []obj{cert("c1", model.CertUploaded, "f2", later)}, nil, []string{"the uploaded certificate for a.test, valid until 2026-07-01"}},
++		{"certificate added", nil, []obj{cert("c1", model.CertUploaded, "f1", future)}, nil, []string{upload}},
++		{"certificate added, whose names others of the backup have",
++			[]obj{names("c1", future, "*.a.test"), names("c2", future, "a.test")},
++			[]obj{names("c1", future, "*.a.test"), names("c2", future, "a.test"), names("c3", future, "a.test", "www.a.test", "*.a.test")}, nil, nil},
++		{"certificate added for a name that the wildcard does not cover",
++			[]obj{names("c1", future, "*.a.test")}, []obj{names("c1", future, "*.a.test"), names("c2", future, "x.www.a.test")}, nil,
++			[]string{"the uploaded certificate for x.www.a.test, valid until 2026-06-01"}},
++		{"certificate over by now", []obj{cert("c1", model.CertUploaded, "f1", past)}, nil, nil, nil},
++		{"JWT key removed", []obj{jwt(`{"kid":"1"},{"kid":"2"}`)}, []obj{jwt(`{"kid":"2"}`)}, []string{jwtKey}, nil},
++		{"JWT key added", []obj{jwt(`{"kid":"1"}`)}, []obj{jwt(`{"kid":"1"},{"kid":"2"}`)}, nil, []string{jwtKey}},
++		{"platform secret rotated", []obj{secret(`{"secret":"SECRET1"}`)}, []obj{secret(`{"secret":"SECRET2"}`)}, []string{plat}, []string{plat2}},
++		{"platform secret in rotation", []obj{secret(`{"secret":"SECRET1"}`)}, []obj{secret(`{"secret":"SECRET2","previous_secret":"SECRET1"}`)}, []string{plat}, []string{plat2}},
 +	} {
 +		t.Run(tc.name, func(t *testing.T) {
 +			with := func(objs []obj) []obj { return append([]obj{zone("z1", "one.test")}, objs...) }
@@ -2857,7 +3703,10 @@ index 0000000000000000000000000000000000000000..b51f67a23a3e689b8603af3baa12e87e
 +			if !slices.Equal(r.Access, tc.want) {
 +				t.Errorf("access %q, want %q", r.Access, tc.want)
 +			}
-+			if s := fmt.Sprint(r.Access, r.Changes, r.Notes); strings.Contains(s, "SECRET") {
++			if !slices.Equal(r.Ends, tc.ends) {
++				t.Errorf("ends %q, want %q", r.Ends, tc.ends)
++			}
++			if s := fmt.Sprint(r.Access, r.Ends, r.Changes, r.Notes); strings.Contains(s, "SECRET") {
 +				t.Errorf("a secret is shown: %s", s)
 +			}
 +		})
@@ -2883,9 +3732,9 @@ index 0000000000000000000000000000000000000000..b51f67a23a3e689b8603af3baa12e87e
 +		t.Fatal(err)
 +	}
 +
-+	kept, err := PlanRestore(backup, current, 0, restoreNow).Write(path, snaps, current.Rev)
-+	if err != nil {
-+		t.Fatal(err)
++	kept, unconfirmed, err := PlanRestore(backup, current, 0, restoreNow).Write(path, snaps, current.Rev)
++	if err != nil || unconfirmed != nil {
++		t.Fatal(err, unconfirmed)
 +	}
 +	if got := readFile(t, kept); !bytes.Equal(got, was) || filepath.Dir(kept) != snaps {
 +		t.Errorf("kept %s = %s, want %s", kept, got, was)
@@ -2904,7 +3753,7 @@ index 0000000000000000000000000000000000000000..b51f67a23a3e689b8603af3baa12e87e
 +		if err := os.WriteFile(path, []byte(damaged), 0o600); err != nil {
 +			t.Fatal(err)
 +		}
-+		kept, err := PlanRestore(backup, nil, 0, restoreNow).Write(path, snaps, 0)
++		kept, _, err := PlanRestore(backup, nil, 0, restoreNow).Write(path, snaps, 0)
 +		if err != nil || string(readFile(t, kept)) != damaged || slices.Contains(all, kept) {
 +			t.Errorf("kept %s after %q: %v", kept, all, err)
 +		}
@@ -2913,11 +3762,41 @@ index 0000000000000000000000000000000000000000..b51f67a23a3e689b8603af3baa12e87e
 +
 +	// Without a store there is nothing to keep.
 +	other := filepath.Join(dir, "other.json")
-+	if kept, err := PlanRestore(backup, nil, 0, restoreNow).Write(other, snaps, 0); err != nil || kept != "" {
++	if kept, _, err := PlanRestore(backup, nil, 0, restoreNow).Write(other, snaps, 0); err != nil || kept != "" {
 +		t.Errorf("without a store: kept %q, %v", kept, err)
 +	}
 +	if openFile(t, other).Rev() != 2 {
 +		t.Error("the backup was not written")
++	}
++}
++
++// A directory that cannot be synced, as some file systems have it, does not
++// stop a restore, and one that is done is not called failed.
++func TestRestoreUnconfirmed(t *testing.T) {
++	was := syncDir
++	t.Cleanup(func() { syncDir = was })
++	dir := t.TempDir()
++	path, snaps := filepath.Join(dir, "state.json"), filepath.Join(dir, "snap")
++	openFile(t, path).Close()
++	for _, bad := range []string{dir, snaps} {
++		syncDir = func(d string) error {
++			if d == bad {
++				return syscall.EINVAL
++			}
++			return was(d)
++		}
++		current, err := ReadImage(path)
++		if err != nil {
++			t.Fatal(err)
++		}
++		plan := PlanRestore(image(t, "e", 10, zone("z1", "one.test")), current, 0, restoreNow)
++		kept, unconfirmed, err := plan.Write(path, snaps, current.Rev)
++		if err != nil || !errors.Is(unconfirmed, syscall.EINVAL) || kept == "" {
++			t.Errorf("%s: kept %q, unconfirmed %v, err %v", bad, kept, unconfirmed, err)
++		}
++		if now, err := ReadImage(path); err != nil || now.Rev != plan.Result.Rev {
++			t.Errorf("%s: the store is %+v, %v", bad, now, err)
++		}
 +	}
 +}
 +
@@ -2932,7 +3811,7 @@ index 0000000000000000000000000000000000000000..b51f67a23a3e689b8603af3baa12e87e
 +			t.Fatal(err)
 +		}
 +		_, err := ReadImage(path)
-+		if (err == nil) != (want == "") || err != nil && !strings.Contains(err.Error(), want) {
++		if (err == nil) != (want == "") || err != nil && (!strings.Contains(err.Error(), want) || !errors.Is(err, ErrContent)) {
 +			t.Errorf("%s: %v, want %q", content, err, want)
 +		}
 +	}
@@ -2942,17 +3821,19 @@ index 0000000000000000000000000000000000000000..b51f67a23a3e689b8603af3baa12e87e
 +}
 diff --git a/internal/store/snapshot.go b/internal/store/snapshot.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..beb518471e6a4232eca48e8c14dc685d06bffce0
+index 0000000..86e44b9
 --- /dev/null
 +++ b/internal/store/snapshot.go
-@@ -0,0 +1,252 @@
+@@ -0,0 +1,328 @@
 +package store
 +
 +import (
++	"bytes"
 +	"cmp"
 +	"errors"
 +	"fmt"
 +	"io/fs"
++	"math"
 +	"os"
 +	"path/filepath"
 +	"regexp"
@@ -2964,21 +3845,22 @@ index 0000000000000000000000000000000000000000..beb518471e6a4232eca48e8c14dc685d
 +	"github.com/Praximations/cloudflare/internal/model"
 +)
 +
-+// Snapshots are earlier versions of the state file, kept next to it so that
-+// there is a way back (`platform store restore`). One is taken before a write
-+// if the newest is an hour old, and before the first write of another build.
-+// Since every write replaces the state file by a rename, a hard link to it
-+// keeps what was in it without a copy. The snapshots hold the store's private
-+// keys, as the state file does.
++// Snapshots are earlier versions of the state file, copies kept next to it so
++// that there is a way back (`platform store restore`). One is taken before a
++// write if the newest is an hour old, and before the first write of another
++// build. They hold the store's private keys, as the state file does.
 +
 +// The snapshots that are kept: the newest of each of the last hours and days
 +// that have any, as far as they fit in the size, and the newest ones always.
++// All of them together never take more than 1/snapshotShare of what would be
++// free on their volume without them, so that the store itself has room.
 +const (
 +	snapshotEvery  = time.Hour
 +	snapshotHours  = 24
 +	snapshotDays   = 14
 +	snapshotNewest = 3
 +	snapshotBytes  = 2 << 30
++	snapshotShare  = 4
 +)
 +
 +const snapshotTime = "20060102T150405Z"
@@ -2988,6 +3870,10 @@ index 0000000000000000000000000000000000000000..beb518471e6a4232eca48e8c14dc685d
 +// snapshotBuildFile names the build that wrote the store last. It is not a
 +// snapshot.
 +const snapshotBuildFile = "build"
++
++// snapshotLeftover matches what writeFileAtomic leaves behind in the directory
++// when its process is killed.
++var snapshotLeftover = regexp.MustCompile(`^\.(store-\d{8}T\d{6}Z-rev\d+\.json|build)\.tmp-\d+$`)
 +
 +// Snapshot is one file of a snapshot directory.
 +type Snapshot struct {
@@ -3036,28 +3922,51 @@ index 0000000000000000000000000000000000000000..beb518471e6a4232eca48e8c14dc685d
 +	return out, nil
 +}
 +
-+// snapshots takes the snapshots of one store. Memory.mu guards it.
++// newestLast moves the snapshots dated after now, when the clock was wrong, to
++// the end of all: they must not count as the newest.
++func newestLast(all []Snapshot, now time.Time) []Snapshot {
++	i := slices.IndexFunc(all, func(k Snapshot) bool { return !k.Time.After(now) })
++	if i < 0 {
++		return all
++	}
++	return slices.Concat(all[i:], all[:i])
++}
++
++// NewestGood returns the newest snapshot in dir that a control plane can start
++// from, and what is in it; nil if there is none. It reads each until then: a
++// restore over a damaged state file leaves that one among them.
++func NewestGood(dir string, now time.Time) (Snapshot, *Image) {
++	all, _ := Snapshots(dir)
++	for _, k := range newestLast(all, now) {
++		if img, err := ReadImage(k.Path); err == nil {
++			return k, img
++		}
++	}
++	return Snapshot{}, nil
++}
++
++// snapshots takes the snapshots of one state file. Memory.mu guards it.
 +type snapshots struct {
-+	dir, build string
-+	now        func() time.Time
-+	link       func(oldname, newname string) error // os.Link; tests replace it
-+	maxBytes   int64
++	file, dir, build string
++	now              func() time.Time
++	free             func(dir string) (int64, bool) // freeSpace; tests replace it
++	maxBytes         int64
 +
 +	last      time.Time // the newest snapshot; zero: not known yet
 +	sameBuild bool      // the last write was by this build
 +	err       error     // what went wrong after the last one was taken
 +}
 +
-+func newSnapshots(dir, build string, now func() time.Time) *snapshots {
++func newSnapshots(file, dir, build string, now func() time.Time) *snapshots {
 +	if now == nil {
 +		now = time.Now
 +	}
-+	return &snapshots{dir: dir, build: build, now: now, link: os.Link, maxBytes: snapshotBytes}
++	return &snapshots{file: file, dir: dir, build: build, now: now, free: freeSpace, maxBytes: snapshotBytes}
 +}
 +
-+// beforeWrite takes a snapshot of the state file at path, which holds
-+// revision rev, if one is due, and then deletes those that are not kept.
-+func (s *snapshots) beforeWrite(path string, rev model.Rev) error {
++// beforeWrite takes a snapshot of the state file, which holds revision rev,
++// if one is due, and deletes those that are not kept beside it.
++func (s *snapshots) beforeWrite(rev model.Rev) error {
 +	now := s.now()
 +	due := func() bool {
 +		d := now.Sub(s.last) // negative: the clock was set back
@@ -3066,14 +3975,7 @@ index 0000000000000000000000000000000000000000..beb518471e6a4232eca48e8c14dc685d
 +	if !due() {
 +		return s.err
 +	}
-+	cur, err := os.Stat(path)
-+	if errors.Is(err, fs.ErrNotExist) {
-+		return nil // nothing is replaced
-+	}
-+	if err != nil {
-+		return err
-+	}
-+	kept, err := Snapshots(s.dir)
++	kept, err := s.list(now)
 +	if err != nil {
 +		return err
 +	}
@@ -3086,94 +3988,123 @@ index 0000000000000000000000000000000000000000..beb518471e6a4232eca48e8c14dc685d
 +		s.sameBuild = err == nil && strings.TrimSpace(string(b)) == s.build
 +	}
 +	s.last = time.Time{}
-+	i := slices.IndexFunc(kept, func(k Snapshot) bool { return !k.Time.After(now) })
-+	if i >= 0 {
-+		s.last = kept[i].Time
++	if len(kept) > 0 && !kept[0].Time.After(now) {
++		s.last = kept[0].Time
 +	}
 +	if !due() {
 +		return nil
 +	}
-+	// While every write fails, the file stays the one that was linked last.
++	b, err := os.ReadFile(s.file)
++	if errors.Is(err, fs.ErrNotExist) {
++		return nil // nothing is replaced
++	}
++	if err != nil {
++		return err
++	}
 +	var errs [3]error
-+	if i < 0 || !sameFile(kept[i].Path, cur) {
-+		var name string
-+		if name, errs[0] = s.take(path, rev); name == "" {
++	// While every write fails, the file stays the one that was copied last.
++	if s.last.IsZero() || !kept[0].holds(rev, b) {
++		if err := s.makeDir(); err != nil {
++			return err
++		}
++		var room bool
++		if room, errs[0] = s.prune(kept, now, int64(len(b))); !room {
 +			return errs[0]
++		}
++		var name string
++		if name, errs[1] = s.save(b, rev); name == "" {
++			return errs[1]
 +		}
 +	}
 +	if !s.sameBuild {
-+		_, errs[1] = writeFileAtomic(buildFile, []byte(s.build+"\n"), nil)
++		_, errs[2] = s.write(buildFile, []byte(s.build+"\n"))
 +	}
-+	errs[2] = s.prune()
 +	s.last, s.sameBuild, s.err = now, true, errors.Join(errs[:]...)
 +	return s.err
 +}
 +
-+func sameFile(path string, fi fs.FileInfo) bool {
-+	other, err := os.Stat(path)
-+	return err == nil && os.SameFile(other, fi)
++// holds reports whether the snapshot is one of revision rev with content b.
++func (k Snapshot) holds(rev model.Rev, b []byte) bool {
++	if k.Rev != rev || k.Size != int64(len(b)) {
++		return false
++	}
++	was, err := os.ReadFile(k.Path)
++	return err == nil && bytes.Equal(was, b)
 +}
 +
-+// take links or copies the state file at path, which holds revision rev, into
-+// the directory. It returns the snapshot's name, "" if there is none.
-+func (s *snapshots) take(path string, rev model.Rev) (string, error) {
-+	name, err := s.newName(rev)
-+	if err != nil {
-+		return "", err
-+	}
-+	// A link has the file's mode, and one to a symbolic link would keep
-+	// nothing.
-+	if fi, err := os.Lstat(path); err == nil && fi.Mode() == 0o600 {
-+		if err := s.link(path, name); err == nil {
-+			return name, syncDir(s.dir)
-+		}
-+	}
-+	b, err := os.ReadFile(path) // another file system, or one without links
-+	if err != nil {
-+		return "", err
-+	}
-+	return writeSnapshot(name, b)
++// list returns the snapshots, the newest first and those of the future last.
++func (s *snapshots) list(now time.Time) ([]Snapshot, error) {
++	all, err := Snapshots(s.dir)
++	return newestLast(all, now), err
 +}
 +
-+// save writes a snapshot with content b, as take does.
++// save writes a snapshot with content b, which is revision rev, and returns
++// its name. With a name an error means that the disk did not confirm it.
 +func (s *snapshots) save(b []byte, rev model.Rev) (string, error) {
-+	name, err := s.newName(rev)
-+	if err != nil {
++	if err := s.makeDir(); err != nil {
 +		return "", err
 +	}
-+	return writeSnapshot(name, b)
-+}
-+
-+func writeSnapshot(name string, b []byte) (string, error) {
-+	fi, err := writeFileAtomic(name, b, nil)
-+	if fi == nil {
-+		return "", err
-+	}
-+	return name, err
-+}
-+
-+// newName returns a name that no snapshot has: one of the same second and
-+// revision may hold something else, such as a file of an unknown revision.
-+func (s *snapshots) newName(rev model.Rev) (string, error) {
-+	if err := os.MkdirAll(s.dir, 0o700); err != nil {
-+		return "", err
-+	}
++	// One of the same second and revision may hold something else, such as a
++	// file of an unknown revision.
 +	for at := s.now().UTC(); ; at = at.Add(time.Second) {
 +		name := filepath.Join(s.dir, fmt.Sprintf("store-%s-rev%d.json", at.Format(snapshotTime), rev))
 +		if _, err := os.Lstat(name); errors.Is(err, fs.ErrNotExist) {
-+			return name, nil
++			fi, err := s.write(name, b)
++			if fi == nil {
++				return "", err
++			}
++			return name, err
 +		} else if err != nil {
 +			return "", err
 +		}
 +	}
 +}
 +
-+// prune deletes the snapshots that are not kept, and no other file.
-+func (s *snapshots) prune() error {
-+	all, err := Snapshots(s.dir)
-+	if err != nil {
-+		return err
++// write writes a file of the snapshot directory for the owner of the state
++// file, whose secrets it holds.
++func (s *snapshots) write(name string, b []byte) (fs.FileInfo, error) {
++	fi, err := writeFileAtomic(name, b, nil)
++	if fi != nil {
++		keepOwner(name, s.file)
 +	}
++	return fi, err
++}
++
++func (s *snapshots) makeDir() error {
++	if _, err := os.Stat(s.dir); err == nil {
++		return nil
++	}
++	err := os.MkdirAll(s.dir, 0o700)
++	if err == nil {
++		keepOwner(s.dir, s.file)
++	}
++	return err
++}
++
++// prune deletes those of all snapshots (list) that are not kept beside one of
++// size next that is taken now, and what a killed process left behind; no
++// other file. Without room for the next one it must not be taken, and the
++// newest of the others stays.
++func (s *snapshots) prune(all []Snapshot, now time.Time, next int64) (room bool, err error) {
++	entries, _ := os.ReadDir(s.dir)
++	for _, e := range entries {
++		if snapshotLeftover.MatchString(e.Name()) {
++			_ = os.Remove(filepath.Join(s.dir, e.Name()))
++		}
++	}
++	share, known := s.free(s.dir)
++	if !known {
++		share = math.MaxInt64
++	} else {
++		for _, k := range all {
++			share += k.Size
++		}
++		share /= snapshotShare
++	}
++	if room = next <= share; room {
++		all = slices.Insert(slices.Clone(all), 0, Snapshot{Time: now, Size: next})
++	}
++
 +	hours, days := map[string]bool{}, map[string]bool{}
 +	first := func(seen map[string]bool, bucket string, limit int) bool {
 +		if seen[bucket] || len(seen) == limit {
@@ -3185,10 +4116,11 @@ index 0000000000000000000000000000000000000000..beb518471e6a4232eca48e8c14dc685d
 +	var size int64
 +	var errs []error
 +	for i, k := range all {
-+		hourly := first(hours, k.Time.Format("2006010215"), snapshotHours)
-+		daily := first(days, k.Time.Format("20060102"), snapshotDays)
++		hourly := first(hours, k.Time.UTC().Format("2006010215"), snapshotHours)
++		daily := first(days, k.Time.UTC().Format("20060102"), snapshotDays)
 +		if hourly || daily || i < snapshotNewest {
-+			if size += k.Size; size <= s.maxBytes || i < snapshotNewest {
++			size += k.Size
++			if i == 0 || size <= share && (size <= s.maxBytes || i < snapshotNewest) {
 +				continue
 +			}
 +		}
@@ -3196,14 +4128,37 @@ index 0000000000000000000000000000000000000000..beb518471e6a4232eca48e8c14dc685d
 +			errs = append(errs, err)
 +		}
 +	}
-+	return errors.Join(errs...)
++	if !room {
++		errs = append(errs, fmt.Errorf("it needs %d KiB, more than a quarter of the space that is free there; free some, or name a directory on another volume with -store-snapshot-dir", (next+1023)>>10))
++	}
++	return room, errors.Join(errs...)
++}
++
++// makeRoom deletes the oldest snapshots until need bytes are free that file
++// can use, and returns how many it deleted.
++func (s *snapshots) makeRoom(file string, need int64) (n int) {
++	if !sameVolume(s.dir, filepath.Dir(realPath(file))) {
++		return 0
++	}
++	all, _ := s.list(s.now())
++	for _, k := range slices.Backward(all) {
++		if need <= 0 {
++			break
++		}
++		if os.Remove(k.Path) == nil {
++			need -= k.Size
++			n++
++			s.last = time.Time{} // the newest may be gone: look again
++		}
++	}
++	return n
 +}
 diff --git a/internal/store/snapshot_test.go b/internal/store/snapshot_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..5b5e8addb09104418559e49c8099c874eaf10af0
+index 0000000..93ae06f
 --- /dev/null
 +++ b/internal/store/snapshot_test.go
-@@ -0,0 +1,261 @@
+@@ -0,0 +1,411 @@
 +package store
 +
 +import (
@@ -3258,52 +4213,41 @@ index 0000000000000000000000000000000000000000..5b5e8addb09104418559e49c8099c874
 +	}
 +}
 +
-+// A snapshot holds the file as it was before the write that made it due.
++// A snapshot holds the file as it was before the write that made it due, and
++// it is a file of its own: whoever writes into the store file, as cp does,
++// must not change it.
 +func TestSnapshotBeforeWrite(t *testing.T) {
-+	for _, tc := range []struct {
-+		name  string
-+		spoil func(m *Memory) // before the write that takes the snapshot
-+		link  bool
-+	}{
-+		{"link", func(*Memory) {}, true},
-+		{"copy: no links", func(m *Memory) { m.snaps.link = func(_, _ string) error { return syscall.EXDEV } }, false},
-+		{"copy: others may read the store file", func(m *Memory) { _ = os.Chmod(m.path, 0o644) }, false},
-+	} {
-+		t.Run(tc.name, func(t *testing.T) {
-+			c := newSnapClock()
-+			m := openSnap(t, t.TempDir(), "one", c)
-+			write(t, m, "a") // the first write of this build
-+			if got := snapsOf(t, m); len(got) != 1 || got[0].Rev != 0 {
-+				t.Fatalf("after the first write: %+v", got)
-+			}
-+			c.advance(59 * time.Minute)
-+			write(t, m, "b")
-+			if got := snapsOf(t, m); len(got) != 1 {
-+				t.Fatalf("within the hour: %+v", got)
-+			}
-+			c.advance(time.Minute)
-+			want := readFile(t, m.path)
-+			fi, _ := os.Stat(m.path)
-+			tc.spoil(m)
-+			write(t, m, "c")
-+			got := snapsOf(t, m)
-+			if len(got) != 2 || got[0].Rev != 2 || !got[0].Time.Equal(c.t) || filepath.Base(got[0].Path) != "store-20260301T100000Z-rev2.json" {
-+				t.Fatalf("after an hour: %+v", got)
-+			}
-+			if b := readFile(t, got[0].Path); !bytes.Equal(b, want) {
-+				t.Errorf("snapshot = %s, want %s", b, want)
-+			}
-+			assertMode0600(t, got[0].Path)
-+			if si, _ := os.Stat(got[0].Path); os.SameFile(si, fi) != tc.link {
-+				t.Errorf("a link: %v, want %v", !tc.link, tc.link)
-+			}
-+			if di, _ := os.Stat(m.snaps.dir); di.Mode().Perm() != 0o700 {
-+				t.Errorf("directory mode %v", di.Mode().Perm())
-+			}
-+			if w := m.Warnings(); w != nil {
-+				t.Errorf("warnings %q", w)
-+			}
-+		})
++	c := newSnapClock()
++	m := openSnap(t, t.TempDir(), "one", c)
++	write(t, m, "a") // the first write of this build
++	if got := snapsOf(t, m); len(got) != 1 || got[0].Rev != 0 {
++		t.Fatalf("after the first write: %+v", got)
++	}
++	c.advance(59 * time.Minute)
++	write(t, m, "b")
++	if got := snapsOf(t, m); len(got) != 1 {
++		t.Fatalf("within the hour: %+v", got)
++	}
++	c.advance(time.Minute)
++	want := readFile(t, m.path)
++	fi, _ := os.Stat(m.path)
++	write(t, m, "c")
++	got := snapsOf(t, m)
++	if len(got) != 2 || got[0].Rev != 2 || !got[0].Time.Equal(c.t) || filepath.Base(got[0].Path) != "store-20260301T100000Z-rev2.json" {
++		t.Fatalf("after an hour: %+v", got)
++	}
++	if b := readFile(t, got[0].Path); !bytes.Equal(b, want) {
++		t.Errorf("snapshot = %s, want %s", b, want)
++	}
++	assertMode0600(t, got[0].Path)
++	if si, _ := os.Stat(got[0].Path); os.SameFile(si, fi) {
++		t.Error("the snapshot is a link to the store file")
++	}
++	if di, _ := os.Stat(m.snaps.dir); di.Mode().Perm() != 0o700 {
++		t.Errorf("directory mode %v", di.Mode().Perm())
++	}
++	if w := m.Warnings(); w != nil {
++		t.Errorf("warnings %q", w)
 +	}
 +}
 +
@@ -3396,7 +4340,7 @@ index 0000000000000000000000000000000000000000..5b5e8addb09104418559e49c8099c874
 +	}
 +}
 +
-+// While every write fails, the snapshots stay as they are: links to one and
++// While every write fails, the snapshots stay as they are: copies of one and
 +// the same file must not push out the older versions.
 +func TestSnapshotsWhileWritesFail(t *testing.T) {
 +	c := newSnapClock()
@@ -3406,7 +4350,7 @@ index 0000000000000000000000000000000000000000..5b5e8addb09104418559e49c8099c874
 +		c.advance(time.Hour)
 +	}
 +	was := snapsOf(t, m)
-+	m.write = func(string, []byte, func() error) (fs.FileInfo, error) { return nil, syscall.ENOSPC }
++	m.write = func(string, []byte, func() error) (fs.FileInfo, error) { return nil, syscall.EIO }
 +	for range 100 {
 +		if err := update(m, "z"); err == nil {
 +			t.Fatal("no error")
@@ -3416,6 +4360,167 @@ index 0000000000000000000000000000000000000000..5b5e8addb09104418559e49c8099c874
 +	got := snapsOf(t, m)
 +	if len(got) != len(was)+1 || !slices.Equal(got[1:], was) {
 +		t.Errorf("snapshots %+v, were %+v", got, was)
++	}
++}
++
++// The snapshots leave three quarters of the volume's free space to others. As
++// it gets short the oldest go; when not even one fits any more, none is taken,
++// the newest stays, and a warning says so.
++func TestSnapshotsLeaveSpace(t *testing.T) {
++	c := newSnapClock()
++	m := openSnap(t, t.TempDir(), "one", c)
++	size := func() (n int64) {
++		for _, s := range snapsOf(t, m) {
++			n += s.Size
++		}
++		return n
++	}
++	volume := int64(100 << 10) // free without the snapshots
++	m.snaps.free = func(string) (int64, bool) { return volume - size(), true }
++	data := `{"x":"` + strings.Repeat("x", 4000) + `"}`
++	update := func(version uint64) {
++		t.Helper()
++		c.advance(time.Hour)
++		mustUpdate(t, m, func(tx Tx) error { return tx.Put(doc("d", version, data), version-1) })
++	}
++	update(1)
++	for v := range uint64(20) {
++		update(v + 2)
++		if size() > volume/4 {
++			t.Fatalf("%d bytes of snapshots", size())
++		}
++	}
++	got := snapsOf(t, m)
++	if len(got) != 6 || !got[0].Time.Equal(c.t) || m.Warnings() != nil { // 6 of 4.1 KB in 25 KB
++		t.Fatalf("snapshots %+v, warnings %q", got, m.Warnings())
++	}
++	volume = 12 << 10 // somebody else filled it
++	update(22)
++	if now := snapsOf(t, m); len(now) != 1 || now[0] != got[0] {
++		t.Errorf("snapshots %+v, want only %+v", now, got[0])
++	}
++	if w := warning(m, "store_snapshot_failed: "); !strings.Contains(w, "a quarter of the space") || !strings.Contains(w, "-store-snapshot-dir") {
++		t.Errorf("warning %q", w)
++	}
++	volume = 100 << 10
++	update(23)
++	if now := snapsOf(t, m); len(now) != 2 || m.Warnings() != nil {
++		t.Errorf("with space again: %+v, warnings %q", now, m.Warnings())
++	}
++}
++
++// A full disk takes the oldest snapshots before it refuses a change.
++func TestSnapshotsMakeRoom(t *testing.T) {
++	c := newSnapClock()
++	m := openSnap(t, t.TempDir(), "one", c)
++	data := `{"x":"` + strings.Repeat("x", 4000) + `"}`
++	for v := range uint64(8) {
++		mustUpdate(t, m, func(tx Tx) error { return tx.Put(doc("d", v+1, data), v) })
++		c.advance(time.Hour)
++	}
++	was := snapsOf(t, m)
++	good := m.write
++	fails := 2
++	m.write = func(p string, b []byte, ready func() error) (fs.FileInfo, error) {
++		if fails > 0 {
++			fails--
++			return nil, &os.PathError{Op: "write", Path: p, Err: syscall.ENOSPC}
++		}
++		return good(p, b, ready)
++	}
++	write(t, m, "b")
++	// Each of the two attempts that failed took two for the new file.
++	if got := snapsOf(t, m); len(got) != 5 || got[0].Rev != 8 || !slices.Equal(got[1:], was[:4]) || m.Warnings() != nil {
++		t.Errorf("snapshots %+v, were %+v, warnings %q", got, was, m.Warnings())
++	}
++	// With nothing left to delete the change is refused.
++	fails = 100
++	if err := update(m, "c"); !errors.As(err, new(*WriteError)) {
++		t.Errorf("Update = %v, want a WriteError", err)
++	}
++	if got := snapsOf(t, m); len(got) != 0 {
++		t.Errorf("snapshots %+v while the store cannot be written", got)
++	}
++	// Once there is space again, the store does not go without for an hour.
++	fails = 0
++	write(t, m, "c")
++	if got := snapsOf(t, m); len(got) != 1 || got[0].Rev != 9 || m.Warnings() != nil {
++		t.Errorf("snapshots %+v, warnings %q", got, m.Warnings())
++	}
++	c.advance(time.Hour)
++	write(t, m, "d")
++
++	// Another file of the volume may ask for space, too.
++	audit := filepath.Join(filepath.Dir(m.path), "audit.jsonl")
++	for _, want := range []int{1, 0} {
++		if ok := m.MakeRoom(audit); !ok || len(snapsOf(t, m)) != want {
++			t.Errorf("MakeRoom %v, snapshots %+v, want %d", ok, snapsOf(t, m), want)
++		}
++	}
++	if m.MakeRoom(audit) || openFile(t, filepath.Join(t.TempDir(), "x.json")).MakeRoom(audit) {
++		t.Error("MakeRoom without snapshots")
++	}
++
++	// Snapshots on another volume do not help the store.
++	if other := t.TempDir(); sameVolume(other, "/proc") {
++		t.Error("/proc is no volume of its own")
++	}
++	m.snaps.dir = "/proc"
++	if n := m.snaps.makeRoom(m.path, 1); n != 0 {
++		t.Errorf("deleted %d files on another volume", n)
++	}
++}
++
++// What a killed process left in the directory goes with the next snapshot.
++func TestSnapshotLeftovers(t *testing.T) {
++	c := newSnapClock()
++	m := openSnap(t, t.TempDir(), "one", c)
++	write(t, m, "a")
++	left := []string{".store-20260301T090000Z-rev3.json.tmp-123", ".build.tmp-7"}
++	other := []string{".store-notes.tmp-1", ".profile"}
++	for _, name := range slices.Concat(left, other) {
++		if err := os.WriteFile(filepath.Join(m.snaps.dir, name), []byte("x"), 0o600); err != nil {
++			t.Fatal(err)
++		}
++	}
++	c.advance(time.Hour)
++	write(t, m, "b")
++	for _, name := range left {
++		if _, err := os.Stat(filepath.Join(m.snaps.dir, name)); !errors.Is(err, fs.ErrNotExist) {
++			t.Errorf("%s: %v", name, err)
++		}
++	}
++	for _, name := range other {
++		if _, err := os.Stat(filepath.Join(m.snaps.dir, name)); err != nil {
++			t.Error(err)
++		}
++	}
++}
++
++// Snapshots from a time when the clock was ahead do not take the place of
++// those taken since it is right again.
++func TestSnapshotClockAhead(t *testing.T) {
++	c := newSnapClock()
++	m := openSnap(t, t.TempDir(), "one", c)
++	hourly := func(n int) {
++		for range n {
++			write(t, m, "a"+strconv.Itoa(int(m.Rev())))
++			c.advance(time.Hour)
++		}
++	}
++	right := c.t
++	c.advance(400 * 24 * time.Hour)
++	hourly(15 * 24)
++	c.t = right
++	hourly(72)
++	n := 0
++	for _, s := range snapsOf(t, m) {
++		if s.Time.Before(c.t) {
++			n++
++		}
++	}
++	if want := snapshotHours + 2; n < want { // the 24 newest hours and the days before
++		t.Errorf("%d snapshots of the last three days, want at least %d", n, want)
 +	}
 +}
 +
@@ -3463,5 +4568,77 @@ index 0000000000000000000000000000000000000000..5b5e8addb09104418559e49c8099c874
 +	write(t, m, "d")
 +	if w := m.Warnings(); w != nil || len(snapsOf(t, m)) != 1 {
 +		t.Errorf("with the directory: warnings %q, snapshots %+v", w, snapsOf(t, m))
++	}
++}
+diff --git a/internal/store/space_other.go b/internal/store/space_other.go
+new file mode 100644
+index 0000000..cf10326
+--- /dev/null
++++ b/internal/store/space_other.go
+@@ -0,0 +1,6 @@
++//go:build !(darwin || dragonfly || freebsd || linux)
++
++package store
++
++// freeSpace is not known here (space_statfs.go).
++func freeSpace(string) (n int64, ok bool) { return 0, false }
+diff --git a/internal/store/space_statfs.go b/internal/store/space_statfs.go
+new file mode 100644
+index 0000000..ad2816c
+--- /dev/null
++++ b/internal/store/space_statfs.go
+@@ -0,0 +1,26 @@
++//go:build darwin || dragonfly || freebsd || linux
++
++package store
++
++import "syscall"
++
++// freeSpace returns how many bytes can still be written on the volume of dir;
++// ok is false if that is not known.
++func freeSpace(dir string) (n int64, ok bool) {
++	var st syscall.Statfs_t
++	if err := syscall.Statfs(dir, &st); err != nil || st.Blocks == 0 || st.Bsize <= 0 {
++		return 0, false
++	}
++	return blockBytes(int64(st.Bavail), int64(st.Bsize)), true
++}
++
++// blockBytes returns the size of n blocks. Below zero (FreeBSD) only root may
++// still write. Network file systems without a limit report up to 2^63 bytes:
++// the result is at most 1 PiB, so that sizes can be added to it.
++func blockBytes(n, size int64) int64 {
++	const most = 1 << 50
++	if n > most/size {
++		return most
++	}
++	return max(0, n) * size
++}
+diff --git a/internal/store/space_statfs_test.go b/internal/store/space_statfs_test.go
+new file mode 100644
+index 0000000..8a7f848
+--- /dev/null
++++ b/internal/store/space_statfs_test.go
+@@ -0,0 +1,22 @@
++//go:build darwin || dragonfly || freebsd || linux
++
++package store
++
++import "testing"
++
++func TestBlockBytes(t *testing.T) {
++	for _, tc := range []struct{ n, size, want int64 }{
++		{3, 4096, 12288},
++		{0, 4096, 0},
++		{-5, 4096, 0},
++		{1 << 43, 1 << 20, 1 << 50}, // what an empty Amazon EFS volume reports
++		{1<<43 - 1, 1 << 20, 1 << 50},
++	} {
++		if got := blockBytes(tc.n, tc.size); got != tc.want {
++			t.Errorf("%d blocks of %d bytes: %d, want %d", tc.n, tc.size, got, tc.want)
++		}
++	}
++	if n, ok := freeSpace(t.TempDir()); !ok || n < 0 {
++		t.Errorf("free space %d, %v", n, ok)
 +	}
 +}
